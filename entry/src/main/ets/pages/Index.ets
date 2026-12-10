@@ -25,6 +25,7 @@ import { setProxyUiDark } from '../ui/proxy/ProxyUiModels';
 import { Palette, getPalette } from '../ui/theme/DesignTokens';
 import { CHAT_INPUT_FOCUS_JS, HOVER_FIX_JS, PULL_REFRESH_JS } from '../component/WebInteractionScripts';
 import { PASSIVE_ROOT_LISTENERS_JS, MEASURED_RENDER_JS, SCROLL_PERF_JS, SIDEBAR_SCROLL_CSS } from '../component/WebPerformanceScripts';
+import { SVG_EVENODD_FIX_JS } from '../component/WebRenderingFixes';
 // 120Hz 交互窗口：onTouch 采样驱动的 displaySync 泵（零 onScroll IPC）。
 // 该模块只依赖 displaySync 与 UIContext 两个类型，直接 import 不会拉长冷启动。
 import { DisplaySync120HzBooster, FRAME_BOOST_FLING_MS, isFrameBoostReleaseTouch, shouldRearmFrameBoost, TOUCH_KIND_DOWN } from '../core/performance/FrameRateHelper';
@@ -246,6 +247,11 @@ const DOC_END_SCRIPTS: Array<ScriptItem> = [
   //      MutationObserver 扫描在滚动中暂停、非滚动期按 <4ms/帧 分摊，
   //      并覆盖通用大页面块（article/pre/table 等，仅页面足够大时启用）
   { script: MEASURED_RENDER_JS, scriptRules: SCRIPT_RULES },
+  // 2.9) SVG 修复：ArkWeb 会把 fill-rule="evenodd" 的路径整条丢掉
+  //      （「新聊天」缺铅笔、麦克风缺椭圆、文件夹图标缺笔）。
+  //      行内路径用 CSS 改 nonzero；外部 sprite 的 <use> 换成引用文档内
+  //      已修正的 symbol。详见 WebRenderingFixes.ets 顶部的实测记录。
+  { script: SVG_EVENODD_FIX_JS, scriptRules: SCRIPT_RULES },
 ];
 // 触摸响应 CSS 已并入 documentStart 的 HOVER_FIX_JS（见 DOC_START_SCRIPTS），
 // documentEnd 不再重复注入 —— 早注入才能覆盖“页面刚出现、onPageEnd 之前”的点击。

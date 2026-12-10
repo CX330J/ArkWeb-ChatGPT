@@ -95,15 +95,16 @@ export const PASSIVE_ROOT_LISTENERS_JS: string = '(function(){try{'
 export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(window.__ohosMeasuredRender)return;' + SUPPORT_GUARD
   + 'var d=document,mark="data-ohos-render-skip";'
-  // 选择器分三组：消息区沿用精确匹配；侧栏按结构特征匹配，抗改版；
-  // 通用大页面块只在页面足够大时追加（见 genSel / enableGeneral）。
+  // 【侧栏彻底排除（重要）】
+  // 侧栏**永远不参与**这套 content-visibility 机制：不匹配、不登记、不扫描、
+  // 不打 data-ohos-render-skip 标记。原因见下方 <style> 前的长注释：
+  // 侧栏图标是外部 sprite 的 <use>，一旦所在行被 content-visibility 跳过，
+  // 首次绘制就不解析外部引用，表现为"项目行没有文件夹图标 / 新聊天没有铅笔"，
+  // 滚动或触摸触发重绘后才恢复。SIDEBAR_SEL 只用于"排除"，不做任何登记。
+  + 'var SIDEBAR_SEL="nav,aside,[role=navigation]";'
   + 'var msgSel="main article,main [data-message-id],main [data-chatgpt-search-unit-key]";'
-  + 'var sideSel="nav [role=listitem],nav li,aside [role=listitem],aside li,'
-  + '[role=navigation] [role=listitem],[role=navigation] li,'
-  + '.sidebar-item[data-sidebar-cycle-item],[data-sidebar-cycle-item],'
-  + '[aria-roledescription=sortable],[data-pinned-content-tab-drop-key]";'
   + 'var genSel="article,main>section,[role=article],pre,table";'
-  + 'var selector=msgSel+","+sideSel;'
+  + 'var selector=msgSel;'
   // 与下面 <style> 里"最新 3 条消息永不跳过"那条规则共用同一个选择器字符串：
   // 两处写死两份很容易改了一处忘了另一处。
   + 'var NEVER_SKIP="main article:nth-last-child(-n+3),main [data-message-id]:nth-last-child(-n+3)";'
@@ -204,10 +205,13 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 而流式输出恰恰只在这几条里高频改变高度 —— 跳过可省掉每帧的样式失效。
   + 'if(!el.matches(NEVER_SKIP))el.style.setProperty("--ohos-block-size",h+"px");'
   + 'el.setAttribute(mark,"ready");}});'
-  // 通用块判定：匹配 genSel，但不是消息/侧栏（它们走原逻辑，不按高度过滤）。
+  // 通用块判定：匹配 genSel，但不是消息块（它们走原逻辑，不按高度过滤）。
+  // 侧栏子树在 enroll/scan 入口就已经被 SIDEBAR_SEL 排除，这里不必再判。
   + 'function isGeneralEl(el){'
-  + 'return general&&el.matches(genSel)&&!el.matches(msgSel)&&!el.matches(sideSel);}'
+  + 'return general&&el.matches(genSel)&&!el.matches(msgSel);}'
   + 'function enroll(el,isGeneral){if(el.hasAttribute(mark))return;'
+  // 侧栏子树一律不登记（图标是外部 sprite 的 <use>，跳过渲染就会丢图标）。
+  + 'if(el.closest&&el.closest(SIDEBAR_SEL))return;'
   + 'if(el.parentElement&&el.parentElement.closest(selector))return;'
   + 'if(isGeneral)el.setAttribute("data-ohos-general","1");'
   + 'el.setAttribute(mark,"pending");resize.observe(el);}'
@@ -215,8 +219,10 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 剩余元素先塞回队列，下一帧继续 —— 单帧绝不长时间占住主线程。
   // 入口处再挡一次浮层子树（P0-3）：observer 已经过滤，这里兜住 fullScan / 未来
   // 新增调用路径，保证任何扫描都不会走进 popover / dialog / composer。
+  // 侧栏同理：扫描入口直接返回，nav/aside 下的任何节点都不会被登记。
   + 'function scan(root){if(root.nodeType!==1)return;'
   + 'if(root.closest&&root.closest(OVERLAY_SEL))return;'
+  + 'if(root.closest&&root.closest(SIDEBAR_SEL))return;'
   + 'if(root.matches(selector)){enroll(root,isGeneralEl(root));return;}'
   // 流式回复内部新增的段落不遍历；外层消息已由 ResizeObserver 跟踪。
   + 'if(root.parentElement&&root.parentElement.closest(selector))return;'
@@ -237,16 +243,17 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'function isLarge(checkHeight){try{'
   + 'if(d.getElementsByTagName("*").length>=GENERAL_MIN_NODES)return true;'
   + 'return checkHeight&&d.documentElement.scrollHeight>=GENERAL_MIN_HEIGHT;}catch(e){return false;}}'
-  // 【P0-3 / B.5】只扫真正需要减负的容器（main/nav/aside），不再对整棵文档
-  // 跑 14 条选择器的 querySelectorAll —— 后者在 200 条消息的长会话上是
-  // 注入时最大的一笔同步开销，而且完全覆盖不到 header/composer/portal。
+  // 【P0-3 / B.5】只扫真正需要减负的容器，不再对整棵文档跑 14 条选择器的
+  // querySelectorAll —— 后者在 200 条消息的长会话上是注入时最大的一笔同步开销。
+  // 【侧栏已移除】旧实现还扫 nav/aside/[role=navigation]，这正是侧栏行被
+  // 打上 data-ohos-render-skip 的入口；现在只扫 main，侧栏一个节点都不碰。
   + 'function scanRoots(){var list=[],i,r;'
-  + 'var rs=["main","nav","aside","[role=navigation]"];'
+  + 'var rs=["main"];'
   + 'for(i=0;i<rs.length;i++){r=d.querySelector(rs[i]);if(r)list.push(r);}'
   + 'for(i=0;i<list.length;i++){scan(list[i]);'
   + 'if(now()-budgetStart>=BUDGET){for(var j=i+1;j<list.length;j++)queue.push(list[j]);return;}}}'
   + 'function enableGeneral(){if(general)return;general=true;'
-  + 'selector=msgSel+","+sideSel+","+genSel;'
+  + 'selector=msgSel+","+genSel;'
   + 'var prev=budgetStart;budgetStart=now();scanRoots();budgetStart=prev;'
   + 'if(queue.length)schedule();}'
   + 'function maybeEnableGeneral(checkHeight){if(general)return;'
@@ -299,12 +306,16 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'var mutations=new MutationObserver(function(records){'
   + 'var dirty=0,i,j;'
   + 'for(i=0;i<records.length;i++){var r=records[i],tgt=r.target;'
+  // 侧栏子树整体忽略：既不排队新节点，也不对卸载节点做 forget()。
+  // 侧栏里既没有消息、也不该有任何被登记的元素，任何处理都是纯浪费。
+  + 'if(tgt&&tgt.nodeType===1&&tgt.closest&&tgt.closest(SIDEBAR_SEL))continue;'
   + 'for(j=0;j<r.removedNodes.length;j++){var x=r.removedNodes[j];'
   + 'if(!x||x.nodeType!==1)continue;'
   // A closing portal cannot affect tracked content; never queue it.
   + 'if(x.matches&&x.matches(OVERLAY_SEL))continue;'
+  + 'if(x.matches&&x.matches(SIDEBAR_SEL))continue;'
   + 'removed.push(x);}'
-  // Portal roots live on body; their mount is never a message/sidebar row.
+  // Portal roots live on body; their mount is never a message row.
   + 'if(tgt&&tgt.nodeType===1&&tgt.closest&&tgt.closest(OVERLAY_SEL))continue;'
   // Streaming: every added token/paragraph is inside an already-enrolled message.
   // One closest() per mutation record instead of one querySelectorAll per node.
@@ -313,6 +324,8 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(!n||n.nodeType!==1)continue;'
   + 'if(n.matches&&n.matches(OVERLAY_SEL))continue;'
   + 'if(n.closest&&n.closest(OVERLAY_SEL))continue;'
+  + 'if(n.matches&&n.matches(SIDEBAR_SEL))continue;'
+  + 'if(n.closest&&n.closest(SIDEBAR_SEL))continue;'
   + 'queue.push(n);dirty=1;}}'
   + 'if(!dirty&&!removed.length)return;'
   + 'if(queue.length>1500){queue.length=0;fullScan=1;}'
