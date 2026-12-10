@@ -396,6 +396,29 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'function defHidden(obj,prop,value){'
     + 'try{Object.defineProperty(obj,prop,{value:value,writable:true,enumerable:false,configurable:true});}'
     + 'catch(_e){try{obj[prop]=value;}catch(_e2){}}}'
+    // Copies every static own property of a NATIVE constructor onto its
+    // wrapper with the ORIGINAL descriptor. Replacing a constructor must never
+    // drop a static: `Intl.DateTimeFormat.supportedLocalesOf` is feature-
+    // detected and CALLED by auth.openai.com's runtime (its absence was the
+    // login white screen), `Date.now/UTC/parse` and
+    // `RTCPeerConnection.generateCertificate` are the other known ones.
+    // Standard Function props are skipped: `name`/`prototype` are set by the
+    // wrapper itself, `length`/`caller`/`arguments` are not spoofing surfaces.
+    // A plain `Patched.x = Orig.x` would also work but makes the static
+    // ENUMERABLE, while native statics are non-enumerable — an easy tell.
+    + 'function copyStatics(Orig,Patched){'
+    + 'try{'
+    + 'var names=Object.getOwnPropertyNames(Orig);'
+    + 'for(var i=0;i<names.length;i++){'
+    + 'var n=names[i];'
+    + 'if(n==="length"||n==="name"||n==="prototype"||n==="arguments"||n==="caller"){continue;}'
+    + 'if(Object.prototype.hasOwnProperty.call(Patched,n)){continue;}'
+    + 'var d=Object.getOwnPropertyDescriptor(Orig,n);'
+    + 'if(!d){continue;}'
+    + 'try{Object.defineProperty(Patched,n,d);}catch(_e){}'
+    + '}'
+    + '}catch(_e){}'
+    + '}'
 
     // ===== 2. navigator & userAgentData =====
     + 'var NAV=window.navigator;'
@@ -542,7 +565,28 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'try{Object.defineProperty(PatchedDTF.prototype,"constructor",{value:PatchedDTF,writable:true,configurable:true});}catch(_e){}'
     + 'markNative(PatchedDTF);'
     + 'try{Object.defineProperty(PatchedDTF,"name",{value:"DateTimeFormat",enumerable:false});}catch(_e){}'
-    + 'def(Intl,"DateTimeFormat",PatchedDTF);'
+    // P0 LOGIN-WHITE-SCREEN FIX: the native constructor exposes the static
+    // `supportedLocalesOf`, and auth.openai.com's app-runtime CALLS it
+    // (`Intl.DateTimeFormat.supportedLocalesOf(...)`). The previous wrapper
+    // dropped every static, so that call threw "TypeError:
+    // Intl.DateTimeFormat.supportedLocalesOf is not a function" and the login
+    // page never rendered. Re-attach a delegating wrapper (arguments are
+    // forwarded verbatim; `this` is the ORIGINAL constructor, matching native
+    // static-method semantics), mark it native for toString() parity, and use
+    // the native descriptor shape: writable, non-enumerable, configurable.
+    + 'try{'
+    + 'if(typeof OrigDTF.supportedLocalesOf==="function"){'
+    + 'var patchedSupportedLocalesOf=function supportedLocalesOf(locales){return OrigDTF.supportedLocalesOf.apply(OrigDTF,arguments);};'
+    + 'markNative(patchedSupportedLocalesOf);'
+    + 'try{Object.defineProperty(PatchedDTF,"supportedLocalesOf",{value:patchedSupportedLocalesOf,writable:true,enumerable:false,configurable:true});}'
+    + 'catch(_e){PatchedDTF.supportedLocalesOf=patchedSupportedLocalesOf;}'
+    + '}'
+    // Safety net: preserve any other engine-provided static as-is.
+    + 'copyStatics(OrigDTF,PatchedDTF);'
+    + '}catch(_e){}'
+    // Intl's constructor slots are non-enumerable; `def` would expose
+    // DateTimeFormat through Object.keys(Intl).
+    + 'defHidden(Intl,"DateTimeFormat",PatchedDTF);'
     // Bounded LRU (cap 32) of configured formatters for the Date.toLocale*
     // hot path: a long browsing session re-formats with the same handful of
     // option shapes thousands of times per second, and constructing a
@@ -596,17 +640,24 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + '};'
     + 'Patched.prototype=Orig.prototype;'
     + 'try{Object.defineProperty(Patched.prototype,"constructor",{value:Patched,writable:true,configurable:true});}catch(_e){}'
-    // Preserve the static `supportedLocalesOf` (pages feature-detect with it);
-    // it is a pure function of the argument list and needs no spoofing.
-    + 'try{if(Orig.supportedLocalesOf){Patched.supportedLocalesOf=Orig.supportedLocalesOf;}}catch(_e){}'
+    // Preserve EVERY static the native constructor exposes — most importantly
+    // `supportedLocalesOf`, which pages feature-detect and call. copyStatics
+    // keeps the native descriptor (non-enumerable) instead of the enumerable
+    // own property a plain assignment would create.
+    + 'copyStatics(Orig,Patched);'
     + 'markNative(Patched);'
     + 'try{Object.defineProperty(Patched,"name",{value:ctorName,enumerable:false});}catch(_e){}'
-    + 'def(Intl,ctorName,Patched);'
+    // Native Intl constructor slots are non-enumerable; `def` would leak the
+    // replacement through Object.keys(Intl).
+    + 'defHidden(Intl,ctorName,Patched);'
     + '}catch(_e){}'
     + '}'
     + 'patchIntlLocaleDefault("NumberFormat");'
     + 'patchIntlLocaleDefault("RelativeTimeFormat");'
     + 'patchIntlLocaleDefault("Collator");'
+    // PluralRules resolves a default locale exactly like the other Intl
+    // constructors; leaving it native would leak the host locale.
+    + 'patchIntlLocaleDefault("PluralRules");'
     // 4b. Date virtualization
     // Invalid dates (new Date(NaN)) must behave like the native engine: every
     // local-time getter returns NaN, string methods return "Invalid Date".
@@ -784,12 +835,14 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'return new OrigDate(localToUtcMs(asUtc));'
     + '}'
     + 'PatchedDate.prototype=OrigDate.prototype;'
-    + 'PatchedDate.now=OrigDate.now;'
-    + 'PatchedDate.UTC=OrigDate.UTC;'
     + 'PatchedDate.parse=function(str){'
     + 'try{if(typeof str==="string"){var shifted=isoLocalToUtcMs(str);if(shifted!==null){return shifted;}}}catch(_e){}'
     + 'return OrigDate.parse.apply(OrigDate,arguments);'
     + '};'
+    // Date.now / Date.UTC (and anything else the engine adds) must survive the
+    // wrapper with their native non-enumerable descriptors. `parse` is defined
+    // above, so copyStatics leaves the wrapped version untouched.
+    + 'copyStatics(OrigDate,PatchedDate);'
     + 'markNative(PatchedDate);markNative(PatchedDate.parse);'
     + 'try{Object.defineProperty(PatchedDate,"name",{value:"Date",enumerable:false});}catch(_e){}'
     // `Date.prototype.constructor` must not recover the native constructor.
@@ -1306,7 +1359,9 @@ function buildWebRtcGuardJs(): string {
     + 'defineProtoGetter("pendingLocalDescription");'
     + '}'
     + '}catch(_e){}'
-    + 'try{if(OrigPC.generateCertificate){PatchedPC.generateCertificate=OrigPC.generateCertificate;}}catch(_e){}'
+    // Preserve every static (generateCertificate on ArkWeb) with its native
+    // non-enumerable descriptor instead of a plain enumerable assignment.
+    + 'try{copyStatics(OrigPC,PatchedPC);}catch(_e){}'
     + 'markNative(PatchedPC);'
     + 'try{Object.defineProperty(PatchedPC,"name",{value:"RTCPeerConnection",enumerable:false});}catch(_e){}'
     + 'return PatchedPC;}'
