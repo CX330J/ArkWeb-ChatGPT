@@ -1,0 +1,808 @@
+/**
+ * NetworkAutomationCard.ets — Wi-Fi SSID & cellular network automation card
+ * for Tab 2.
+ *
+ * Collapsed: ONE ~40vp horizontal row — `网络切换` title, a live pill
+ * (`Wi-Fi → 链式` / `蜂窝 → 链式` / `已关闭`), the guarded master toggle and a
+ * `规则 ▾` chevron. No second header row, no wasted vertical margin.
+ * Expanded: base transport rules (cellular / default Wi-Fi / offline), each
+ * with a compact single-row 4-option segmented bar (保持 / 直连 / 标准 / 链式);
+ * Wi-Fi rules with one-tap "+ 添加当前 Wi-Fi" (exact match → 关闭代理), a
+ * compact custom-rule form and a 1-line rule list; bottom manual-override
+ * switch + run-once button.
+ *
+ * Deliberately subtitle-free: crisp titles and live status values only.
+ */
+
+import { curves } from '@kit.ArkUI';
+import {
+  PROXY_UI_DARK_KEY,
+  UiNetworkAutomationState,
+  UiNetworkEnv,
+  UiNetworkAutoAction,
+  UiSsidMatchMode,
+  UiWifiSsidRule,
+  ProxyUiColors,
+  isProxyUiDark,
+  resolveNetworkAction,
+  readableForegroundOn
+} from './ProxyUiModels';
+import {
+  SegmentedBar,
+  SegmentOption,
+  ToggleRow,
+  PrimaryButton,
+  TOGGLE_VISUAL_HEIGHT,
+  touchBandHeight,
+  touchBandOffsetY
+} from './ProxyUiWidgets';
+import { FONT_CAPTION } from '../theme/DesignTokens';
+import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+
+/** The four automation actions as compact single-row segments. */
+const ACTION_SEGMENTS: Array<SegmentOption> = [
+  new SegmentOption('keep', '保持'),
+  new SegmentOption('disable_proxy', '直连'),
+  new SegmentOption('enable_standard', '标准'),
+  new SegmentOption('enable_chained', '链式')
+];
+
+/** The four SSID match modes as compact single-row segments. */
+const MATCH_SEGMENTS: Array<SegmentOption> = [
+  new SegmentOption('exact', '精确'),
+  new SegmentOption('prefix', '前缀'),
+  new SegmentOption('contains', '包含'),
+  new SegmentOption('wildcard', '通配符')
+];
+
+/** 120 Hz interpolation windows for the drawer and the inline form. */
+const DRAWER_ANIM_MS: number = 180;
+const FORM_ANIM_MS: number = 160;
+
+/** Crisp, everyday action labels for chips and badges. */
+function autoActionLabel(action: UiNetworkAutoAction): string {
+  if (action === 'disable_proxy') {
+    return '关闭代理';
+  }
+  if (action === 'enable_standard') {
+    return '标准代理';
+  }
+  if (action === 'enable_chained') {
+    return '链式代理';
+  }
+  return '保持';
+}
+
+/** Maps a segment value back to the typed action union. */
+function toAutoAction(value: string): UiNetworkAutoAction {
+  if (value === 'disable_proxy') {
+    return 'disable_proxy';
+  }
+  if (value === 'enable_standard') {
+    return 'enable_standard';
+  }
+  if (value === 'enable_chained') {
+    return 'enable_chained';
+  }
+  return 'keep';
+}
+
+/** Maps a segment value back to the typed SSID match mode union. */
+function toMatchMode(value: string): UiSsidMatchMode {
+  if (value === 'prefix') {
+    return 'prefix';
+  }
+  if (value === 'contains') {
+    return 'contains';
+  }
+  if (value === 'wildcard') {
+    return 'wildcard';
+  }
+  return 'exact';
+}
+
+@Component
+export struct NetworkAutomationCard {
+  // ---- data ---------------------------------------------------------------
+  @Prop state: UiNetworkAutomationState = defaultAutomationState();
+  @Prop currentEnv: UiNetworkEnv = defaultNetworkEnv();
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
+
+  // ---- callbacks (host wires these to the automation engine) --------------
+  onMasterToggle: (enabled: boolean) => void = () => {};
+  onBaseActionChange: (transport: string, action: UiNetworkAutoAction) => void = () => {};
+  onSaveSsidRule: (rule: UiWifiSsidRule) => void = () => {};
+  onDeleteSsidRule: (ruleId: string) => void = () => {};
+  onToggleSsidRule: (ruleId: string, enabled: boolean) => void = () => {};
+  onManualOverrideToggle: (enabled: boolean) => void = () => {};
+  onRunOnceNow: () => void = () => {};
+
+  // ---- local state --------------------------------------------------------
+  @State expanded: boolean = false;
+  @State formVisible: boolean = false;
+  @State editingRuleId: string = '';
+  @State formPattern: string = '';
+  @State formMatchMode: UiSsidMatchMode = 'exact';
+  @State formAction: UiNetworkAutoAction = 'disable_proxy';
+  @State formNote: string = '';
+  @State formError: string = '';
+
+  /**
+   * Action chip ink. Every value clears AA (>= 4.5:1) on the resting chip
+   * surface in BOTH modes — the shared `primary`/`warn`/`danger` tokens are
+   * tuned for solid fills and were only 3.96 / 4.40 / 4.23:1 on `chipRest`.
+   */
+  private actionColorFor(action: UiNetworkAutoAction, dark: boolean): string {
+    if (action === 'disable_proxy') {
+      return ProxyUiColors.chipRestText(dark);
+    }
+    if (action === 'enable_standard') {
+      return dark ? '#93C5FD' : '#0A59F7';
+    }
+    if (action === 'enable_chained') {
+      return ProxyUiColors.warn(dark);
+    }
+    return ProxyUiColors.textTertiary(dark);
+  }
+
+  /** AA-safe success ink for the live pill (light `success` is 4.49:1). */
+  private pillInkColor(): string {
+    return ProxyUiColors.success(this.darkMode);
+  }
+
+  private isOnWifi(): boolean {
+    return this.currentEnv.transport === 'wifi' && this.currentEnv.ssid.length > 0;
+  }
+
+  /** Short transport word for the one-row collapsed pill. */
+  private compactTransportLabel(): string {
+    if (this.currentEnv.transport === 'wifi') {
+      return 'Wi-Fi';
+    }
+    if (this.currentEnv.transport === 'cellular') {
+      return '蜂窝';
+    }
+    if (this.currentEnv.transport === 'ethernet') {
+      return '以太网';
+    }
+    if (this.currentEnv.transport === 'offline') {
+      return '离线';
+    }
+    return '网络';
+  }
+
+  /** Short action word for the one-row collapsed pill. */
+  private compactActionLabel(action: UiNetworkAutoAction): string {
+    if (action === 'disable_proxy') {
+      return '直连';
+    }
+    if (action === 'enable_standard') {
+      return '标准';
+    }
+    if (action === 'enable_chained') {
+      return '链式';
+    }
+    return '保持';
+  }
+
+  /**
+   * Collapsed summary, e.g. `Wi-Fi → 链式`, `蜂窝 → 链式` or `已关闭`.
+   * Automation OFF wins over every env/action detail: nothing will switch.
+   */
+  private compactPillText(): string {
+    if (!this.state.enabled) {
+      return '已关闭';
+    }
+    const action: UiNetworkAutoAction = resolveNetworkAction(this.state, this.currentEnv);
+    return this.compactTransportLabel() + ' → ' + this.compactActionLabel(action);
+  }
+
+  private beginAddRule(): void {
+    this.editingRuleId = '';
+    this.formPattern = this.currentEnv.transport === 'wifi' ? this.currentEnv.ssid : '';
+    this.formMatchMode = 'exact';
+    this.formAction = 'disable_proxy';
+    this.formNote = '';
+    this.formError = '';
+    animateAt120Hz(this.getUIContext(), FORM_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.formVisible = true;
+        this.expanded = true;
+      });
+  }
+
+  private beginEditRule(rule: UiWifiSsidRule): void {
+    this.editingRuleId = rule.id;
+    this.formPattern = rule.pattern;
+    this.formMatchMode = rule.matchMode;
+    this.formAction = rule.action;
+    this.formNote = rule.note;
+    this.formError = '';
+    animateAt120Hz(this.getUIContext(), FORM_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.formVisible = true;
+        this.expanded = true;
+      });
+  }
+
+  /**
+   * One-tap "add current Wi-Fi": exact-match the live SSID and route it to
+   * 关闭代理. Reuses an existing exact rule id so repeated taps are idempotent.
+   */
+  private addCurrentWifiRule(): void {
+    const ssid: string = this.currentEnv.ssid.trim();
+    if (ssid.length === 0) {
+      this.beginAddRule();
+      return;
+    }
+    let existing: UiWifiSsidRule | null = null;
+    for (let i = 0; i < this.state.ssidRules.length; i++) {
+      const rule: UiWifiSsidRule = this.state.ssidRules[i];
+      if (rule.pattern === ssid && rule.matchMode === 'exact') {
+        existing = rule;
+        break;
+      }
+    }
+    const saved: UiWifiSsidRule = {
+      id: existing !== null ? existing.id : genRuleId(),
+      pattern: ssid,
+      matchMode: 'exact',
+      action: 'disable_proxy',
+      enabled: true,
+      note: existing !== null ? existing.note : ''
+    };
+    this.onSaveSsidRule(saved);
+  }
+
+  private closeForm(): void {
+    animateAt120Hz(this.getUIContext(), FORM_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.formVisible = false;
+        this.editingRuleId = '';
+        this.formPattern = '';
+        this.formNote = '';
+        this.formError = '';
+      });
+  }
+
+  private saveForm(): void {
+    const pattern: string = this.formPattern.trim();
+    if (pattern.length === 0) {
+      this.formError = '规则不能为空';
+      return;
+    }
+    // Editing an existing rule must preserve its enabled state — saving a
+    // disabled rule used to silently re-enable it.
+    let enabled: boolean = true;
+    if (this.editingRuleId.length > 0) {
+      for (let i = 0; i < this.state.ssidRules.length; i++) {
+        const existing: UiWifiSsidRule = this.state.ssidRules[i];
+        if (existing.id === this.editingRuleId) {
+          enabled = existing.enabled;
+          break;
+        }
+      }
+    }
+    const rule: UiWifiSsidRule = {
+      id: this.editingRuleId.length > 0 ? this.editingRuleId : genRuleId(),
+      pattern: pattern,
+      matchMode: this.formMatchMode,
+      action: this.formAction,
+      enabled: enabled,
+      note: this.formNote.trim()
+    };
+    this.onSaveSsidRule(rule);
+    this.closeForm();
+  }
+
+  /** Confirms before deleting an SSID rule (pattern shown in the dialog). */
+  private confirmDeleteRule(rule: UiWifiSsidRule): void {
+    const params: AlertDialogParamWithButtons = {
+      title: '删除 Wi-Fi 规则',
+      message: '确定删除规则「' + rule.pattern + '」？',
+      autoCancel: true,
+      primaryButton: {
+        value: '取消',
+        action: (): void => {
+        }
+      },
+      secondaryButton: {
+        value: '删除',
+        fontColor: ProxyUiColors.danger(this.darkMode),
+        action: (): void => {
+          this.onDeleteSsidRule(rule.id);
+        }
+      }
+    };
+    this.getUIContext().showAlertDialog(params);
+  }
+
+  @Builder
+  ssidRuleRow(rule: UiWifiSsidRule) {
+    Row({ space: 6 }) {
+      Text(rule.pattern)
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(rule.enabled ? ProxyUiColors.text(this.darkMode)
+          : ProxyUiColors.textTertiary(this.darkMode))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+        .accessibilityText('编辑规则 ' + rule.pattern)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+        // The 13fp label is compact; its tap band reaches 36vp.
+        .responseRegion({
+          x: 0,
+          y: touchBandOffsetY(18),
+          width: '100%',
+          height: touchBandHeight(18)
+        })
+        .onClick(() => this.beginEditRule(rule))
+
+      Text(this.compactActionLabel(rule.action))
+        .fontSize(11)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.actionColorFor(rule.action, this.darkMode))
+        .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+        .borderRadius(8)
+        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+        .maxLines(1)
+        .accessibilityText('规则动作 ' + autoActionLabel(rule.action))
+
+      Toggle({ type: ToggleType.Switch, isOn: rule.enabled })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .responseRegion({
+          x: 0,
+          y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
+          width: '100%',
+          height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
+        })
+        .accessibilityText('启用规则 ' + rule.pattern + (rule.enabled ? '，当前开启' : '，当前关闭'))
+        .onChange((on: boolean) => {
+          // Programmatic echo guard — a state refresh must not re-fire the
+          // host toggle (which used to double-apply the automation rule).
+          if (on === rule.enabled) {
+            return;
+          }
+          this.onToggleSsidRule(rule.id, on);
+        })
+
+      Text('✕')
+        .fontSize(13)
+        .fontColor(ProxyUiColors.danger(this.darkMode))
+        .width(28)
+        .height(28)
+        .textAlign(TextAlign.Center)
+        .responseRegion({ x: -8, y: -6, width: 44, height: 40 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .accessibilityText('删除规则 ' + rule.pattern)
+        .onClick(() => this.confirmDeleteRule(rule))
+    }
+    .width('100%')
+    .height(40)
+    .padding({ left: 10, right: 4 })
+    .borderRadius(10)
+    .backgroundColor(ProxyUiColors.field(this.darkMode))
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  ruleForm() {
+    Column({ space: 8 }) {
+      Text(this.editingRuleId.length > 0 ? '编辑 Wi-Fi 规则' : '新建 Wi-Fi 规则')
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(ProxyUiColors.text(this.darkMode))
+
+      TextInput({ placeholder: 'Wi-Fi 名称或通配符', text: this.formPattern })
+        .fontSize(13)
+        .height(38)
+        .backgroundColor(ProxyUiColors.bg(this.darkMode))
+        .fontColor(ProxyUiColors.text(this.darkMode))
+        .borderRadius(10)
+        .accessibilityText('Wi-Fi 名称或通配符')
+        .onChange((value: string) => {
+          this.formPattern = value;
+        })
+
+      Text('匹配方式')
+        .fontSize(11)
+        .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+      SegmentedBar({
+        options: MATCH_SEGMENTS,
+        selectedValue: this.formMatchMode,
+        barHeight: 34,
+        segmentFontSize: 12,
+        onSelect: (value: string) => {
+          this.formMatchMode = toMatchMode(value);
+        }
+      })
+
+      Text('命中后执行')
+        .fontSize(11)
+        .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+      SegmentedBar({
+        options: ACTION_SEGMENTS,
+        selectedValue: this.formAction,
+        barHeight: 34,
+        segmentFontSize: 12,
+        onSelect: (value: string) => {
+          this.formAction = toAutoAction(value);
+        }
+      })
+
+      TextInput({ placeholder: '备注（可选）', text: this.formNote })
+        .fontSize(13)
+        .height(36)
+        .backgroundColor(ProxyUiColors.bg(this.darkMode))
+        .fontColor(ProxyUiColors.text(this.darkMode))
+        .borderRadius(10)
+        .accessibilityText('规则备注')
+        .onChange((value: string) => {
+          this.formNote = value;
+        })
+
+      if (this.formError.length > 0) {
+        Text(this.formError)
+          .fontSize(11)
+          .fontColor(ProxyUiColors.danger(this.darkMode))
+      }
+
+      Row({ space: 8 }) {
+        Button('取消')
+          .fontSize(12)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+          .borderRadius(8)
+          .height(36)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .layoutWeight(1)
+          .accessibilityText('取消编辑 Wi-Fi 规则')
+          .onClick(() => this.closeForm())
+        Button(this.editingRuleId.length > 0 ? '保存修改' : '保存规则')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(readableForegroundOn(ProxyUiColors.chipSelected(this.darkMode)))
+          .backgroundColor(ProxyUiColors.chipSelected(this.darkMode))
+          .borderRadius(8)
+          .height(36)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .layoutWeight(2)
+          .accessibilityText(this.editingRuleId.length > 0 ? '保存修改的 Wi-Fi 规则' : '保存新 Wi-Fi 规则')
+          .onClick(() => this.saveForm())
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(10)
+    .borderRadius(10)
+    .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+    .transition(TransitionEffect.OPACITY.animation({
+      duration: FORM_ANIM_MS,
+      curve: curves.responsiveSpringMotion(0.3, 0.9),
+      expectedFrameRateRange: FRAME_RATE_120HZ
+    }))
+  }
+
+  build() {
+    Column() {
+      // ---- Collapsed header: ONE sleek horizontal row ----------------------
+      // title · live pill · master toggle · 规则 ▾ / 收起 ▴
+      Row({ space: 8 }) {
+        Text('网络切换')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.text(this.darkMode))
+          .maxLines(1)
+
+        Text(this.compactPillText())
+          .fontSize(11)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.state.enabled
+            ? (this.currentEnv.online ? this.pillInkColor()
+              : ProxyUiColors.textSecondary(this.darkMode))
+            : ProxyUiColors.textTertiary(this.darkMode))
+          .backgroundColor(this.state.enabled && this.currentEnv.online
+            ? ProxyUiColors.successSoft(this.darkMode)
+            : ProxyUiColors.chipRest(this.darkMode))
+          .borderRadius(8)
+          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          // A long SSID never starves the toggle / chevron of room.
+          .constraintSize({ maxWidth: '46%' })
+          .accessibilityText('网络切换状态 ' + this.compactPillText())
+
+        Blank()
+
+        Toggle({ type: ToggleType.Switch, isOn: this.state.enabled })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          // The header row stays ~40vp; the switch tap band reaches 36vp.
+          .responseRegion({
+            x: 0,
+            y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
+            width: '100%',
+            height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
+          })
+          .accessibilityText('网络自动切换总开关' + (this.state.enabled ? '，当前开启' : '，当前关闭'))
+          .onChange((on: boolean) => {
+            // Ignore programmatic echoes from the host snapshot.
+            if (on === this.state.enabled) {
+              return;
+            }
+            this.onMasterToggle(on);
+          })
+
+        Text(this.expanded ? '收起 ▴' : '规则 ▾')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.primary(this.darkMode))
+          .maxLines(1)
+          .padding({ left: 6, right: 2, top: 4, bottom: 4 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          // The chevron visual is compact; its tap band reaches 36vp.
+          .responseRegion({
+            x: 0,
+            y: touchBandOffsetY(25),
+            width: '100%',
+            height: touchBandHeight(25)
+          })
+          .onClick(() => {
+            animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
+              curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                this.expanded = !this.expanded;
+              });
+          })
+          .accessibilityText(this.expanded ? '收起网络自动切换设置' : '展开网络自动切换规则')
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 24 })
+      .alignItems(VerticalAlign.Center)
+
+      if (this.expanded) {
+        Column({ space: 8 }) {
+          // Last engine decision — one calm caption line, hidden when empty.
+          if (this.state.lastDecisionText.length > 0) {
+            Text(this.state.lastDecisionText)
+              .fontSize(FONT_CAPTION)
+              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+              .accessibilityText('上次自动切换结果 ' + this.state.lastDecisionText)
+          }
+
+          Divider()
+            .color(ProxyUiColors.divider(this.darkMode))
+            .strokeWidth(0.5)
+
+          // ---- Base transport rules (inline for direct state reactivity) ----
+          Row({ space: 8 }) {
+            Text('蜂窝网络')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+              .width(70)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Column() {
+              SegmentedBar({
+                options: ACTION_SEGMENTS,
+                selectedValue: this.state.cellularAction,
+                barHeight: 34,
+                segmentFontSize: 12,
+                onSelect: (value: string) => {
+                  this.onBaseActionChange('cellular', toAutoAction(value));
+                }
+              })
+            }
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .padding({ top: 3, bottom: 3 })
+          .alignItems(VerticalAlign.Center)
+
+          Divider()
+            .color(ProxyUiColors.divider(this.darkMode))
+            .strokeWidth(0.5)
+
+          Row({ space: 8 }) {
+            Text('默认 Wi-Fi')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+              .width(70)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Column() {
+              SegmentedBar({
+                options: ACTION_SEGMENTS,
+                selectedValue: this.state.defaultWifiAction,
+                barHeight: 34,
+                segmentFontSize: 12,
+                onSelect: (value: string) => {
+                  this.onBaseActionChange('wifi', toAutoAction(value));
+                }
+              })
+            }
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .padding({ top: 3, bottom: 3 })
+          .alignItems(VerticalAlign.Center)
+
+          Divider()
+            .color(ProxyUiColors.divider(this.darkMode))
+            .strokeWidth(0.5)
+
+          Row({ space: 8 }) {
+            Text('离线')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+              .width(70)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Column() {
+              SegmentedBar({
+                options: ACTION_SEGMENTS,
+                selectedValue: this.state.offlineAction,
+                barHeight: 34,
+                segmentFontSize: 12,
+                onSelect: (value: string) => {
+                  this.onBaseActionChange('offline', toAutoAction(value));
+                }
+              })
+            }
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .padding({ top: 3, bottom: 3 })
+          .alignItems(VerticalAlign.Center)
+
+          Divider()
+            .color(ProxyUiColors.divider(this.darkMode))
+            .strokeWidth(0.5)
+
+          // ---- Wi-Fi rules -------------------------------------------------
+          Row({ space: 8 }) {
+            Text('Wi-Fi 规则')
+              .fontSize(13)
+              .fontWeight(600)
+              .fontColor(ProxyUiColors.text(this.darkMode))
+              .layoutWeight(1)
+            if (this.isOnWifi()) {
+              Text('+ 自定义规则')
+                .fontSize(11)
+                .fontColor(ProxyUiColors.primary(this.darkMode))
+                .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                // Compact caption link; its tap band reaches 36vp.
+                .responseRegion({
+                  x: 0,
+                  y: touchBandOffsetY(23),
+                  width: '100%',
+                  height: touchBandHeight(23)
+                })
+                .onClick(() => this.beginAddRule())
+                .accessibilityText('自定义 Wi-Fi 规则')
+            }
+            Text(this.state.ssidRules.length.toString() + ' 条')
+              .fontSize(11)
+              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+          }
+          .width('100%')
+
+          // 1-tap shortcut when currently on Wi-Fi
+          if (this.isOnWifi()) {
+            Button('+ 添加当前 Wi-Fi')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ProxyUiColors.primary(this.darkMode))
+              .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+              .borderRadius(8)
+              .height(36)
+              .width('100%')
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+              .accessibilityText('添加当前 Wi-Fi 为直连规则')
+              .onClick(() => this.addCurrentWifiRule())
+          } else {
+            Button('+ 新建 Wi-Fi 规则')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ProxyUiColors.primary(this.darkMode))
+              .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+              .borderRadius(8)
+              .height(36)
+              .width('100%')
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+              .accessibilityText('新建 Wi-Fi 规则')
+              .onClick(() => this.beginAddRule())
+          }
+
+          if (this.state.ssidRules.length > 0) {
+            Column({ space: 6 }) {
+              ForEach(this.state.ssidRules, (rule: UiWifiSsidRule) => {
+                this.ssidRuleRow(rule)
+              }, (rule: UiWifiSsidRule) => rule.id + '_' + rule.pattern + '_'
+                + rule.matchMode + '_' + rule.action + '_' + (rule.enabled ? '1' : '0'))
+            }
+            .width('100%')
+          } else {
+            Text('暂无 Wi-Fi 规则')
+              .fontSize(11)
+              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+          }
+
+          // Inline add/edit form (shows after tapping the shortcut / 编辑)
+          if (this.formVisible) {
+            this.ruleForm()
+          }
+
+          Divider()
+            .color(ProxyUiColors.divider(this.darkMode))
+            .strokeWidth(0.5)
+
+          // ---- Bottom controls ---------------------------------------------
+          ToggleRow({
+            label: '手动操作优先',
+            hint: '',
+            isOn: this.state.respectManualOverrideUntilNetworkChanges,
+            onToggle: (on: boolean) => this.onManualOverrideToggle(on)
+          })
+
+          PrimaryButton({
+            label: '立即执行一次',
+            onButtonClick: () => this.onRunOnceNow()
+          })
+        }
+        .width('100%')
+        .padding({ top: 8 })
+        .alignItems(HorizontalAlign.Start)
+        .transition(TransitionEffect.OPACITY.animation({
+          duration: DRAWER_ANIM_MS,
+          curve: curves.responsiveSpringMotion(0.3, 0.9),
+          expectedFrameRateRange: FRAME_RATE_120HZ
+        }))
+      }
+    }
+    .width('100%')
+    .padding({ left: 12, right: 10, top: 8, bottom: 8 })
+    .borderRadius(14)
+    .backgroundColor(ProxyUiColors.card(this.darkMode))
+    .alignItems(HorizontalAlign.Start)
+  }
+}
+
+/** Default state factory keeps the @Prop initializer type-clean. */
+export function defaultAutomationState(): UiNetworkAutomationState {
+  const state: UiNetworkAutomationState = {
+    enabled: false,
+    respectManualOverrideUntilNetworkChanges: true,
+    cellularAction: 'enable_standard',
+    defaultWifiAction: 'keep',
+    ethernetAction: 'keep',
+    offlineAction: 'disable_proxy',
+    ssidRules: [],
+    lastDecisionText: ''
+  };
+  return state;
+}
+
+/** Default env factory. */
+export function defaultNetworkEnv(): UiNetworkEnv {
+  const env: UiNetworkEnv = {
+    transport: 'unknown',
+    ssid: '',
+    networkKey: '',
+    online: false
+  };
+  return env;
+}
+
+/** Rule id generator (time + counter, no UUID dependency). */
+let ruleSeq: number = 0;
+export function genRuleId(): string {
+  ruleSeq++;
+  return 'ssid-rule-' + Date.now().toString() + '-' + ruleSeq.toString();
+}
