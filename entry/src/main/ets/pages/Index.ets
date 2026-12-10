@@ -36,6 +36,11 @@ import { ANR_GRACE_PERIOD_MS, RenderAnrPolicy } from '../web/RenderAnrPolicy';
 import { BenchConsoleModifier, FULLSCREEN_VIDEO_OVERLAY } from '../web/WebAttributeModifiers';
 // 内存压力 -> ArkWeb 桥：EntryAbility.onMemoryLevel 通过静态 sink 找到当前页面控制器。
 import { WebMemoryTrimSink } from '../web/WebMemoryTrim';
+// ===== 网络切换（handoff）期间的文档保留（ArkWeb-Muse e7f7d33）=====
+// 原生入口（WebEgressGate）在切换时切断传输但保留 DOM；HandoffNavigation 负责
+// 区分"屏幕上仍是旧文档"与"新导航已在途"，让被切断的旧 epoch 错误不会顶掉会话页面。
+import { WebEgressGate } from '../proxy/core/WebEgressGate';
+import { HandoffNavigation } from '../web/HandoffNavigation';
 // ===== 冷启动加速（从 ArkWeb-Muse 移植）=====
 // Blankless 首屏快照两阶段协议（get before load / set after load）+ 账号/无痕
 // 隐私隔离；post-gate 精简 CDN 预连接（仅代理门禁验证通过且首屏绘制后）。
@@ -520,6 +525,52 @@ function buildEmptyWebLoadState(): WebLoadState {
 
 /** Width threshold (vp) below which the Control Hub renders as a bottom sheet. */
 const PHONE_BREAKPOINT_VP: number = 700;
+
+/**
+ * 网络切换时是否保留当前文档。
+ * 只有"已有可见文档"且"原生入口已接管并能终止每一条 socket"时才保留；
+ * 冷启动（还没有文档）或入口未生效时一律不保留。
+ */
+export function shouldPreserveDocumentAcrossHandoff(hasVisibleDocument: boolean,
+  protectedIngress: boolean): boolean {
+  return hasVisibleDocument && protectedIngress;
+}
+
+/** True for main-frame targets that can reach the network through the native ingress. */
+function isHttpOrHttpsUrl(target: string): boolean {
+  return target.startsWith('https://') || target.startsWith('http://');
+}
+
+/** Transient main-frame net errors: navigation cancelled / cache miss. Never an error page. */
+const ERR_ABORTED: number = -3;
+const ERR_CACHE_MISS: number = -400;
+
+/**
+ * 引擎回调里上报的 URL 是规范化形式（空路径补 "/"）。宿主 loadUrl 传入的裸串先补齐，
+ * 否则 `https://chatgpt.com` 与回调里的 `https://chatgpt.com/` 永远匹配不上。
+ */
+function canonicalHandoffUrl(target: string): string {
+  const schemeEnd: number = target.indexOf('://');
+  if (schemeEnd < 0) {
+    return target;
+  }
+  let cursor: number = schemeEnd + 3;
+  while (cursor < target.length) {
+    const ch: string = target.charAt(cursor);
+    if (ch === '/' || ch === '?' || ch === '#') {
+      break;
+    }
+    cursor++;
+  }
+  if (cursor === target.length) {
+    return target + '/';
+  }
+  if (target.charAt(cursor) === '/') {
+    return target;
+  }
+  return target.substring(0, cursor) + '/' + target.substring(cursor);
+}
+
 /** Dock width of the tablet/2in1 Control Hub panel (vp). */
 const TABLET_HUB_WIDTH_VP: number = 380;
 
@@ -664,6 +715,20 @@ struct WebComponent {
   /** 首屏是否已经绘制（FCP / onPageEnd）——预连接绝早于它。 */
   private firstPaintSeen: boolean = false;
 
+  // ===== 网络切换（handoff）文档保留 =====
+  /** 主框架导航归属：一次导航 + 它底下仍然可见的文档。 */
+  private handoffNav: HandoffNavigation = new HandoffNavigation();
+  /** 切换等待期间按下的主页命令：门禁重开时补执行一次。 */
+  private pendingHandoffHome: boolean = false;
+  /** 门禁已关闭但文档被原地保留（不 stop / 不 about:blank / 不重载）。 */
+  @State private retainedNetworkDocument: boolean = false;
+  /** 门禁关闭时文档不可保留（冷启动 / 未受保护）：重开后需要重新加载。 */
+  private needsReloadOnGateOpen: boolean = false;
+  /** 被切断、且尚未产生任何可见文档的导航：门禁重开时补发它。 */
+  private handoffReloadUrl: string = '';
+  /** 本页是否已向内核发布过"网络不可用"（保留分支在非等待态下发布）。 */
+  private webNetworkSuspended: boolean = false;
+
   // ==================== Stage 3: coordinator 投影与 Web 导航 ====================
 
   /** 系统深浅色变化：同步代理 UI 调色板（与 ArkWeb-Muse 参考实现一致）。 */
@@ -697,6 +762,7 @@ struct WebComponent {
           return;
         }
         try {
+          this.markHandoffLoadStarted(target);
           this.controller.loadUrl(target);
         } catch (err) {
           console.error('benchMode 切换导航失败:', JSON.stringify(err));
@@ -759,12 +825,182 @@ struct WebComponent {
       this.perfMark('gateOpenEpoch', this.gateOpenEpoch.toString());
       // 初始文档可能已在门禁关闭时完成首屏：此时补排一次（仍然是 post-paint）。
       this.schedulePostPaintPrewarm();
+      this.onProxyGateOpened();
     } else {
       // 门禁关闭 = 网络 kill switch：取消预连接并取消在途 Blankless enable。
       this.clearPostGatePrewarmTimer();
       this.postGatePrewarmArmedEpoch = -1;
       this.invalidateBlankless('gate_closed', false);
+      this.onProxyGateClosed();
     }
+  }
+
+  /**
+   * 代理门禁 false→true（网络切换完成 / 代理重新验证通过）。
+   *
+   * 被保留的文档只恢复网络可用性，绝不重载 —— 重载会丢掉正在进行的会话。
+   * 切换等待期间按下的主页命令在这里补执行；被切断且从未产生可见文档的导航在这里补发。
+   */
+  private onProxyGateOpened(): void {
+    const homeRequested: boolean = this.pendingHandoffHome;
+    this.pendingHandoffHome = false;
+    if (this.benchMode) {
+      // benchMode 只加载本地 rawfile 页，与门禁无关：保持既有直通行为。
+      return;
+    }
+    const resumed: boolean = this.retainedNetworkDocument;
+    this.retainedNetworkDocument = false;
+    if (resumed || this.webNetworkSuspended) {
+      this.publishWebNetwork(true);
+      if (!homeRequested) {
+        console.info('handoff resumed without reload');
+      }
+    }
+    // 补发只发生在"没有任何可见文档会被顶掉"的前提下：保留成功、或补发前文档已经可见，都不补发。
+    const shouldReload: boolean = this.needsReloadOnGateOpen && !resumed && !this.handoffNav.hasContent;
+    const reloadUrl: string = this.handoffReloadUrl;
+    this.needsReloadOnGateOpen = false;
+    this.handoffReloadUrl = '';
+    if (homeRequested) {
+      this.currentUrl = url;
+      this.dispatchBlanklessLoad(url);
+      return;
+    }
+    if (shouldReload && isHttpOrHttpsUrl(reloadUrl)) {
+      this.currentUrl = reloadUrl;
+      this.dispatchBlanklessLoad(reloadUrl);
+    }
+  }
+
+  /**
+   * 代理门禁 true→false（网络切换开始 / 代理需要重新验证）。
+   *
+   * 已加载且受原生入口保护的文档原地保留：原生入口已经关掉传输，DOM 不需要被销毁。
+   * 冷启动或入口未生效时沿用本页既有行为（门禁关闭不 stop、不 about:blank、不标记重载）。
+   */
+  private onProxyGateClosed(): void {
+    if (this.benchMode) {
+      return;
+    }
+    const retain: boolean = shouldPreserveDocumentAcrossHandoff(this.handoffNav.hasContent,
+      WebEgressGate.isProtected());
+    this.retainedNetworkDocument = retain;
+    if (retain) {
+      this.needsReloadOnGateOpen = false;
+      this.handoffReloadUrl = '';
+      console.info('handoff document retained');
+      if (!WebEgressGate.isWaitingForRoute()) {
+        // 在线/离线事件帮助网页自己的重连逻辑；真正的屏障由原生入口执行，
+        // 不是这条面向 JS 的标志。切换等待期间入口会把请求就地挂起，不需要离线错误。
+        this.publishWebNetwork(false);
+      }
+      return;
+    }
+    // 破坏性分支（冷启动 / 入口未生效）：本页门禁关闭路径上没有任何 stop() /
+    // loadUrl('about:blank')，所以没有迟到的 about:blank 会顶掉替代加载。
+    // 若将来补上 kill switch，受保护时必须在 about:blank 之前 return。
+    // 冷启动被切断的导航由 onErrorReceive 记账（needsReloadOnGateOpen），门禁重开时补发。
+    console.info('handoff document not retained');
+  }
+
+  /**
+   * 发布网页侧网络可用状态。只是面向网页 JS 的提示；真正的传输屏障由原生入口执行。
+   * 记录已发布的状态，保证任何路径结束保留期时都能把它恢复成可用。
+   */
+  private publishWebNetwork(available: boolean): void {
+    try {
+      this.controller.setNetworkAvailable(available);
+      this.webNetworkSuspended = !available;
+    } catch (err) {
+      console.warn('setNetworkAvailable(' + (available ? '1' : '0') + ') 失败: ' + JSON.stringify(err));
+    }
+  }
+
+  /** 保留期被其它路径结束（新宿主加载 / 账号切换）：把网页侧网络状态恢复为可用。 */
+  private resumeWebNetworkIfSuspended(): void {
+    if (this.webNetworkSuspended) {
+      this.publishWebNetwork(true);
+    }
+  }
+
+  /** 实时 URL（controller 未绑定时返回空串）。 */
+  private currentUrlSafe(): string {
+    try {
+      return this.controller.getUrl();
+    } catch (err) {
+      return '';
+    }
+  }
+
+  /**
+   * 登记一次主框架 http(s) 导航的归属（当前 epoch）。新的导航作废之前"被切断待补发"的记账，
+   * 也作废切换期间挂起的主页命令 —— 用户已经改走别的页面了。
+   */
+  private noteHandoffNavigation(target: string): void {
+    this.needsReloadOnGateOpen = false;
+    this.handoffReloadUrl = '';
+    this.pendingHandoffHome = false;
+    this.handoffNav.request(canonicalHandoffUrl(target), WebEgressGate.generation());
+  }
+
+  /**
+   * 一次新的宿主加载开始：丢弃保留状态并重新登记导航归属。
+   * http(s) 目标按当前 epoch 登记；本地页（resource://）只清空。
+   */
+  private markHandoffLoadStarted(target: string): void {
+    this.retainedNetworkDocument = false;
+    this.resumeWebNetworkIfSuspended();
+    this.handoffNav.clear();
+    if (isHttpOrHttpsUrl(target)) {
+      this.noteHandoffNavigation(target);
+    } else {
+      this.needsReloadOnGateOpen = false;
+      this.handoffReloadUrl = '';
+    }
+  }
+
+  /**
+   * onLoadIntercept 放行一次导航：主框架 http(s) 与宿主 loadUrl 走同一套归属登记
+   * （当前 epoch），返回 false 让内核继续加载。
+   */
+  private allowHandoffNavigation(requestUrl: string, isMainFrame: boolean): boolean {
+    // 先做纯字符串判断再问 isMainFrame()：onLoadIntercept 对每个子资源都会触发，
+    // data:/blob:/resource: 这类请求不需要为它们多付一次跨桥调用。
+    if (isHttpOrHttpsUrl(requestUrl) && isMainFrame) {
+      this.noteHandoffNavigation(requestUrl);
+    }
+    return false;
+  }
+
+  /**
+   * 主框架错误归属：只有"门禁确认打开 + 当前 epoch + 当前导航目标"的错误才算当前错误。
+   * 网络切换时被切断的旧 epoch 错误一律忽略，绝不能用错误页顶掉被保留的会话页面。
+   * benchMode 加载的是本地 rawfile 页，没有网络 epoch 可归属：保持既有行为。
+   */
+  private handoffErrorIsCurrent(reqUrl: string, code: number): boolean {
+    if (this.benchMode) {
+      return true;
+    }
+    const epoch: number = WebEgressGate.generation();
+    const active: boolean = this.ui.proxyGateReady && WebEgressGate.isOpen() &&
+      this.handoffNav.acceptsError(reqUrl, epoch);
+    this.perfMark('handoffError', 'epoch=' + epoch.toString() + ' code=' + code.toString()
+      + ' current=' + (active ? '1' : '0'));
+    return active;
+  }
+
+  /**
+   * 归属校验没通过的主框架错误：如果它正是当前导航目标、且屏幕上还没有任何可见文档，
+   * 说明这次导航被切断了。记下来在门禁重开时补发（门禁重开时最多补发一次，
+   * 且只在没有可见文档可丢时发生）。有可见文档时绝不补发。
+   */
+  private noteHandoffNavigationCut(failUrl: string): void {
+    if (this.handoffNav.hasContent || !this.handoffNav.matches(failUrl) || !isHttpOrHttpsUrl(failUrl)) {
+      return;
+    }
+    this.needsReloadOnGateOpen = true;
+    this.handoffReloadUrl = failUrl;
+    this.perfMark('handoffNavigationCut');
   }
 
   /** 取消挂起的 post-gate 预连接定时器。 */
@@ -841,6 +1077,7 @@ struct WebComponent {
     }
     this.markStartupPhase(StartupPhase.LOAD_DISPATCH);
     try {
+      this.markHandoffLoadStarted(target);
       this.controller.loadUrl(target);
     } catch (error) {
       console.error('loadUrl异常:', JSON.stringify(error));
@@ -897,6 +1134,13 @@ struct WebComponent {
     if (firstSeen) {
       return;
     }
+    // 账号/指纹切换 = 新的 Web 会话：旧账号的保留文档与待执行的主页命令一律作废。
+    this.handoffNav.clear();
+    this.pendingHandoffHome = false;
+    this.retainedNetworkDocument = false;
+    this.needsReloadOnGateOpen = false;
+    this.handoffReloadUrl = '';
+    this.resumeWebNetworkIfSuspended();
     // Tear down every overlay belonging to the OUTGOING account.
     this.oauthVisible = false;
     this.popupController = undefined;
@@ -1023,11 +1267,17 @@ struct WebComponent {
       } else if (command === WebNavCommand.RELOAD) {
         this.controller.refresh();
       } else if (command === WebNavCommand.HOME) {
+        if (!this.benchMode && WebEgressGate.isWaitingForRoute()) {
+          // 网络切换等待中：主页导航会被原生入口挂起，记下来在门禁重开时执行一次。
+          this.pendingHandoffHome = true;
+          return;
+        }
         this.currentUrl = url;
         this.dispatchBlanklessLoad(url);
       } else if (command === WebNavCommand.OPEN_FP_TEST) {
         const fpUrl: string = 'resource://rawfile/fp_selftest.html';
         this.currentUrl = fpUrl;
+        this.markHandoffLoadStarted(fpUrl);
         this.controller.loadUrl(fpUrl);
       }
       this.perfMark('navCommand', command);
@@ -1810,6 +2060,10 @@ struct WebComponent {
         return;
       }
       const errorUrl: string = 'resource://rawfile/web_error.html?code=' + code + '&target=' + encodeURIComponent(failUrl);
+      // 错误页不是可保留的会话文档：加载前清空导航归属与待补发记账。
+      this.handoffNav.clear();
+      this.needsReloadOnGateOpen = false;
+      this.handoffReloadUrl = '';
       this.controller.loadUrl(errorUrl);
     } catch (error) {
       console.error('加载错误页异常:', JSON.stringify(error));
@@ -1829,6 +2083,13 @@ struct WebComponent {
 
   aboutToAppear(): void {
     this.pageDisposed = false;
+    // 网络切换状态从干净状态开始（页面重建 = 新的 Web 会话）。
+    this.handoffNav.clear();
+    this.pendingHandoffHome = false;
+    this.retainedNetworkDocument = false;
+    this.needsReloadOnGateOpen = false;
+    this.handoffReloadUrl = '';
+    this.webNetworkSuspended = false;
     setProxyUiDark(this.sysIsDark);
     // 网页长距离下拉 -> 刷新当前页。桥对象在构建期就存在，这里只注入回调，
     // 不在回调里捕获 this 之外的东西，避免页面销毁后仍被引用。
@@ -2167,7 +2428,8 @@ struct WebComponent {
               // 首字母预判：绝大多数导航(https 开头的 h、r 等)在这里直接短路，不再跑 6 次 indexOf。
               // 注意 'h' 仍要放行，因为 QQ 登录链接是 https 前缀，需要往下走一次比较。
               if (!mayBeExternalScheme(requestUrl)) {
-                return false;
+                // 放行的导航：主框架 http(s) 记入切换归属（当前 epoch）。
+                return this.allowHandoffNavigation(requestUrl, event.data.isMainFrame());
               }
               // 只取一次子串做前缀比较，避免对整条 URL 反复做 indexOf(0)
               const head: string = requestUrl.length > 32 ? requestUrl.substring(0, 32) : requestUrl;
@@ -2187,7 +2449,8 @@ struct WebComponent {
                 scheme = SCHEME_QQ_LOGIN;
               }
               if (scheme.length === 0) {
-                return false;  // 命中首字母但不在 scheme 表里：直接放行，不做任何分配
+                // 命中首字母但不在 scheme 表里：放行，不做任何分配（主框架 http(s) 记入切换归属）。
+                return this.allowHandoffNavigation(requestUrl, event.data.isMainFrame());
               }
               this.dispatchExternalScheme(scheme, requestUrl);
               return true;
@@ -2290,12 +2553,33 @@ struct WebComponent {
               // 下载功能只有用户真的点下载时才用得到，没必要占用冷启动。改为延后到 onPageEnd 之后再创建。
             })
             .onPageBegin((event) => {
-              if (/^https?:\/\//i.test(event.url)) { this.currentUrl = event.url; }
+              // about:blank（账号切换时由 coordinator 下发）不是会话文档：直接忽略。
+              if (event.url === 'about:blank') {
+                return;
+              }
+              // 纯埋点（不改任何状态）放在门禁判断之前：本页首屏不等门禁，冷启动的
+              // PAGE_BEGIN / PERF pageBegin 不能因为"门禁尚未确认打开"而丢失。
               this.perfMark('pageBegin', event.url);
               this.markStartupPhase(StartupPhase.PAGE_BEGIN);
+              // 门禁未确认打开时的页面开始不算数：切换期间只有原生入口在把关，
+              // 归属与加载状态都不更新（benchMode 只跑本地页，与门禁无关）。
+              if (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen())) {
+                return;
+              }
+              // 未经 onLoadIntercept 的主框架导航（如服务端重定向）：按当前 epoch 补登记。
+              if (!this.handoffNav.matches(event.url)) {
+                this.noteHandoffNavigation(event.url);
+              }
+              if (/^https?:\/\//i.test(event.url)) { this.currentUrl = event.url; }
               this.refreshWebLoadState(true, false);
             })
             .onPageEnd((event) => {
+              // about:blank 加载完成不算"有可见文档"，也不做任何首屏记账。
+              if (event.url === 'about:blank') {
+                return;
+              }
+              // 加载完成 = 这个文档现在留在屏幕上：之后的网络切换可以原地保留它。
+              this.handoffNav.present(event.url);
               this.perfMark('pageEnd', event.url);
               // 页面成功加载完成 = 渲染进程已恢复正常，把崩溃重载计数清零。
               // 不清零的话计数只增不减，用久了到达上限后就再也不会自动恢复（永久白屏）。
@@ -2331,6 +2615,8 @@ struct WebComponent {
               }
             })
             .onFirstContentfulPaint((event) => {
+              // 首屏绘制即"有可见文档"（早于 onPageEnd）：切换时可以被保留。
+              this.handoffNav.present(this.currentUrlSafe());
               this.perfMark('FCP', 'fcp=' + event.firstContentfulPaintMs + 'ms navTick=' + event.navigationStartTick);
               this.markStartupPhase(StartupPhase.FCP);
               // 首屏已绘制：主文档连接已建立，允许排程 post-gate 精简预连接。
@@ -2636,7 +2922,14 @@ struct WebComponent {
               }
               try {
                 if (event.request.isMainFrame() && event.response.getResponseCode() >= 500) {
-                  this.loadErrorPage(event.request.getRequestUrl(), event.response.getResponseCode());
+                  const code: number = event.response.getResponseCode();
+                  const failUrl: string = event.request.getRequestUrl();
+                  // 与 onErrorReceive 同一套归属校验：旧 epoch（被切换切断）的 5xx 不能顶掉被保留的会话页面。
+                  if (!this.handoffErrorIsCurrent(failUrl, code)) {
+                    this.noteHandoffNavigationCut(failUrl);
+                    return;
+                  }
+                  this.loadErrorPage(failUrl, code);
                 }
               } catch (error) {
                 console.error('onHttpErrorReceive异常:', JSON.stringify(error));
@@ -2653,7 +2946,18 @@ struct WebComponent {
                 if (event.request.isMainFrame()) {
                   const code: number = event.error.getErrorCode();
                   const failUrl: string = event.request.getRequestUrl();
+                  // 瞬时错误最先忽略：ERR_ABORTED（导航被新加载取消）与 ERR_CACHE_MISS
+                  // 都不是页面真正加载失败，不能弹错误页。
+                  if (code === ERR_ABORTED || code === ERR_CACHE_MISS) {
+                    return;
+                  }
                   console.error('onErrorReceive mainFrame code=' + code + ' url=' + failUrl);
+                  // 归属校验：只有"门禁确认打开 + 当前 epoch + 当前导航目标"的错误才算当前错误。
+                  // 网络切换时被切断的旧 epoch 错误一律忽略，绝不顶掉被保留的会话页面。
+                  if (!this.handoffErrorIsCurrent(failUrl, code)) {
+                    this.noteHandoffNavigationCut(failUrl);
+                    return;
+                  }
                   this.refreshWebLoadState(false, true, '加载失败 (' + code + ')');
                   this.loadErrorPage(failUrl, code);
                 }
@@ -2807,6 +3111,25 @@ struct WebComponent {
           backgroundColor: this.palette().bgPage,
           onDisappear: (): void => { this.subVisible = false; }
         })
+
+      // ===== 网络切换（handoff）文档保留提示 =====
+      // 门禁关闭、文档被原地保留、且原生入口正在等待新路由时：只在左上角叠一个
+      // 不拦截触摸的小胶囊，绝不遮住被保留的会话页面。
+      // 必须是根 Stack 的直接子节点 + position（脱离文档流）：放进 Web 所在的 Column
+      // 会占掉 layoutWeight(1) 的高度，Web 视口一变，被保留的页面就会重排。
+      // 本页没有全屏门禁遮罩（加载不等门禁，零阻塞），所以其余 !proxyGateReady
+      // 的情况不需要任何遮罩。
+      if (!this.ui.proxyGateReady && !this.benchMode && this.retainedNetworkDocument &&
+        WebEgressGate.isWaitingForRoute() && this.ui.proxyGateError.length === 0) {
+        Text('正在切换网络…')
+          .fontSize(13)
+          .fontColor(this.palette().textPrimary)
+          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+          .backgroundColor(this.palette().bgCard)
+          .borderRadius(16)
+          .position({ x: 12, y: this.topInsetVp() + 8 })
+          .hitTestBehavior(HitTestMode.None)
+      }
     }
     // 【重要】关闭裁剪：浮窗贴在最右边缘，边框与阴影会有 1~6vp 的视觉外扩。
     // Stack 默认 clip(true) 会把超出边界的部分裁掉，之前"浮窗右半看不见"就是这个原因。
