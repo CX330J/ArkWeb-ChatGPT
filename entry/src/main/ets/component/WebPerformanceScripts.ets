@@ -261,8 +261,11 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 用 0 当哨兵会把首次检查也节流掉，导致通用大页面模式永远不启用。
   + 'var t=now();if(lastGeneralCheck>=0&&t-lastGeneralCheck<2000)return;lastGeneralCheck=t;'
   + 'if(isLarge(checkHeight))enableGeneral();}'
-  // 滚动中不处理队列：滚动帧优先。SCROLL_PERF_JS 会在停止滚动 120ms 后
-  // 移除 data-ohos-scrolling，这里每 150ms 轻量探一次，滚动结束立刻恢复处理。
+  // 【滚动期暂停已移除】旧实现依赖 SCROLL_PERF_JS 在 <html> 上切换
+  // data-ohos-scrolling 来推迟 flush。该属性切换本身会让 Blink 重算整棵
+  // 文档（6 万节点实测 3.8~4.9s），已从 SCROLL_PERF_JS 删除，这里不再检查
+  // 一个永远不会出现的属性。滚动期间的 childList 变更很少（滚动按钮只改
+  // class/aria，不触发本观察器），剩余的扫描仍受 4ms/帧预算约束。
   //
   // 【交互闸门（P0-3 / B.2）】点击 + 打开菜单的那一帧绝不能跑扫描：
   // pointerdown 后 300ms 内直接推迟（队列原样保留，300ms 后补扫）。
@@ -274,7 +277,6 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'var t=now();'
   + 'if(window.__ohosInteractionAt&&t-window.__ohosInteractionAt<INTERACT_GATE){'
   + 'setTimeout(schedule,INTERACT_GATE);return;}'
-  + 'if(d.documentElement.hasAttribute("data-ohos-scrolling")){setTimeout(schedule,150);return;}'
   + 'budgetStart=now();'
   + 'if(removed.length){var gone=removed;removed=[];'
   + 'for(var r=0;r<gone.length;r++){forget(gone[r]);'
