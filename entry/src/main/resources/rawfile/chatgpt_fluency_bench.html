@@ -1,0 +1,2175 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>ChatGPT Fluency Bench</title>
+<style>
+  :root {
+    --bg: #f4f4f3;
+    --surface: #ffffff;
+    --surface-2: #ececec;
+    --surface-3: #f8f8f7;
+    --text: #171717;
+    --text-2: #56565c;
+    --muted: #8b8b91;
+    --line: #e4e4e4;
+    --line-strong: #d3d3d3;
+    --accent: #0f9f7a;
+    --accent-strong: #0b8a69;
+    --accent-soft: rgba(15, 159, 122, 0.12);
+    --user-bubble: #e9f1ff;
+    --user-line: #d7e5fb;
+    --header-bg: rgba(250, 250, 249, 0.82);
+    --composer-bg: rgba(250, 250, 249, 0.9);
+    --glass: rgba(255, 255, 255, 0.62);
+    --menu-bg: rgba(255, 255, 255, 0.97);
+    --overlay: rgba(20, 24, 32, 0.28);
+    --chip: #f1f1ef;
+    --shadow-sm: 0 1px 2px rgba(20, 25, 35, 0.07), 0 8px 24px rgba(20, 25, 35, 0.05);
+    --shadow-menu: 0 12px 38px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.10);
+    --code-bg: #0c1322;
+    --code-head: #101a2d;
+    --code-text: #d7e2f1;
+    --danger: #cf3b3b;
+    --ok: #0b8a69;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #212121;
+      --surface: #171717;
+      --surface-2: #2f2f2f;
+      --surface-3: #252525;
+      --text: #ececec;
+      --text-2: #b6b6b6;
+      --muted: #8f8f8f;
+      --line: #353535;
+      --line-strong: #474747;
+      --accent: #19c37d;
+      --accent-strong: #14ad6e;
+      --accent-soft: rgba(25, 195, 125, 0.14);
+      --user-bubble: #2e2e2e;
+      --user-line: #3c3c3c;
+      --header-bg: rgba(33, 33, 33, 0.84);
+      --composer-bg: rgba(33, 33, 33, 0.9);
+      --glass: rgba(42, 42, 42, 0.66);
+      --menu-bg: rgba(48, 48, 48, 0.98);
+      --overlay: rgba(0, 0, 0, 0.52);
+      --chip: #2b2b2b;
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.22), 0 8px 24px rgba(0, 0, 0, 0.18);
+      --shadow-menu: 0 14px 44px rgba(0, 0, 0, 0.48), 0 2px 9px rgba(0, 0, 0, 0.35);
+      --danger: #ff7b7b;
+      --ok: #35d494;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html { height: 100%; -webkit-text-size-adjust: 100%; }
+  body {
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    color: var(--text);
+    background: var(--bg);
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  button, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+  button:focus-visible, textarea:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  svg { display: block; }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+  }
+
+  /* ---------------------------------------------------------------------
+     Sticky 52px header
+     ------------------------------------------------------------------ */
+  .topbar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 52px;
+    z-index: 90;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 10px;
+    background: var(--header-bg);
+    border-bottom: 1px solid var(--line);
+    -webkit-backdrop-filter: blur(18px) saturate(1.2);
+    backdrop-filter: blur(18px) saturate(1.2);
+  }
+  .icon-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    border: 0;
+    border-radius: 10px;
+    color: var(--text-2);
+    background: transparent;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  .icon-button:hover, .icon-button:active { background: var(--surface-2); color: var(--text); }
+  .icon-button svg { width: 21px; height: 21px; }
+  .brand {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    margin-left: 1px;
+    border-radius: 50%;
+    color: #fff;
+    background: linear-gradient(145deg, #20b58b, #087a5d);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+  }
+  .brand svg { width: 18px; height: 18px; }
+  .model-picker {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 56vw;
+    height: 36px;
+    padding: 0 11px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .model-picker:hover, .model-picker[aria-expanded="true"] { background: var(--surface-2); }
+  .model-picker .chev { width: 14px; height: 14px; color: var(--muted); }
+  .top-right {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .header-avatar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    color: #fff;
+    background: #6b5bc9;
+    font-size: 12px;
+    font-weight: 700;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+  }
+
+  /* Floating telemetry HUD */
+  #hud {
+    position: fixed;
+    top: 60px;
+    right: 12px;
+    z-index: 100;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 4px 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--glass);
+    box-shadow: var(--shadow-sm);
+    -webkit-backdrop-filter: blur(14px) saturate(1.25);
+    backdrop-filter: blur(14px) saturate(1.25);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    color: var(--text-2);
+    user-select: none;
+  }
+  #hud .hud-label { color: var(--muted); letter-spacing: 0.02em; }
+  #hud strong { color: var(--text); font-weight: 650; min-width: 24px; text-align: right; }
+  #hud .hud-sep { width: 1px; height: 15px; background: var(--line); }
+  #btn-dump {
+    height: 24px;
+    padding: 0 8px;
+    margin-left: 2px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--text);
+    color: var(--bg);
+    font-family: inherit;
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  #btn-dump:active { transform: translateY(1px); }
+
+  /* ---------------------------------------------------------------------
+     Sidebar + 180 dnd-kit-like touch-none rows
+     ------------------------------------------------------------------ */
+  #sidebar-scrim {
+    position: fixed;
+    top: 52px;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 82;
+    background: var(--overlay);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms ease;
+  }
+  body.sidebar-open #sidebar-scrim { opacity: 1; pointer-events: auto; }
+
+  #sidebar {
+    position: fixed;
+    top: 52px;
+    left: 0;
+    bottom: 0;
+    z-index: 85;
+    display: flex;
+    flex-direction: column;
+    width: 292px;
+    max-width: 86vw;
+    background: var(--surface);
+    border-right: 1px solid var(--line);
+    box-shadow: 18px 0 44px rgba(15, 23, 42, 0.12);
+    visibility: hidden;
+    transform: translateX(calc(-100% - 14px));
+    transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 220ms;
+  }
+  body.sidebar-open #sidebar {
+    visibility: visible;
+    transform: translateX(0);
+    transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
+  }
+  .sidebar-head {
+    flex: none;
+    height: 54px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 10px 0 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  .sidebar-head .side-title {
+    flex: 1;
+    font-size: 13px;
+    font-weight: 650;
+    letter-spacing: 0.01em;
+  }
+  #btn-new-chat {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--surface-3);
+    color: var(--text-2);
+  }
+  #btn-new-chat svg { width: 17px; height: 17px; }
+  #sidebar-nav {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+  }
+  .sidebar-section {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    height: 28px;
+    padding: 7px 16px 4px;
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 650;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  #sidebar-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 8px 28px;
+  }
+  .chat-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 42px;
+    padding: 6px 7px;
+    border-radius: 10px;
+    color: var(--text-2);
+    touch-action: none; /* deliberate dnd-kit touch-blocking hazard; JS fallback keeps nav scrollable */
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  .chat-item:hover, .chat-item:focus-visible { background: var(--surface-2); color: var(--text); }
+  .chat-item[aria-current="true"] { background: var(--surface-2); color: var(--text); }
+  .chat-item .drag-grip {
+    flex: none;
+    width: 12px;
+    height: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted);
+    opacity: 0.38;
+  }
+  .chat-item .drag-grip svg { width: 10px; height: 18px; }
+  .chat-orb {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: var(--chip);
+    color: var(--muted);
+  }
+  .chat-orb svg { width: 13px; height: 13px; }
+  .chat-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
+  }
+  .chat-actions {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 1px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 100ms ease;
+  }
+  .chat-item:hover .chat-actions,
+  .chat-item:focus-within .chat-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .chat-action {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+  }
+  .chat-action:hover { background: var(--surface); color: var(--text); }
+  .chat-action svg { width: 13px; height: 13px; }
+  .sidebar-foot {
+    flex: none;
+    padding: 10px 14px 14px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 10.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+
+  /* ---------------------------------------------------------------------
+     Scrolling thread: heavy Markdown, tables, code, animations
+     ------------------------------------------------------------------ */
+  #main-scroll {
+    position: fixed;
+    top: 52px;
+    left: 0;
+    right: 0;
+    bottom: 76px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-gutter: stable;
+  }
+  #thread {
+    width: 100%;
+    max-width: 860px;
+    margin: 0 auto;
+    padding: 24px 18px 54px;
+  }
+  .turn {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    margin: 0 0 30px;
+  }
+  .turn.user { flex-direction: row-reverse; }
+  .turn-avatar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    margin-top: 2px;
+    border-radius: 50%;
+    color: #fff;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+  }
+  .turn-avatar svg { width: 16px; height: 16px; }
+  .turn-avatar.user-avatar { background: #6b5bc9; }
+  .turn-avatar.assistant-avatar { background: #10a37f; }
+  .turn-body { flex: 1; min-width: 0; }
+  .turn.user .bubble {
+    max-width: 78%;
+    margin-left: auto;
+    padding: 10px 14px 9px;
+    border: 1px solid var(--user-line);
+    border-radius: 18px 18px 5px 18px;
+    background: var(--user-bubble);
+  }
+  .turn.user .bubble p { margin: 0; }
+  .turn-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin-bottom: 8px;
+    color: var(--muted);
+    font-size: 10.5px;
+    letter-spacing: 0.01em;
+  }
+  .turn.user .turn-meta { margin-bottom: 5px; justify-content: flex-end; }
+  .model-chip {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--chip);
+    color: var(--text-2);
+    font-size: 9px;
+    font-weight: 600;
+  }
+  .prose { font-size: 14px; line-height: 1.64; }
+  .prose h3 {
+    margin: 1px 0 10px;
+    font-size: 15.5px;
+    line-height: 1.35;
+    letter-spacing: -0.012em;
+  }
+  .prose p { margin: 0 0 12px; }
+  .prose strong { font-weight: 650; }
+  .prose em { color: var(--text-2); }
+  .prose code:not(pre code) {
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--chip);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+  }
+  .md-list { margin: 0 0 12px; padding-left: 20px; }
+  .md-list li { margin: 4px 0; }
+  .md-list li::marker { color: var(--accent); }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+  .chip-row span {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 7px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface-3);
+    color: var(--text-2);
+    font-size: 9.5px;
+  }
+
+  .code-card {
+    margin: 13px 0;
+    overflow: hidden;
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 13px;
+    background: var(--code-bg);
+    color: var(--code-text);
+    box-shadow: 0 8px 22px rgba(2, 8, 23, 0.12);
+  }
+  .code-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 31px;
+    padding: 0 11px;
+    background: var(--code-head);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.13);
+    color: #8ea3bf;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 9.5px;
+  }
+  .code-lang { display: inline-flex; align-items: center; gap: 6px; }
+  .code-lang i { width: 6px; height: 6px; border-radius: 50%; background: #35d494; box-shadow: 0 0 0 3px rgba(53, 212, 148, 0.12); }
+  .code-copy {
+    padding: 3px 7px;
+    border: 0;
+    border-radius: 5px;
+    background: rgba(148, 163, 184, 0.1);
+    color: #a9bdd7;
+    font-family: inherit;
+    font-size: 9px;
+  }
+  .code-card pre {
+    margin: 0;
+    padding: 12px 14px 14px;
+    overflow-x: auto;
+    white-space: pre;
+    tab-size: 2;
+  }
+  .code-card code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    line-height: 1.7;
+  }
+  .tok-k { color: #c792ea; }
+  .tok-s { color: #c3e88d; }
+  .tok-c { color: #607089; }
+  .tok-f { color: #82aaff; }
+  .tok-n { color: #f78c6c; }
+  .tok-p { color: #89ddff; }
+  .tok-v { color: #d7e2f1; }
+
+  .table-wrap {
+    margin: 13px 0;
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--surface);
+  }
+  table { width: 100%; min-width: 520px; border-collapse: collapse; font-size: 12px; }
+  thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: 8px 10px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--line);
+    color: var(--text-2);
+    text-align: left;
+    font-size: 9.5px;
+    font-weight: 650;
+    letter-spacing: 0.045em;
+    text-transform: uppercase;
+  }
+  tbody td { padding: 8px 10px; border-bottom: 1px solid var(--line); color: var(--text-2); }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody td:first-child { color: var(--text); font-weight: 550; }
+  .status-ok { color: var(--ok); font-weight: 650; }
+  .status-warn { color: #b7791f; font-weight: 650; }
+
+  .badge-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 13px 0 0; }
+  .glass-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 25px;
+    padding: 0 8px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--glass);
+    color: var(--text-2);
+    font-size: 9.5px;
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+  }
+  .glass-badge svg { width: 12px; height: 12px; color: var(--accent); }
+  .stream-status {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-top: 11px;
+    color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 9.5px;
+  }
+  .spinner {
+    width: 12px;
+    height: 12px;
+    border: 1.5px solid var(--line-strong);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+  }
+  .pulse-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .animate-spin { animation: spin 0.9s linear infinite; }
+  .animate-pulse { animation: pulse 1.35s ease-in-out infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+  .turn-actions { display: flex; gap: 4px; margin-top: 8px; opacity: 0.46; }
+  .turn:hover .turn-actions { opacity: 1; }
+  .turn-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 25px;
+    padding: 0 7px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 9.5px;
+  }
+  .turn-action:hover { background: var(--surface-2); color: var(--text); }
+  .turn-action svg { width: 12px; height: 12px; }
+  .streaming .stream-copy:after {
+    content: "";
+    display: inline-block;
+    width: 6px;
+    height: 13px;
+    margin-left: 2px;
+    vertical-align: -2px;
+    background: var(--accent);
+    animation: pulse 0.9s ease-in-out infinite;
+  }
+
+  /* ---------------------------------------------------------------------
+     Fixed 76px composer. #btn-plus is EXACTLY left:20 bottom:20 44x44.
+     ------------------------------------------------------------------ */
+  #composer {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 76px;
+    z-index: 70;
+    background: var(--composer-bg);
+    border-top: 1px solid var(--line);
+    -webkit-backdrop-filter: blur(18px) saturate(1.2);
+    backdrop-filter: blur(18px) saturate(1.2);
+  }
+  #btn-plus {
+    position: absolute;
+    left: 20px;
+    bottom: 20px;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--line-strong);
+    border-radius: 50%;
+    background: var(--surface);
+    color: var(--text-2);
+    box-shadow: var(--shadow-sm);
+    transition: transform 110ms ease, background-color 110ms ease, color 110ms ease;
+  }
+  #btn-plus svg { width: 20px; height: 20px; transition: transform 140ms ease; }
+  #btn-plus:hover, #btn-plus[aria-expanded="true"] { background: var(--text); color: var(--bg); }
+  #btn-plus[aria-expanded="true"] svg { transform: rotate(45deg); }
+  #btn-plus:active { transform: scale(0.94); }
+  #prompt-textarea {
+    position: absolute;
+    left: 76px;
+    right: 70px;
+    bottom: 16px;
+    height: 44px;
+    min-height: 44px;
+    max-height: 44px;
+    width: auto;
+    margin: 0;
+    padding: 11px 17px;
+    border: 1px solid var(--line-strong);
+    border-radius: 22px;
+    outline: none;
+    resize: none;
+    overflow-y: auto;
+    background: var(--surface);
+    color: var(--text);
+    font-size: 14px;
+    line-height: 20px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    transition: border-color 120ms ease, box-shadow 120ms ease;
+  }
+  #prompt-textarea::placeholder { color: var(--muted); }
+  #prompt-textarea:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  #btn-send {
+    position: absolute;
+    right: 16px;
+    bottom: 16px;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 50%;
+    background: var(--text);
+    color: var(--bg);
+    box-shadow: var(--shadow-sm);
+    transition: transform 110ms ease, opacity 110ms ease;
+  }
+  #btn-send svg { width: 19px; height: 19px; }
+  #btn-send:active { transform: scale(0.94); }
+
+  /* ---------------------------------------------------------------------
+     Radix-like portalled popovers. Wrapper selector is intentionally exact.
+     ------------------------------------------------------------------ */
+  [data-radix-popper-content-wrapper] {
+    position: fixed;
+    z-index: 300;
+    display: none;
+    outline: none;
+  }
+  #plus-menu-root { left: 20px; bottom: 72px; }
+  #model-menu-root { left: 0; top: 56px; }
+  [data-radix-popper-content-wrapper][data-state="open"] { display: block; }
+  .radix-menu {
+    width: 252px;
+    padding: 6px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    background: var(--menu-bg);
+    box-shadow: var(--shadow-menu);
+    -webkit-backdrop-filter: blur(20px) saturate(1.25);
+    backdrop-filter: blur(20px) saturate(1.25);
+    animation: menu-in 130ms cubic-bezier(0.22, 1, 0.36, 1);
+    transform-origin: bottom left;
+  }
+  #model-menu-root .radix-menu { width: 280px; transform-origin: top center; }
+  @keyframes menu-in {
+    from { opacity: 0; transform: translateY(5px) scale(0.985); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .radix-menu [role="menuitem"] {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    height: 44px;
+    min-height: 44px;
+    padding: 6px 9px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+    font-size: 12.5px;
+  }
+  .radix-menu [role="menuitem"] + [role="menuitem"] { margin-top: 2px; }
+  .radix-menu [role="menuitem"]:hover,
+  .radix-menu [role="menuitem"]:focus-visible,
+  .radix-menu [role="menuitem"][data-highlighted="true"] {
+    background: var(--surface-2);
+    outline: none;
+  }
+  .mi-icon {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 27px;
+    height: 27px;
+    border-radius: 8px;
+    background: var(--chip);
+    color: var(--text-2);
+  }
+  .mi-icon svg { width: 15px; height: 15px; }
+  .mi-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .mi-label { font-size: 12.5px; line-height: 16px; font-weight: 550; }
+  .mi-hint { color: var(--muted); font-size: 9.5px; line-height: 12px; }
+  .mi-state {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    opacity: 0;
+  }
+  .radix-menu [role="menuitem"][data-selected="true"] .mi-state { opacity: 1; }
+
+  @media (max-width: 560px) {
+    .brand { display: none; }
+    .top-right { display: none; }
+    .model-picker { max-width: 66vw; }
+    #thread { padding: 20px 12px 48px; }
+    .turn { gap: 9px; margin-bottom: 25px; }
+    .turn-avatar { width: 25px; height: 25px; }
+    .turn.user .bubble { max-width: 86%; }
+    .glass-badge { height: 23px; }
+    #hud { top: 57px; right: 7px; }
+    #sidebar { max-width: 89vw; }
+  }
+  @media (max-width: 420px) {
+    .model-picker { font-size: 13px; }
+    #prompt-textarea { left: 75px; right: 68px; }
+    #btn-send { right: 13px; }
+    .prose { font-size: 13.5px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar" role="banner">
+  <button id="btn-sidebar" class="icon-button" type="button" data-testid="open-sidebar-button"
+          aria-label="Open sidebar" aria-controls="sidebar" aria-expanded="false" title="Open sidebar">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+      <path d="M4 7h16M4 12h10M4 17h16"></path>
+    </svg>
+  </button>
+  <span class="brand" aria-hidden="true">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 3.2a6.3 6.3 0 0 0-6.1 7.9 4.3 4.3 0 0 0 3.4 6.7 5.2 5.2 0 0 0 8.8-2.2 4.5 4.5 0 0 0-1-8.8A6.2 6.2 0 0 0 12 3.2Z"></path>
+      <path d="M8.7 12.6 11 15l4.3-6"></path>
+    </svg>
+  </span>
+  <button id="btn-model" class="model-picker" type="button" aria-haspopup="menu" aria-expanded="false"
+          aria-label="Select model" title="Select model">
+    <span id="model-label">ChatGPT 5.2</span>
+    <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+      <path d="m7 9 5 5 5-5"></path>
+    </svg>
+  </button>
+  <div class="top-right" aria-hidden="true">
+    <span class="header-avatar">J</span>
+  </div>
+</header>
+
+<div id="hud" role="status" aria-live="off" aria-label="Live benchmark telemetry">
+  <span class="hud-label">FPS</span><strong id="hud-fps">--</strong>
+  <span class="hud-sep"></span>
+  <span class="hud-label">tap</span><strong id="hud-tap">--</strong>
+  <button id="btn-dump" type="button" title="Emit benchmark JSON to console" aria-label="Dump benchmark report">Dump</button>
+</div>
+
+<div id="sidebar-scrim" aria-hidden="true"></div>
+<aside id="sidebar" aria-label="Chat history" aria-hidden="true" inert>
+  <div class="sidebar-head">
+    <span class="side-title">ChatGPT</span>
+    <button id="btn-new-chat" type="button" aria-label="New chat" title="New chat">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+        <path d="M12 5v14M5 12h14"></path>
+      </svg>
+    </button>
+  </div>
+  <nav id="sidebar-nav" role="navigation" aria-label="Conversation history">
+    <div class="sidebar-section">今天</div>
+    <div id="sidebar-list" role="list"></div>
+    <div class="sidebar-foot">Muse · 180 threads · local baseline</div>
+  </nav>
+</aside>
+
+<main id="main-scroll" aria-label="Chat thread">
+  <div id="thread"></div>
+</main>
+
+<footer id="composer" aria-label="Message composer">
+  <button id="btn-plus" type="button" data-testid="composer-plus-btn"
+          aria-haspopup="menu" aria-expanded="false" aria-label="Add files and more" title="Add files and more">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+      <path d="M12 5v14M5 12h14"></path>
+    </svg>
+  </button>
+  <!-- inputmode=none keeps the emulator soft keyboard from moving the measured
+       controls; focus/blur semantics and the + button focus test stay real. -->
+  <textarea id="prompt-textarea" rows="1" placeholder="问点什么…" aria-label="Message ChatGPT"
+            inputmode="none" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+  <button id="btn-send" type="button" data-testid="send-button" aria-label="Send prompt" title="Send prompt">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M12 19V5M6.5 10.5 12 5l5.5 5.5"></path>
+    </svg>
+  </button>
+</footer>
+
+<div id="plus-menu-root" data-radix-popper-content-wrapper data-state="closed" aria-hidden="true">
+  <div class="radix-menu" role="menu" aria-label="Add files and more" data-menu="plus">
+    <button type="button" role="menuitem" data-value="image" tabindex="-1">
+      <span class="mi-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3.5" y="4.5" width="17" height="15" rx="3"></rect>
+          <circle cx="9" cy="10" r="1.6"></circle>
+          <path d="m5.5 17 4.2-4 3.2 3 2.3-2.3 3.3 3.3"></path>
+        </svg>
+      </span>
+      <span class="mi-copy"><span class="mi-label">上传图片</span><span class="mi-hint">从相册选择</span></span>
+      <span class="mi-state" aria-hidden="true"></span>
+    </button>
+    <button type="button" role="menuitem" data-value="file" tabindex="-1">
+      <span class="mi-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M13.5 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9Z"></path>
+          <path d="M13.5 3.5V9H19"></path>
+        </svg>
+      </span>
+      <span class="mi-copy"><span class="mi-label">上传文件</span><span class="mi-hint">PDF · DOCX · XLSX</span></span>
+      <span class="mi-state" aria-hidden="true"></span>
+    </button>
+    <button type="button" role="menuitem" data-value="research" tabindex="-1">
+      <span class="mi-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="6.5"></circle>
+          <path d="m16 16 4 4M8.5 11h5M11 8.5v5"></path>
+        </svg>
+      </span>
+      <span class="mi-copy"><span class="mi-label">深度研究</span><span class="mi-hint">多源检索与引用</span></span>
+      <span class="mi-state" aria-hidden="true"></span>
+    </button>
+    <button type="button" role="menuitem" data-value="canvas" tabindex="-1">
+      <span class="mi-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3.5" y="4.5" width="17" height="15" rx="2.5"></rect>
+          <path d="M8 15V9l3.8 4.2L16 9v6"></path>
+        </svg>
+      </span>
+      <span class="mi-copy"><span class="mi-label">画布</span><span class="mi-hint">写作与代码工作区</span></span>
+      <span class="mi-state" aria-hidden="true"></span>
+    </button>
+    <button type="button" role="menuitem" data-value="tools" tabindex="-1">
+      <span class="mi-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 7h16M4 12h16M4 17h16"></path>
+          <circle cx="8" cy="7" r="1.6"></circle>
+          <circle cx="16" cy="12" r="1.6"></circle>
+          <circle cx="10" cy="17" r="1.6"></circle>
+        </svg>
+      </span>
+      <span class="mi-copy"><span class="mi-label">更多工具</span><span class="mi-hint">浏览全部能力</span></span>
+      <span class="mi-state" aria-hidden="true"></span>
+    </button>
+  </div>
+</div>
+
+<div id="model-menu-root" data-radix-popper-content-wrapper data-state="closed" aria-hidden="true">
+  <div class="radix-menu" role="menu" aria-label="Select model" data-menu="model">
+    <button type="button" role="menuitem" data-value="5.2" data-label="ChatGPT 5.2" data-selected="true" tabindex="-1">
+      <span class="mi-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3.2a6.3 6.3 0 0 0-6.1 7.9 4.3 4.3 0 0 0 3.4 6.7 5.2 5.2 0 0 0 8.8-2.2 4.5 4.5 0 0 0-1-8.8A6.2 6.2 0 0 0 12 3.2Z"></path>
+        </svg>
+      </span>
+      <span class="mi-copy"><span class="mi-label">ChatGPT 5.2</span><span class="mi-hint">默认 · 快速响应</span></span>
+      <span class="mi-state" aria-hidden="true"></span>
+    </button>
+    <button type="button" role="menuitem" data-value="thinking" data-label="ChatGPT 5.2 Thinking" tabindex="-1">
+      <span class="mi-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3.5c-3.3 0-6 2.3-6 5.2 0 1.2.4 2.3 1.2 3.2-.4 1.5-.1 3 .9 4.2 1 1.2 2.5 1.9 4.1 1.9 3.3 0 6-2.3 6-5.2 0-1.2-.4-2.3-1.2-3.2.4-1.5.1-3-.9-4.2A5.7 5.7 0 0 0 12 3.5Z"></path>
+          <path d="M9.5 12h5M12 9.5v5"></path>
+        </svg>
+      </span>
+      <span class="mi-copy"><span class="mi-label">ChatGPT 5.2 Thinking</span><span class="mi-hint">深度推理 · 较慢</span></span>
+      <span class="mi-state" aria-hidden="true"></span>
+    </button>
+    <button type="button" role="menuitem" data-value="pro" data-label="ChatGPT 5.2 Pro" tabindex="-1">
+      <span class="mi-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m12 3.5 2.5 5 5.5.8-4 3.9.9 5.5-4.9-2.6-4.9 2.6.9-5.5-4-3.9 5.5-.8Z"></path>
+        </svg>
+      </span>
+      <span class="mi-copy"><span class="mi-label">ChatGPT 5.2 Pro</span><span class="mi-hint">复杂任务 · 深度研究</span></span>
+      <span class="mi-state" aria-hidden="true"></span>
+    </button>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var CONFIG = {
+    version: '1.0.0',
+    sidebarItems: 180,
+    turns: 240,
+    fallbackMenuHeight: 242,
+    fallbackMenuBottom: 72,
+    sidebarWidth: 292
+  };
+
+  var $ = function (selector, root) { return (root || document).querySelector(selector); };
+  var $$ = function (selector, root) { return Array.prototype.slice.call((root || document).querySelectorAll(selector)); };
+  var now = function () { return performance.now(); };
+  var clamp = function (value, min, max) { return Math.max(min, Math.min(max, value)); };
+  var r2 = function (value) { return Math.round(value * 100) / 100; };
+  var r4 = function (value) { return Math.round(value * 10000) / 10000; };
+  var pad3 = function (value) { return String(value).padStart(3, '0'); };
+  var escapeHtml = function (value) {
+    return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  };
+
+  var dom = {
+    body: document.body,
+    sidebar: $('#sidebar'),
+    sidebarScrim: $('#sidebar-scrim'),
+    sidebarNav: $('#sidebar-nav'),
+    sidebarList: $('#sidebar-list'),
+    sidebarToggle: $('#btn-sidebar'),
+    sidebarClose: $('#btn-new-chat'),
+    main: $('#main-scroll'),
+    thread: $('#thread'),
+    composer: $('#composer'),
+    prompt: $('#prompt-textarea'),
+    plus: $('#btn-plus'),
+    send: $('#btn-send'),
+    model: $('#btn-model'),
+    modelLabel: $('#model-label'),
+    plusMenuRoot: $('#plus-menu-root'),
+    modelMenuRoot: $('#model-menu-root'),
+    hudFps: $('#hud-fps'),
+    hudTap: $('#hud-tap'),
+    dump: $('#btn-dump')
+  };
+
+  function blankTarget() {
+    return {
+      pointerdownCount: 0,
+      clickCount: 0,
+      missedClickCount: 0,
+      tapToClickMs: [],
+      tapToPaintMs: []
+    };
+  }
+
+  var state = {
+    createdAt: Date.now(),
+    resetAt: now(),
+    activeUntil: 0,
+    lastTs: null,
+    lastMainTop: 0,
+    lastNavTop: 0,
+    idleTimer: 0,
+    lastReportAt: 0,
+    reportCount: 0,
+    frame: {
+      samples: [],
+      totalFrames: 0,
+      totalMs: 0,
+      activeMs: 0,
+      maxMs: 0,
+      jank16Count: 0,
+      jank33Count: 0,
+      scrollDistancePx: 0
+    },
+    longTask: {
+      supported: false,
+      count: 0,
+      maxDurationMs: 0,
+      loafSupported: false,
+      loafCount: 0,
+      loafMaxMs: 0
+    },
+    interactions: {
+      pointerdownCount: 0,
+      clickCount: 0,
+      missedClickCount: 0,
+      menuOpenCount: 0,
+      plusMenuOpenCount: 0,
+      modelMenuOpenCount: 0,
+      menuItemSelectCount: 0,
+      plusMenuItemSelectCount: 0,
+      modelMenuItemSelectCount: 0,
+      unexpectedBlurDismissCount: 0,
+      tapToClickMs: [],
+      tapToPaintMs: [],
+      byTarget: {
+        plus: blankTarget(),
+        menuItem: blankTarget(),
+        model: blankTarget(),
+        sidebar: blankTarget(),
+        send: blankTarget()
+      }
+    },
+    dom: {
+      mutationCallbacks: 0,
+      mutationRecords: 0,
+      resizeCallbacks: 0,
+      resizeEntries: 0,
+      sidebarManualScrollPx: 0
+    },
+    hud: {
+      smoothedFps: 60,
+      lastHudAt: 0,
+      lastTapClick: null,
+      lastTapPaint: null
+    },
+    pending: [],
+    observers: [],
+    plusMenuOpenedAt: 0,
+    plusMenuReturnFocus: false,
+    selectionInProgress: false,
+    selectionResetTimer: 0,
+    focusBeforePlusTap: false,
+    errors: [],
+    lastCoords: null,
+    lastReport: null,
+    rafId: 0,
+    mountedAt: 0
+  };
+
+  var TARGET_SELECTORS = {
+    menuItem: '[role="menuitem"]',
+    plus: '#btn-plus',
+    model: '#btn-model',
+    sidebar: '#btn-sidebar',
+    send: '#btn-send'
+  };
+
+  function resolveTarget(element) {
+    if (!element || typeof element.closest !== 'function') { return null; }
+    if (element.closest(TARGET_SELECTORS.menuItem)) { return 'menuItem'; }
+    if (element.closest(TARGET_SELECTORS.plus)) { return 'plus'; }
+    if (element.closest(TARGET_SELECTORS.model)) { return 'model'; }
+    if (element.closest(TARGET_SELECTORS.sidebar)) { return 'sidebar'; }
+    if (element.closest(TARGET_SELECTORS.send)) { return 'send'; }
+    return null;
+  }
+
+  function percentile(values, p) {
+    if (!values.length) { return 0; }
+    var sorted = values.slice().sort(function (a, b) { return a - b; });
+    var index = Math.ceil((p / 100) * sorted.length) - 1;
+    index = clamp(index, 0, sorted.length - 1);
+    return sorted[index];
+  }
+
+  function makeStats(values) {
+    if (!values.length) {
+      return { count: 0, p50: 0, p95: 0, max: 0, avg: 0 };
+    }
+    var sum = values.reduce(function (a, b) { return a + b; }, 0);
+    return {
+      count: values.length,
+      p50: r2(percentile(values, 50)),
+      p95: r2(percentile(values, 95)),
+      max: r2(Math.max.apply(null, values)),
+      avg: r2(sum / values.length)
+    };
+  }
+
+  function roundArray(values) {
+    var tail = values.length > 80 ? values.slice(values.length - 80) : values;
+    return tail.map(r2);
+  }
+
+  function markScrollActive() {
+    state.activeUntil = Math.max(state.activeUntil, now() + 480);
+    scheduleIdleReport();
+  }
+
+  function scheduleIdleReport() {
+    if (state.idleTimer) { clearTimeout(state.idleTimer); }
+    state.idleTimer = setTimeout(function () {
+      state.idleTimer = 0;
+      if (now() - state.lastReportAt >= 900) {
+        dumpReport('idle');
+      }
+    }, 1500);
+  }
+
+  function sweepMissed() {
+    var at = now();
+    state.pending.forEach(function (record) {
+      if (!record.matched && !record.missed && at - record.downAt > 350) {
+        record.missed = true;
+        var target = state.interactions.byTarget[record.target];
+        if (target) { target.missedClickCount += 1; }
+        state.interactions.missedClickCount += 1;
+      }
+    });
+    if (state.pending.length > 240) {
+      state.pending = state.pending.filter(function (record) {
+        return !record.matched && !record.missed && at - record.downAt < 1500;
+      });
+    }
+  }
+
+  function updateHudTap(clickMs, paintMs) {
+    if (typeof clickMs === 'number') {
+      state.hud.lastTapClick = clickMs;
+    }
+    if (typeof paintMs === 'number') {
+      state.hud.lastTapPaint = paintMs;
+    }
+    if (typeof state.hud.lastTapClick === 'number' && typeof state.hud.lastTapPaint === 'number') {
+      dom.hudTap.textContent = state.hud.lastTapClick.toFixed(1) + '/' + state.hud.lastTapPaint.toFixed(1) + 'ms';
+    } else if (typeof state.hud.lastTapClick === 'number') {
+      dom.hudTap.textContent = state.hud.lastTapClick.toFixed(1) + 'ms';
+    } else if (typeof state.hud.lastTapPaint === 'number') {
+      dom.hudTap.textContent = 'paint ' + state.hud.lastTapPaint.toFixed(1) + 'ms';
+    }
+  }
+
+  function recordTap(record, clickAt) {
+    var target = state.interactions.byTarget[record.target];
+    var tapMs = clickAt - record.downAt;
+    record.matched = true;
+    if (record.timer) { clearTimeout(record.timer); }
+    if (tapMs <= 350) {
+      state.interactions.tapToClickMs.push(tapMs);
+      if (target) { target.tapToClickMs.push(tapMs); }
+    }
+    var paintStart = clickAt;
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        var paintMs = now() - record.downAt;
+        state.interactions.tapToPaintMs.push(paintMs);
+        if (target) { target.tapToPaintMs.push(paintMs); }
+        updateHudTap(tapMs <= 350 ? tapMs : null, paintMs);
+        record.paintedAt = paintStart;
+      });
+    });
+    updateHudTap(tapMs <= 350 ? tapMs : null, null);
+  }
+
+  function onPointerDownCapture(event) {
+    var targetName = resolveTarget(event.target);
+    if (!targetName) { return; }
+    var target = state.interactions.byTarget[targetName];
+    if (target) { target.pointerdownCount += 1; }
+    state.interactions.pointerdownCount += 1;
+
+    if (targetName === 'plus') {
+      state.focusBeforePlusTap = document.activeElement === dom.prompt;
+      if (event.cancelable) { event.preventDefault(); }
+    }
+    if (targetName === 'menuItem') {
+      state.selectionInProgress = true;
+      if (state.selectionResetTimer) { clearTimeout(state.selectionResetTimer); }
+      state.selectionResetTimer = setTimeout(function () {
+        state.selectionInProgress = false;
+        state.selectionResetTimer = 0;
+      }, 900);
+    }
+
+    var record = {
+      target: targetName,
+      downAt: now(),
+      matched: false,
+      missed: false,
+      pointerId: event.pointerId,
+      timer: 0
+    };
+    record.timer = setTimeout(function () {
+      if (!record.matched && !record.missed) {
+        record.missed = true;
+        if (target) { target.missedClickCount += 1; }
+        state.interactions.missedClickCount += 1;
+      }
+    }, 350);
+    state.pending.push(record);
+    scheduleIdleReport();
+  }
+
+  function findPending(targetName, at) {
+    for (var index = state.pending.length - 1; index >= 0; index -= 1) {
+      var record = state.pending[index];
+      if (!record.matched && record.target === targetName && at - record.downAt <= 350) {
+        return record;
+      }
+    }
+    return null;
+  }
+
+  function onClickCaptureMetrics(event) {
+    var targetName = resolveTarget(event.target);
+    if (!targetName) { return; }
+    var target = state.interactions.byTarget[targetName];
+    if (target) { target.clickCount += 1; }
+    state.interactions.clickCount += 1;
+    var record = findPending(targetName, now());
+    if (record) {
+      recordTap(record, now());
+    }
+    scheduleIdleReport();
+  }
+
+  /* -----------------------------------------------------------------------
+     Initial static content: 180 sortable sidebar rows + 240 rich turns.
+     -------------------------------------------------------------------- */
+  var SVG_USER = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3.2"></circle><path d="M5.5 20c0-3.1 2.9-5.4 6.5-5.4s6.5 2.3 6.5 5.4"></path></svg>';
+  var SVG_ASSISTANT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2a6.3 6.3 0 0 0-6.1 7.9 4.3 4.3 0 0 0 3.4 6.7 5.2 5.2 0 0 0 8.8-2.2 4.5 4.5 0 0 0-1-8.8A6.2 6.2 0 0 0 12 3.2Z"></path></svg>';
+  var SVG_CHAT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5.5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-4.5 3v-3H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z"></path></svg>';
+  var SVG_GRIP = '<svg viewBox="0 0 10 18" fill="currentColor" aria-hidden="true"><circle cx="3" cy="3" r="1"></circle><circle cx="7" cy="3" r="1"></circle><circle cx="3" cy="9" r="1"></circle><circle cx="7" cy="9" r="1"></circle><circle cx="3" cy="15" r="1"></circle><circle cx="7" cy="15" r="1"></circle></svg>';
+  var SVG_PIN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 4 6 0-1 6 3 3H7l3-3-1-6Z"></path><path d="M12 13v7"></path></svg>';
+  var SVG_MORE = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.5"></circle><circle cx="12" cy="12" r="1.5"></circle><circle cx="19" cy="12" r="1.5"></circle></svg>';
+  var SVG_BOLT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8Z"></path></svg>';
+  var SVG_DOC = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9Z"></path><path d="M13.5 3.5V9H19"></path></svg>';
+  var SVG_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="11" height="12" rx="2"></rect><path d="M6 16H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+  var SVG_REFRESH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6v5h-5"></path><path d="M4 18v-5h5"></path><path d="M18.5 11a7 7 0 0 0-12-4.5L4 8M5.5 13a7 7 0 0 0 12 4.5L20 16"></path></svg>';
+
+  var sidebarTitles = [
+    'ArkWeb 滚动性能基线复盘', 'Markdown 流式渲染帧率', '表格布局抖动定位', '侧栏 180 项虚拟化',
+    'Composer 点击丢失排查', 'Popover 焦点与关闭语义', '长列表 touch-action 风险', 'ChatGPT 线程首屏拆分',
+    'WebView 长任务采样', 'dnd-kit 手势冲突记录', '代码块高亮渲染成本', '移动端点击热区校准',
+    '可观测性指标对齐', 'HUD 采样节流策略', 'Radix Portal 挂载开销', '滚动锚点保持方案',
+    '高 DPR 字形渲染', '表格 sticky 表头开销', '输入框聚焦态布局', '菜单快速连点压测',
+    'MutationObserver 抖动', 'ResizeObserver 回流', '主线程分段调度', '帧预算与降级策略'
+  ];
+
+  function buildSidebar() {
+    var parts = [];
+    for (var index = 0; index < CONFIG.sidebarItems; index += 1) {
+      var title = sidebarTitles[index % sidebarTitles.length] + (index >= sidebarTitles.length ? ' · ' + (index + 1) : '');
+      var current = index === 2 ? ' aria-current="true"' : '';
+      parts.push(
+        '<div class="chat-item touch-none" role="listitem" aria-roledescription="sortable" ' +
+        'data-sidebar-cycle-item data-chat-id="chat-' + pad3(index) + '" draggable="false"' + current + '>' +
+          '<span class="drag-grip" aria-hidden="true">' + SVG_GRIP + '</span>' +
+          '<span class="chat-orb" aria-hidden="true">' + SVG_CHAT + '</span>' +
+          '<span class="chat-title" title="' + escapeHtml(title) + '">' + escapeHtml(title) + '</span>' +
+          '<span class="chat-actions">' +
+            '<button class="chat-action" type="button" tabindex="-1" aria-label="Pin conversation">' + SVG_PIN + '</button>' +
+            '<button class="chat-action" type="button" tabindex="-1" aria-label="More actions">' + SVG_MORE + '</button>' +
+          '</span>' +
+        '</div>'
+      );
+    }
+    dom.sidebarList.innerHTML = parts.join('');
+  }
+
+  var userPrompts = [
+    '这个长对话滚动时偶尔掉帧，先帮我把主线程热点和布局抖动拆开看。',
+    '侧栏每项都能拖动，但手指上下滑时列表像被吃掉了一样，是什么在拦截手势？',
+    '右下角 + 按钮在输入框聚焦后有时点不开菜单，重点看 pointerdown / blur 顺序。',
+    '模型选择器打开后，快速点菜单项会漏 click，希望能量化 tap 到 paint 的延迟。',
+    '流式回答还在追加时向下甩动页面，MutationObserver 和 ResizeObserver 会不会放大 jank？',
+    '请把 180 条会话列表和 240 轮富文本消息的滚动基线整理成可复现的数据。',
+    '上传图片菜单里的文字和图标是嵌套 span，点击内层会不会只触发 pointerdown？',
+    '帮我看软键盘收起前后 Composer 的坐标是否漂移，尤其是 + 按钮的热区。'
+  ];
+
+  var assistantTitles = [
+    '先把测量口径固定下来',
+    '滚动热点拆解',
+    '手势冲突的优先级',
+    'Composer 点击链路',
+    '流式 DOM churn 观察',
+    '菜单快速连点结论',
+    '长列表布局成本',
+    '可复现的基线建议'
+  ];
+
+  function codeCard(index) {
+    var lines = [
+      '<span class="tok-k">const</span> <span class="tok-v">bench</span> <span class="tok-p">=</span> <span class="tok-f">createBench</span>({ <span class="tok-n">turns</span>: <span class="tok-n">' + CONFIG.turns + '</span>, <span class="tok-n">sidebar</span>: <span class="tok-n">' + CONFIG.sidebarItems + '</span> });',
+      '<span class="tok-k">const</span> <span class="tok-v">frame</span> <span class="tok-p">=</span> <span class="tok-v">bench</span>.<span class="tok-f">sampleFrame</span>(<span class="tok-v">ts</span>);',
+      '<span class="tok-k">if</span> (<span class="tok-v">frame</span>.<span class="tok-v">duration</span> <span class="tok-p">&gt;</span> <span class="tok-n">20</span>) <span class="tok-v">frame</span>.<span class="tok-f">markJank</span>(<span class="tok-s">\'main-thread\'</span>);',
+      '<span class="tok-c">// pointerdown -&gt; click -&gt; double rAF -&gt; paint</span>',
+      '<span class="tok-f">observeTarget</span>(<span class="tok-s">\'#btn-plus\'</span>, { <span class="tok-n">capture</span>: <span class="tok-k">true</span>, <span class="tok-n">timeout</span>: <span class="tok-n">350</span> });',
+      '<span class="tok-k">await</span> <span class="tok-f">nextPaint</span>();',
+      '<span class="tok-v">report</span>.<span class="tok-v">interactions</span>.<span class="tok-f">push</span>({ <span class="tok-n">tapToPaint</span>: <span class="tok-v">paint</span> <span class="tok-p">-</span> <span class="tok-v">down</span> });'
+    ];
+    return '<div class="code-card">' +
+      '<div class="code-bar"><span class="code-lang"><i></i>typescript · bench.ts</span>' +
+        '<button class="code-copy" type="button" tabindex="-1">复制</button></div>' +
+      '<pre><code>' + lines.join('\n') + '</code></pre>' +
+    '</div>';
+  }
+
+  function metricsTable(index) {
+    var p95 = 22 + (index % 11);
+    var jank = 2 + (index % 7);
+    return '<div class="table-wrap"><table>' +
+      '<thead><tr><th>Phase</th><th>Frames</th><th>p95 frame</th><th>Status</th></tr></thead>' +
+      '<tbody>' +
+        '<tr><td>main fling</td><td>' + (640 + index * 3) + '</td><td>' + p95 + '.4 ms</td><td class="status-ok">pass</td></tr>' +
+        '<tr><td>sidebar scroll</td><td>' + (280 + index * 2) + '</td><td>' + (p95 + 4) + '.1 ms</td><td class="status-ok">pass</td></tr>' +
+        '<tr><td>plus menu taps</td><td>' + (96 + index) + '</td><td>' + (p95 + 1) + '.8 ms</td><td class="status-ok">pass</td></tr>' +
+        '<tr><td>stream + fling</td><td>' + (510 + index * 4) + '</td><td>' + (p95 + 9) + '.7 ms</td><td class="' + (jank > 6 ? 'status-warn' : 'status-ok') + '">' + (jank > 6 ? 'watch' : 'pass') + '</td></tr>' +
+        '<tr><td>long tasks</td><td>' + jank + '</td><td>' + (38 + jank * 4) + '.0 ms</td><td class="status-ok">tracked</td></tr>' +
+      '</tbody>' +
+    '</table></div>';
+  }
+
+  function userTurn(index) {
+    var prompt = userPrompts[index % userPrompts.length];
+    var minute = 8 + ((index * 7) % 51);
+    return '<article class="turn user" data-message-id="msg-u-' + pad3(index + 1) + '" data-turn="user">' +
+      '<div class="turn-avatar user-avatar" aria-hidden="true">' + SVG_USER + '</div>' +
+      '<div class="bubble user-bubble">' +
+        '<div class="turn-meta">你 · 10:' + String(minute).padStart(2, '0') + '</div>' +
+        '<p>' + escapeHtml(prompt) + '</p>' +
+        '<div class="chip-row"><span>基准 #' + (index + 1) + '</span><span>measure</span><span>120 Hz</span></div>' +
+      '</div>' +
+    '</article>';
+  }
+
+  function assistantTurn(index) {
+    var title = assistantTitles[index % assistantTitles.length];
+    var useTable = index % 3 === 0;
+    var minute = 8 + ((index * 7 + 2) % 51);
+    return '<article class="turn assistant" data-message-id="msg-a-' + pad3(index + 1) + '" data-turn="assistant">' +
+      '<div class="turn-avatar assistant-avatar" aria-hidden="true">' + SVG_ASSISTANT + '</div>' +
+      '<div class="turn-body">' +
+        '<div class="turn-meta">ChatGPT · 10:' + String(minute).padStart(2, '0') +
+          '<span class="model-chip">5.2</span><span class="model-chip">reasoning</span></div>' +
+        '<div class="prose">' +
+          '<h3>' + title + ' · 第 ' + (index + 1) + ' 轮</h3>' +
+          '<p>把滚动、手势和浮层交互拆成三个独立测量面：<strong>帧时间分布</strong>、<strong>输入到绘制的延迟</strong>，以及 <code>pointerdown</code> 到 <code>click</code> 的丢失率。这样长页面的卡顿不会掩盖按钮偶发不响应。</p>' +
+          '<ul class="md-list">' +
+            '<li>主线程用 rAF 采样，单独标记 <code>&gt;20ms</code> 与 <code>&gt;34ms</code> 的帧。</li>' +
+            '<li>输入链路记录 <code>pointerdown → click → 双 rAF</code>，并保留每次 tap 的尾部样本。</li>' +
+            '<li>侧栏长列表、流式消息和菜单 portal 都保留真实 DOM 与动画，不做性能特化。</li>' +
+          '</ul>' +
+          codeCard(index) +
+          (useTable ? metricsTable(index) : '') +
+          '<div class="badge-row">' +
+            '<span class="glass-badge">' + SVG_BOLT + '流式输出</span>' +
+            '<span class="glass-badge">' + SVG_DOC + (12 + (index % 9)) + ' 个来源</span>' +
+            '<span class="glass-badge">' + SVG_REFRESH + 'p95 ' + (24 + (index % 13)) + '.2ms</span>' +
+          '</div>' +
+          '<div class="stream-status"><span class="spinner animate-spin" aria-hidden="true"></span>' +
+            '<span class="pulse-dot animate-pulse" aria-hidden="true"></span>' +
+            '<span>reasoning trace · step ' + (index % 9 + 1) + ' / 9</span></div>' +
+          '<div class="turn-actions">' +
+            '<button class="turn-action" type="button" tabindex="-1">' + SVG_COPY + '复制</button>' +
+            '<button class="turn-action" type="button" tabindex="-1">' + SVG_REFRESH + '重试</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+    '</article>';
+  }
+
+  function buildThread() {
+    var parts = [];
+    for (var pair = 0; pair < CONFIG.turns / 2; pair += 1) {
+      parts.push(userTurn(pair));
+      parts.push(assistantTurn(pair));
+    }
+    dom.thread.innerHTML = parts.join('');
+  }
+
+  /* -----------------------------------------------------------------------
+     Sidebar / menu / composer behavior
+     -------------------------------------------------------------------- */
+  function setSidebar(open) {
+    dom.body.classList.toggle('sidebar-open', open);
+    dom.sidebar.setAttribute('aria-hidden', open ? 'false' : 'true');
+    dom.sidebarToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      dom.sidebar.removeAttribute('inert');
+      closeAllMenus('sidebar');
+    } else {
+      dom.sidebar.setAttribute('inert', '');
+    }
+    setTimeout(function () { emitCoords(open ? 'sidebar-open' : 'sidebar-close'); }, 260);
+    scheduleIdleReport();
+  }
+
+  function toggleSidebar() {
+    setSidebar(!dom.body.classList.contains('sidebar-open'));
+  }
+
+  function setMenuState(root, open) {
+    root.setAttribute('data-state', open ? 'open' : 'closed');
+    root.setAttribute('aria-hidden', open ? 'false' : 'true');
+  }
+
+  function isMenuOpen(root) {
+    return root.getAttribute('data-state') === 'open';
+  }
+
+  function positionModelMenu() {
+    var rect = dom.model.getBoundingClientRect();
+    var width = 280;
+    var left = clamp(rect.left + rect.width / 2 - width / 2, 8, Math.max(8, innerWidth - width - 8));
+    dom.modelMenuRoot.style.left = Math.round(left) + 'px';
+    dom.modelMenuRoot.style.top = '56px';
+  }
+
+  function openPlusMenu() {
+    closeModelMenu('switch');
+    state.plusMenuOpenedAt = now();
+    state.plusMenuReturnFocus = state.focusBeforePlusTap || document.activeElement === dom.prompt;
+    setMenuState(dom.plusMenuRoot, true);
+    dom.plus.setAttribute('aria-expanded', 'true');
+    state.interactions.menuOpenCount += 1;
+    state.interactions.plusMenuOpenCount += 1;
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () { emitCoords('plus-menu-open'); });
+    });
+    scheduleIdleReport();
+  }
+
+  function closePlusMenu(reason) {
+    if (!isMenuOpen(dom.plusMenuRoot)) { return; }
+    var restoreFocus = state.plusMenuReturnFocus && (reason === 'select' || reason === 'toggle');
+    state.plusMenuReturnFocus = false;
+    setMenuState(dom.plusMenuRoot, false);
+    dom.plus.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) {
+      requestAnimationFrame(function () {
+        try { dom.prompt.focus({ preventScroll: true }); } catch (error) { dom.prompt.focus(); }
+      });
+    }
+    scheduleIdleReport();
+  }
+
+  function openModelMenu() {
+    closePlusMenu('switch');
+    positionModelMenu();
+    setMenuState(dom.modelMenuRoot, true);
+    dom.model.setAttribute('aria-expanded', 'true');
+    state.interactions.menuOpenCount += 1;
+    state.interactions.modelMenuOpenCount += 1;
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () { emitCoords('model-menu-open'); });
+    });
+    scheduleIdleReport();
+  }
+
+  function closeModelMenu(reason) {
+    if (!isMenuOpen(dom.modelMenuRoot)) { return; }
+    setMenuState(dom.modelMenuRoot, false);
+    dom.model.setAttribute('aria-expanded', 'false');
+    scheduleIdleReport();
+  }
+
+  function closeAllMenus(reason) {
+    closePlusMenu(reason);
+    closeModelMenu(reason);
+  }
+
+  function togglePlusMenu() {
+    if (isMenuOpen(dom.plusMenuRoot)) {
+      closePlusMenu('toggle');
+    } else {
+      openPlusMenu();
+    }
+  }
+
+  function toggleModelMenu() {
+    if (isMenuOpen(dom.modelMenuRoot)) {
+      closeModelMenu('toggle');
+    } else {
+      openModelMenu();
+    }
+  }
+
+  function handleMenuItem(item) {
+    var menu = item.closest('[data-menu]');
+    if (!menu) { return; }
+    state.interactions.menuItemSelectCount += 1;
+    state.selectionInProgress = false;
+    if (state.selectionResetTimer) {
+      clearTimeout(state.selectionResetTimer);
+      state.selectionResetTimer = 0;
+    }
+    if (menu.getAttribute('data-menu') === 'plus') {
+      state.interactions.plusMenuItemSelectCount += 1;
+      closePlusMenu('select');
+    } else {
+      state.interactions.modelMenuItemSelectCount += 1;
+      var label = item.getAttribute('data-label') || item.textContent.trim();
+      dom.modelLabel.textContent = label;
+      $$('#model-menu-root [role="menuitem"]').forEach(function (node) {
+        node.setAttribute('data-selected', node === item ? 'true' : 'false');
+      });
+      closeModelMenu('select');
+    }
+    scheduleIdleReport();
+  }
+
+  var streamCounter = 0;
+  var autoSendCounter = 0;
+  var streamWords = [
+    '已将滚动帧时间与输入延迟拆开采样。', '当前窗口的 p95 帧时间仍需结合长任务一起看。',
+    '侧栏列表使用真实 touch-action:none，并保留了可滚动兜底。', '菜单项的内层 span 仍能正常命中 click。',
+    '流式追加期间会持续触发 MutationObserver 与 ResizeObserver。', '建议在相同亮度、刷新率和后台负载下重复三轮。'
+  ];
+
+  function sendMessage() {
+    var typed = dom.prompt.value.trim();
+    if (!typed) {
+      autoSendCounter += 1;
+      typed = '自动流式基准消息 #' + autoSendCounter;
+    }
+    dom.prompt.value = '';
+    var wasNearBottom = dom.main.scrollHeight - dom.main.scrollTop - dom.main.clientHeight < 170;
+    var article = document.createElement('article');
+    article.className = 'turn assistant streaming';
+    article.setAttribute('data-message-id', 'msg-stream-' + (++streamCounter));
+    article.setAttribute('data-turn', 'assistant');
+    article.innerHTML =
+      '<div class="turn-avatar assistant-avatar" aria-hidden="true">' + SVG_ASSISTANT + '</div>' +
+      '<div class="turn-body">' +
+        '<div class="turn-meta">ChatGPT · 流式生成<span class="model-chip">5.2</span></div>' +
+        '<div class="prose">' +
+          '<h3>正在生成 · ' + escapeHtml(typed.slice(0, 30)) + '</h3>' +
+          '<p class="stream-copy">' + escapeHtml(typed) + '</p>' +
+          '<div class="stream-status"><span class="spinner animate-spin" aria-hidden="true"></span>' +
+            '<span class="pulse-dot animate-pulse" aria-hidden="true"></span>' +
+            '<span class="status-label">streaming · token 0</span></div>' +
+        '</div>' +
+      '</div>';
+    dom.thread.appendChild(article);
+    if (resizeObserver) { resizeObserver.observe(article); }
+    if (wasNearBottom) {
+      requestAnimationFrame(function () { dom.main.scrollTop = dom.main.scrollHeight; });
+    }
+    var token = 0;
+    var timer = setInterval(function () {
+      var copy = article.querySelector('.stream-copy');
+      var label = article.querySelector('.status-label');
+      if (!copy || !article.isConnected) {
+        clearInterval(timer);
+        return;
+      }
+      copy.textContent += ' ' + streamWords[token % streamWords.length];
+      token += 1;
+      if (label) { label.textContent = 'streaming · token ' + token; }
+      if (token >= 16) {
+        clearInterval(timer);
+        article.classList.remove('streaming');
+        if (label) { label.textContent = 'done · 16 tokens'; }
+        var spinner = article.querySelector('.spinner');
+        if (spinner) { spinner.classList.remove('animate-spin'); }
+      }
+    }, 90);
+    scheduleIdleReport();
+  }
+
+  /* -----------------------------------------------------------------------
+     Event routing. Metrics click listener runs before the UI click listener.
+     -------------------------------------------------------------------- */
+  document.addEventListener('pointerdown', onPointerDownCapture, true);
+  document.addEventListener('click', onClickCaptureMetrics, false);
+  document.addEventListener('click', function (event) {
+    var targetName = resolveTarget(event.target);
+    if (!targetName) {
+      if (!event.target.closest('[data-radix-popper-content-wrapper]') &&
+          !event.target.closest('#btn-plus') &&
+          !event.target.closest('#btn-model')) {
+        closeAllMenus('outside');
+      }
+      return;
+    }
+    if (targetName === 'menuItem') {
+      var item = event.target.closest('[role="menuitem"]');
+      if (item) { handleMenuItem(item); }
+      return;
+    }
+    if (targetName === 'plus') {
+      togglePlusMenu();
+      return;
+    }
+    if (targetName === 'model') {
+      toggleModelMenu();
+      return;
+    }
+    if (targetName === 'sidebar') {
+      toggleSidebar();
+      return;
+    }
+    if (targetName === 'send') {
+      closeAllMenus('send');
+      sendMessage();
+    }
+  }, false);
+
+  dom.sidebarScrim.addEventListener('click', function () {
+    setSidebar(false);
+  });
+
+  dom.dump.addEventListener('click', function () {
+    dumpReport('hud');
+  });
+
+  dom.prompt.addEventListener('focus', function () {
+    setTimeout(function () { emitCoords('textarea-focus'); }, 80);
+  });
+
+  dom.prompt.addEventListener('blur', function () {
+    if (isMenuOpen(dom.plusMenuRoot) && !state.selectionInProgress) {
+      var age = now() - state.plusMenuOpenedAt;
+      if (age < 650) {
+        state.interactions.unexpectedBlurDismissCount += 1;
+      }
+    }
+    setTimeout(function () { emitCoords('textarea-blur'); }, 80);
+  });
+
+  /* dnd-kit rows set touch-action:none. Keep the nav usable by translating
+     vertical touch movement into scrollTop when native panning is suppressed. */
+  (function enableSidebarTouchScroll() {
+    var touch = null;
+    dom.sidebarNav.addEventListener('touchstart', function (event) {
+      var row = event.target.closest ? event.target.closest('[data-sidebar-cycle-item]') : null;
+      if (!row || event.touches.length !== 1) { return; }
+      touch = {
+        startY: event.touches[0].clientY,
+        lastY: event.touches[0].clientY,
+        moved: false
+      };
+    }, { passive: true });
+    dom.sidebarNav.addEventListener('touchmove', function (event) {
+      if (!touch || event.touches.length !== 1) { return; }
+      var y = event.touches[0].clientY;
+      if (Math.abs(y - touch.startY) > 4) { touch.moved = true; }
+      if (!touch.moved) { return; }
+      if (event.cancelable) { event.preventDefault(); }
+      var delta = touch.lastY - y;
+      if (delta !== 0) {
+        dom.sidebarNav.scrollTop += delta;
+        state.dom.sidebarManualScrollPx += Math.abs(delta);
+      }
+      touch.lastY = y;
+    }, { passive: false });
+    var finish = function () { touch = null; };
+    dom.sidebarNav.addEventListener('touchend', finish, { passive: true });
+    dom.sidebarNav.addEventListener('touchcancel', finish, { passive: true });
+  }());
+
+  /* -----------------------------------------------------------------------
+     Live rAF sampler (only accumulates frames inside scroll-active windows)
+     -------------------------------------------------------------------- */
+  function frameLoop(ts) {
+    if (state.lastTs === null) { state.lastTs = ts; }
+    var delta = ts - state.lastTs;
+    if (delta > 0 && delta < 500) {
+      state.hud.smoothedFps = state.hud.smoothedFps * 0.9 + (1000 / delta) * 0.1;
+      if (ts <= state.activeUntil) {
+        state.frame.samples.push(delta);
+        state.frame.totalFrames += 1;
+        state.frame.totalMs += delta;
+        state.frame.activeMs += delta;
+        if (delta > state.frame.maxMs) { state.frame.maxMs = delta; }
+        if (delta > 20) { state.frame.jank16Count += 1; }
+        if (delta > 34) { state.frame.jank33Count += 1; }
+        if (state.frame.samples.length > 5000) { state.frame.samples.shift(); }
+      }
+      if (ts - state.hud.lastHudAt >= 500) {
+        state.hud.lastHudAt = ts;
+        dom.hudFps.textContent = state.hud.smoothedFps.toFixed(0);
+      }
+    }
+    state.lastTs = ts;
+    state.rafId = requestAnimationFrame(frameLoop);
+  }
+
+  dom.main.addEventListener('scroll', function () {
+    var top = dom.main.scrollTop;
+    var diff = Math.abs(top - state.lastMainTop);
+    if (diff > 0 && diff < 5000) { state.frame.scrollDistancePx += diff; }
+    state.lastMainTop = top;
+    markScrollActive();
+  }, { passive: true });
+
+  dom.sidebarNav.addEventListener('scroll', function () {
+    var top = dom.sidebarNav.scrollTop;
+    var diff = Math.abs(top - state.lastNavTop);
+    if (diff > 0 && diff < 5000) { state.frame.scrollDistancePx += diff; }
+    state.lastNavTop = top;
+    markScrollActive();
+  }, { passive: true });
+
+  window.addEventListener('resize', function () {
+    clearTimeout(state.coordsTimer);
+    state.coordsTimer = setTimeout(function () { emitCoords('resize'); }, 220);
+  });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', function () {
+      clearTimeout(state.coordsTimer);
+      state.coordsTimer = setTimeout(function () { emitCoords('visual-viewport'); }, 220);
+    });
+  }
+
+  /* -----------------------------------------------------------------------
+     Observers. The page is intentionally a little noisy, like chatgpt.com.
+     -------------------------------------------------------------------- */
+  var resizeObserver = null;
+
+  function installObservers() {
+    try {
+      var mutationObserver = new MutationObserver(function (records) {
+        state.dom.mutationCallbacks += 1;
+        state.dom.mutationRecords += records.length;
+      });
+      mutationObserver.observe(dom.thread, { childList: true, subtree: true, characterData: true });
+      state.observers.push(mutationObserver);
+    } catch (error) { /* MutationObserver is optional for reporting. */ }
+
+    try {
+      resizeObserver = new ResizeObserver(function (entries) {
+        state.dom.resizeCallbacks += 1;
+        state.dom.resizeEntries += entries.length;
+      });
+      $$('.turn', dom.thread).forEach(function (turn) { resizeObserver.observe(turn); });
+      state.observers.push(resizeObserver);
+    } catch (error) { resizeObserver = null; }
+
+    function observePerformance(type, isLongAnimationFrame) {
+      if (typeof PerformanceObserver === 'undefined') { return; }
+      try {
+        var observer = new PerformanceObserver(function (list) {
+          list.getEntries().forEach(function (entry) {
+            if (entry.startTime < state.resetAt) { return; }
+            if (isLongAnimationFrame) {
+              state.longTask.loafCount += 1;
+              if (entry.duration > state.longTask.loafMaxMs) { state.longTask.loafMaxMs = entry.duration; }
+            } else {
+              state.longTask.count += 1;
+              if (entry.duration > state.longTask.maxDurationMs) { state.longTask.maxDurationMs = entry.duration; }
+            }
+          });
+        });
+        observer.observe({ type: type, buffered: true });
+        state.observers.push(observer);
+        return true;
+      } catch (error) {
+        try {
+          var fallback = new PerformanceObserver(function (list) {
+            list.getEntries().forEach(function (entry) {
+              if (entry.startTime < state.resetAt) { return; }
+              if (isLongAnimationFrame) {
+                state.longTask.loafCount += 1;
+                if (entry.duration > state.longTask.loafMaxMs) { state.longTask.loafMaxMs = entry.duration; }
+              } else {
+                state.longTask.count += 1;
+                if (entry.duration > state.longTask.maxDurationMs) { state.longTask.maxDurationMs = entry.duration; }
+              }
+            });
+          });
+          fallback.observe({ entryTypes: [type] });
+          state.observers.push(fallback);
+          return true;
+        } catch (ignored) { return false; }
+      }
+    }
+
+    state.longTask.supported = observePerformance('longtask', false);
+    if (!state.longTask.supported && typeof PerformanceObserver !== 'undefined' && PerformanceObserver.supportedEntryTypes) {
+      state.longTask.supported = PerformanceObserver.supportedEntryTypes.indexOf('longtask') !== -1;
+    }
+    state.longTask.loafSupported = observePerformance('long-animation-frame', true);
+    if (!state.longTask.loafSupported && typeof PerformanceObserver !== 'undefined' && PerformanceObserver.supportedEntryTypes) {
+      state.longTask.loafSupported = PerformanceObserver.supportedEntryTypes.indexOf('long-animation-frame') !== -1;
+    }
+  }
+
+  window.addEventListener('error', function (event) {
+    state.errors.push({ at: r2(now()), message: String(event.message || 'error') });
+    if (state.errors.length > 12) { state.errors.shift(); }
+  });
+  window.addEventListener('unhandledrejection', function (event) {
+    var reason = event.reason && event.reason.message ? event.reason.message : String(event.reason);
+    state.errors.push({ at: r2(now()), message: 'unhandledrejection: ' + reason });
+    if (state.errors.length > 12) { state.errors.shift(); }
+  });
+
+  /* -----------------------------------------------------------------------
+     Coordinate reporting for the hdc/uinput driver. Coordinates are CSS
+     viewport centers plus rx/ry ratios; the driver scales rx*ScreenW.
+     -------------------------------------------------------------------- */
+  function makePoint(x, y, source) {
+    var vw = innerWidth || 1;
+    var vh = innerHeight || 1;
+    x = clamp(x, 0, vw);
+    y = clamp(y, 0, vh);
+    return {
+      x: r2(x),
+      y: r2(y),
+      rx: r4(x / vw),
+      ry: r4(y / vh),
+      source: source
+    };
+  }
+
+  function centerPoint(element, source) {
+    if (!element) { return null; }
+    var rect = element.getBoundingClientRect();
+    return makePoint(rect.left + rect.width / 2, rect.top + rect.height / 2, source || 'measured');
+  }
+
+  function visibleCenter(element) {
+    if (!element) { return null; }
+    var rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) { return null; }
+    var style = getComputedStyle(element);
+    if (style.display === 'none' || style.visibility === 'hidden') { return null; }
+    return centerPoint(element, 'measured');
+  }
+
+  function buildCoords(reason) {
+    var vw = innerWidth || 1;
+    var vh = innerHeight || 1;
+    var items = {};
+
+    items.plus = centerPoint(dom.plus, 'measured');
+    items.model = centerPoint(dom.model, 'measured');
+    items.sidebarToggle = centerPoint(dom.sidebarToggle, 'measured');
+    items.send = centerPoint(dom.send, 'measured');
+    items.textarea = centerPoint(dom.prompt, 'measured');
+    items.dump = centerPoint(dom.dump, 'measured');
+    items.composer = centerPoint(dom.composer, 'measured');
+    items.main = centerPoint(dom.main, 'measured');
+
+    var plusMenuFirst = visibleCenter(dom.plusMenuRoot.querySelector('[role="menuitem"]'));
+    var plusItems = $$('#plus-menu-root [role="menuitem"]');
+    var plusMenuLast = visibleCenter(plusItems[plusItems.length - 1]);
+    items.plusMenuFirst = plusMenuFirst || makePoint(
+      20 + 126,
+      vh - CONFIG.fallbackMenuBottom - CONFIG.fallbackMenuHeight + 7 + 22,
+      'predicted'
+    );
+    items.plusMenuLast = plusMenuLast || makePoint(
+      20 + 126,
+      vh - CONFIG.fallbackMenuBottom - CONFIG.fallbackMenuHeight + 7 + 22 + 4 * 46,
+      'predicted'
+    );
+
+    var modelMenuFirst = visibleCenter(dom.modelMenuRoot.querySelector('[role="menuitem"]'));
+    if (!modelMenuFirst) {
+      var menuWidth = 280;
+      var predictedLeft = clamp(vw / 2 - menuWidth / 2, 8, Math.max(8, vw - menuWidth - 8));
+      modelMenuFirst = makePoint(predictedLeft + menuWidth / 2, 56 + 7 + 22, 'predicted');
+    }
+    items.modelMenuFirst = modelMenuFirst;
+
+    var sidebarOpen = dom.body.classList.contains('sidebar-open');
+    var sidebarStyle = getComputedStyle(dom.sidebar);
+    var sidebarWidth = parseFloat(sidebarStyle.width) || Math.min(CONFIG.sidebarWidth, vw * 0.86);
+    var navRect = dom.sidebarNav.getBoundingClientRect();
+    if (sidebarOpen) {
+      var firstRow = dom.sidebarList.querySelector('[data-sidebar-cycle-item]');
+      items.sidebarFirst = visibleCenter(firstRow) || makePoint(navRect.left + navRect.width / 2, navRect.top + 110, 'measured');
+      items.sidebarFlingTop = makePoint(navRect.left + navRect.width / 2, navRect.top + 110, 'measured');
+      items.sidebarFlingBottom = makePoint(navRect.left + navRect.width / 2, Math.max(navRect.top + 180, navRect.bottom - 90), 'measured');
+      items.sidebarMid = makePoint(navRect.left + navRect.width / 2, navRect.top + navRect.height / 2, 'measured');
+    } else {
+      var predictedX = sidebarWidth / 2;
+      items.sidebarFirst = makePoint(predictedX, 52 + 54 + 28 + 6 + 21, 'predicted');
+      items.sidebarFlingTop = makePoint(predictedX, Math.max(202, vh * 0.235), 'predicted');
+      items.sidebarFlingBottom = makePoint(predictedX, Math.max(300, vh * 0.80), 'predicted');
+      items.sidebarMid = makePoint(predictedX, vh * 0.52, 'predicted');
+    }
+
+    return {
+      reason: reason || 'manual',
+      at: new Date().toISOString(),
+      viewport: {
+        width: vw,
+        height: vh,
+        dpr: window.devicePixelRatio || 1
+      },
+      sidebarOpen: sidebarOpen,
+      items: items
+    };
+  }
+
+  function emitCoords(reason) {
+    var coords = buildCoords(reason);
+    state.lastCoords = coords;
+    try {
+      console.info('CHATGPT_BENCH_COORDS:' + JSON.stringify(coords));
+    } catch (error) { /* console may be filtered; never break the UI. */ }
+    return coords;
+  }
+
+  /* -----------------------------------------------------------------------
+     Reporting API
+     -------------------------------------------------------------------- */
+  function buildReport() {
+    var samples = state.frame.samples;
+    var avg = state.frame.totalFrames ? state.frame.totalMs / state.frame.totalFrames : 0;
+    var fps = avg > 0 ? 1000 / avg : 0;
+    var byTarget = {};
+    Object.keys(state.interactions.byTarget).forEach(function (name) {
+      var target = state.interactions.byTarget[name];
+      byTarget[name] = {
+        pointerdownCount: target.pointerdownCount,
+        clickCount: target.clickCount,
+        missedClickCount: target.missedClickCount,
+        tapToClickStats: makeStats(target.tapToClickMs),
+        tapToPaintStats: makeStats(target.tapToPaintMs)
+      };
+    });
+
+    return {
+      version: CONFIG.version,
+      timestamp: new Date().toISOString(),
+      viewport: {
+        width: innerWidth || 0,
+        height: innerHeight || 0,
+        dpr: window.devicePixelRatio || 1
+      },
+      frames: {
+        fps: r2(fps),
+        avgFrameMs: r2(avg),
+        p50FrameMs: r2(percentile(samples, 50)),
+        p95FrameMs: r2(percentile(samples, 95)),
+        p99FrameMs: r2(percentile(samples, 99)),
+        maxFrameMs: r2(state.frame.maxMs),
+        jank16Count: state.frame.jank16Count,
+        jank33Count: state.frame.jank33Count,
+        totalFrames: state.frame.totalFrames,
+        activeDurationMs: r2(state.frame.activeMs),
+        scrollDistancePx: Math.round(state.frame.scrollDistancePx),
+        sampleCount: samples.length
+      },
+      longTasks: {
+        supported: state.longTask.supported,
+        count: state.longTask.count,
+        maxDurationMs: r2(state.longTask.maxDurationMs),
+        loafSupported: state.longTask.loafSupported,
+        loafCount: state.longTask.loafCount,
+        loafMaxMs: r2(state.longTask.loafMaxMs)
+      },
+      interactions: {
+        pointerdownCount: state.interactions.pointerdownCount,
+        clickCount: state.interactions.clickCount,
+        missedClickCount: state.interactions.missedClickCount,
+        menuOpenCount: state.interactions.menuOpenCount,
+        plusMenuOpenCount: state.interactions.plusMenuOpenCount,
+        modelMenuOpenCount: state.interactions.modelMenuOpenCount,
+        menuItemSelectCount: state.interactions.menuItemSelectCount,
+        plusMenuItemSelectCount: state.interactions.plusMenuItemSelectCount,
+        modelMenuItemSelectCount: state.interactions.modelMenuItemSelectCount,
+        unexpectedBlurDismissCount: state.interactions.unexpectedBlurDismissCount,
+        tapToClickMs: roundArray(state.interactions.tapToClickMs),
+        tapToPaintMs: roundArray(state.interactions.tapToPaintMs),
+        tapToClickStats: makeStats(state.interactions.tapToClickMs),
+        tapToPaintStats: makeStats(state.interactions.tapToPaintMs),
+        byTarget: byTarget
+      },
+      dom: {
+        mutationCallbacks: state.dom.mutationCallbacks,
+        mutationRecords: state.dom.mutationRecords,
+        resizeCallbacks: state.dom.resizeCallbacks,
+        resizeEntries: state.dom.resizeEntries,
+        sidebarManualScrollPx: Math.round(state.dom.sidebarManualScrollPx)
+      },
+      sidebar: {
+        open: dom.body.classList.contains('sidebar-open'),
+        scrollTop: Math.round(dom.sidebarNav.scrollTop)
+      },
+      errors: state.errors.slice(-8),
+      reportCount: state.reportCount
+    };
+  }
+
+  function dumpReport(reason) {
+    sweepMissed();
+    state.reportCount += 1;
+    state.lastReportAt = now();
+    var report = buildReport();
+    report.reason = reason || 'manual';
+    state.lastReport = report;
+    try {
+      console.info('CHATGPT_BENCH_RESULT:' + JSON.stringify(report));
+    } catch (error) { /* never break the UI because logging failed. */ }
+    return report;
+  }
+
+  function resetBench() {
+    var at = now();
+    state.resetAt = at;
+    state.activeUntil = 0;
+    state.frame.samples.length = 0;
+    state.frame.totalFrames = 0;
+    state.frame.totalMs = 0;
+    state.frame.activeMs = 0;
+    state.frame.maxMs = 0;
+    state.frame.jank16Count = 0;
+    state.frame.jank33Count = 0;
+    state.frame.scrollDistancePx = 0;
+    state.longTask.count = 0;
+    state.longTask.maxDurationMs = 0;
+    state.longTask.loafCount = 0;
+    state.longTask.loafMaxMs = 0;
+    state.interactions.pointerdownCount = 0;
+    state.interactions.clickCount = 0;
+    state.interactions.missedClickCount = 0;
+    state.interactions.menuOpenCount = 0;
+    state.interactions.plusMenuOpenCount = 0;
+    state.interactions.modelMenuOpenCount = 0;
+    state.interactions.menuItemSelectCount = 0;
+    state.interactions.plusMenuItemSelectCount = 0;
+    state.interactions.modelMenuItemSelectCount = 0;
+    state.interactions.unexpectedBlurDismissCount = 0;
+    state.interactions.tapToClickMs.length = 0;
+    state.interactions.tapToPaintMs.length = 0;
+    Object.keys(state.interactions.byTarget).forEach(function (name) {
+      state.interactions.byTarget[name] = blankTarget();
+    });
+    state.pending.forEach(function (record) {
+      if (record.timer) { clearTimeout(record.timer); }
+    });
+    state.pending.length = 0;
+    state.dom.mutationCallbacks = 0;
+    state.dom.mutationRecords = 0;
+    state.dom.resizeCallbacks = 0;
+    state.dom.resizeEntries = 0;
+    state.dom.sidebarManualScrollPx = 0;
+    state.errors.length = 0;
+    state.reportCount = 0;
+    state.lastReportAt = 0;
+    state.lastMainTop = dom.main.scrollTop;
+    state.lastNavTop = dom.sidebarNav.scrollTop;
+    closeAllMenus('reset');
+    try {
+      console.info('CHATGPT_BENCH_RESET:' + JSON.stringify({ at: at, timestamp: new Date().toISOString() }));
+    } catch (error) { /* noop */ }
+    return true;
+  }
+
+  window.__bench = {
+    version: CONFIG.version,
+    reset: resetBench,
+    dump: function () { return dumpReport('api'); },
+    report: buildReport,
+    coords: function (reason) { return emitCoords(reason || 'api'); }
+  };
+
+  /* -----------------------------------------------------------------------
+     Boot
+     -------------------------------------------------------------------- */
+  function boot() {
+    buildSidebar();
+    buildThread();
+    installObservers();
+    state.mountedAt = now();
+    state.lastMainTop = dom.main.scrollTop;
+    state.lastNavTop = dom.sidebarNav.scrollTop;
+    state.rafId = requestAnimationFrame(frameLoop);
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        emitCoords('load');
+        setTimeout(function () { emitCoords('load-stable'); }, 420);
+      });
+    });
+  }
+
+  boot();
+}());
+</script>
+</body>
+</html>

@@ -21,8 +21,17 @@ import { NetworkWatcher } from '../mihomo/NetworkWatcher';
 import { ProxySettingsStore, ProxySettings, defaultProxySettings } from '../mihomo/ProxySettings';
 import { Subscriptions } from '../mihomo/Subscriptions';
 import { SubscriptionUpdater } from '../mihomo/SubscriptionUpdater';
-import { CHAT_INPUT_FOCUS_JS, TOUCH_RESPONSE_CSS, HOVER_FIX_JS, PULL_REFRESH_JS } from '../component/WebInteractionScripts';
+import { CHAT_INPUT_FOCUS_JS, HOVER_FIX_JS, PULL_REFRESH_JS } from '../component/WebInteractionScripts';
 import { PASSIVE_ROOT_LISTENERS_JS, MEASURED_RENDER_JS, SCROLL_PERF_JS, SIDEBAR_SCROLL_CSS } from '../component/WebPerformanceScripts';
+// 120Hz 交互窗口：onTouch 采样驱动的 displaySync 泵（零 onScroll IPC）。
+// 该模块只依赖 displaySync 与 UIContext 两个类型，直接 import 不会拉长冷启动。
+import { DisplaySync120HzBooster, FRAME_BOOST_FLING_MS, isFrameBoostReleaseTouch, shouldRearmFrameBoost, TOUCH_KIND_DOWN } from '../core/performance/FrameRateHelper';
+// 渲染进程 ANR 策略：宽限期后终止一次卡死的渲染进程，由既有 onRenderExited 负责重载。
+import { ANR_GRACE_PERIOD_MS, RenderAnrPolicy } from '../web/RenderAnrPolicy';
+// 设备门控的 API 26 Web 属性（2in1 上不应用）+ benchMode 专用 onConsole。
+import { BenchConsoleModifier, FULLSCREEN_VIDEO_OVERLAY } from '../web/WebAttributeModifiers';
+// 内存压力 -> ArkWeb 桥：EntryAbility.onMemoryLevel 通过静态 sink 找到当前页面控制器。
+import { WebMemoryTrimSink } from '../web/WebMemoryTrim';
 // 写 mihomo 配置文件用。**必须是普通 import，不能用 lazy**：
 // lazy 导入在 aboutToAppear 阶段可能尚未求值，调用会静默失败（实测踩过）。
 // 与文件后面 `import lazy { fileIo as fs }` 是两个不同的本地名，不冲突。
@@ -60,6 +69,15 @@ const titleBlankHeight = 0;  //空白标题栏的高度，如果你的网页最�
 // 'https://auth.openai.com' 已经落在 'https://*.openai.com' 的模糊匹配范围内，属冗余但无害；
 // 保留是为了"登录域必须生效"这条语义在代码里一眼可见（规则一旦写错，整条 scriptRules 会失效）。
 const SCRIPT_RULES: Array<string> = ['https://chatgpt.com', 'https://*.chatgpt.com', 'https://*.openai.com', 'https://auth.openai.com'];
+
+// ===== 流畅度基准页（Stage 3 验收用）=====
+// 启动参数 benchMode=1 时，Index 改为加载本地基准页并对它执行同一套生产注入脚本，
+// 由 onConsole 把页面里的 CHATGPT_BENCH_* JSON 打进 hilog，供 run_fluency_bench.ps1 抓取。
+// 正常启动路径完全不会走到这里。
+const BENCH_PAGE_URL: string = 'resource://rawfile/chatgpt_fluency_bench.html';
+// 自定义协议只支持“协议前缀”规则（web.d.ts ScriptItem 规则 5：必须形如 resource://）。
+// benchMode 下只会加载本地 rawfile 页面，这条规则不会命中任何线上站点。
+const BENCH_SCRIPT_RULES: Array<string> = ['resource://'];
 
 // 主题上报脚本：documentStart 时上报初始深浅色，并监听系统深浅色变化。
 // 三个要点：
@@ -194,20 +212,21 @@ const SIDEBAR_TOUCH_JS: string = buildStyleInjectJs('ohos-sidebar-touch', SIDEBA
 
 const DOC_START_SCRIPTS: Array<ScriptItem> = [
   // 0) 根节点被动监听补丁：必须是第一个 —— 网页框架一行脚本都还没执行，
-  //    之后注册到 window/document/documentElement/body 上的
-  //    touchstart/touchmove/wheel/scroll 才会默认走 passive 路径。
-  //    只动根节点、只动省略 options 的注册，元素级监听与网页 preventDefault 不受影响。
+  //    之后注册到 window/document/documentElement/body 上的 scroll 监听才会默认走
+  //    passive 路径。只动根节点、只动省略 options 的注册；touchstart/touchmove/wheel
+  //    可取消且常被滚动锁依赖，不再被动化（Stage 2 / P2-10）。
   { script: PASSIVE_ROOT_LISTENERS_JS, scriptRules: SCRIPT_RULES },
   { script: CHAT_INPUT_FOCUS_JS, scriptRules: SCRIPT_RULES },
-  // 1) 触摸媒体查询修正：必须在网页任何脚本之前执行，才能改掉它对 hover/指针能力的判断。
-  //    只包裹 matchMedia 一个函数，不碰 DOM，开销可忽略。
+  // 1) 触摸媒体查询修正 + 触摸响应 CSS 注入：必须在网页任何脚本之前执行，
+  //    才能改掉它对 hover/指针能力的判断；TOUCH_RESPONSE_CSS 也在这里写进 <head>，
+  //    页面一出现（onPageEnd 之前）的第一次点击就已是零双击缩放等待。
   { script: HOVER_FIX_JS, scriptRules: SCRIPT_RULES },
   // 2) 主题深浅色上报（仅 matchMedia + 有限次重试，不碰 DOM）
   { script: THEME_JS, scriptRules: SCRIPT_RULES }
 ];
 
 // 【documentEnd】页面解析完成、DOM 与样式表就绪后按顺序执行。
-// 先补齐视口与触摸样式，再按消息和侧栏行的真实高度启用屏幕外渲染跳过。
+// 触摸响应 CSS 已在 documentStart 注入；这里补视口、横幅隐藏与渲染减负。
 const DOC_END_SCRIPTS: Array<ScriptItem> = [
   // 1) 视口补丁：补齐 viewport-fit=cover（O(1)，不改网页已有 content）
   { script: VIEWPORT_FIX_JS, scriptRules: SCRIPT_RULES },
@@ -215,7 +234,6 @@ const DOC_END_SCRIPTS: Array<ScriptItem> = [
   { script: HIDE_DOWNLOAD_STYLE_JS, scriptRules: SCRIPT_RULES },
   // 2.5) 侧栏对话项触摸修正：去掉拖拽排序留下的 touch-action:none，恢复垂直滚动
   { script: SIDEBAR_TOUCH_JS, scriptRules: SCRIPT_RULES },
-  { script: buildStyleInjectJs('ohos-touch-response', TOUCH_RESPONSE_CSS), scriptRules: SCRIPT_RULES },
   // 2.6) 侧栏滚动链隔离：滚到边界时不再把整个页面一起拽动
   { script: buildStyleInjectJs('ohos-sidebar-scroll', SIDEBAR_SCROLL_CSS), scriptRules: SCRIPT_RULES },
   // 2.65) 长距离下拉刷新：只读触摸坐标，不拦截事件，不影响现有手势屏蔽
@@ -227,6 +245,26 @@ const DOC_END_SCRIPTS: Array<ScriptItem> = [
   //      并覆盖通用大页面块（article/pre/table 等，仅页面足够大时启用）
   { script: MEASURED_RENDER_JS, scriptRules: SCRIPT_RULES },
 ];
+// 触摸响应 CSS 已并入 documentStart 的 HOVER_FIX_JS（见 DOC_START_SCRIPTS），
+// documentEnd 不再重复注入 —— 早注入才能覆盖“页面刚出现、onPageEnd 之前”的点击。
+
+/**
+ * 复制一份注入项并替换 scriptRules。
+ *
+ * 只给 benchMode 用：把生产注入脚本原样跑在本地基准页上（resource:// 协议）。
+ * script 字符串是同一个引用（注入内容完全相同），只改匹配规则，零拷贝开销。
+ */
+function withScriptRules(items: Array<ScriptItem>, rules: Array<string>): Array<ScriptItem> {
+  const out: Array<ScriptItem> = [];
+  for (let i = 0; i < items.length; i++) {
+    const item: ScriptItem = { script: items[i].script, scriptRules: rules };
+    out.push(item);
+  }
+  return out;
+}
+
+const BENCH_START_SCRIPTS: Array<ScriptItem> = withScriptRules(DOC_START_SCRIPTS, BENCH_SCRIPT_RULES);
+const BENCH_END_SCRIPTS: Array<ScriptItem> = withScriptRules(DOC_END_SCRIPTS, BENCH_SCRIPT_RULES);
 
 // BFCache（前进/后退缓存）配置：
 // size = 可缓存的页面实例数。默认 1、最大 50 —— 取 3 覆盖"最常返回的那一两跳"，
@@ -444,6 +482,29 @@ struct WebComponent {
   renderReloadMaxForOthers: number = 10;
   renderReloadCountForOthers: number = 0;
   controller: webview.WebviewController = new webview.WebviewController();
+  // ===== 120Hz 交互窗口（Stage 2 / P1-7）=====
+  // onTouch Down/Move 锁 120Hz 600ms，Up/Cancel 锁 1600ms（覆盖惯性滑动减速）。
+  // Move 采样由 shouldRearmFrameBoost 合并为 250ms 一次，快速拖动也只有个位数定时器操作。
+  // 刻意不接 onScroll：OnScrollEvent 每帧跨 ArkWeb→ArkTS 桥，正是要避免的 IPC。
+  private frameBooster: DisplaySync120HzBooster | null = null;
+  private frameBoostUnavailable: boolean = false;
+  private lastFrameBoostArmMs: number = 0;
+  // 手势起点（vp）：既用于把 PAN/LONG_PRESS 屏蔽限定在左侧栏（P1-6），
+  // 也作为 120Hz 窗口的输入 —— 同一个 onTouch 回调，零额外 IPC。
+  private lastTouchDownXvp: number = -1;
+  private lastTouchDownYvp: number = -1;
+  private readonly sidebarMaxVp: number = 360;
+  private readonly frameBoostIdleMs: number = 600;
+  // ===== 渲染进程 ANR（Stage 2 / B.9.4）=====
+  // onRenderProcessNotResponding -> 3s 宽限期 -> 仍无响应才终止一次；
+  // 重载仍由既有 onRenderExited 退避逻辑负责。
+  private anrPolicy: RenderAnrPolicy = new RenderAnrPolicy();
+  private anrTimerId: number = -1;
+  // ===== 流畅度基准模式（Stage 3）=====
+  // benchMode 时加载 rawfile 基准页；onConsole 只在 benchMode 下注册（见 BenchConsoleModifier），
+  // 正常启动不会让页面 console 消息跨桥。
+  private benchMode: boolean = false;
+  private benchConsoleModifier: BenchConsoleModifier = new BenchConsoleModifier(false);
   // 下载委托按需创建：页面构造期不再求值 WebDownloadFileImpl
   webDownloadFile: IAbstractDownloadHandler | undefined = undefined;
   downloadWebLoading: CustomDialogController = new CustomDialogController({
@@ -1481,6 +1542,14 @@ struct WebComponent {
     if (this.coldStartUrl && this.coldStartUrl.length > 0) {
       this.currentUrl = this.coldStartUrl;
     }
+    // 基准模式（Stage 3）：EntryAbility 从 want 参数解析后写入 AppStorage。
+    // 优先级高于深链/默认 URL；只影响本页 URL、注入规则与 onConsole 注册。
+    this.benchMode = AppStorage.get<boolean>('benchMode') === true;
+    if (this.benchMode) {
+      this.benchConsoleModifier = new BenchConsoleModifier(true);
+      this.currentUrl = BENCH_PAGE_URL;
+      this.perfMark('benchMode', BENCH_PAGE_URL);
+    }
     // Mihomo 内核加载（阶段 1：只验证能否 dlopen，不启动任何代理）。
     // 放在 aboutToAppear 末尾、且不等待结果：它是一次同步 dlopen（47MB 内核），
     // 但它不影响首帧 —— 首帧由 webBg/Web 组件决定，这里只是提前把内核准备好。
@@ -1704,6 +1773,8 @@ struct WebComponent {
     this.everHidden = true;
     this.hiddenAt = Date.now();
     this.setWebActive(false);
+    // 页面不可见后不再需要 120Hz：立即停泵，不等 1.6s 空闲超时（省电）。
+    this.frameBooster?.stop();
     // 进后台前的收尾：健康探测在后台没有意义（探测本身要占 CPU），
     // 但代理链路必须保持，否则回来就是"网页在、网不通"。
     ProxyHealth.stop();
@@ -1794,8 +1865,81 @@ struct WebComponent {
     }
   }
 
+  /**
+   * 零 IPC 的 120Hz 交互窗口。
+   *
+   * Down 锁 600ms（拖动起步 / 弹层打开），Up/Cancel 锁 1600ms（惯性滑动）。
+   * Move 由纯函数 shouldRearmFrameBoost 合并到 250ms 一次 —— 120Hz 采样下
+   * 快速拖动也只产生约 4 次定时器操作/秒，而不是 120 次。
+   *
+   * Previewer / 没有 displaySync 的引擎：第一次失败即标记 unavailable，之后不再重试。
+   */
+  private armFrameRateBoost(touchKind: number): void {
+    if (this.frameBoostUnavailable || this.pageDisposed) {
+      return;
+    }
+    const nowMs: number = Date.now();
+    if (!shouldRearmFrameBoost(touchKind, this.lastFrameBoostArmMs, nowMs)) {
+      return;
+    }
+    this.lastFrameBoostArmMs = nowMs;
+    let booster: DisplaySync120HzBooster | null = this.frameBooster;
+    if (booster === null) {
+      try {
+        booster = new DisplaySync120HzBooster();
+        this.frameBooster = booster;
+      } catch (err) {
+        this.frameBoostUnavailable = true;
+        return;
+      }
+    }
+    const budgetMs: number = isFrameBoostReleaseTouch(touchKind)
+      ? FRAME_BOOST_FLING_MS
+      : this.frameBoostIdleMs;
+    booster.boostFor(budgetMs);
+    if (!booster.isRunning()) {
+      // 引擎拒绝 displaySync（Previewer 等）：不要在每次 Move 上重试。
+      this.frameBoostUnavailable = true;
+    }
+  }
+
+  /**
+   * <Web> 触摸采样：记录 Down 坐标（供侧栏手势判定）+ 驱动 120Hz 窗口。
+   * 只做常数级工作：一次属性写入 + 一次纯函数判断，无 DOM/无 IPC。
+   */
+  private onWebTouch(event: TouchEvent): void {
+    const kind: number = event.type;
+    if (kind === TOUCH_KIND_DOWN && event.touches.length > 0) {
+      const t: TouchObject = event.touches[0];
+      // TouchObject.x/y 已经是相对组件左上角的 vp 坐标（SDK common.d.ts）。
+      this.lastTouchDownXvp = t.x;
+      this.lastTouchDownYvp = t.y;
+    }
+    this.armFrameRateBoost(kind);
+  }
+
+  /**
+   * 本次手势是否从左侧栏区域起手。
+   *
+   * 旧实现无条件拒绝 PAN/DRAG/LONG_PRESS，连正文的长按选词、链接预览也一起
+   * 被改掉了；真正需要 ArkUI 手势让路的只有 dnd-kit 侧栏。
+   */
+  private isSidebarGesture(): boolean {
+    return this.lastTouchDownXvp >= 0 && this.lastTouchDownXvp <= this.sidebarMaxVp;
+  }
+
   aboutToDisappear(): void {
     this.pageDisposed = true;
+    // ANR 宽限定时器必须随页面销毁取消：否则定时器到期会对已销毁页面调用 terminate。
+    if (this.anrTimerId >= 0) {
+      clearTimeout(this.anrTimerId);
+      this.anrTimerId = -1;
+    }
+    // 120Hz 泵永久拆除：dispose 之后即使有迟到的异步续体也无法再启动。
+    this.frameBooster?.dispose();
+    this.frameBooster = null;
+    // 内存压力桥解除对本页控制器的引用，避免 Ability 回调持有已销毁页面。
+    WebMemoryTrimSink.detach(this.controller);
     NetworkWatcher.stop();
     ProxyManager.unsubscribe(this.proxyListener);
     // dispose 而不是 stop：页面销毁后静态回调还指着这个实例会延长它的存活期，
@@ -1822,8 +1966,10 @@ struct WebComponent {
     Stack({ alignContent: Alignment.TopEnd }) {
       Column() {
       // src 置空：首次导航延后到 onControllerAttached 里设完 UA 再用 loadUrl 发起，
-      // 避免"先按默认 UA 加载一遍、再设 UA 刷新一遍"的整页二次加载
-      Web({ src: '', controller: this.controller })
+      // 避免"先按默认 UA 加载一遍、再设 UA 刷新一遍"的整页二次加载。
+      // renderMode: ASYNC_RENDER —— GPU 合成脱离 ArkUI 主线程（API 12+；
+      // 手机/平板视口远小于 7680px 上限，无副作用）。
+      Web({ src: '', controller: this.controller, renderMode: RenderMode.ASYNC_RENDER })
             .layoutWeight(1)
             // 【手势拦截：修复"侧边栏/列表滑动不滚动、像在用鼠标拖拽"】
             //
@@ -1837,9 +1983,12 @@ struct WebComponent {
             //       表现就是"用手指拖着一个东西移动"，而不是手机原生的滚动。
             //
             // 修法：用 onGestureRecognizerJudgeBegin 做手势裁判 ——
-            //   凡是落在 Web 区域上的 PAN（拖拽）与 LONG_PRESS，一律 REJECT，
+            //   只对"从左侧栏区域起手"的 PAN（拖拽）/ DRAG / LONG_PRESS 返回 REJECT，
             //   让触摸完整回流给 Web 内核，由内核按移动端规则处理滚动与长按。
-            //   只拦这两类：点击(TAP)、滑动翻页等其它手势不受影响，避免影响正常交互。
+            //   【Stage 2 / P1-6】旧实现无条件拒绝这三类手势，把正文消息区的
+            //   长按选词、链接预览也一起改掉了；真正需要 ArkUI 让路的只有 dnd-kit 侧栏。
+            //   起手点复用 onTouch 记录的 Down 坐标（vp），不产生额外 IPC。
+            //   点击(TAP)、滑动翻页(SWIPE)、缩放(PINCH) 等手势始终 CONTINUE。
             //
             // 【为什么不继续用 monopolizeEvents】之前试过它，真机上实测
             //   "monopolize on by node id:secure_field" —— 作用到了输入框的安全字段上，
@@ -1847,17 +1996,25 @@ struct WebComponent {
             .onGestureRecognizerJudgeBegin((event: BaseGestureEvent, current: GestureRecognizer) => {
               try {
                 const t: number = current.getType();
-                // 只拒绝"拖拽类"手势：PAN(2) 与 DRAG(6)，以及长按(1)。
-                // TAP(0)/SWIPE(4)/PINCH(3) 等保持 CONTINUE，避免影响点击与缩放。
-                if (t === GestureControl.GestureType.PAN_GESTURE ||
-                    t === GestureControl.GestureType.DRAG ||
-                    t === GestureControl.GestureType.LONG_PRESS_GESTURE) {
+                if (t !== GestureControl.GestureType.PAN_GESTURE &&
+                    t !== GestureControl.GestureType.DRAG &&
+                    t !== GestureControl.GestureType.LONG_PRESS_GESTURE) {
+                  return GestureJudgeResult.CONTINUE;
+                }
+                if (this.isSidebarGesture()) {
                   return GestureJudgeResult.REJECT;
                 }
               } catch (err) {
                 // 取类型失败时不做拦截，保持系统默认行为
               }
               return GestureJudgeResult.CONTINUE;
+            })
+            // --- 120Hz 交互窗口（Stage 2 / P1-7，零 IPC、触摸驱动）---
+            // 刻意不接 .onScroll：OnScrollEvent 每滚动帧跨 ArkWeb→ArkTS 桥，
+            // 正是 ArkWeb-Muse 已经移除的那类 IPC。窗口完全由 onTouch 采样推导：
+            // Down/Move 锁 600ms、Up/Cancel 锁 1600ms（惯性滑动）。
+            .onTouch((event: TouchEvent): void => {
+              this.onWebTouch(event);
             })
             // 【顶部避让状态栏】
             // 系统状态栏是**显示**的（EntryAbility 里 setSpecificSystemBarEnabled('status', true)），
@@ -1970,6 +2127,13 @@ struct WebComponent {
               // 这里把容量调到 3：覆盖"主页 → 会话 A → 会话 B 再返回"这种最常见的两跳场景，
               // 又不至于把整棵页面树留太多份（每份都是真实内存占用）。
               this.applyBackForwardCacheOptions();
+              // 内存压力桥：把本页控制器交给 EntryAbility.onMemoryLevel 的静态 sink。
+              // 压力过后（30s）用同一份正常配置恢复 BFCache，避免长期停在 1 页容量。
+              WebMemoryTrimSink.attach(this.controller, (): void => {
+                if (!this.pageDisposed) {
+                  this.applyBackForwardCacheOptions();
+                }
+              });
 
               // UA → loadUrl：一次到位。原先 setCustomUserAgent 后延迟 300ms refresh()
               // 会让 chatgpt.com 整页加载两遍（基线 hilog 已证实），是冷启动最大的浪费。
@@ -2032,20 +2196,44 @@ struct WebComponent {
             .backgroundColor(this.webBg)
             .darkMode(WebDarkMode.Auto)
             // ==================== 渲染/滚动平滑（按本工程 SDK 核对） ====================
-            // 三个属性均已在 D:\DevEco Studio\sdk\...\component\web.d.ts 中确认
-            // 对 targetSdkVersion 6.1.0(23) 可用：
+            // 工程 targetSdkVersion / compatibleSdkVersion 均为 26.0.0
+            // （build-profile.json5），以下属性全部可用（旧注释“兼容 API 23”已过时删除）。
             //   · optimizeParserBudget(@since 15)：按已解析 token 数分段解析，
             //     FCP 前更早进入渲染，长文档首屏更早出现；
             //   · bypassVsyncCondition(@since 20)：scrollBy 从偏移 0 滚动时绕过 vsync 调度，
             //     减少"刚开始滚动"的第一帧等待；
             //   · enableFollowSystemFontWeight(@since 18)：字重跟随系统，
             //     避免网页自行合成粗体带来的额外绘制。
-            // 【未启用】enableMediaNetworkProxy / enableFullscreenVideoOverlay /
-            // keyboardAppearance 在 SDK 中是 @since 26.0.0，本工程兼容 API 23，
-            // 真机（API 23）上不可用，加了只会是无效调用。
             .optimizeParserBudget(true)
             .bypassVsyncCondition(WebBypassVsyncCondition.SCROLLBY_FROM_ZERO_OFFSET)
             .enableFollowSystemFontWeight(true)
+            // ---- API 26：单一键盘避让（P0-1）----
+            // RETURN_TO_UICONTEXT：ArkWeb 不做任何组件级避让，完全跟随 UIContext。
+            // EntryAbility 已把 UIContext 设为 KeyboardAvoidMode.RESIZE，因此整个链路
+            // 只发生一次窗口收缩；旧组合（OFFSET + ArkWeb 默认 RESIZE_CONTENT）会
+            // 双重避让，把 composer 抬两遍、页面顶部顶进状态栏，并在收起键盘的
+            // 动画里把点击目标移走（“第一次点 + 没反应”的成因之一）。
+            .keyboardAvoidMode(WebKeyboardAvoidMode.RETURN_TO_UICONTEXT)
+            // ---- API 26：输入法皮肤跟随深浅色，切换主题不再闪出反色键盘 ----
+            .keyboardAppearance(this.sysIsDark
+              ? WebKeyboardAppearanceMode.DARK_IMMERSIVE
+              : WebKeyboardAppearanceMode.LIGHT_IMMERSIVE)
+            // ---- API 26：媒体（HLS）走 ArkWeb 网络栈，代理覆盖同样生效 ----
+            .enableMediaNetworkProxy(true)
+            // ---- API 26：ArkUI 内置拖拽不再和网页自身 pan/滚动竞争 ----
+            // 侧栏 dnd-kit 的手势让路仍由上面的 judge 兜底（仅左侧栏起手时 REJECT）。
+            .enableDrag(false)
+            // ---- API 26：显式声明嵌套滚动方向锁（文档默认值，仅表达意图）----
+            // 不要改成 ALL：横向代码块滚动在 ALL 下可能被锁死。
+            .enableScrollDirectionalLock(true, ScrollDirectionalLockType.NESTED_SCROLL)
+            // 2in1 门控属性：手机/平板生效，2in1 上不应用（避免静态检查告警）
+            .attributeModifier(FULLSCREEN_VIDEO_OVERLAY)
+            // 只在 benchMode 下注册 onConsole（正常启动 console 消息不过桥）
+            .attributeModifier(this.benchConsoleModifier)
+            // 复用 HTTP 磁盘/内存缓存（JS bundle、头像、图片），避免每次导航重新下载
+            .cacheMode(CacheMode.Default)
+            // 双指缩放交给合成器动画，不触发页面重排
+            .pinchSmooth(true)
             .domStorageAccess(true)
             .onlineImageAccess(true)
             .imageAccess(true)
@@ -2071,9 +2259,11 @@ struct WebComponent {
             // documentStart：主题上报
             // 用 runJavaScriptOnDocumentStart（API 15+）而不是 javaScriptOnDocumentStart：
             // 后者按字典序执行脚本，前者严格按数组顺序，注入顺序才是确定可控的。
-            .runJavaScriptOnDocumentStart(DOC_START_SCRIPTS)
+            // benchMode 下同一套脚本改按 resource:// 规则注入（本地基准页）；
+            // 正常启动仍然只命中 ChatGPT/OpenAI 域。
+            .runJavaScriptOnDocumentStart(this.benchMode ? BENCH_START_SCRIPTS : DOC_START_SCRIPTS)
             // documentEnd：视口补丁 + 隐藏横幅 + 长会话渲染减负
-            .runJavaScriptOnDocumentEnd(DOC_END_SCRIPTS)
+            .runJavaScriptOnDocumentEnd(this.benchMode ? BENCH_END_SCRIPTS : DOC_END_SCRIPTS)
             // 多窗口：OAuth 登录弹窗承载 window.open
             .multiWindowAccess(true)
             .allowWindowOpenMethod(true)
@@ -2181,6 +2371,10 @@ struct WebComponent {
             })
             .onVisibleAreaChange([0, 1.0], (isVisible: boolean) => {
               this.webIsVisible = isVisible;
+              // 滚出可视区域/页面被遮挡后不需要 120Hz：立即停泵。
+              if (!isVisible) {
+                this.frameBooster?.stop();
+              }
               // 可见性变化回调里不能保证 controller 已绑定：未绑定就 loadUrl 会抛 17100001
               if (isVisible && this.needReloadWhenVisible && this.webAttached) {
                 this.needReloadWhenVisible = false;
@@ -2223,6 +2417,53 @@ struct WebComponent {
                 this.reloadAfterRenderExitChecked();
               } catch (err) {
                 console.error('onRenderExited异常:', JSON.stringify(err));
+              }
+            })
+            // ==================== 渲染进程 ANR（Stage 2 / B.9.4）====================
+            // 引擎判定渲染进程无响应 -> 给 3s 宽限期（短暂卡顿可能自行恢复）->
+            // 仍然无响应才终止一次渲染进程；重载仍由上面 onRenderExited 的退避逻辑负责。
+            // 策略层还有 30s 冷却 + 5 分钟窗口内最多 3 次的防抖，
+            // 页面持续卡死时不会陷入 terminate/reload 风暴。
+            .onRenderProcessNotResponding((data: RenderProcessNotRespondingData) => {
+              try {
+                if (!this.anrPolicy.onNotResponding(data.reason)) {
+                  return;
+                }
+                if (this.anrTimerId >= 0) {
+                  clearTimeout(this.anrTimerId);
+                }
+                this.anrTimerId = setTimeout(() => {
+                  this.anrTimerId = -1;
+                  if (this.pageDisposed) {
+                    return;
+                  }
+                  if (!this.anrPolicy.onGraceElapsed()) {
+                    return;
+                  }
+                  let terminated: boolean = false;
+                  try {
+                    terminated = this.controller.terminateRenderProcess();
+                  } catch (err) {
+                    console.error('terminateRenderProcess异常:', JSON.stringify(err));
+                  }
+                  if (terminated) {
+                    this.anrPolicy.onRecoveryPerformed();
+                    this.perfMark('anrTerminate', 'renderer terminated after grace');
+                  }
+                }, ANR_GRACE_PERIOD_MS);
+              } catch (err) {
+                console.error('onRenderProcessNotResponding异常:', JSON.stringify(err));
+              }
+            })
+            .onRenderProcessResponding(() => {
+              try {
+                this.anrPolicy.onResponding();
+                if (this.anrTimerId >= 0) {
+                  clearTimeout(this.anrTimerId);
+                  this.anrTimerId = -1;
+                }
+              } catch (err) {
+                console.error('onRenderProcessResponding异常:', JSON.stringify(err));
               }
             })
             // 主框架 HTTP 5xx 错误 → 本地错误页

@@ -1,5 +1,5 @@
 import { AbilityStage } from '@kit.AbilityKit';
-import { deviceInfo } from '@kit.BasicServicesKit';
+import { deviceInfo, SuppressWarnings, SuppressWarningsType } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { webview } from '@kit.ArkWeb';
 import { describeFoundation, FoundationSummary } from '../stage1/FoundationReadiness';
@@ -9,6 +9,34 @@ const TAG = 'WebWarmup';
 
 // 需要预连接的站点：主站 + SSO 登录域（登录后跳转最吃这一跳的握手时间）
 const PRECONNECT_URLS: string[] = ['https://chatgpt.com', 'https://auth.openai.com'];
+
+// ===== API 26 引擎级参数 =====
+// 连接超时（秒）：默认 30s。代理链路首包慢时，15s 更早暴露失败并触发重试，
+// 避免页面在"看似加载中"的状态里白等半分钟。
+const WEB_CONNECTION_TIMEOUT_S: number = 15;
+// socket 空闲回收（秒）：SDK 允许范围 [30, 300]，默认 300。
+// 90s 让长会话里闲置的连接更早释放，减少代理内核侧的连接堆积。
+const WEB_SOCKET_IDLE_TIMEOUT_S: number = 90;
+// 空白加载缓存容量（MB）：SDK 范围 0~100，默认 30。
+// 只对"整文档导航"（登录跳转、错误页重载、冷启动）生效，SPA 会话切换不重载文档。
+const BLANKLESS_CACHE_CAPACITY_MB: number = 64;
+
+/**
+ * 设置空白加载缓存容量。
+ *
+ * 该 API 的系统能力只覆盖手机：tablet / 2in1 / wearable 上静态检查会告警，
+ * 运行时抛 801（不支持）。用 SuppressWarnings 包住并 try/catch ——
+ * 非手机设备自动退化为引擎默认行为，不影响启动。
+ * 返回生效值（MB），不支持时返回 -1。
+ */
+@SuppressWarnings({ rules: [SuppressWarningsType.SYSCAP] })
+function applyBlanklessCacheCapacity(capacityMb: number): number {
+  try {
+    return webview.WebviewController.setBlanklessLoadingCacheCapacity(capacityMb);
+  } catch (err) {
+    return -1;
+  }
+}
 
 // 冷启动能碰到的最早业务时机。把内核加载与 DNS/TCP/TLS 预连接放在这里，
 // 让它们与 ArkUI 首帧构建并行，而不是等页面 attach 完才开始。
@@ -48,6 +76,42 @@ export default class MyAbilityStage extends AbilityStage {
       features.mediaTakeOver = true;
       webview.WebviewController.enableBackForwardCache(features);
       webview.WebviewController.initializeWebEngine();
+      // ===== API 26 引擎级默认值（每项独立 try/catch：模拟器/旧设备缺 API 时只降级）=====
+      // 多渲染进程模式：每个 <Web> 组件使用独立渲染子进程。
+      // 严格站点隔离（STRICT）要求先进入多进程模式，顺序不能反；
+      // 反过来的话 setSiteIsolationMode 会抛 17100001（已在下面单独兜住）。
+      try {
+        webview.WebviewController.setRenderProcessMode(webview.RenderProcessMode.MULTIPLE);
+        hilog.info(DOMAIN, TAG, 'render process mode = MULTIPLE');
+      } catch (renderModeErr) {
+        hilog.warn(DOMAIN, TAG, 'setRenderProcessMode failed: %{public}s', JSON.stringify(renderModeErr));
+      }
+      try {
+        webview.WebviewController.setSiteIsolationMode(webview.SiteIsolationMode.STRICT);
+        hilog.info(DOMAIN, TAG, 'site isolation mode = STRICT');
+      } catch (isolationErr) {
+        hilog.warn(DOMAIN, TAG, 'setSiteIsolationMode failed: %{public}s', JSON.stringify(isolationErr));
+      }
+      try {
+        webview.WebviewController.setConnectionTimeout(WEB_CONNECTION_TIMEOUT_S);
+        hilog.info(DOMAIN, TAG, 'connection timeout = %{public}ds', WEB_CONNECTION_TIMEOUT_S);
+      } catch (connErr) {
+        hilog.warn(DOMAIN, TAG, 'setConnectionTimeout failed: %{public}s', JSON.stringify(connErr));
+      }
+      try {
+        webview.WebviewController.setSocketIdleTimeout(WEB_SOCKET_IDLE_TIMEOUT_S);
+        hilog.info(DOMAIN, TAG, 'socket idle timeout = %{public}ds', WEB_SOCKET_IDLE_TIMEOUT_S);
+      } catch (idleErr) {
+        hilog.warn(DOMAIN, TAG, 'setSocketIdleTimeout failed: %{public}s', JSON.stringify(idleErr));
+      }
+      // 空白加载（blankless loading）持久缓存：整文档导航的首帧直接画缓存帧，
+      // 不再先白屏再绘制。容量 64MB（默认 30MB，SDK 上限 100MB）。
+      const blanklessEffective: number = applyBlanklessCacheCapacity(BLANKLESS_CACHE_CAPACITY_MB);
+      if (blanklessEffective >= 0) {
+        hilog.info(DOMAIN, TAG, 'blankless cache capacity = %{public}dMB', blanklessEffective);
+      } else {
+        hilog.warn(DOMAIN, TAG, 'blankless cache capacity unsupported on this device');
+      }
       // CDP 调试端口保持关闭（默认）。
       // 它会让同机任意进程读取网页的全部内容与登录态（Cookie/Storage），
       // 正式包绝不能开。排障时临时改成 true 即可，不要提交。
