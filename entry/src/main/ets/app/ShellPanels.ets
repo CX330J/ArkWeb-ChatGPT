@@ -137,6 +137,11 @@ export struct ProxyTabHost {
       onBatchTest: (): void => {
         this.coordinator?.batchPingVisibleNodes();
       },
+      // Iter 51: the empty-state recovery CTA runs the gentle silent pool
+      // screen (bounded concurrency) instead of a full 60-target batch.
+      onRequestAutoScreen: (): void => {
+        this.coordinator?.triggerSilentPoolScreenNow();
+      },
       onRefreshSubscription: (): void => {
         this.coordinator?.refreshActiveSubscription();
       },
@@ -199,6 +204,15 @@ export struct AdvancedTabHost {
       filterError: this.ui.filterError,
       // P0-UI-1: the attribution probe is only meaningful on a live kernel.
       proxyRunning: this.ui.proxySnapshot.state === ProxyRuntimeState.RUNNING,
+      // Iter 51: unmistakable STANDARD vs CHAINED banner + screening toggles.
+      // `chainEnabled` alone could disagree with the live runtime during a
+      // transition, so both signals feed the view.
+      isChainedMode: this.ui.proxySnapshot.mode === ProxyMode.CHAINED
+        || this.ui.chainConfig.enabled,
+      autoSilentScreen: this.ui.filterDraft.autoSilentScreen !== false,
+      enableMultiVerify: this.ui.filterDraft.enableMultiVerify === true,
+      enableScoring: this.ui.filterDraft.enableScoring === true,
+      enableAdvancedRules: this.ui.filterDraft.enableAdvancedRules === true,
       onChainToggle: (enabled: boolean): void => {
         this.coordinator?.setChainEnabled(enabled);
       },
@@ -215,8 +229,10 @@ export struct AdvancedTabHost {
         this.coordinator?.saveChainConfig(
           config !== undefined ? config : this.ui.chainConfig, '');
       },
-      onStartScreening: (): void => {
-        this.coordinator?.startSmartScreening();
+      // Iter 51: forward the EXACT draft the panel emitted (zero-arg stays
+      // assignable; the coordinator then falls back to its own draft).
+      onStartScreening: (config?: NodeFilterConfig): void => {
+        this.coordinator?.startSmartScreening(config);
       },
       onCancelScreening: (): void => {
         this.coordinator?.cancelSmartScreening();
@@ -230,8 +246,24 @@ export struct AdvancedTabHost {
       onFilterConfigChange: (config: NodeFilterConfig): void => {
         this.coordinator?.updateFilterConfigDraft(config);
       },
-      onFilterSave: (): void => {
-        this.coordinator?.saveFilterConfig(this.ui.filterDraft);
+      // Same zero-stale-draft pattern as onChainSave.
+      onFilterSave: (config?: NodeFilterConfig): void => {
+        this.coordinator?.saveFilterConfig(
+          config !== undefined ? config : this.ui.filterDraft);
+      },
+      // Iter 51 toggles. autoSilentScreen is a LIVE runtime policy (applied +
+      // persisted immediately); the other three stay draft-only until save.
+      onToggleAutoSilentScreen: (enabled: boolean): void => {
+        this.coordinator?.setAutoSilentScreenEnabled(enabled);
+      },
+      onToggleMultiVerify: (enabled: boolean): void => {
+        this.coordinator?.updateFilterToggle('enableMultiVerify', enabled);
+      },
+      onToggleScoring: (enabled: boolean): void => {
+        this.coordinator?.updateFilterToggle('enableScoring', enabled);
+      },
+      onToggleAdvancedRules: (enabled: boolean): void => {
+        this.coordinator?.updateFilterToggle('enableAdvancedRules', enabled);
       }
     })
   }
@@ -335,6 +367,18 @@ export struct ControlHubModalHost {
       isDark: this.isDark,
       currentTab: this.currentTab,
       surfaceWidthVp: this.surfaceWidthVp,
+      // GitHub Release update checker: the hub renders the version chip,
+      // inline banner and expanded card from this live state.
+      updateState: this.ui.updateState,
+      onCheckAppUpdate: (): void => {
+        this.coordinator?.checkForAppUpdate(true);
+      },
+      onDismissAppUpdate: (tagName: string): void => {
+        this.coordinator?.dismissAppUpdate(tagName);
+      },
+      onOpenUpdateUrl: (url: string): void => {
+        this.coordinator?.openAppUpdateUrl(url);
+      },
       onNavCommand: (command: WebNavCommand): void => {
         this.onNavCommand(command);
       },

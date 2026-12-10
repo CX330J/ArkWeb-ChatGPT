@@ -2,15 +2,30 @@
  * SmartFilterPanel.ets — plain-language smart node filtering.
  *
  * Radical simplification for normal users:
- *   - Card 1 `智能筛选`: one primary action, compact progress, apply button.
- *   - Card 2 `常用偏好`: only three plain-language controls + save.
- *   - Card 3: a default-collapsed `高级设置` drawer that folds every
- *     router-grade rule (blocked regions, dedupe, multiplier, ISP,
- *     strict-unknown penalty, scoring weights).
+ *   - Card 1 `智能筛选`: one primary action, compact progress, Top-3 winners,
+ *     apply button and the background silent-screen toggle.
+ *   - Card 2 `筛选偏好`: only the practical controls — 地区偏好 chips,
+ *     过滤无效节点, 仅原生 / 家宽 and 保存偏好.
  *
- * The screening engine, static filter engine and scoring pipeline are
- * untouched; this file only projects the same @Prop / callback contract
- * with zero subtitles and zero horizontal overflow.
+ * The router-grade 20-knob `高级设置` drawer (blocked regions, dedupe,
+ * multiplier, ISP, strict-unknown penalty, scoring weights, multi-verify /
+ * scoring master switches) was removed from the UI. Every backend
+ * `NodeFilterConfig` field, prop and callback stays on this component, so the
+ * host wiring and existing persisted configs are untouched — the panel simply
+ * stops projecting those advanced knobs.
+ *
+ * REACTIVITY CONTRACT (dead-toggle fix):
+ *   ArkUI does NOT observe mutations of a @Prop object's NESTED fields. The
+ *   panel owns a local `@State draftConfig`: every user edit clones the draft
+ *   immutably, mutates the CLONE, reassigns it (plus `draftRev`) and emits a
+ *   fresh clone to the host.
+ *
+ *   A `@Builder` parameter passed BY VALUE is frozen at first render, so a
+ *   `prefChip(label, selected, order)` call never repainted when
+ *   `preferredRegions` changed — 美区优先 / 亚太优先 / 不限 looked dead. The
+ *   chip builder now receives only static values and reads `draftConfig`
+ *   directly inside its body; the chip row is a `ForEach` keyed by
+ *   `draftRev`, so the selected chip always repaints on the tap frame.
  */
 
 import { curves } from '@kit.ArkUI';
@@ -21,66 +36,49 @@ import {
   ScoreWeights
 } from '../../contracts/ProxyContracts';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
-import { FONT_CAPTION } from '../theme/DesignTokens';
-import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import {
+  FONT_BODY_SM,
+  FONT_CAPTION,
+  FONT_CONTROL,
+  FONT_SECTION,
+  WEIGHT_SEMI
+} from '../theme/DesignTokens';
+import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 import {
   formatDelayText,
   PROXY_UI_DARK_KEY,
   ProxyUiColors,
   isProxyUiDark,
   screeningPercent,
-  normalizeScoreWeightsSum,
   ScreenedNodeBrief,
   stripInvisibleTwFlag
 } from '../proxy/ProxyUiModels';
-import {
-  FilterChip,
-  ToggleRow,
-  NumberFieldRow,
-  PrimaryButton,
-  ErrorBanner,
-  WeightSliderRow
-} from '../proxy/ProxyUiWidgets';
-
-/** Immutable chip definition pairing a value with its label. */
-class ChipDef {
-  readonly value: string;
-  readonly label: string;
-
-  constructor(value: string, label: string) {
-    this.value = value;
-    this.label = label;
-  }
-}
-
-/** Blocked-region chip set (OpenWrt BLOCKED_RULE coverage). */
-const BLOCKED_REGIONS: Array<string> =
-  ['HK', 'MO', 'CN', 'RU', 'IR', 'KP', 'CU', 'SY', 'BY', 'VE', 'MM', 'SD'];
-
-/** Dedupe mode chips (values match the filter engine's canonical keys). */
-const DEDUPE_CHIPS: Array<ChipDef> = [
-  new ChipDef('name', '按名称'),
-  new ChipDef('server_port', '按地址'),
-  new ChipDef('exit_ip', '按出口IP')
-];
-
-/** ISP allow-list chips (empty value = no ISP filter). */
-const ISP_CHIPS: Array<ChipDef> = [
-  new ChipDef('', '不限'),
-  new ChipDef('电信', '电信'),
-  new ChipDef('联通', '联通'),
-  new ChipDef('移动', '移动'),
-  new ChipDef('CN2', 'CN2')
-];
+import { ToggleRow, PrimaryButton, ErrorBanner } from '../proxy/ProxyUiWidgets';
 
 /** Preferred-region presets (plain-language, no region jargon). */
 const PREF_US: Array<string> = ['US', 'JP', 'SG'];
 const PREF_APAC: Array<string> = ['JP', 'SG', 'US'];
 const PREF_NONE: Array<string> = [];
 
-/** 120 Hz interpolation windows for chips and the expert drawer. */
+/** 120 Hz interpolation window for the preference chips. */
 const CHIP_ANIM_MS: number = 140;
-const DRAWER_ANIM_MS: number = 180;
+
+/** One immutable region-preset chip definition. */
+class PrefPreset {
+  readonly label: string;
+  readonly order: Array<string>;
+
+  constructor(label: string, order: Array<string>) {
+    this.label = label;
+    this.order = order;
+  }
+}
+
+const PREF_PRESETS: Array<PrefPreset> = [
+  new PrefPreset('美区优先', PREF_US),
+  new PrefPreset('亚太优先', PREF_APAC),
+  new PrefPreset('不限', PREF_NONE)
+];
 
 /** Order-sensitive region list equality for preset selection. */
 function regionsEqual(a: Array<string>, b: Array<string>): boolean {
@@ -95,6 +93,68 @@ function regionsEqual(a: Array<string>, b: Array<string>): boolean {
   return true;
 }
 
+/** Deep copy of one string array (ArkTS has no object spread). */
+function cloneStringArray(values: Array<string>): Array<string> {
+  const copy: Array<string> = [];
+  for (let i = 0; i < values.length; i++) {
+    copy.push(values[i]);
+  }
+  return copy;
+}
+
+/** Deep copy of the scoring weights (nested @Prop fields are unobservable). */
+export function cloneScoreWeights(weights: ScoreWeights): ScoreWeights {
+  const copy: ScoreWeights = {
+    ai: weights.ai,
+    ipure: weights.ipure,
+    quality: weights.quality,
+    ipcece: weights.ipcece,
+    social: weights.social,
+    streaming: weights.streaming,
+    gaming: weights.gaming,
+    ecommerce: weights.ecommerce,
+    email: weights.email
+  };
+  return copy;
+}
+
+/**
+ * Deep copy of a filter config.
+ *
+ * Every user edit goes through this clone so the panel NEVER mutates a nested
+ * field of the `@Prop filterConfig` (which ArkUI cannot observe) nor of the
+ * previous `draftConfig` object.
+ */
+export function cloneFilterConfig(config: NodeFilterConfig): NodeFilterConfig {
+  const copy: NodeFilterConfig = {
+    excludeMetadataNodes: config.excludeMetadataNodes,
+    allowedProtocols: cloneStringArray(config.allowedProtocols),
+    blockedRegions: cloneStringArray(config.blockedRegions),
+    preferredRegions: cloneStringArray(config.preferredRegions),
+    dedupeMode: config.dedupeMode,
+    maxMultiplier: config.maxMultiplier,
+    ispFilter: config.ispFilter,
+    nativeOnly: config.nativeOnly,
+    requireStrictUnknownNotClean: config.requireStrictUnknownNotClean,
+    weights: cloneScoreWeights(config.weights),
+    minSamples: config.minSamples,
+    minSuccessRate: config.minSuccessRate,
+    maxEwmaFail: config.maxEwmaFail,
+    dwellSeconds: config.dwellSeconds,
+    replacePointDelta: config.replacePointDelta,
+    replaceRatio: config.replaceRatio,
+    // Iter 51 additive toggles must survive every clone; dropping them here
+    // would silently reset auto-screen / multi-verify / scoring / advanced
+    // rules on every panel edit.
+    autoSilentScreen: config.autoSilentScreen,
+    minAliveThreshold: config.minAliveThreshold,
+    enableMultiVerify: config.enableMultiVerify,
+    enableScoring: config.enableScoring,
+    enableAdvancedRules: config.enableAdvancedRules
+  };
+  return copy;
+}
+
 @Component
 export struct SmartFilterPanel {
   // ---- data ---------------------------------------------------------------
@@ -106,171 +166,167 @@ export struct SmartFilterPanel {
   @Prop topNodes: Array<ScreenedNodeBrief> = [];
   @Prop lastError: string = '';
   @Prop saving: boolean = false;
+  /** True while a chain is live/configured — guidance copy adapts. */
+  @Prop isChainedMode: boolean = false;
+  /**
+   * Screening / rules switches. All optional with safe defaults so every
+   * existing host call site compiles unchanged. The advanced drawer no longer
+   * renders them, but the mirrors keep `normalizedDraft()` emitting EXACTLY
+   * the host-provided values (no silent reset on panel edits).
+   */
+  @Prop @Watch('onAutoSilentScreenPropChanged') autoSilentScreen: boolean = true;
+  @Prop @Watch('onMultiVerifyPropChanged') enableMultiVerify: boolean = false;
+  @Prop @Watch('onScoringPropChanged') enableScoring: boolean = false;
+  @Prop @Watch('onAdvancedRulesPropChanged') enableAdvancedRules: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- callbacks ----------------------------------------------------------
-  onStartScreening: () => void = () => {};
+  /**
+   * Optional argument carries the freshly normalized draft, so a host can
+   * screen the EXACT config the user is looking at. Zero-arg callbacks remain
+   * assignable (the parameter is optional).
+   */
+  onStartScreening: (config?: NodeFilterConfig) => void = () => {};
   onCancelScreening: () => void = () => {};
   onApplyResult: () => void = () => {};
   /** One-tap switch straight to a Top-3 winner. */
   onApplyScreenedNode: (nodeName: string) => void = () => {};
   onConfigChange: (config: NodeFilterConfig) => void = () => {};
-  onSave: () => void = () => {};
+  /** Optional argument carries the exact draft being saved. */
+  onSave: (config?: NodeFilterConfig) => void = () => {};
+  onToggleAutoSilentScreen: (enabled: boolean) => void = () => {};
+  onToggleMultiVerify: (enabled: boolean) => void = () => {};
+  onToggleScoring: (enabled: boolean) => void = () => {};
+  onToggleAdvancedRules: (enabled: boolean) => void = () => {};
 
   // ---- local state --------------------------------------------------------
-  @State private expertExpanded: boolean = false;
-  @State multiplierText: string = '';
-
-  /** True while the 倍率上限 field has focus (external sync paused). */
-  private multiplierEditing: boolean = false;
+  /**
+   * Local reactive draft — the ONLY object the panel edits. Reassigning it
+   * (a new identity) is what makes ArkUI repaint every chip / toggle.
+   */
+  @State private draftConfig: NodeFilterConfig = defaultFilterConfig();
+  /** Bumped on every draft publish so chip ForEach keys always refresh. */
+  @State private draftRev: number = 0;
+  /** Frame-0 mirrors of the optional host toggles. */
+  @State private autoSilentScreenOn: boolean = true;
+  @State private multiVerifyOn: boolean = false;
+  @State private scoringOn: boolean = false;
+  @State private advancedRulesOn: boolean = false;
 
   aboutToAppear(): void {
     this.syncFromConfig(this.filterConfig);
+    this.autoSilentScreenOn = this.autoSilentScreen;
+    this.multiVerifyOn = this.enableMultiVerify;
+    this.scoringOn = this.enableScoring;
+    this.advancedRulesOn = this.enableAdvancedRules;
   }
 
   /**
-   * Host config echo arrived (e.g. another card saved): adopt its multiplier
-   * unless the user is mid-edit in that exact field.
+   * Host config echo arrived (e.g. another card saved): adopt it as the new
+   * draft truth.
    */
   private onFilterConfigPropChanged(): void {
-    if (!this.multiplierEditing) {
-      this.syncFromConfig(this.filterConfig);
-    }
+    this.syncFromConfig(this.filterConfig);
+  }
+
+  private onAutoSilentScreenPropChanged(): void {
+    this.autoSilentScreenOn = this.autoSilentScreen;
+  }
+
+  private onMultiVerifyPropChanged(): void {
+    this.multiVerifyOn = this.enableMultiVerify;
+  }
+
+  private onScoringPropChanged(): void {
+    this.scoringOn = this.enableScoring;
+  }
+
+  private onAdvancedRulesPropChanged(): void {
+    this.advancedRulesOn = this.enableAdvancedRules;
   }
 
   private syncFromConfig(config: NodeFilterConfig): void {
-    this.multiplierText = config.maxMultiplier > 0 ? config.maxMultiplier.toString() : '0';
+    this.draftConfig = cloneFilterConfig(config);
+    this.draftRev++;
+  }
+
+  /** Publishes a new draft: repaint first, then emit a fresh clone. */
+  private commitDraft(next: NodeFilterConfig): void {
+    this.draftConfig = next;
+    this.draftRev++;
+    this.onConfigChange(cloneFilterConfig(next));
   }
 
   /**
-   * A focused numeric field commits on blur; blur it before a save/start so
-   * a value typed moments earlier is not left behind in the draft field.
+   * The draft normalized for the engine. Legacy defaults are folded first:
+   * the engine treats an empty ISP string as "no ISP filter" (not the literal
+   * `any`) and `server_port` as the address dedupe key (not `host_port`).
    */
-  private flushPendingEdits(): void {
-    try {
-      this.getUIContext().getFocusController().clearFocus();
-    } catch (err) {
-      // No focused field — nothing to flush.
+  private normalizedDraft(): NodeFilterConfig {
+    const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+    // Fold the frame-0 toggle mirrors into the emitted snapshot so 一键智能
+    // 筛选 / 保存偏好 use EXACTLY the switches the host supplied.
+    next.autoSilentScreen = this.autoSilentScreenOn;
+    next.enableMultiVerify = this.multiVerifyOn;
+    next.enableScoring = this.scoringOn;
+    next.enableAdvancedRules = this.advancedRulesOn;
+    if (next.ispFilter === 'any') {
+      next.ispFilter = '';
     }
+    if (next.dedupeMode === 'host_port') {
+      next.dedupeMode = 'server_port';
+    }
+    return next;
   }
 
-  /**
-   * Emits the draft config. Legacy defaults are normalized first: the engine
-   * treats an empty ISP string as "no ISP filter" (not the literal `any`) and
-   * `server_port` as the address dedupe key (not `host_port`).
-   */
-  private emitConfig(): void {
-    if (this.filterConfig.ispFilter === 'any') {
-      this.filterConfig.ispFilter = '';
-    }
-    if (this.filterConfig.dedupeMode === 'host_port') {
-      this.filterConfig.dedupeMode = 'server_port';
-    }
-    this.onConfigChange(this.filterConfig);
+  /** Normalizes + publishes the draft and returns the emitted snapshot. */
+  private emitDraft(): NodeFilterConfig {
+    const next: NodeFilterConfig = this.normalizedDraft();
+    this.commitDraft(next);
+    return next;
   }
 
-  private isIspSelected(value: string): boolean {
-    if (value.length === 0) {
-      return this.filterConfig.ispFilter.length === 0 || this.filterConfig.ispFilter === 'any';
-    }
-    return this.filterConfig.ispFilter === value;
-  }
-
-  private isDedupeSelected(value: string): boolean {
-    if (value === 'name') {
-      return this.filterConfig.dedupeMode === 'name'
-        || this.filterConfig.dedupeMode === 'none';
-    }
-    if (value === 'server_port') {
-      return this.filterConfig.dedupeMode === 'server_port'
-        || this.filterConfig.dedupeMode === 'host_port';
-    }
-    return this.filterConfig.dedupeMode === value;
-  }
-
-  private toggleBlockedRegion(code: string): void {
-    const regions: Array<string> = this.filterConfig.blockedRegions;
-    const index: number = regions.indexOf(code);
-    if (index >= 0) {
-      regions.splice(index, 1);
-    } else {
-      regions.push(code);
-    }
-    // Visual chip flip first (tap frame), host config echo after.
-    animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.filterConfig.blockedRegions = regions;
-      });
-    this.emitConfig();
-  }
-
-  private isRegionBlocked(code: string): boolean {
-    return this.filterConfig.blockedRegions.indexOf(code) >= 0;
+  /** True when `order` is the currently selected region preset. */
+  private isPrefSelected(order: Array<string>): boolean {
+    return regionsEqual(this.draftConfig.preferredRegions, order);
   }
 
   private applyPreferredPreset(order: Array<string>): void {
-    const copy: Array<string> = [];
-    for (let i = 0; i < order.length; i++) {
-      copy.push(order[i]);
-    }
+    const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+    next.preferredRegions = cloneStringArray(order);
     animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.filterConfig.preferredRegions = copy;
+        this.commitDraft(next);
       });
-    this.emitConfig();
   }
 
-  /** Normalized share (0-100) of one weight dimension for the slider row. */
-  private normalizedShare(weight: number): number {
-    const w: ScoreWeights = this.filterConfig.weights;
-    const total: number = w.ai + w.ipure + w.quality + w.ipcece
-      + w.social + w.streaming + w.gaming + w.ecommerce + w.email;
-    if (total <= 0 || weight <= 0) {
-      return 0;
+  /** Frame-0 toggle handler: local mirror first, host callback after. */
+  private setAutoSilentScreen(on: boolean): void {
+    if (this.autoSilentScreenOn === on) {
+      return;
     }
-    return Math.round((weight / total) * 100);
-  }
-
-  private setWeight(key: string, value: number): void {
-    const w: ScoreWeights = this.filterConfig.weights;
-    if (key === 'ai') {
-      w.ai = value;
-    } else if (key === 'ipure') {
-      w.ipure = value;
-    } else if (key === 'quality') {
-      w.quality = value;
-    } else if (key === 'ipcece') {
-      w.ipcece = value;
-    }
-    normalizeScoreWeightsSum(w);
-    this.filterConfig.weights = w;
-    this.emitConfig();
-  }
-
-  private weightOf(key: string): number {
-    const w: ScoreWeights = this.filterConfig.weights;
-    if (key === 'ai') {
-      return w.ai;
-    }
-    if (key === 'ipure') {
-      return w.ipure;
-    }
-    if (key === 'quality') {
-      return w.quality;
-    }
-    if (key === 'ipcece') {
-      return w.ipcece;
-    }
-    return 0;
+    this.autoSilentScreenOn = on;
+    this.onToggleAutoSilentScreen(on);
   }
 
   @Builder
   runnerCard() {
     Column({ space: 10 }) {
       Text('智能筛选')
-        .fontSize(14)
-        .fontWeight(600)
+        // Card title tier (14fp semibold).
+        .fontSize(FONT_SECTION)
+        .fontWeight(WEIGHT_SEMI)
         .fontColor(ProxyUiColors.text(this.darkMode))
+
+      // Mode-specific guidance: a chain screens a landing exit, standard
+      // mode screens a single-hop direct exit.
+      Text(this.isChainedMode
+        ? '链式代理模式：筛选结果作为落地出口加入链式池'
+        : '普通模式：筛选结果作为单跳直连出口')
+        .fontSize(FONT_CAPTION)
+        .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+        .maxLines(2)
+        .width('100%')
 
       PrimaryButton({
         label: this.screeningActive ? '停止筛选' : '一键智能筛选',
@@ -281,18 +337,24 @@ export struct SmartFilterPanel {
             this.onCancelScreening();
           } else {
             // Push the normalized draft first so the pipeline never starts
-            // with a legacy `any` ISP filter.
-            this.flushPendingEdits();
-            this.emitConfig();
-            this.onStartScreening();
+            // with a legacy `any` ISP filter, then forward the EXACT snapshot.
+            const config: NodeFilterConfig = this.emitDraft();
+            this.onStartScreening(cloneFilterConfig(config));
           }
         }
+      })
+
+      ToggleRow({
+        label: '后台静默自动筛查（可用 < 10 自动触发）',
+        isOn: this.autoSilentScreenOn,
+        onToggle: (on: boolean) => this.setAutoSilentScreen(on)
       })
 
       Text('已筛 ' + this.progress.completed.toString() + ' / '
         + this.progress.total.toString() + ' · 合格 '
         + this.progress.qualifiedCount.toString())
-        .fontSize(11)
+        // Live progress line tier (11fp caption).
+        .fontSize(FONT_CAPTION)
         .fontColor(ProxyUiColors.textSecondary(this.darkMode))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -324,7 +386,8 @@ export struct SmartFilterPanel {
       if (this.topNodes.length > 0) {
         Column({ space: 6 }) {
           Text('筛选胜出节点（Top 3）')
-            .fontSize(12)
+            // Sub-section header tier (12fp control).
+            .fontSize(FONT_CONTROL)
             .fontWeight(FontWeight.Medium)
             .fontColor(ProxyUiColors.text(this.darkMode))
             .width('100%')
@@ -336,7 +399,8 @@ export struct SmartFilterPanel {
                 // gap, so the visible copy drops it; the callback below still
                 // receives the RAW node name.
                 Text(stripInvisibleTwFlag(node.name))
-                  .fontSize(12)
+                  // Winner node name tier (12fp control).
+                  .fontSize(FONT_CONTROL)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(ProxyUiColors.text(this.darkMode))
                   .maxLines(1)
@@ -355,7 +419,8 @@ export struct SmartFilterPanel {
               .alignItems(HorizontalAlign.Start)
 
               Button('切到此节点')
-                .fontSize(11)
+                // Compact inline action tier (12fp control).
+                .fontSize(FONT_CONTROL)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(ProxyUiColors.primary(this.darkMode))
                 .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
@@ -384,7 +449,8 @@ export struct SmartFilterPanel {
 
       if (this.hasPendingResult) {
         Button('应用筛选结果')
-          .fontSize(13)
+          // Secondary full-width button tier (13fp body-sm).
+          .fontSize(FONT_BODY_SM)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
@@ -400,13 +466,20 @@ export struct SmartFilterPanel {
     .alignItems(HorizontalAlign.Start)
   }
 
+  /**
+   * Region-preset chip. Receives only STATIC values (`label` + the constant
+   * preset order); the selected state is read from `draftConfig` INSIDE the
+   * builder, so a @Builder by-value boolean can never freeze the highlight.
+   */
   @Builder
-  prefChip(label: string, selected: boolean, order: Array<string>) {
+  prefChip(label: string, order: Array<string>) {
     Text(label)
-      .fontSize(12)
-      .fontWeight(selected ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(selected ? '#FFFFFF' : ProxyUiColors.chipRestText(this.darkMode))
-      .backgroundColor(selected ? ProxyUiColors.chipSelected(this.darkMode)
+      // Preference chip tier (12fp control).
+      .fontSize(FONT_CONTROL)
+      .fontWeight(this.isPrefSelected(order) ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.isPrefSelected(order) ? '#FFFFFF'
+        : ProxyUiColors.chipRestText(this.darkMode))
+      .backgroundColor(this.isPrefSelected(order) ? ProxyUiColors.chipSelected(this.darkMode)
         : ProxyUiColors.chipRest(this.darkMode))
       .borderRadius(8)
       .height(32)
@@ -416,57 +489,66 @@ export struct SmartFilterPanel {
       .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => this.applyPreferredPreset(order))
-      .accessibilityText('地区偏好 ' + label + (selected ? '，已选中' : '，未选中'))
+      .accessibilityText('地区偏好 ' + label
+        + (this.isPrefSelected(order) ? '，已选中' : '，未选中'))
   }
 
   @Builder
   preferenceCard() {
     Column({ space: 10 }) {
-      Text('常用偏好')
-        .fontSize(14)
-        .fontWeight(600)
+      Text('筛选偏好')
+        // Card title tier (14fp semibold).
+        .fontSize(FONT_SECTION)
+        .fontWeight(WEIGHT_SEMI)
         .fontColor(ProxyUiColors.text(this.darkMode))
-
-      ToggleRow({
-        label: '过滤无效节点',
-        isOn: this.filterConfig.excludeMetadataNodes,
-        onToggle: (on: boolean) => {
-          this.filterConfig.excludeMetadataNodes = on;
-          this.emitConfig();
-        }
-      })
 
       Column({ space: 6 }) {
         Text('地区偏好')
-          .fontSize(13)
+          // Form field label tier (13fp body-sm).
+          .fontSize(FONT_BODY_SM)
           .fontColor(ProxyUiColors.text(this.darkMode))
 
         Row({ space: 8 }) {
-          this.prefChip('美区优先',
-            regionsEqual(this.filterConfig.preferredRegions, PREF_US), PREF_US)
-          this.prefChip('亚太优先',
-            regionsEqual(this.filterConfig.preferredRegions, PREF_APAC), PREF_APAC)
-          this.prefChip('不限',
-            this.filterConfig.preferredRegions.length === 0, PREF_NONE)
+          // draftRev in the key recreates the chips on every draft publish, so
+          // the selected highlight lands on the tap frame even if a builder
+          // argument were ever captured by value.
+          ForEach(PREF_PRESETS, (preset: PrefPreset) => {
+            this.prefChip(preset.label, preset.order)
+          }, (preset: PrefPreset) => preset.label
+            + (this.isPrefSelected(preset.order) ? '_1' : '_0')
+            + '_' + this.draftRev.toString())
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
 
       ToggleRow({
-        label: '仅原生 / 家宽',
-        isOn: this.filterConfig.nativeOnly,
+        label: '过滤无效节点',
+        isOn: this.draftConfig.excludeMetadataNodes,
         onToggle: (on: boolean) => {
-          this.filterConfig.nativeOnly = on;
-          this.emitConfig();
+          const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+          next.excludeMetadataNodes = on;
+          this.commitDraft(next);
+        }
+      })
+
+      ToggleRow({
+        label: '仅原生 / 家宽',
+        isOn: this.draftConfig.nativeOnly,
+        onToggle: (on: boolean) => {
+          const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+          next.nativeOnly = on;
+          this.commitDraft(next);
         }
       })
 
       // Secondary tinted action: the ONE bold blue CTA in this panel is
       // `一键智能筛选` above, so saving preferences must not compete.
       Button(this.saving ? '保存中…' : '保存偏好')
-        .fontSize(13)
+        // Secondary full-width button tier (13fp body-sm).
+        .fontSize(FONT_BODY_SM)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.saving ? ProxyUiColors.textSecondary(this.darkMode)
           : ProxyUiColors.primary(this.darkMode))
@@ -480,209 +562,9 @@ export struct SmartFilterPanel {
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .accessibilityText('保存筛选偏好' + (this.saving ? '，保存中' : ''))
         .onClick(() => {
-          this.flushPendingEdits();
-          this.emitConfig();
-          this.onSave();
+          const config: NodeFilterConfig = this.emitDraft();
+          this.onSave(cloneFilterConfig(config));
         })
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
-  }
-
-  @Builder
-  regionChip(code: string) {
-    Text(code)
-      .fontSize(11)
-      .fontWeight(this.isRegionBlocked(code) ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(this.isRegionBlocked(code) ? '#FFFFFF'
-        : ProxyUiColors.chipRestText(this.darkMode))
-      .backgroundColor(this.isRegionBlocked(code)
-        ? ProxyUiColors.chipSelected(this.darkMode) : ProxyUiColors.chipRest(this.darkMode))
-      .borderRadius(8)
-      .height(28)
-      .padding({ left: 9, right: 9 })
-      .margin({ right: 5, bottom: 5 })
-      .textAlign(TextAlign.Center)
-      // 28vp visual, 36vp minimum touch band (extends into the 5vp gap).
-      .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
-      // Screen readers announce the STATE, not just the bare code.
-      .accessibilityText('屏蔽地区 ' + code + (this.isRegionBlocked(code) ? '，已屏蔽' : '，未屏蔽'))
-      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-      .onClick(() => this.toggleBlockedRegion(code))
-  }
-
-  @Builder
-  dedupeChip(label: string, value: string) {
-    Text(label)
-      .fontSize(12)
-      .fontWeight(this.isDedupeSelected(value)
-        ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(this.isDedupeSelected(value) ? '#FFFFFF'
-        : ProxyUiColors.chipRestText(this.darkMode))
-      .backgroundColor(this.isDedupeSelected(value)
-        ? ProxyUiColors.chipSelected(this.darkMode) : ProxyUiColors.chipRest(this.darkMode))
-      .borderRadius(8)
-      .height(32)
-      .textAlign(TextAlign.Center)
-      .layoutWeight(1)
-      // 32vp visual, 36vp minimum touch band.
-      .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
-      .accessibilityText('去重方式 ' + label + (this.isDedupeSelected(value) ? '，已选中' : ''))
-      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-      .onClick(() => {
-        animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-            this.filterConfig.dedupeMode = value;
-          });
-        this.emitConfig();
-      })
-  }
-
-  @Builder
-  weightRow(label: string, key: string) {
-    WeightSliderRow({
-      label: label,
-      weightValue: this.weightOf(key),
-      normalizedPct: this.normalizedShare(this.weightOf(key)),
-      onWeightChange: (value: number) => this.setWeight(key, value)
-    })
-  }
-
-  @Builder
-  expertCard() {
-    Column({ space: 10 }) {
-      Row() {
-        Text(this.expertExpanded ? '高级设置 ▴' : '高级设置 ▾')
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.primary(this.darkMode))
-        Blank()
-      }
-      .width('100%')
-      .constraintSize({ minHeight: 40 })
-      .alignItems(VerticalAlign.Center)
-      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
-      .onClick(() => {
-        animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
-          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-            this.expertExpanded = !this.expertExpanded;
-          });
-      })
-      .accessibilityText(this.expertExpanded ? '收起高级设置' : '展开高级设置')
-
-      if (this.expertExpanded) {
-        Column({ space: 10 }) {
-          Divider()
-            .color(ProxyUiColors.divider(this.darkMode))
-            .strokeWidth(0.5)
-
-          Column({ space: 6 }) {
-            Text('屏蔽地区')
-              .fontSize(13)
-              .fontColor(ProxyUiColors.text(this.darkMode))
-
-            Flex({ wrap: FlexWrap.Wrap }) {
-              ForEach(BLOCKED_REGIONS, (code: string) => {
-                this.regionChip(code)
-              }, (code: string) => code + (this.isRegionBlocked(code) ? '_1' : '_0'))
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-
-          Column({ space: 6 }) {
-            Text('去重方式')
-              .fontSize(13)
-              .fontColor(ProxyUiColors.text(this.darkMode))
-
-            Row({ space: 6 }) {
-              ForEach(DEDUPE_CHIPS, (chip: ChipDef) => {
-                this.dedupeChip(chip.label, chip.value)
-              }, (chip: ChipDef) => chip.value
-                + (this.isDedupeSelected(chip.value) ? '_1' : '_0'))
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-
-          NumberFieldRow({
-            label: '倍率上限',
-            fieldValue: this.multiplierText,
-            onEditingChange: (editing: boolean) => {
-              this.multiplierEditing = editing;
-            },
-            onFieldChange: (value: string) => {
-              this.multiplierText = value;
-              const parsed: number = Number.parseFloat(value);
-              if (!isNaN(parsed) && parsed >= 0) {
-                this.filterConfig.maxMultiplier = parsed;
-                this.emitConfig();
-              }
-            }
-          })
-
-          Column({ space: 6 }) {
-            Text('运营商')
-              .fontSize(13)
-              .fontColor(ProxyUiColors.text(this.darkMode))
-
-            Flex({ wrap: FlexWrap.Wrap }) {
-              ForEach(ISP_CHIPS, (chip: ChipDef) => {
-                FilterChip({
-                  label: chip.label,
-                  selected: this.isIspSelected(chip.value),
-                  onChipClick: () => {
-                    animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-                      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-                        this.filterConfig.ispFilter = chip.value;
-                      });
-                    this.emitConfig();
-                  }
-                })
-              }, (chip: ChipDef) => chip.value
-                + (this.isIspSelected(chip.value) ? '_1' : '_0'))
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-
-          ToggleRow({
-            label: '严格未知扣分',
-            isOn: this.filterConfig.requireStrictUnknownNotClean,
-            onToggle: (on: boolean) => {
-              this.filterConfig.requireStrictUnknownNotClean = on;
-              this.emitConfig();
-            }
-          })
-
-          Divider()
-            .color(ProxyUiColors.divider(this.darkMode))
-            .strokeWidth(0.5)
-
-          Column({ space: 2 }) {
-            Text('评分权重')
-              .fontSize(13)
-              .fontColor(ProxyUiColors.text(this.darkMode))
-
-            this.weightRow('AI', 'ai')
-            this.weightRow('IP纯净度', 'ipure')
-            this.weightRow('线路质量', 'quality')
-            this.weightRow('风险评分', 'ipcece')
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
-        .transition(TransitionEffect.OPACITY.animation({
-          duration: DRAWER_ANIM_MS,
-          curve: curves.responsiveSpringMotion(0.3, 0.9),
-          expectedFrameRateRange: FRAME_RATE_120HZ
-        }))
-      }
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
@@ -705,15 +587,6 @@ export struct SmartFilterPanel {
 
       Column({ space: 10 }) {
         this.preferenceCard()
-      }
-      .width('100%')
-      .padding(14)
-      .borderRadius(14)
-      .backgroundColor(ProxyUiColors.card(this.darkMode))
-      .alignItems(HorizontalAlign.Start)
-
-      Column({ space: 10 }) {
-        this.expertCard()
       }
       .width('100%')
       .padding(14)

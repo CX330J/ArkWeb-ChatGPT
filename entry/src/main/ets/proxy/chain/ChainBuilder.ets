@@ -116,7 +116,7 @@ export function sanitizeTransitLinesForMobile(lines: Array<string>, newName: str
   // that scalar. Emitting them would leave orphaned text under the renamed
   // key and corrupt the generated config, so they are consumed (skipped).
   let nameBlockKeyIndent = -1;
-  const type = scalarOf(lines, 'type').toLowerCase();
+  const type = yamlScalar(lines, 'type').toLowerCase();
   const isVless = type === 'vless';
   for (const line of lines) {
     // Reject YAML anchors/aliases outright — never propagate them.
@@ -191,20 +191,6 @@ export function sanitizeTransitLinesForMobile(lines: Array<string>, newName: str
     out.push(line);
   }
   return out;
-}
-
-function scalarOf(lines: Array<string>, key: string): string {
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith(key + ':')) {
-      let v = trimmed.substring(key.length + 1).trim();
-      if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
-        v = v.substring(1, v.length - 1);
-      }
-      return v;
-    }
-  }
-  return '';
 }
 
 /**

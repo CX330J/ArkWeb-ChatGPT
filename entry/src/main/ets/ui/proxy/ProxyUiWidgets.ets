@@ -17,6 +17,14 @@ import {
   isProxyUiDark,
   readableForegroundOn
 } from './ProxyUiModels';
+import {
+  FONT_BADGE,
+  FONT_BODY_SM,
+  FONT_CAPTION,
+  FONT_CONTROL,
+  FONT_SECTION,
+  WEIGHT_SEMI
+} from '../theme/DesignTokens';
 
 /** Minimum touch target per HarmonyOS UX guidance. */
 export const MIN_TOUCH_VP: number = 44;
@@ -134,7 +142,8 @@ export struct FilterChip {
 
   build() {
     Text(this.label)
-      .fontSize(12)
+      // Filter chip tier (12fp control).
+      .fontSize(FONT_CONTROL)
       .fontWeight(this.selected ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.selected ? ProxyUiColors.chipSelectedText(this.darkMode)
         : ProxyUiColors.chipRestText(this.darkMode))
@@ -194,7 +203,8 @@ export struct SegmentedBar {
   @Prop options: Array<SegmentOption> = [];
   @Prop @Watch('onSelectedPropChanged') selectedValue: string = '';
   @Prop barHeight: number = 36;
-  @Prop segmentFontSize: number = 12;
+  /** Segment label tier; callers pass a canonical token (default 12fp). */
+  @Prop segmentFontSize: number = FONT_CONTROL;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onSelect: (value: string) => void = (value: string): void => {
   };
@@ -547,7 +557,8 @@ export struct StatusPill {
         .fill(this.isNeutral() ? this.neutralDotColor()
           : (this.solid ? this.solidForeground() : this.softForeground()))
       Text(this.text)
-        .fontSize(11)
+        // Status pill label tier (11fp caption/badge).
+        .fontSize(FONT_BADGE)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.isNeutral() ? this.neutralTextColor()
           : (this.solid ? this.solidForeground() : this.softForeground()))
@@ -567,32 +578,76 @@ export struct StatusPill {
 // Toggle row: label + hint on the left, switch on the right
 // ---------------------------------------------------------------------------
 
-/** Toggle row: label/hint column + right-aligned switch. */
+/**
+ * Toggle row: label/hint column + right-aligned switch.
+ *
+ * Interaction hardening (dead-click fixes):
+ *   - The switch renders from a LOCAL mirror (`localOn`) that flips on the tap
+ *     frame, so the visual never waits for the host echo.
+ *   - The old `if (on === this.isOn) return;` guard compared the native event
+ *     against the LAGGING @Prop, which silently swallowed a rapid second tap
+ *     (tap ON, then tap OFF before the host echoed: `false === false` →
+ *     dropped). The mirror comparison only suppresses true programmatic
+ *     echoes.
+ *   - The whole label block is tappable as well, so a long label is a large
+ *     target instead of only the compact 20vp switch.
+ */
 @Component
 export struct ToggleRow {
   @Prop label: string = '';
   @Prop hint: string = '';
-  @Prop isOn: boolean = false;
+  @Prop @Watch('onIsOnPropChanged') isOn: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onToggle: (on: boolean) => void = () => {};
+
+  /** Frame-0 mirror of the switch; host prop changes adopt into it. */
+  @State private localOn: boolean = false;
+
+  aboutToAppear(): void {
+    this.localOn = this.isOn;
+  }
+
+  /** Host echo / rejection arrived → adopt it as the new truth. */
+  private onIsOnPropChanged(): void {
+    this.localOn = this.isOn;
+  }
+
+  /**
+   * Single apply path for both the label tap and the native switch. A
+   * programmatic `isOn` echo lands here with `on === localOn` and is ignored;
+   * a real user flip always differs from the mirror.
+   */
+  private applyToggle(on: boolean): void {
+    if (on === this.localOn) {
+      return;
+    }
+    this.localOn = on;
+    this.onToggle(on);
+  }
 
   build() {
     Row() {
       Column() {
         Text(this.label)
-          .fontSize(13)
+          // Row label tier (13fp body-sm).
+          .fontSize(FONT_BODY_SM)
           .fontColor(ProxyUiColors.text(this.darkMode))
         if (this.hint.length > 0) {
           Text(this.hint)
-            .fontSize(11)
+            // Hint tier (11fp caption).
+            .fontSize(FONT_CAPTION)
             .fontColor(ProxyUiColors.textTertiary(this.darkMode))
             .margin({ top: 2 })
         }
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
+      // The label is the bigger target; it flips the same mirror as the
+      // switch, so no tap can fall into a dead zone.
+      .onClick(() => this.applyToggle(!this.localOn))
+      .accessibilityText(this.label + (this.localOn ? '，当前开启' : '，当前关闭'))
 
-      Toggle({ type: ToggleType.Switch, isOn: this.isOn })
+      Toggle({ type: ToggleType.Switch, isOn: this.localOn })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         // The switch track is compact; the tap band reaches 36vp.
         .responseRegion({
@@ -601,18 +656,17 @@ export struct ToggleRow {
           width: '100%',
           height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
         })
-        .accessibilityText(this.label + (this.isOn ? '，当前开启' : '，当前关闭'))
+        .accessibilityText(this.label + (this.localOn ? '，当前开启' : '，当前关闭'))
         .onChange((on: boolean) => {
           // Programmatic prop echoes must never re-fire the host callback.
-          if (on === this.isOn) {
-            return;
-          }
-          this.onToggle(on);
+          this.applyToggle(on);
         })
     }
     .width('100%')
     .padding({ top: 4, bottom: 4 })
     .constraintSize({ minHeight: 40 })
+    // Label block and switch share one optical center line.
+    .alignItems(VerticalAlign.Center)
   }
 }
 
@@ -730,11 +784,13 @@ export struct NumberFieldRow {
     Row() {
       Column() {
         Text(this.label)
-          .fontSize(13)
+          // Field label tier (13fp body-sm).
+          .fontSize(FONT_BODY_SM)
           .fontColor(ProxyUiColors.text(this.darkMode))
         if (this.hint.length > 0) {
           Text(this.hint)
-            .fontSize(11)
+            // Hint tier (11fp caption).
+            .fontSize(FONT_CAPTION)
             .fontColor(ProxyUiColors.textTertiary(this.darkMode))
             .margin({ top: 2 })
         }
@@ -746,7 +802,8 @@ export struct NumberFieldRow {
         .type(InputType.Number)
         .width(88)
         .height(36)
-        .fontSize(13)
+        // Input text tier (13fp body-sm).
+        .fontSize(FONT_BODY_SM)
         .textAlign(TextAlign.Center)
         .backgroundColor(ProxyUiColors.field(this.darkMode))
         .fontColor(ProxyUiColors.text(this.darkMode))
@@ -776,6 +833,8 @@ export struct NumberFieldRow {
     .width('100%')
     .padding({ top: 4, bottom: 4 })
     .constraintSize({ minHeight: 40 })
+    // Label block and numeric input share one optical center line.
+    .alignItems(VerticalAlign.Center)
   }
 }
 
@@ -816,15 +875,18 @@ export struct WeightSliderRow {
     Column() {
       Row() {
         Text(this.label)
-          .fontSize(13)
+          // Slider label tier (13fp body-sm).
+          .fontSize(FONT_BODY_SM)
           .fontColor(ProxyUiColors.text(this.darkMode))
           .layoutWeight(1)
         Text(this.dragValue.toString() + ' → ' + this.normalizedPct.toString() + '%')
-          .fontSize(11)
+          // Live value readout tier (11fp caption).
+          .fontSize(FONT_CAPTION)
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .fontWeight(FontWeight.Medium)
       }
       .width('100%')
+      .alignItems(VerticalAlign.Center)
 
       Slider({
         value: this.dragValue,
@@ -896,8 +958,9 @@ export struct PrimaryButton {
 
   build() {
     Button(this.label)
-      .fontSize(13)
-      .fontWeight(FontWeight.Medium)
+      // Primary CTA tier (14fp semibold).
+      .fontSize(FONT_SECTION)
+      .fontWeight(WEIGHT_SEMI)
       .fontColor(this.resolvedForegroundColor())
       .backgroundColor(this.resolvedBackgroundColor())
       .borderRadius(this.buttonRadius)
@@ -927,7 +990,8 @@ export struct GhostButton {
 
   build() {
     Button(this.label)
-      .fontSize(12)
+      // Secondary inline button tier (12fp control).
+      .fontSize(FONT_CONTROL)
       .fontWeight(FontWeight.Medium)
       .fontColor(ProxyUiColors.primary(this.darkMode))
       .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
@@ -957,7 +1021,8 @@ export struct ErrorBanner {
   build() {
     Row({ space: 8 }) {
       Text('!')
-        .fontSize(13)
+        // Banner glyph tier (13fp body-sm).
+        .fontSize(FONT_BODY_SM)
         .fontWeight(FontWeight.Bold)
         .fontColor(ProxyUiColors.danger(this.darkMode))
         .width(20)
@@ -966,7 +1031,8 @@ export struct ErrorBanner {
         .backgroundColor(ProxyUiColors.dangerSoft(this.darkMode))
         .textAlign(TextAlign.Center)
       Text(this.message)
-        .fontSize(12)
+        // Banner message tier (12fp control).
+        .fontSize(FONT_CONTROL)
         .fontColor(ProxyUiColors.danger(this.darkMode))
         .layoutWeight(1)
         .maxLines(3)

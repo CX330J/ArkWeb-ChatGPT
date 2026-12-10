@@ -33,11 +33,61 @@ export const PROBE_URL = 'https://www.gstatic.com/generate_204';
  * and a worse route could win.
  */
 export const PROBE_TIMEOUT_MS = 6000;
-/** Default bounded concurrency for the network phase. */
-export const DEFAULT_CONCURRENCY = 4;
+/**
+ * Default bounded concurrency for the network phase.
+ *
+ * Iter 51: lowered 4 -> 2. Screening runs on a live mobile link while the
+ * user keeps browsing, so a gentle two-probe window avoids saturating the
+ * tunnel (and the extra fallback retry) with bursty traffic.
+ */
+export const DEFAULT_CONCURRENCY = 2;
 /** Finalist count: max(6, 2 × slots) — `pw2-scan-session.lua:3`. */
 export function finalistLimit(slots: number): number {
   return Math.max(6, 2 * slots);
+}
+
+/**
+ * True only when the caller explicitly opted into the 3-sample
+ * (`oks >= 2`) verification. Default `false` = fast 1-sample qualification
+ * using the network-phase result.
+ */
+export function isMultiVerifyEnabled(config: NodeFilterConfig): boolean {
+  return config.enableMultiVerify === true;
+}
+
+/**
+ * True only when the caller explicitly opted into composite weighted-score
+ * ranking. Default `false` = preferred region tier, then lowest latency.
+ */
+export function isScoringEnabled(config: NodeFilterConfig): boolean {
+  return config.enableScoring === true;
+}
+
+/** Stable name comparison used as the final ranking tiebreak. */
+function compareNames(a: string, b: string): number {
+  if (a < b) {
+    return -1;
+  }
+  if (a > b) {
+    return 1;
+  }
+  return 0;
+}
+
+/**
+ * Latency-derived display score for the non-scoring ranking path: 100 at
+ * 0 ms, 1 at >= 2475 ms. Clamped into [1..100] so the UI always renders a
+ * sensible number.
+ */
+function latencyDerivedScore(delayMs: number): number {
+  const raw: number = Math.round(100 - delayMs / 25);
+  if (raw < 1) {
+    return 1;
+  }
+  if (raw > 100) {
+    return 100;
+  }
+  return raw;
 }
 
 /** Injectable delay probe. -1 = fail, -2 = offline. */
@@ -111,10 +161,12 @@ export class ScreeningPipeline {
   private token: CancellationToken;
   private slots: number;
   private concurrency: number;
+  /** URL used for the single transient-failure retry (defaults to PROBE_URL). */
+  private fallbackProbeUrl: string;
 
   constructor(config: NodeFilterConfig, probeDelay: ProbeDelayFn, token?: CancellationToken,
     probeChatGpt?: ProbeChatGptFn, fetchPurity?: FetchPurityFn, onProgress?: ProgressFn,
-    slots?: number, concurrency?: number) {
+    slots?: number, concurrency?: number, fallbackProbeUrl?: string) {
     this.config = config;
     this.probeDelay = probeDelay;
     this.probeChatGpt = probeChatGpt;
@@ -123,6 +175,24 @@ export class ScreeningPipeline {
     this.token = token !== undefined ? token : new CancellationToken();
     this.slots = slots !== undefined ? slots : 5;
     this.concurrency = concurrency !== undefined ? concurrency : DEFAULT_CONCURRENCY;
+    this.fallbackProbeUrl = fallbackProbeUrl !== undefined && fallbackProbeUrl.length > 0
+      ? fallbackProbeUrl : PROBE_URL;
+  }
+
+  /**
+   * Network-phase probe with ONE retry on a transient timeout.
+   *
+   * `-1` is a transient probe failure (timeout / TLS hiccup); retrying once on
+   * the fallback URL costs a single extra probe and rescues healthy-but-slow
+   * chains. `-2` means offline and is never retried. Any other result is a
+   * real delay in ms.
+   */
+  private async probeWithFallback(nodeName: string): Promise<number> {
+    const primary: number = await this.probeDelay(nodeName, PROBE_URL, PROBE_TIMEOUT_MS);
+    if (primary !== -1) {
+      return primary;
+    }
+    return this.probeDelay(nodeName, this.fallbackProbeUrl, PROBE_TIMEOUT_MS);
   }
 
   isCancelled(): boolean {
@@ -167,7 +237,7 @@ export class ScreeningPipeline {
         return this.cancelledReport();
       }
       const results = await Promise.all(batch.map((n: ProxyNode): Promise<number> =>
-        this.probeDelay(n.name, PROBE_URL, PROBE_TIMEOUT_MS)));
+        this.probeWithFallback(n.name)));
       for (let j = 0; j < batch.length; j++) {
         const delay = results[j];
         const node = batch[j];
@@ -191,31 +261,43 @@ export class ScreeningPipeline {
     const shortlist = this.rankForShortlist(alive).slice(0, finalistLimit(this.slots));
     this.emit(ScreeningPhase.PLANNING, shortlist.length, alive.length, shortlist.length, '候选冻结完成');
 
-    // Phase: VERIFY — ChatGPT + purity sampling + multi-sample re-probe.
+    // Phase: VERIFY — ChatGPT + purity sampling (+ optional multi-sample
+    // re-probe). Multi-verify is OFF by default: every shortlisted alive node
+    // already passed the network probe, so it qualifies immediately with
+    // `oks = 1` / `reliability = 1.0` and the network delay as its average.
+    const multiVerify: boolean = isMultiVerifyEnabled(this.config);
+    const verifyMessage: string = multiVerify ? '多重复核' : '快速复核';
     const verified: Array<ScreeningVerdict> = [];
     let vDone = 0;
-    this.emit(ScreeningPhase.VERIFY, 0, shortlist.length, 0, '多重复核');
+    this.emit(ScreeningPhase.VERIFY, 0, shortlist.length, 0, verifyMessage);
     for (const node of shortlist) {
       if (this.isCancelled()) {
         return this.cancelledReport();
       }
-      // 3-sample verification (source: candidate verification 3 probes).
       let oks = 0;
       let totalMs = 0;
-      for (let sample = 0; sample < 3; sample++) {
-        const d = await this.probeDelay(node.name, PROBE_URL, PROBE_TIMEOUT_MS);
-        if (d >= 0) {
-          oks++;
-          totalMs += d;
+      if (multiVerify) {
+        // 3-sample verification (source: candidate verification 3 probes).
+        for (let sample = 0; sample < 3; sample++) {
+          const d = await this.probeDelay(node.name, PROBE_URL, PROBE_TIMEOUT_MS);
+          if (d >= 0) {
+            oks++;
+            totalMs += d;
+          }
         }
+      } else if (node.delayMs > 0) {
+        // Fast path: the NETWORK phase success IS the qualification sample.
+        oks = 1;
+        totalMs = node.delayMs;
       }
       if (oks === 0) {
         vDone++;
-        this.emit(ScreeningPhase.VERIFY, vDone, shortlist.length, verified.length, '多重复核');
+        this.emit(ScreeningPhase.VERIFY, vDone, shortlist.length, verified.length, verifyMessage);
         continue;
       }
       const avgDelay = totalMs / oks;
       node.delayMs = Math.round(avgDelay);
+      const reliability: number = multiVerify ? oks / 3.0 : 1.0;
 
       let chatgptReachable = false;
       if (this.probeChatGpt !== undefined) {
@@ -230,7 +312,7 @@ export class ScreeningPipeline {
       const ipcecePurity = purity !== null && purity.ipcece !== undefined ? purity.ipcece.purity : 0;
       const input: CompositeScoreInput = {
         avgDelayMs: avgDelay,
-        reliability: oks / 3.0,
+        reliability: reliability,
         ipurePurity: ipurePurity,
         ipcecePurity: ipcecePurity,
         ipureComplete: purity !== null && purity.ipure !== undefined && purity.ipure.complete,
@@ -243,9 +325,11 @@ export class ScreeningPipeline {
         email: 0
       };
       const scored = computeCompositeScore(input, this.config.weights, this.config.requireStrictUnknownNotClean);
-      // Verification gate: 2/3 samples must pass (proven nodes) — a single
-      // lucky probe never qualifies.
-      if (oks >= 2) {
+      // Verification gate: with multi-verify ON, 2/3 samples must pass (a
+      // single lucky probe never qualifies); with it OFF the network-phase
+      // success already qualified the node.
+      const qualified: boolean = multiVerify ? oks >= 2 : true;
+      if (qualified) {
         verified.push({
           node: node,
           status: 'qualified',
@@ -254,19 +338,40 @@ export class ScreeningPipeline {
         });
       }
       vDone++;
-      this.emit(ScreeningPhase.VERIFY, vDone, shortlist.length, verified.length, '多重复核');
+      this.emit(ScreeningPhase.VERIFY, vDone, shortlist.length, verified.length, verifyMessage);
     }
 
     // Phase: EVALUATED — rank; enforce never-empty-pool.
     if (this.isCancelled()) {
       return this.cancelledReport();
     }
-    verified.sort((a: ScreeningVerdict, b: ScreeningVerdict): number => {
-      if (a.compositeScore !== b.compositeScore) {
-        return b.compositeScore - a.compositeScore;
+    if (isScoringEnabled(this.config)) {
+      // Composite weighted score: higher is better.
+      verified.sort((a: ScreeningVerdict, b: ScreeningVerdict): number => {
+        if (a.compositeScore !== b.compositeScore) {
+          return b.compositeScore - a.compositeScore;
+        }
+        return compareNames(a.node.name, b.node.name);
+      });
+    } else {
+      // Default ranking: preferred region tier (US > JP > SG > other),
+      // then lowest latency, then name. `compositeScore` becomes a clean
+      // latency-derived display score (the weighted score is not used).
+      for (const verdict of verified) {
+        verdict.compositeScore = latencyDerivedScore(verdict.node.delayMs);
       }
-      return a.node.name < b.node.name ? -1 : 1;
-    });
+      verified.sort((a: ScreeningVerdict, b: ScreeningVerdict): number => {
+        const ta: number = tierRank(a.node.regionTier);
+        const tb: number = tierRank(b.node.regionTier);
+        if (ta !== tb) {
+          return ta - tb;
+        }
+        if (a.node.delayMs !== b.node.delayMs) {
+          return a.node.delayMs - b.node.delayMs;
+        }
+        return compareNames(a.node.name, b.node.name);
+      });
+    }
     if (verified.length === 0 && previousVetted.length > 0) {
       this.emit(ScreeningPhase.EVALUATED, shortlist.length, shortlist.length, 0,
         '无合格节点，保留既有名单');

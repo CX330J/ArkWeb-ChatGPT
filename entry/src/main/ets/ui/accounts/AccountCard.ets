@@ -21,6 +21,10 @@ import {
   SPACE_SM,
   CARD_RADIUS,
   CARD_BORDER,
+  FONT_BODY_SM,
+  FONT_BADGE,
+  FONT_CONTROL,
+  FONT_ICON,
   WEIGHT_MEDIUM,
   WEIGHT_SEMI,
   WEIGHT_BOLD,
@@ -28,13 +32,41 @@ import {
 } from '../theme/DesignTokens';
 
 /**
+ * Strict `#RRGGBB` (optionally `#AARRGGBB`) validator. A malformed accent is
+ * replaced by the palette accent before it ever reaches a color API.
+ */
+export function isHexColor(color: string): boolean {
+  const text: string = color.trim();
+  if (text.length !== 7 && text.length !== 9) {
+    return false;
+  }
+  if (text.charAt(0) !== '#') {
+    return false;
+  }
+  for (let i = 1; i < text.length; i++) {
+    const code: number = text.charCodeAt(i);
+    const isDigit: boolean = code >= 0x30 && code <= 0x39;
+    const isUpper: boolean = code >= 0x41 && code <= 0x46;
+    const isLower: boolean = code >= 0x61 && code <= 0x66;
+    if (!isDigit && !isUpper && !isLower) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * One concise Chinese metadata line: `Pixel 9 Pro · 3 条 Cookie` or
  * `Pixel 9 Pro · 无会话`. Never leaks the old English `0 Cookies` phrasing.
  */
 export function accountMetaText(deviceModel: string, cookieCount: number): string {
-  const model: string = deviceModel.trim().length > 0 ? deviceModel.trim() : '未知机型';
-  if (cookieCount > 0) {
-    return model + ' · ' + cookieCount.toString() + ' 条 Cookie';
+  const trimmed: string = typeof deviceModel === 'string' ? deviceModel.trim() : '';
+  const model: string = trimmed.length > 0 ? trimmed : '未知机型';
+  // Invalid / negative counts read as "no session" rather than a bogus number.
+  const count: number = typeof cookieCount === 'number' && Number.isFinite(cookieCount)
+    && cookieCount > 0 ? Math.floor(cookieCount) : 0;
+  if (count > 0) {
+    return model + ' · ' + count.toString() + ' 条 Cookie';
   }
   return model + ' · 无会话';
 }
@@ -58,7 +90,7 @@ export function activePillBackground(isDark: boolean): string {
  * malformed accent falls back to the plain elevated card surface.
  */
 export function activeCardBackground(accentColor: string, isDark: boolean): string {
-  const accent: string = accentColor.trim();
+  const accent: string = typeof accentColor === 'string' ? accentColor.trim() : '';
   if (accent.length !== 7 || accent.charAt(0) !== '#') {
     return getPalette(isDark).bgElevated;
   }
@@ -86,6 +118,55 @@ export struct AccountCard {
   }
 
   /**
+   * Defensive accent read (Iter 51): a partial/legacy profile can carry a
+   * missing `accentColor`; every `.backgroundColor` / border / contrast read
+   * below must get a valid `#RRGGBB` instead of `undefined`.
+   */
+  private accentColor(): string {
+    const accent: string = (this.profile !== undefined && this.profile !== null
+      && this.profile.accentColor !== undefined && this.profile.accentColor !== null)
+      ? this.profile.accentColor : '';
+    return isHexColor(accent) ? accent : getPalette(this.isDark).accentSolid;
+  }
+
+  /** Defensive badge text read. */
+  private badgeText(): string {
+    const badge: string = (this.profile !== undefined && this.profile !== null
+      && this.profile.badgeText !== undefined && this.profile.badgeText !== null)
+      ? this.profile.badgeText : '';
+    return badge.length > 0 ? badge : 'G';
+  }
+
+  /** Defensive display name read. */
+  private displayName(): string {
+    const name: string = (this.profile !== undefined && this.profile !== null
+      && this.profile.name !== undefined && this.profile.name !== null)
+      ? this.profile.name : '';
+    return name.length > 0 ? name : 'ChatGPT 账号';
+  }
+
+  /** Defensive metadata line (fingerprint + cookie count may be partial). */
+  private metaText(): string {
+    let deviceModel: string = '';
+    if (this.profile !== undefined && this.profile !== null
+      && this.profile.fingerprint !== undefined && this.profile.fingerprint !== null
+      && this.profile.fingerprint.deviceModel !== undefined
+      && this.profile.fingerprint.deviceModel !== null) {
+      deviceModel = this.profile.fingerprint.deviceModel;
+    }
+    const cookieCount: number = (this.profile !== undefined && this.profile !== null
+      && typeof this.profile.cookieCount === 'number'
+      && Number.isFinite(this.profile.cookieCount)) ? this.profile.cookieCount : 0;
+    return accountMetaText(deviceModel, cookieCount);
+  }
+
+  /** Defensive incognito flag read. */
+  private isIncognitoProfile(): boolean {
+    return this.profile !== undefined && this.profile !== null
+      && this.profile.isIncognito === true;
+  }
+
+  /**
    * The active state is expressed ONLY by the outer accent frame, the left
    * vertical accent bar and the soft tinted surface — no `使用中` text badge.
    * An incognito profile keeps its explicit `无痕` badge so the account type
@@ -106,37 +187,40 @@ export struct AccountCard {
           .width(3)
           .height(26)
           .borderRadius(2)
-          .backgroundColor(this.isActive ? this.profile.accentColor : Color.Transparent)
+          .backgroundColor(this.isActive ? this.accentColor() : Color.Transparent)
 
         // Compact 28vp avatar badge circle.
-        Text(this.profile.badgeText)
-          .fontSize(12)
+        Text(this.badgeText())
+          // Compact control tier: 2-char badge inside a 28vp circle.
+          .fontSize(FONT_CONTROL)
           .fontWeight(WEIGHT_BOLD)
           // Ink follows the badge fill so ANY accent (legacy or new) stays AA.
-          .fontColor(readableForegroundOn(this.profile.accentColor))
+          .fontColor(readableForegroundOn(this.accentColor()))
           .textAlign(TextAlign.Center)
           .width(28)
           .height(28)
           .borderRadius(14)
-          .backgroundColor(this.profile.accentColor)
+          .backgroundColor(this.accentColor())
           .margin({ left: SPACE_SM })
-          .accessibilityText('账号徽标 ' + this.profile.badgeText)
+          .accessibilityText('账号徽标 ' + this.badgeText())
 
         // Name (+ 无痕 badge for incognito profiles), one concise metadata
         // line underneath. The active card carries no text badge at all.
         Column() {
           Row() {
-            Text(this.profile.name)
-              .fontSize(15)
+            Text(this.displayName())
+              // Account row primary name → body-sm tier (13fp semibold).
+              .fontSize(FONT_BODY_SM)
               .fontWeight(WEIGHT_SEMI)
               .fontColor(this.palette().textPrimary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
 
-            if (this.profile.isIncognito) {
+            if (this.isIncognitoProfile()) {
               Text('无痕')
-                .fontSize(12)
+                // Tiny tag tier (11fp).
+                .fontSize(FONT_BADGE)
                 .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(this.palette().textSecondary)
                 .maxLines(1)
@@ -152,8 +236,9 @@ export struct AccountCard {
 
           // One concise metadata line — fingerprint hash & timezone live in
           // the Fingerprint Detail sheet, not on the list card.
-          Text(accountMetaText(this.profile.fingerprint.deviceModel, this.profile.cookieCount))
-            .fontSize(12)
+          Text(this.metaText())
+            // Secondary metadata line → compact control tier (12fp).
+            .fontSize(FONT_CONTROL)
             .fontColor(this.palette().textSecondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -171,13 +256,14 @@ export struct AccountCard {
       .onClick(() => {
         this.onCardTapped();
       })
-      .accessibilityText('账号 ' + this.profile.name + (this.isActive ? '，当前使用中' : '') +
+      .accessibilityText('账号 ' + this.displayName() + (this.isActive ? '，当前使用中' : '') +
         '，点击切换到该账号')
 
       // Compact 28vp quick-menu button (sibling of the clickable body).
       // The visual stays compact; the effective hit target is 44vp.
       Text('⋯')
-        .fontSize(16)
+        // Icon glyph tier (16fp) — a menu glyph, not body text.
+        .fontSize(FONT_ICON)
         .fontWeight(WEIGHT_BOLD)
         .fontColor(this.palette().textSecondary)
         .textAlign(TextAlign.Center)
@@ -191,20 +277,20 @@ export struct AccountCard {
         .onClick(() => {
           this.onActionTapped();
         })
-        .accessibilityText('账号操作菜单 ' + this.profile.name)
+        .accessibilityText('账号操作菜单 ' + this.displayName())
     }
     .width('100%')
     .constraintSize({ minHeight: 56 })
     .padding({ top: 7, bottom: 7, left: 8, right: 8 })
     .borderRadius(CARD_RADIUS)
     .backgroundColor(this.isActive
-      ? activeCardBackground(this.profile.accentColor, this.isDark)
+      ? activeCardBackground(this.accentColor(), this.isDark)
       : this.palette().bgCard)
     .border({
       // 1.5vp outer accent frame is the sole active-state outline cue; the
       // 3×26vp left bar and soft tint complete it without any text badge.
       width: this.isActive ? 1.5 : CARD_BORDER,
-      color: this.isActive ? this.profile.accentColor : this.palette().border
+      color: this.isActive ? this.accentColor() : this.palette().border
     })
     .clip(true)
     .alignItems(VerticalAlign.Center)

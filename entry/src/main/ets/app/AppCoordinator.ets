@@ -12,7 +12,7 @@
  * bare promptAction — toasts go through UIContext.getPromptAction().
  */
 
-import { AbilityConstant, common } from '@kit.AbilityKit';
+import { AbilityConstant, bundleManager, common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { emitter } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
@@ -38,9 +38,34 @@ import {
   EDGE_PILL_SIDE,
   EDGE_PILL_Y_RATIO,
   FILTER_CONFIG_JSON,
+  LAST_PROXY_MODE,
+  LAST_PROXY_NETWORK_KEY,
+  LAST_SESSION_INCOGNITO,
   STAGE_STARTED_AT_MS,
+  UPDATE_DISMISSED_TAG,
+  UPDATE_LAST_CHECKED_AT,
   blanklessSessionEpochKey
 } from '../core/constants/StorageKeys';
+import {
+  AppUpdateState,
+  buildDefaultAppUpdateState,
+  UpdateCheckStatus
+} from '../contracts/UpdateContracts';
+import {
+  fetchLatestGitHubRelease,
+  shouldAutoCheckUpdate
+} from '../core/update/GitHubUpdateChecker';
+import {
+  LastExitRequirement,
+  LastProxyMode,
+  lastProxyModeForChainEnabled,
+  parseLastProxyMode,
+  parseLastSessionIncognito,
+  resolveLastExitRequirement,
+  serializeLastProxyMode,
+  serializeLastSessionIncognito,
+  shouldAutomationOverrideLastExit
+} from './LastExitMemory';
 import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../proxy/core/ProxyConstants';
 import { HUKS_PAYLOAD_PREFIX } from '../core/security/HuksVault';
 import {
@@ -75,6 +100,7 @@ import {
   SwitchProgressStage
 } from '../contracts/ProfileContracts';
 import {
+  AutomationDecision,
   NetworkAutomationConfig,
   NetworkAutoAction
 } from '../contracts/NetworkAutomationContracts';
@@ -84,11 +110,34 @@ import { SessionIsolator } from '../profiles/SessionIsolator';
 import {
   computePoolSignature,
   computeProxyGateView,
+  ConfigApplyAction,
   formatBatchRefreshSummary,
-  ProxyGateView
+  ProxyGateView,
+  resolveConfigApplyAction,
+  shouldRetryEnableAfterFailure
 } from '../proxy/core/ProxyRecoveryPolicy';
 import {
+  PROXY_LANE_AUTOMATION,
+  PROXY_LANE_CHAIN,
+  PROXY_LANE_FILTER,
+  PROXY_LANE_HEAL,
+  PROXY_LANE_POOL,
+  PROXY_LANE_RECOVERY,
+  PROXY_LANE_STARTUP,
+  PROXY_LANE_SUBSCRIPTION_ACTIVE,
+  PROXY_LANE_SUBSCRIPTION_ENABLED,
+  PROXY_LANE_TOGGLE,
+  ProxyLifecycleQueue,
+  ProxyTransitionCompletion,
+  ProxyTransitionOutcome,
+  ProxyTransitionResult,
+  proxyTransitionBusy,
+  proxyTransitionDone,
+  proxyTransitionFailed
+} from './ProxyLifecycleQueue';
+import {
   buildNodeLookupIndexes,
+  MIN_ALIVE_AUTO_SCREEN_THRESHOLD,
   NodeLookupIndexes,
   ProxyManagerImpl,
   resolveFrontNodeForCandidate
@@ -119,9 +168,9 @@ import {
   ChainValidationIssue,
   decodeYamlUnicodeEscapes
 } from '../proxy/chain/ChainModel';
-import { attributeChainHealth } from '../proxy/chain/HopAttribution';
+import { attributeChainHealth, PROBE_OFFLINE } from '../proxy/chain/HopAttribution';
 import {
-  applyStaticFilters,
+  applyStaticFiltersNeverEmpty,
   defaultFilterConfig,
   enrichNodeMetadata,
   StaticFilterReport
@@ -187,7 +236,6 @@ import {
 import {
   applyDelaysToNodes,
   BATCH_PING_CONCURRENCY,
-  chainConfigsEqual,
   chainLandingComplete,
   chainLandingSecretRequired,
   chainSecretFieldFor,
@@ -198,9 +246,9 @@ import {
   DelayBatchCollector,
   formatBatchPingSummary,
   formatConfigSavedToast,
+  filterSaveRequiresKernelRestart,
   formatSubscriptionActivatedToast,
   formatSubscriptionRefreshToast,
-  isChainedProbeEligible,
   isSubscriptionCacheFallback,
   ManualDirectDisableOutcome,
   ManualProxyRequirement,
@@ -211,6 +259,7 @@ import {
   planChainSecretSave,
   planIdlePrefetchRoutes,
   resolveManualDirectDisable,
+  resolveAdvancedRulesOnLoad,
   resolveManualProxyRequirement,
   resolveNotificationTargetProfile,
   reuseOrRebuildNodeList,
@@ -221,6 +270,7 @@ import {
   stabilizeSubscriptions,
   StableSubscriptionList,
   stringArraysEqual,
+  subscriptionActivationUsesPoolSignatureGuard,
   transitionKeepsProxyRequired,
   ProxyUiPublishSignals
 } from './CoordinatorHelpers';
@@ -249,6 +299,13 @@ const TRAFFIC_REFRESH_INTERVAL_MS: number = 5000;
  * rest of the session.
  */
 const BF_CACHE_RELAX_DELAY_MS: number = 60000;
+/**
+ * Rapid-switch recovery: after an explicit enable() failed and left the
+ * runtime in ERROR, give the kernel one short beat (dying listener / socket
+ * release) before the single clean retry. A second immediate attempt used to
+ * hit the same transient port state and surface 代理启动失败.
+ */
+const PROXY_ENABLE_RECOVERY_RETRY_MS: number = 250;
 /**
  * Iter 16D idle prefetch: wait this long after the first completed Muse page
  * end before warming the fixed tab routes, so the warm-up never competes with
@@ -283,6 +340,20 @@ const IDLE_PREFETCH_SPACING_MS: number = 650;
  * for genuine user-intent prefetch and the pure-policy tests.
  */
 export const ENABLE_IDLE_TAB_PREFETCH_PAGE: boolean = false;
+
+/**
+ * Local version used until `bundleManager` reports the real installed
+ * `versionName` (and in non-device harnesses where the API is unavailable).
+ * Matches `AppScope/app.json5`.
+ */
+const DEFAULT_APP_VERSION: string = '1.0.0';
+
+/**
+ * Delay before the one silent GitHub update check after bootstrap (ms).
+ * Long enough that it never competes with the first paint, the HUKS restore
+ * or the startup proxy acquisition.
+ */
+const UPDATE_SILENT_CHECK_DELAY_MS: number = 5000;
 
 /** One immutable UI snapshot pushed to the Index shell. */
 export interface AppUiSnapshot {
@@ -357,6 +428,12 @@ export interface AppUiSnapshot {
    * in-flight Blankless enable and drop the session's pending key immediately.
    */
   blanklessTransitionTick: number;
+  /**
+   * GitHub Release update-checker state: current/latest version, lifecycle
+   * status, the parsed release (if any) and the dismissed tag. Never null;
+   * idle with `currentVersion` seeded from the installed `versionName`.
+   */
+  updateState: AppUpdateState;
 }
 
 /** Placeholder profile rendered before the repository finishes loading. */
@@ -588,7 +665,8 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     // requests must not open a direct socket.
     proxyRequired: true,
     blanklessSessionEpoch: 0,
-    blanklessTransitionTick: 0
+    blanklessTransitionTick: 0,
+    updateState: buildDefaultAppUpdateState(DEFAULT_APP_VERSION)
   };
   return snapshot;
 }
@@ -759,6 +837,53 @@ class ColdStartBranchOutcome {
   error: Error | null = null;
 }
 
+/** Result of one enable attempt (manual or non-manual) inside the queue. */
+interface EnableTransitionOutcome {
+  ok: boolean;
+  /** ProxyManager still owned the kernel: let the queue retry after idle. */
+  busy: boolean;
+}
+
+/** Result of the post-persist kernel apply (restart / ERROR recovery). */
+interface KernelReloadOutcome {
+  restarted: boolean;
+  /** ProxyManager still owned the kernel: let the queue retry after idle. */
+  busy: boolean;
+}
+
+/** Result of one chain-config persist + apply transition. */
+interface ChainConfigTransitionOutcome {
+  result: ProxyTransitionResult;
+  modeApplied: boolean;
+  restarted: boolean;
+  /** Redacted failure text for the sheet/toast (empty on success). */
+  error: string;
+}
+
+/** Result of one filter-config persist + apply transition. */
+interface FilterConfigTransitionOutcome {
+  result: ProxyTransitionResult;
+  restarted: boolean;
+  error: string;
+}
+
+/** Result of one subscription-activation persist + apply transition. */
+interface SubscriptionTransitionOutcome {
+  result: ProxyTransitionResult;
+  restarted: boolean;
+}
+
+function buildEnableOutcome(ok: boolean, busy: boolean): EnableTransitionOutcome {
+  const outcome: EnableTransitionOutcome = { ok: ok, busy: busy };
+  return outcome;
+}
+
+function buildKernelReloadOutcome(restarted: boolean,
+  busy: boolean): KernelReloadOutcome {
+  const outcome: KernelReloadOutcome = { restarted: restarted, busy: busy };
+  return outcome;
+}
+
 /**
  * State & service coordinator for the Index shell. ONE process-shared
  * instance: EntryAbility.onCreate() preloads it via preloadForAbility(),
@@ -833,6 +958,13 @@ export class AppCoordinator {
   private settings: ProxySettingsStore | null = null;
   private subs: Subscriptions | null = null;
   private readonly proxyManager: ProxyManagerImpl = new ProxyManagerImpl(CoreServices.logger);
+  /**
+   * The ONLY caller of ProxyManager lifecycle transitions. Serializes rapid
+   * toggles/config saves/subscription switches, coalesces them latest-wins and
+   * waits out a briefly busy kernel instead of surfacing 内核未重启.
+   */
+  private readonly lifecycleQueue: ProxyLifecycleQueue =
+    new ProxyLifecycleQueue((): boolean => this.proxyManager.isBusy());
   private readonly permissionCoordinator: WebPermissionCoordinator = new WebPermissionCoordinator();
   private readonly notificationService: AppNotificationService = new AppNotificationService();
   private downloadCoordinator: WebDownloadCoordinator | null = null;
@@ -1029,6 +1161,26 @@ export class AppCoordinator {
   private filterSaving: boolean = false;
   private chainError: string = '';
   private filterError: string = '';
+  /**
+   * Latest-save request ids: a coalesced (superseded) save must not clear the
+   * spinner that a newer save still owns.
+   */
+  private chainSaveRequestSeq: number = 0;
+  private filterSaveRequestSeq: number = 0;
+  /**
+   * Signature of the chain config the RUNNING kernel was actually built with.
+   * Saving the same draft twice must not drop live connections (P2-APP-3), but
+   * a retry after a BUSY refusal must still reload when the kernel kept the
+   * OLD config. Comparing against the persisted cache alone is not enough.
+   */
+  private appliedChainConfigSignature: string = '';
+  /**
+   * Last-exit memory (Iter 51): the mode the user explicitly left in and the
+   * network key it was chosen on. Loaded ONCE from prefs before the first gate
+   * evaluation; missing/unknown keeps the legacy behavior untouched.
+   */
+  private lastExitMode: LastProxyMode = LastProxyMode.UNKNOWN;
+  private lastExitNetworkKey: string = '';
 
   private downloadState: DownloadTaskUiState = buildHiddenDownloadState();
 
@@ -1058,6 +1210,17 @@ export class AppCoordinator {
   private manualDirectIntent: boolean = false;
   /** Network key the manual DIRECT intent was recorded on ('' = none). */
   private manualDirectNetworkKey: string = '';
+
+  /** Published GitHub update state (also carried in AppUiSnapshot). */
+  private updateState: AppUpdateState = buildDefaultAppUpdateState(DEFAULT_APP_VERSION);
+  /** Tag the user dismissed; suppresses the badge, never the check itself. */
+  private updateDismissedTag: string = '';
+  /** Epoch ms of the last successful check (persisted across sessions). */
+  private updateLastCheckedAt: number = 0;
+  /** Single-flight guard: at most one GitHub request may be in flight. */
+  private updateChecking: boolean = false;
+  /** One-shot silent update-check timer (-1 = disarmed). */
+  private updateCheckTimerId: number = -1;
 
   private snapshot: AppUiSnapshot = buildDefaultAppUiSnapshot();
   private listeners: Array<(snap: AppUiSnapshot) => void> = [];
@@ -1207,6 +1370,19 @@ export class AppCoordinator {
       const logger: ILogger = CoreServices.logger;
       const prefs: IPreferencesStore = CoreServices.prefs;
       const vault: ISecureVault = CoreServices.vault;
+      // Iter 51: load the last-exit memory BEFORE either cold-start branch can
+      // evaluate the proxy requirement, so the mode/incognito memory restored
+      // below is already in effect for the first fail-closed gate projection.
+      this.loadLastExitMemory(prefs);
+      // GitHub update checker: restore dismissal/cooldown memory and seed the
+      // state with the REAL installed version. `readInstalledVersionName()`
+      // falls back to 1.0.0 when bundleManager is unavailable (non-device
+      // harness), so the state is always valid.
+      this.updateDismissedTag = prefs.getString(UPDATE_DISMISSED_TAG, '');
+      this.updateLastCheckedAt = prefs.getNumber(UPDATE_LAST_CHECKED_AT, 0);
+      this.updateState = buildDefaultAppUpdateState(this.readInstalledVersionName());
+      this.updateState.dismissedTag = this.updateDismissedTag;
+      this.updateState.lastCheckedAt = this.updateLastCheckedAt;
       // Iter 39: one engine-global Blankless cache budget for this process.
       // Guarded wrapper: unsupported (801) engines return -1 and simply keep
       // normal loading; numeric-only log.
@@ -1246,6 +1422,9 @@ export class AppCoordinator {
       this.chainConfig = settings.getCached().chainAdvanced;
       this.filterConfig = this.loadFilterConfig();
       this.filterDraft = this.cloneFilterConfig(this.filterConfig);
+      // Iter 51: the persisted autoSilentScreen toggle drives the live manager
+      // from the first boot; the alive floor is clamped 1..60 on load.
+      this.syncSilentScreenPolicy(this.filterConfig);
 
       // Identity + one-shot storage replay are final now: build the scripts
       // and bump the mount key BEFORE the first publish, so <Web> always
@@ -1284,6 +1463,9 @@ export class AppCoordinator {
       this.initGate.complete();
       this.refreshGateView();
       this.publish();
+      // Non-blocking silent update check (cooldown-gated, 5 s after boot) so
+      // the first paint and the startup proxy acquisition are never delayed.
+      this.scheduleSilentUpdateCheck();
       // Boot the required proxy/chain now: the network watcher's initial
       // refreshNow() evaluates + applies automation (verified exit), while a
       // manual saved setting boots enable() directly. Either way the gate only
@@ -1297,13 +1479,7 @@ export class AppCoordinator {
         this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
         // audit-1 P2-23: startup acquisition is NOT a user action — it must
         // never record manualOverrideNetworkKey and poison automation.
-        this.proxyManager.enableForStartup().then((): void => {
-          this.refreshProxyData();
-          this.refreshGateView();
-          this.publish();
-        }).catch((err: Object): void => {
-          CoreServices.logger.warn(TAG, 'startup proxy enable failed: ' + this.errText(err));
-        });
+        this.enqueueStartupEnable();
       }
       // Compact numeric-only cold-start timing: no URLs, no profile names,
       // no secrets. `parallel` is the Phase A wall time (both branches).
@@ -1355,6 +1531,15 @@ export class AppCoordinator {
     // Iter 39: restore this profile's persisted Blankless session epoch.
     // 0 keeps the first-ever session ineligible until a clean Muse page end.
     this.blanklessSessionEpoch = this.readBlanklessEpoch(this.activeProfile.id);
+    // Iter 51 last-exit incognito memory: the user left in an incognito
+    // session, so restore directly into a CLEAN ephemeral incognito profile
+    // (never silently back to a normal account). Only the shared WebView
+    // cookie/storage jar is wiped; every saved normal-account vault (HUKS)
+    // stays untouched.
+    if (parseLastSessionIncognito(
+      CoreServices.prefs.getString(LAST_SESSION_INCOGNITO, ''))) {
+      await this.restoreLastSessionIncognito(repo, isolator);
+    }
     // P2-1 cold start: align the persistent cookie jar + document-start
     // storage replay with the ACTIVE profile. A previous process may have
     // been killed between capture and restore, so the jar cannot be trusted
@@ -1405,6 +1590,48 @@ export class AppCoordinator {
         CoreServices.logger.info(TAG, 'cookieRestore=full reason=' + decision.reason);
       }
     }
+  }
+
+  /**
+   * Iter 51: cold-start restore of a last-exit incognito session.
+   *
+   * Reuses the EXACT wipe contract of openIncognitoSession(): the shared jar
+   * must be certified clean BEFORE the first document loads, otherwise the
+   * previous normal account's cookies would leak into the incognito session.
+   * A failed/uncertifiable wipe fails CLOSED to the persisted normal profile
+   * (and records `'0'`), never to a pretend-incognito shell.
+   */
+  private async restoreLastSessionIncognito(repo: ProfileRepository,
+    isolator: SessionIsolator): Promise<void> {
+    const ephemeral: MuseAccountProfile = repo.createEphemeralIncognitoProfile();
+    this.activeProfile = ephemeral;
+    this.blanklessSessionEpoch = 0;
+    this.pendingStorageRestoreScript = '';
+    this.cookieJarEpoch = this.readCookieJarEpoch();
+    await this.beginCookieJarTransition('incognito-restore');
+    let clean: boolean = false;
+    try {
+      clean = await isolator.sanitizeWebSandbox(undefined, undefined, (): void => {
+        this.markCookieJarDirtyNow('sanitize');
+      });
+    } catch (err) {
+      CoreServices.logger.warn(TAG,
+        'cold-start incognito wipe failed: ' + this.errText(err));
+      clean = false;
+    }
+    this.lastSanitizeClean = clean;
+    this.cookieJarRestoreHealthy = true;
+    this.auditState = buildAuditState(ephemeral, clean);
+    if (clean) {
+      CoreServices.logger.info(TAG, 'lastExit incognito restore clean=1');
+      return;
+    }
+    // Fail closed: an uncertified jar must never be presented as incognito.
+    this.activeProfile = repo.getActiveProfile();
+    this.blanklessSessionEpoch = this.readBlanklessEpoch(this.activeProfile.id);
+    this.auditState = buildAuditState(this.activeProfile, false);
+    await this.persistLastSessionIncognito(false);
+    CoreServices.logger.warn(TAG, 'lastExit incognito fallback=normal (wipe not clean)');
   }
 
   /**
@@ -1466,6 +1693,7 @@ export class AppCoordinator {
     this.chainConfig = snap.chainAdvanced;
     this.filterConfig = this.loadFilterConfig();
     this.filterDraft = this.cloneFilterConfig(this.filterConfig);
+    this.syncSilentScreenPolicy(this.filterConfig);
     if (!this.proxySubscribed) {
       this.proxyUnsubscribe = this.proxyManager.subscribe((snapshot: ProxySnapshot): void => {
         this.handleProxySnapshot(snapshot);
@@ -1485,13 +1713,35 @@ export class AppCoordinator {
     CoreServices.logger.info(TAG, 'startup proxy boot fired early (overlapping cold-start work)');
     // audit-1 P2-23: startup acquisition is NOT a user action — it must
     // never record manualOverrideNetworkKey and poison automation.
-    this.proxyManager.enableForStartup().then((): void => {
-      this.refreshProxyData();
-      this.refreshGateView();
-      this.publish();
-    }).catch((err: Object): void => {
-      CoreServices.logger.warn(TAG, 'startup proxy enable failed: ' + this.errText(err));
-    });
+    this.enqueueStartupEnable();
+  }
+
+  /**
+   * Serialize the startup acquisition behind every earlier/later transition.
+   * Non-manual (`enableForStartup`) so automation stays in control.
+   */
+  private enqueueStartupEnable(): void {
+    this.lifecycleQueue.enqueue(PROXY_LANE_STARTUP, 'startup-enable',
+      async (seq: number): Promise<ProxyTransitionResult> =>
+        this.runStartupEnableTransition(seq));
+  }
+
+  private async runStartupEnableTransition(seq: number): Promise<ProxyTransitionResult> {
+    if (this.disposed) {
+      return proxyTransitionDone();
+    }
+    const outcome: EnableTransitionOutcome = await this.enableKernelWithRecovery(false);
+    if (outcome.busy) {
+      return proxyTransitionBusy();
+    }
+    this.refreshProxyData();
+    this.refreshGateView();
+    this.publish();
+    if (!outcome.ok) {
+      CoreServices.logger.warn(TAG, 'startup proxy enable failed: '
+        + redactSensitiveText(this.proxySnapshot.lastError));
+    }
+    return proxyTransitionDone();
   }
 
   /** Awaits one cold-start branch without rejecting; keeps the first error. */
@@ -1507,7 +1757,15 @@ export class AppCoordinator {
   }
 
   private handleProxySnapshot(snap: ProxySnapshot): void {
+    const previousState: ProxyRuntimeState = this.proxySnapshot.state;
     this.proxySnapshot = this.withActiveSubscription(snap);
+    if (snap.state === ProxyRuntimeState.RUNNING &&
+      previousState !== ProxyRuntimeState.RUNNING) {
+      // A fresh kernel boot just completed: remember exactly which chain
+      // config it was built from, so an identical save can skip the restart
+      // while a retry after a failed/BUSY apply still reloads.
+      this.markAppliedChainConfig();
+    }
     this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
     // P0-APP-1: a network handoff can happen while the app is backgrounded /
     // frozen. Re-arm the fail-closed requirement for the NEW network BEFORE
@@ -1531,6 +1789,18 @@ export class AppCoordinator {
     if (this.hubVisible
       || shouldPublishWhileHubHidden(this.publishedSignals(), this.liveSignals())) {
       this.publish();
+    }
+  }
+
+  /**
+   * Snapshot the chain config the freshly booted kernel was built from.
+   * Config saves are themselves serialized through the lifecycle queue, so the
+   * settings cache cannot move under a queue-owned boot.
+   */
+  private markAppliedChainConfig(): void {
+    const settings: ProxySettingsStore | null = this.settings;
+    if (settings !== null) {
+      this.appliedChainConfigSignature = JSON.stringify(settings.getCached().chainAdvanced);
     }
   }
 
@@ -1645,6 +1915,19 @@ export class AppCoordinator {
     if (this.automationConfig.enabled) {
       const decision = evaluateNetworkPolicy(this.automationConfig,
         this.proxyManager.getCurrentNetwork(), '');
+      // Iter 51 last-exit memory: automation may override the remembered mode
+      // ONLY with an explicit matching Wi-Fi SSID rule on a DIFFERENT network.
+      // On the same network / automation off / a generic default action, the
+      // mode the user last exited in wins (no random STANDARD <-> CHAINED
+      // flipping on every launch).
+      const automationOverridesLastExit: boolean = shouldAutomationOverrideLastExit(
+        this.lastExitMode, true, decision.matched, this.lastExitNetworkKey,
+        this.networkEnv.networkKey);
+      if (!automationOverridesLastExit) {
+        if (this.applyLastExitMode()) {
+          return;
+        }
+      }
       if (decision.action === NetworkAutoAction.ENABLE_CHAINED) {
         this.proxyRequired = true;
         this.targetMode = ProxyMode.CHAINED;
@@ -1665,8 +1948,17 @@ export class AppCoordinator {
         this.targetMode = ProxyMode.DIRECT;
         return;
       }
+      // KEEP: "leave the proxy as the user last left it" — the last-exit
+      // memory is exactly that baseline.
+      if (this.applyLastExitMode()) {
+        return;
+      }
     }
-    // KEEP / automation disabled: the saved manual setting decides. P1-APP-12:
+    // Automation disabled: the last-exit mode always wins when it exists.
+    if (this.applyLastExitMode()) {
+      return;
+    }
+    // KEEP / no memory: the saved manual setting decides. P1-APP-12:
     // an enabled proxy with a legacy DIRECT mode still requires a proxy
     // (healing to STANDARD), and an enabled chain ALWAYS requires CHAINED —
     // the old disableInternal bug must never boot plain 1-hop nodes.
@@ -1678,6 +1970,260 @@ export class AppCoordinator {
     if (!env.online && !settings.enabled) {
       this.proxyRequired = false;
     }
+  }
+
+  // --------------------------------------------------------------------------
+  // last-exit memory (Iter 51) — mode + incognito session persistence
+  // --------------------------------------------------------------------------
+
+  /** Read the persisted mode / network / incognito memory exactly once. */
+  private loadLastExitMemory(prefs: IPreferencesStore): void {
+    this.lastExitMode = parseLastProxyMode(prefs.getString(LAST_PROXY_MODE, ''));
+    this.lastExitNetworkKey = prefs.getString(LAST_PROXY_NETWORK_KEY, '');
+    CoreServices.logger.info(TAG, 'lastExit mode=' + this.lastExitMode.toString()
+      + ' networkKnown=' + (this.lastExitNetworkKey.length > 0 ? '1' : '0'));
+  }
+
+  /**
+   * Project the remembered mode onto the fail-closed gate policy.
+   * Returns false for UNKNOWN so legacy installs keep the old behavior.
+   */
+  private applyLastExitMode(): boolean {
+    const requirement: LastExitRequirement = resolveLastExitRequirement(this.lastExitMode);
+    if (!requirement.recognized) {
+      return false;
+    }
+    if (requirement.targetMode === ProxyMode.DIRECT) {
+      this.manualDirectIntent = true;
+      this.manualDirectNetworkKey = this.networkEnv.networkKey;
+      this.proxyRequired = false;
+      this.targetMode = ProxyMode.DIRECT;
+      return true;
+    }
+    // STANDARD / CHAINED: the user exited with the proxy ON in that exact
+    // mode, so acquisition is required and the projected mode is fixed.
+    this.manualDirectIntent = false;
+    this.manualDirectNetworkKey = '';
+    this.proxyRequired = requirement.required;
+    this.targetMode = requirement.targetMode;
+    return true;
+  }
+
+  /** Persist an explicit user mode choice plus the network it was made on. */
+  private async persistLastProxyMode(rawMode: string): Promise<void> {
+    if (rawMode.length === 0) {
+      return;
+    }
+    this.lastExitMode = parseLastProxyMode(rawMode);
+    this.lastExitNetworkKey = this.networkEnv.networkKey;
+    try {
+      const prefs: IPreferencesStore = CoreServices.prefs;
+      await prefs.putString(LAST_PROXY_MODE, rawMode);
+      await prefs.putString(LAST_PROXY_NETWORK_KEY, this.lastExitNetworkKey);
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'persist last proxy mode failed');
+    }
+  }
+
+  /** Persist the incognito/normal session memory ('1' / '0'). */
+  private async persistLastSessionIncognito(incognito: boolean): Promise<void> {
+    try {
+      await CoreServices.prefs.putString(LAST_SESSION_INCOGNITO,
+        serializeLastSessionIncognito(incognito));
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'persist incognito memory failed');
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // GitHub app update (GitHub Release update checker)
+  // --------------------------------------------------------------------------
+
+  /** Latest update-checker state (also published inside AppUiSnapshot). */
+  getUpdateState(): AppUpdateState {
+    return this.updateState;
+  }
+
+  /** True while one GitHub request is in flight (UI disables 检查更新). */
+  isUpdateChecking(): boolean {
+    return this.updateChecking;
+  }
+
+  /**
+   * Installed `versionName` read synchronously from bundleManager. Wrapped in
+   * try/catch because the API is unavailable in non-device harnesses and a
+   * malformed bundle must never abort the whole bootstrap.
+   */
+  private readInstalledVersionName(): string {
+    try {
+      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      const versionName: string = info.versionName;
+      return versionName.length > 0 ? versionName : DEFAULT_APP_VERSION;
+    } catch (err) {
+      return DEFAULT_APP_VERSION;
+    }
+  }
+
+  /**
+   * Arm the one-shot silent check. Fully non-blocking: the timer fires 5 s
+   * after bootstrap, only while the persisted 6-hour cooldown allows it, and
+   * a disposed coordinator is a no-op.
+   */
+  private scheduleSilentUpdateCheck(): void {
+    this.clearUpdateCheckTimer();
+    if (!shouldAutoCheckUpdate(this.updateLastCheckedAt, Date.now())) {
+      return;
+    }
+    this.updateCheckTimerId = setTimeout((): void => {
+      this.updateCheckTimerId = -1;
+      if (this.disposed || this.updateChecking) {
+        return;
+      }
+      this.checkForAppUpdate(false);
+    }, UPDATE_SILENT_CHECK_DELAY_MS);
+  }
+
+  private clearUpdateCheckTimer(): void {
+    if (this.updateCheckTimerId !== -1) {
+      clearTimeout(this.updateCheckTimerId);
+      this.updateCheckTimerId = -1;
+    }
+  }
+
+  /**
+   * Check GitHub Releases for a newer build.
+   *
+   * Single-flight: a second tap joins the in-flight check (manual taps get a
+   * short toast). The active mihomo mixed port is used when the proxy is
+   * RUNNING, otherwise the request goes direct. A manual check always reports
+   * the outcome via toast; the silent startup check stays quiet.
+   */
+  checkForAppUpdate(manual: boolean): void {
+    if (!this.initialized) {
+      return;
+    }
+    if (this.updateChecking) {
+      if (manual) {
+        this.toast('正在检查更新，请稍候');
+      }
+      return;
+    }
+    this.updateChecking = true;
+    const currentVersion: string = this.updateState.currentVersion.length > 0
+      ? this.updateState.currentVersion : DEFAULT_APP_VERSION;
+    // Immediate visible feedback: the hub swaps the button into its checking
+    // state on the tap frame instead of after the network round-trip.
+    this.updateState.status = UpdateCheckStatus.CHECKING;
+    this.updateState.errorMessage = '';
+    this.publish();
+    const proxyPort: number = this.proxySnapshot.state === ProxyRuntimeState.RUNNING
+      ? this.proxySnapshot.mixedPort : 0;
+    fetchLatestGitHubRelease(currentVersion, proxyPort)
+      .then((result: AppUpdateState): void => {
+        this.updateChecking = false;
+        this.applyUpdateResult(result, manual);
+      })
+      .catch((): void => {
+        // fetchLatestGitHubRelease is designed never to reject; this is a
+        // belt-and-braces path that still leaves the UI in a terminal state.
+        this.updateChecking = false;
+        const failed: AppUpdateState = buildDefaultAppUpdateState(currentVersion);
+        failed.status = UpdateCheckStatus.ERROR;
+        failed.errorMessage = '网络连接失败，请检查网络后重试';
+        this.applyUpdateResult(failed, manual);
+      });
+  }
+
+  /** Merge one fetched result into the published state + persistence. */
+  private applyUpdateResult(result: AppUpdateState, manual: boolean): void {
+    result.dismissedTag = this.updateDismissedTag;
+    if (result.currentVersion.length === 0) {
+      result.currentVersion = this.updateState.currentVersion;
+    }
+    const success: boolean = result.status === UpdateCheckStatus.AVAILABLE
+      || result.status === UpdateCheckStatus.UP_TO_DATE;
+    if (success) {
+      // The fetcher stamps a successful exchange; a defensive local stamp
+      // keeps a 200-with-ERROR body from advancing the cooldown.
+      if (result.lastCheckedAt <= 0) {
+        result.lastCheckedAt = Date.now();
+      }
+      this.updateLastCheckedAt = result.lastCheckedAt;
+      CoreServices.prefs.putNumber(UPDATE_LAST_CHECKED_AT, this.updateLastCheckedAt)
+        .catch((): void => {
+          CoreServices.logger.warn(TAG, 'persist update lastCheckedAt failed');
+        });
+    } else {
+      // A failed check must not suppress the next silent retry.
+      result.lastCheckedAt = this.updateLastCheckedAt;
+    }
+    this.updateState = result;
+    this.publish();
+    if (!manual) {
+      return;
+    }
+    if (result.status === UpdateCheckStatus.AVAILABLE && result.release !== null) {
+      this.toast('发现新版本 ' + result.release.tagName);
+    } else if (result.status === UpdateCheckStatus.UP_TO_DATE) {
+      this.toast('当前已是最新版本');
+    } else {
+      this.toast(result.errorMessage.length > 0
+        ? result.errorMessage : '检查更新失败，请稍后重试');
+    }
+  }
+
+  /** Persist "ignore this release": hides the badge for that exact tag. */
+  dismissAppUpdate(tagName: string): void {
+    const tag: string = tagName.trim();
+    if (tag.length === 0 || !this.initialized) {
+      return;
+    }
+    this.updateDismissedTag = tag;
+    this.updateState.dismissedTag = tag;
+    this.publish();
+    CoreServices.prefs.putString(UPDATE_DISMISSED_TAG, tag).catch((): void => {
+      CoreServices.logger.warn(TAG, 'persist update dismissal failed');
+    });
+    this.toast('已忽略 ' + tag + ' 的更新提醒');
+  }
+
+  /**
+   * Open a GitHub release/download page in the system browser.
+   *
+   * Allowlist only: `https://github.com/` and
+   * `https://objects.githubusercontent.com/` targets may leave the app.
+   * Anything else (http, lookalike hosts, foreign schemes) is refused.
+   */
+  openAppUpdateUrl(url: string): void {
+    const target: string = url.trim();
+    if (!target.startsWith('https://github.com/')
+      && !target.startsWith('https://objects.githubusercontent.com/')) {
+      this.toast('更新链接无效，已阻止打开');
+      return;
+    }
+    const abilityContext: common.UIAbilityContext | null = this.context;
+    if (abilityContext === null) {
+      this.toast('暂时无法打开链接，请稍后重试');
+      return;
+    }
+    abilityContext.openLink(target).catch((): void => {
+      this.toast('打开链接失败，请稍后重试');
+    });
+  }
+
+  /** Clamp the silent-screen alive floor into the shipped 1..60 range. */
+  private clampMinAliveThreshold(value: number | undefined): number {
+    if (value === undefined || !Number.isFinite(value)) {
+      return MIN_ALIVE_AUTO_SCREEN_THRESHOLD;
+    }
+    return Math.max(1, Math.min(60, Math.floor(value)));
+  }
+
+  /** Push the filter's silent-screen policy into the live ProxyManager. */
+  private syncSilentScreenPolicy(config: NodeFilterConfig): void {
+    this.proxyManager.setAutoSilentScreenEnabled(config.autoSilentScreen !== false,
+      this.clampMinAliveThreshold(config.minAliveThreshold));
   }
 
   /** Recompute the gate projection from the live snapshot + policy. */
@@ -1762,6 +2308,28 @@ export class AppCoordinator {
       ? '正在建立链式代理并验证出口…' : '正在建立安全代理并验证节点…';
     this.proxyGateReady = false;
     this.publish();
+    // Serialize the explicit retry with every other transition: a burst of
+    // 重试连接 taps can no longer overlap automation/enable calls.
+    const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
+      PROXY_LANE_RECOVERY, 'gate-retry',
+      async (seq: number): Promise<ProxyTransitionResult> =>
+        this.runGateRetryTransition(seq));
+    this.refreshProxyData();
+    this.refreshGateView();
+    this.publish();
+    if (completion.result.outcome === ProxyTransitionOutcome.BUSY &&
+      !this.lifecycleQueue.isSupersededInLane(PROXY_LANE_RECOVERY, completion.seq)) {
+      this.toast('代理切换繁忙，请稍后重试');
+    }
+  }
+
+  private async runGateRetryTransition(seq: number): Promise<ProxyTransitionResult> {
+    if (this.disposed) {
+      return proxyTransitionDone();
+    }
+    if (this.proxyManager.isBusy()) {
+      return proxyTransitionBusy();
+    }
     try {
       if (this.automationConfig.enabled) {
         try {
@@ -1779,14 +2347,19 @@ export class AppCoordinator {
       // so 重试连接 ALWAYS triggers a real recovery attempt.
       if (shouldFallbackEnableOnRetry(this.proxyRequired,
         this.proxyManager.getSnapshot().state)) {
-        await this.proxyManager.enable();
+        const outcome: EnableTransitionOutcome = await this.enableKernelWithRecovery(true);
+        if (outcome.busy) {
+          return proxyTransitionBusy();
+        }
       }
     } catch (err) {
       CoreServices.logger.warn(TAG, 'proxy gate retry failed: ' + this.errText(err));
+      return proxyTransitionFailed(redactSensitiveText(this.errText(err)));
     }
     this.refreshProxyData();
     this.refreshGateView();
     this.publish();
+    return proxyTransitionDone();
   }
 
   /**
@@ -1894,7 +2467,25 @@ export class AppCoordinator {
       maxEwmaFail: this.readNumberOr(parsed.maxEwmaFail, defaults.maxEwmaFail),
       dwellSeconds: this.readNumberOr(parsed.dwellSeconds, defaults.dwellSeconds),
       replacePointDelta: this.readNumberOr(parsed.replacePointDelta, defaults.replacePointDelta),
-      replaceRatio: this.readNumberOr(parsed.replaceRatio, defaults.replaceRatio)
+      replaceRatio: this.readNumberOr(parsed.replaceRatio, defaults.replaceRatio),
+      // Iter 51 additive toggles. Missing / invalid fields resolve to the
+      // shipped defaults; the alive floor is clamped into 1..60 so a corrupt
+      // persisted value can never starve or storm the silent screen.
+      autoSilentScreen: this.readBoolOr(parsed.autoSilentScreen,
+        defaults.autoSilentScreen !== false),
+      minAliveThreshold: this.clampMinAliveThreshold(
+        this.readNumberOr(parsed.minAliveThreshold,
+          defaults.minAliveThreshold !== undefined
+            ? defaults.minAliveThreshold : MIN_ALIVE_AUTO_SCREEN_THRESHOLD)),
+      enableMultiVerify: this.readBoolOr(parsed.enableMultiVerify,
+        defaults.enableMultiVerify === true),
+      enableScoring: this.readBoolOr(parsed.enableScoring,
+        defaults.enableScoring === true),
+      // TRI-STATE, matching FilterEngine.strictRulesActive(): an ABSENT field
+      // (a config persisted before the toggle existed) keeps the historical
+      // STRICT behavior; only an explicit `false` relaxes it. Fresh installs
+      // still ship `false` because defaultFilterConfig() writes it verbatim.
+      enableAdvancedRules: resolveAdvancedRulesOnLoad(parsed.enableAdvancedRules)
     };
     return config;
   }
@@ -2121,7 +2712,12 @@ export class AppCoordinator {
     for (let i = 0; i < rawNodes.length; i++) {
       candidates.push(enrichNodeMetadata(rawNodes[i], filter));
     }
-    const staticReport: StaticFilterReport = applyStaticFilters(candidates, filter);
+    // Iter 51: never collapse the chain-build input to zero. If the strict /
+    // user-explicit rules reject the whole pool, the relaxed fallback ladder
+    // keeps every non-metadata node so the candidate pool always has something
+    // to compose a 2-hop chain from.
+    const staticReport: StaticFilterReport =
+      applyStaticFiltersNeverEmpty(candidates, filter);
     // A user tap on a node outside the normal 60-slot pool sets a temporary
     // preferred transit. The static filter may have dropped that row, so add
     // it back explicitly; ChainBuilder then guarantees its 2-hop chain.
@@ -2572,6 +3168,9 @@ export class AppCoordinator {
       this.remountWebHost();
       this.setSwitchProgress(SwitchProgressStage.DONE, '账号切换完成', targetId);
       this.toast('已切换到 ' + target.name);
+      // Last-exit memory: the user is now on a NORMAL account, so a cold
+      // start must not silently jump back into incognito.
+      await this.persistLastSessionIncognito(false);
     } catch (err) {
       this.setSwitchProgress(SwitchProgressStage.FAILED,
         '账号切换失败：' + this.errText(err), targetId);
@@ -2654,6 +3253,9 @@ export class AppCoordinator {
       this.remountWebHost();
       this.setSwitchProgress(SwitchProgressStage.DONE, '无痕会话已开启', ephemeral.id);
       this.toast('无痕会话已开启');
+      // Last-exit memory: a cold start restores directly into a CLEAN
+      // incognito session (never silently back to a normal account).
+      await this.persistLastSessionIncognito(true);
     } catch (err) {
       this.setSwitchProgress(SwitchProgressStage.FAILED,
         '无痕会话失败：' + this.errText(err), 'incognito');
@@ -2849,7 +3451,6 @@ export class AppCoordinator {
     // the async boot runs. Disabling NEVER changes the policy up front: the
     // fail-closed requirement stays armed until disable() has actually driven
     // the runtime to IDLE (P1-12).
-    let busyBefore: boolean = false;
     if (enable) {
       this.manualDirectIntent = false;
       this.manualDirectNetworkKey = '';
@@ -2868,49 +3469,149 @@ export class AppCoordinator {
         ? '正在建立链式代理并验证出口…' : '正在建立安全代理并验证节点…';
       this.proxyGateError = '';
       this.publish();
-    } else {
-      // P1-12: sample `busy` synchronously before disable() is entered. The
-      // manager checks the same flag before its first await, so this exactly
-      // identifies a busy rejection — which may leave an IDLE-looking runtime
-      // that a concurrent enable is about to start.
-      busyBefore = this.proxyManager.isBusy();
     }
-    let ok: boolean = true;
+    // ONE serialized intent per tap. Rapid ON→OFF→ON bursts coalesce to the
+    // latest desired state; a running transition and the next one never
+    // overlap, so ProxyManager can no longer reject the follow-up as busy.
+    const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
+      PROXY_LANE_TOGGLE, enable ? 'toggle-enable' : 'toggle-disable',
+      async (seq: number): Promise<ProxyTransitionResult> =>
+        this.runToggleTransition(enable, seq));
+    if (this.lifecycleQueue.isSupersededInLane(PROXY_LANE_TOGGLE, completion.seq)) {
+      // A newer tap already owns the final state and will report its result.
+      return;
+    }
+    if (completion.result.outcome === ProxyTransitionOutcome.BUSY) {
+      this.toast('代理切换繁忙，请稍后重试');
+    } else if (completion.result.outcome === ProxyTransitionOutcome.FAILED) {
+      this.toast('代理切换失败，请稍后重试');
+    }
+  }
+
+  /**
+   * One serialized proxy on/off transition. The desired state is re-asserted
+   * HERE (not only at tap time): a disable queued behind an enable may commit
+   * the manual-DIRECT intent after the enable tap optimistically cleared it.
+   */
+  private async runToggleTransition(enable: boolean,
+    seq: number): Promise<ProxyTransitionResult> {
+    if (this.disposed) {
+      return proxyTransitionDone();
+    }
+    if (this.proxyManager.isBusy()) {
+      return proxyTransitionBusy();
+    }
     if (enable) {
-      ok = await this.proxyManager.enable();
-    } else {
-      await this.proxyManager.disable();
-    }
-    this.refreshProxyData();
-    if (!enable) {
-      // P1-12: intentional DIRECT is committed ONLY after disable() was
-      // admitted AND the runtime genuinely reached IDLE. A busy rejection or
-      // a failed stop keeps the requirement armed and shows an honest toast.
-      const outcome: ManualDirectDisableOutcome =
-        resolveManualDirectDisable(this.proxySnapshot.state, busyBefore);
-      if (!outcome.commitDirectIntent) {
-        this.manualDirectIntent = false;
-        this.manualDirectNetworkKey = '';
-        this.proxyRequired = outcome.proxyRequired;
-        this.syncProxyRequirementFromRuntime();
-        this.refreshGateView();
-        this.syncBackgroundKeeper(this.proxySnapshot.state);
-        this.publish();
-        this.toast(outcome.toast);
-        return;
+      // Re-assert the user's enable intent at execution time.
+      this.manualDirectIntent = false;
+      this.manualDirectNetworkKey = '';
+      this.proxyRequired = true;
+      const outcome: EnableTransitionOutcome = await this.enableKernelWithRecovery(true);
+      if (outcome.busy) {
+        return proxyTransitionBusy();
       }
-      this.manualDirectIntent = true;
-      this.manualDirectNetworkKey = this.networkEnv.networkKey;
-      this.proxyRequired = outcome.proxyRequired;
+      // Last-exit memory: the user explicitly turned the proxy ON in this
+      // mode. Persist it (and the network) so the next cold start restores
+      // exactly this mode instead of re-deriving one.
+      const runtimeMode: ProxyMode = this.proxyManager.getSnapshot().mode;
+      const effectiveMode: ProxyMode = runtimeMode === ProxyMode.DIRECT
+        ? this.targetMode : runtimeMode;
+      await this.persistLastProxyMode(serializeLastProxyMode(effectiveMode));
+      this.refreshProxyData();
+      this.syncProxyRequirementFromRuntime();
+      this.refreshGateView();
+      this.syncBackgroundKeeper(this.proxySnapshot.state);
+      this.publish();
+      if (!outcome.ok && !this.lifecycleQueue.isSupersededInLane(PROXY_LANE_TOGGLE, seq)) {
+        // P2-APP-9: runtime errors may embed URLs / tokens — redact first.
+        this.toast('代理启动失败：' + redactSensitiveText(this.proxySnapshot.lastError));
+      }
+      return proxyTransitionDone();
     }
+    // P1-12: a background op may have grabbed the kernel between the queue's
+    // idle-wait and this call. Report BUSY so the queue waits it out and
+    // retries instead of recording a failed 关闭代理.
+    if (this.proxyManager.isBusy()) {
+      return proxyTransitionBusy();
+    }
+    await this.proxyManager.disable();
+    this.refreshProxyData();
+    // P1-12: intentional DIRECT is committed ONLY after disable() was
+    // admitted AND the runtime genuinely reached IDLE. A failed stop keeps
+    // the requirement armed and shows an honest toast.
+    const outcome: ManualDirectDisableOutcome =
+      resolveManualDirectDisable(this.proxySnapshot.state, false);
+    if (!outcome.commitDirectIntent) {
+      this.manualDirectIntent = false;
+      this.manualDirectNetworkKey = '';
+      this.proxyRequired = outcome.proxyRequired;
+      this.syncProxyRequirementFromRuntime();
+      this.refreshGateView();
+      this.syncBackgroundKeeper(this.proxySnapshot.state);
+      this.publish();
+      if (!this.lifecycleQueue.isSupersededInLane(PROXY_LANE_TOGGLE, seq)) {
+        this.toast(outcome.toast);
+      }
+      return proxyTransitionDone();
+    }
+    this.manualDirectIntent = true;
+    this.manualDirectNetworkKey = this.networkEnv.networkKey;
+    this.proxyRequired = outcome.proxyRequired;
+    // Last-exit memory: an admitted 关闭代理 is an explicit DIRECT exit.
+    await this.persistLastProxyMode(serializeLastProxyMode(ProxyMode.DIRECT));
     this.syncProxyRequirementFromRuntime();
     this.refreshGateView();
     this.syncBackgroundKeeper(this.proxySnapshot.state);
     this.publish();
-    if (enable && !ok) {
-      // P2-APP-9: runtime errors may embed URLs / tokens — redact first.
-      this.toast('代理启动失败：' + redactSensitiveText(this.proxySnapshot.lastError));
+    return proxyTransitionDone();
+  }
+
+  /**
+   * Boot the kernel with ONE clean retry when the first attempt lands in
+   * ERROR. `enableInternal()`/`startCore()` already stop a half-alive kernel
+   * and retry a port conflict, so this second attempt recovers the remaining
+   * rapid-switch transient without ever touching the persisted enabled flag
+   * (a disable() here would persist `enabled=false` and could fail OPEN).
+   */
+  private async enableKernelWithRecovery(isManual: boolean): Promise<EnableTransitionOutcome> {
+    if (this.proxyManager.isBusy()) {
+      return buildEnableOutcome(false, true);
     }
+    let ok: boolean;
+    if (isManual) {
+      ok = await this.proxyManager.enable();
+    } else {
+      ok = await this.proxyManager.enableForStartup();
+    }
+    if (!ok && this.proxyManager.isBusy()) {
+      // A background heartbeat / auto-select grabbed the kernel between the
+      // idle wait and the call: let the queue wait it out and retry, instead
+      // of surfacing a spurious 代理启动失败.
+      return buildEnableOutcome(false, true);
+    }
+    if (!ok && shouldRetryEnableAfterFailure(this.proxyManager.getSnapshot().state)) {
+      await this.pauseProxyTransition(PROXY_ENABLE_RECOVERY_RETRY_MS);
+      if (this.proxyManager.isBusy()) {
+        return buildEnableOutcome(false, true);
+      }
+      if (isManual) {
+        ok = await this.proxyManager.enable();
+      } else {
+        ok = await this.proxyManager.enableForStartup();
+      }
+      if (!ok && this.proxyManager.isBusy()) {
+        return buildEnableOutcome(false, true);
+      }
+    }
+    return buildEnableOutcome(ok, false);
+  }
+
+  private pauseProxyTransition(ms: number): Promise<void> {
+    return new Promise<void>((resolve: () => void): void => {
+      setTimeout((): void => {
+        resolve();
+      }, ms);
+    });
   }
 
   async runSmartAutoSelect(): Promise<void> {
@@ -2947,13 +3648,10 @@ export class AppCoordinator {
       this.toast('请先开启代理再测速');
       return;
     }
-    // P1-APP-2: in CHAINED mode only live-pool members are probeable. A row
-    // outside the pool is refused BEFORE any probe, so a meaningless -1 is
-    // never recorded (and mirrored onto an innocent plain row).
-    if (!isChainedProbeEligible(this.proxySnapshot.mode, this.chainedEligibleNames, nodeName)) {
-      this.toast('该节点不在当前 60 链式候选池中');
-      return;
-    }
+    // Iter 51: EVERY loaded node is freely probeable. ProxyManager.pingNode
+    // hot-admits an out-of-pool row as a real 2-hop chain with a
+    // zero-disconnect config reload, then falls back to the plain 1-hop proxy;
+    // a row outside the 60-slot pool is never refused unprobed.
     this.pingingNodeName = nodeName;
     this.publish();
     let delay: number = -1;
@@ -2962,11 +3660,39 @@ export class AppCoordinator {
     } finally {
       this.pingingNodeName = '';
     }
+    if (delay === PROBE_OFFLINE) {
+      // Controller-offline is NOT a node verdict: never paint a fake 超时 row
+      // or persist a 0, and say so honestly instead of 测速超时.
+      this.publish();
+      this.toast('代理控制接口暂时无响应，请稍后重试');
+      return;
+    }
     // Sync back so background rotation + the node list both keep the value.
     this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
     this.applyNodeDelay(nodeName, delay);
     this.publish();
     this.toast(delay > 0 ? nodeName + ' · ' + delay.toString() + 'ms' : '测速超时');
+  }
+
+  /**
+   * Iter 51: user-initiated silent pool screen (NodeExplorer empty-state
+   * `立即筛查测速`). One gentle bounded pass through ProxyManager; the UI
+   * refresh picks up every measured delay and the alive count.
+   */
+  triggerSilentPoolScreenNow(): void {
+    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+      this.toast('请先开启代理再筛查');
+      return;
+    }
+    this.proxyManager.triggerSilentPoolScreenNow().then((probes: number): void => {
+      this.refreshProxyData();
+      this.publish();
+      if (probes > 0) {
+        this.toast('已静默筛查 ' + probes.toString() + ' 个节点');
+      }
+    }).catch((err: Object): void => {
+      CoreServices.logger.warn(TAG, 'manual silent screen failed: ' + this.errText(err));
+    });
   }
 
   async batchPingVisibleNodes(): Promise<void> {
@@ -2978,32 +3704,39 @@ export class AppCoordinator {
       this.toast('请先开启代理再测速');
       return;
     }
-    // P1-APP-2: probe the SAME live targets the runtime uses. In CHAINED mode
-    // these are the real 2-hop `落地出口 | ...` chains (ProxyManager.pingNode
-    // maps the results back onto the plain rows); otherwise the prioritized
-    // 60-candidate pool spread across every airport.
-    const probeTargets: Array<string> = await this.proxyManager.getProbeTargets();
-    const names: Array<string> = probeTargets.length > BATCH_PING_LIMIT
-      ? probeTargets.slice(0, BATCH_PING_LIMIT) : probeTargets;
-    if (names.length === 0) {
-      this.toast('暂无可测速节点');
-      return;
-    }
+    // DOUBLE-TAP GUARD: hold `batchTesting` BEFORE the first await. The old
+    // code only set it after `getProbeTargets()` (a localhost controller read),
+    // so two rapid 全部测速 taps both passed the `if (this.batchTesting)` check
+    // and launched overlapping probe storms.
     this.batchTesting = true;
-    this.batchTestStatusText = '正在测速 (0/' + names.length.toString() + ')…';
+    this.batchTestStatusText = '正在准备测速…';
     this.publish();
-    CoreServices.logger.info(TAG, 'batch ping start: ' + names.length.toString() + ' targets');
-    const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
-    // iter34a: the summary MUST be derived from the probe OUTCOMES. In CHAINED
-    // mode `names` are structured chain names while `this.nodes` holds plain
-    // names, so any name-based recount (findNodeByName) matched zero rows and
-    // pinned the caption at `0 / 49 可用` even when dozens probed alive.
-    const probeResults: Array<number> = [];
     let replenishHandled: boolean = false;
     // iter31g: `batchTesting` stays held across the replenish pass too. The
     // replenish can hot-reload the kernel for several seconds; releasing the
     // guard before it finishes would let a second 全部测速 tap overlap it.
     try {
+      // P1-APP-2: probe the SAME live targets the runtime uses. In CHAINED mode
+      // these are the real 2-hop `落地出口 | ...` chains (ProxyManager.pingNode
+      // maps the results back onto the plain rows); otherwise the prioritized
+      // 60-candidate pool spread across every airport.
+      const probeTargets: Array<string> = await this.proxyManager.getProbeTargets();
+      const names: Array<string> = probeTargets.length > BATCH_PING_LIMIT
+        ? probeTargets.slice(0, BATCH_PING_LIMIT) : probeTargets;
+      if (names.length === 0) {
+        this.batchTestStatusText = '';
+        this.toast('暂无可测速节点');
+        return;
+      }
+      this.batchTestStatusText = '正在测速 (0/' + names.length.toString() + ')…';
+      this.publish();
+      CoreServices.logger.info(TAG, 'batch ping start: ' + names.length.toString() + ' targets');
+      const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
+      // iter34a: the summary MUST be derived from the probe OUTCOMES. In CHAINED
+      // mode `names` are structured chain names while `this.nodes` holds plain
+      // names, so any name-based recount (findNodeByName) matched zero rows and
+      // pinned the caption at `0 / 49 可用` even when dozens probed alive.
+      const probeResults: Array<number> = [];
       try {
         await runBoundedBatch<string>(names, BATCH_PING_CONCURRENCY,
           async (nodeName: string, index: number): Promise<void> => {
@@ -3016,6 +3749,11 @@ export class AppCoordinator {
             // Count the outcome BEFORE any mirroring/publishing work so a
             // failed sync can never drop a completed probe from the summary.
             probeResults.push(delay);
+            if (delay === PROBE_OFFLINE) {
+              // Controller-offline is not a node verdict: never record a fake
+              // timeout or paint a 超时 row for a probe that never ran.
+              return;
+            }
             this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
             if (collector.record(nodeName, delay)) {
               // Update the live caption BEFORE the flush publish so the UI
@@ -3096,6 +3834,10 @@ export class AppCoordinator {
             delay = await this.proxyManager.pingNode(nodeName);
           } catch (err) {
             delay = -1;
+          }
+          if (delay === PROBE_OFFLINE) {
+            // Controller-offline is not a node verdict: skip the sample.
+            return;
           }
           this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
           if (delay > 0) {
@@ -3189,11 +3931,46 @@ export class AppCoordinator {
   // subscriptions
   // --------------------------------------------------------------------------
 
-  private async restartIfRunning(): Promise<boolean> {
-    if (this.proxyManager.getSnapshot().state === ProxyRuntimeState.RUNNING) {
-      return await this.proxyManager.restartIfRunning();
+  /**
+   * Post-persist kernel apply for config / subscription changes.
+   *
+   *  - RUNNING  -> reload so the new config is embedded;
+   *  - ERROR    -> actively boot (this is the `内核未重启` / stuck-ERROR fix:
+   *                the old code skipped the restart because state !== RUNNING
+   *                and left the runtime dead);
+   *  - IDLE + proxy still required -> boot as well;
+   *  - intentional DIRECT -> persist only.
+   *
+   * A failed restart lands in ERROR and is followed by ONE clean boot retry.
+   */
+  private async applyKernelConfigChange(): Promise<KernelReloadOutcome> {
+    if (this.proxyManager.isBusy()) {
+      return buildKernelReloadOutcome(false, true);
     }
-    return true;
+    const action: ConfigApplyAction = resolveConfigApplyAction(
+      this.proxyManager.getSnapshot().state, this.proxyRequired, this.manualDirectIntent);
+    if (action === ConfigApplyAction.RESTART) {
+      const restarted: boolean = await this.proxyManager.restartIfRunning();
+      if (restarted) {
+        return buildKernelReloadOutcome(true, false);
+      }
+      if (this.proxyManager.isBusy()) {
+        // Refused because a lifecycle op still owns the kernel: the queue
+        // retries once after it goes idle rather than reporting a false
+        // 内核重启未完成.
+        return buildKernelReloadOutcome(false, true);
+      }
+      if (this.proxyRequired && !this.manualDirectIntent) {
+        const recovery: EnableTransitionOutcome = await this.enableKernelWithRecovery(false);
+        return buildKernelReloadOutcome(recovery.ok, recovery.busy);
+      }
+      return buildKernelReloadOutcome(false, false);
+    }
+    if (action === ConfigApplyAction.ENABLE) {
+      const recovery: EnableTransitionOutcome = await this.enableKernelWithRecovery(false);
+      return buildKernelReloadOutcome(recovery.ok, recovery.busy);
+    }
+    return buildKernelReloadOutcome(true, false);
   }
 
   /**
@@ -3202,27 +3979,40 @@ export class AppCoordinator {
    * The multi-airport mihomo config embeds every provider at start time, so
    * the running kernel only sees added/removed/refreshed nodes after a
    * restart. notifyPoolChanged() owns that decision (RUNNING + idle guard,
-   * busy deferral) and runs in the background so the subscription sheet
-   * never blocks on a kernel stop/start cycle.
+   * busy deferral) and runs through the lifecycle queue so it can never
+   * overlap a user toggle/config save.
    */
   private notifyPoolChangedSafe(): void {
-    this.proxyManager.notifyPoolChanged().catch((): void => {
-      CoreServices.logger.warn(TAG,
-        'notifyPoolChanged failed; pool reload deferred to next lifecycle op');
-    });
+    this.lifecycleQueue.enqueue(PROXY_LANE_POOL, 'pool-changed',
+      async (seq: number): Promise<ProxyTransitionResult> => {
+        if (this.disposed) {
+          return proxyTransitionDone();
+        }
+        try {
+          await this.proxyManager.notifyPoolChanged();
+        } catch (err) {
+          CoreServices.logger.warn(TAG,
+            'notifyPoolChanged failed; pool reload deferred to next lifecycle op');
+        }
+        return proxyTransitionDone();
+      });
   }
 
   /**
    * Add a subscription. Returns '' on success or a concrete error string
    * (also toasted) so the sheet can surface it and reset its submitting state.
-   * The mihomo kernel MUST be loaded before normalizeSubscription runs.
+   * A URL import needs the mihomo kernel loaded before normalizeSubscription
+   * runs; a direct paste (`isRaw`) parses through the pure-TS fallback (see
+   * SubscriptionLoader.normalizeAndParse) and MUST stay importable while the
+   * kernel is unavailable — requiring a dlopen here only blocked saving a
+   * subscription the user already had in hand.
    */
   async addSubscription(name: string, urlOrRaw: string, isRaw: boolean): Promise<string> {
     const subs: Subscriptions | null = this.subs;
     if (subs === null) {
       return '服务未初始化';
     }
-    if (!this.proxyManager.ensureCoreLoaded()) {
+    if (!isRaw && !this.proxyManager.ensureCoreLoaded()) {
       const loadError: string = '内核加载失败';
       this.toast('添加订阅失败：' + loadError);
       return loadError;
@@ -3312,15 +4102,92 @@ export class AppCoordinator {
     if (subs === null) {
       return;
     }
-    await subs.setActive(id);
-    await subs.getActiveData();
-    this.refreshProxyData();
+    let restarted: boolean = true;
+    const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
+      PROXY_LANE_SUBSCRIPTION_ACTIVE, 'activate-subscription',
+      async (seq: number): Promise<ProxyTransitionResult> => {
+        const outcome: SubscriptionTransitionOutcome =
+          await this.runActivateSubscriptionTransition(subs, id, seq);
+        restarted = outcome.restarted;
+        return outcome.result;
+      });
+    if (completion.result.outcome === ProxyTransitionOutcome.SUPERSEDED ||
+      this.lifecycleQueue.isSupersededInLane(PROXY_LANE_SUBSCRIPTION_ACTIVE,
+        completion.seq)) {
+      return;
+    }
     // P2-21: the switch IS persisted; only the live kernel reload can be
     // refused (busy) or fail. Never toast a false live success.
-    const restarted: boolean = await this.restartIfRunning();
-    this.refreshProxyData();
-    this.toast(formatSubscriptionActivatedToast(restarted));
-    this.publish();
+    if (completion.result.outcome === ProxyTransitionOutcome.BUSY) {
+      this.toast(formatSubscriptionActivatedToast(false));
+    } else if (completion.result.outcome === ProxyTransitionOutcome.FAILED) {
+      this.toast(formatSubscriptionActivatedToast(false));
+    } else {
+      this.toast(formatSubscriptionActivatedToast(restarted));
+    }
+  }
+
+  private async runActivateSubscriptionTransition(subs: Subscriptions, id: string,
+    seq: number): Promise<SubscriptionTransitionOutcome> {
+    if (this.disposed) {
+      return this.subscriptionTransitionOutcome(proxyTransitionDone(), true);
+    }
+    try {
+      await subs.setActive(id);
+      await subs.getActiveData();
+      this.refreshProxyData();
+      if (this.disposed) {
+        return this.subscriptionTransitionOutcome(proxyTransitionDone(), true);
+      }
+      if (this.proxyManager.isBusy()) {
+        return this.subscriptionTransitionOutcome(proxyTransitionBusy(), false);
+      }
+      // A newer activation is already queued: it will reload the final active
+      // subscription. Do not drop live connections for a stale one.
+      if (this.lifecycleQueue.isSupersededInLane(PROXY_LANE_SUBSCRIPTION_ACTIVE, seq) &&
+        this.lifecycleQueue.hasPendingForLane(PROXY_LANE_SUBSCRIPTION_ACTIVE)) {
+        this.publish();
+        return this.subscriptionTransitionOutcome(proxyTransitionDone(), true);
+      }
+      // CHAINED builds its config from the ENABLED pool, not the single
+      // active subscription, so an active switch normally changes nothing in
+      // the kernel. Use the signature-guarded pool reload there (zero
+      // disconnect unless the duplicate-name ordering really changed);
+      // STANDARD still needs the full restart, and ERROR/IDLE keep the
+      // existing recovery path.
+      let reload: KernelReloadOutcome;
+      const runtimeNow: ProxySnapshot = this.proxyManager.getSnapshot();
+      if (subscriptionActivationUsesPoolSignatureGuard(runtimeNow.mode, runtimeNow.state)) {
+        await this.proxyManager.notifyPoolChanged();
+        reload = buildKernelReloadOutcome(
+          this.proxyManager.getSnapshot().state !== ProxyRuntimeState.ERROR, false);
+      } else {
+        reload = await this.applyKernelConfigChange();
+      }
+      if (reload.busy) {
+        return this.subscriptionTransitionOutcome(proxyTransitionBusy(), false);
+      }
+      this.refreshProxyData();
+      this.refreshGateView();
+      this.publish();
+      return this.subscriptionTransitionOutcome(
+        reload.restarted ? proxyTransitionDone() : proxyTransitionFailed(''),
+        reload.restarted);
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'activate subscription failed: ' + this.errText(err));
+      this.refreshProxyData();
+      this.publish();
+      return this.subscriptionTransitionOutcome(proxyTransitionFailed(''), false);
+    }
+  }
+
+  private subscriptionTransitionOutcome(result: ProxyTransitionResult,
+    restarted: boolean): SubscriptionTransitionOutcome {
+    const outcome: SubscriptionTransitionOutcome = {
+      result: result,
+      restarted: restarted
+    };
+    return outcome;
   }
 
   async deleteSubscription(id: string): Promise<void> {
@@ -3345,19 +4212,46 @@ export class AppCoordinator {
    * surfaced here instead of leaving the user with an unexplained empty pool.
    */
   async setSubscriptionEnabled(id: string, enabled: boolean): Promise<void> {
-    try {
-      const before: string = this.proxyManager.getSnapshot().lastError;
-      await this.proxyManager.setSubscriptionEnabled(id, enabled);
-      this.refreshProxyData();
-      const after: string = this.proxyManager.getSnapshot().lastError;
-      if (after.length > 0 && after !== before) {
-        this.toast(toUserFacingProxyError(after));
-      }
-    } catch (err) {
-      // Persist / pool rebuild failures must surface as a sanitized toast,
-      // never as an unhandled rejection from the fire-and-forget UI wiring.
-      CoreServices.logger.warn(TAG, 'setSubscriptionEnabled failed');
+    let errorText: string = '';
+    let failed: boolean = false;
+    const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
+      PROXY_LANE_SUBSCRIPTION_ENABLED + id, 'subscription-enabled',
+      async (seq: number): Promise<ProxyTransitionResult> => {
+        if (this.disposed) {
+          return proxyTransitionDone();
+        }
+        if (this.proxyManager.isBusy()) {
+          return proxyTransitionBusy();
+        }
+        try {
+          const before: string = this.proxyManager.getSnapshot().lastError;
+          await this.proxyManager.setSubscriptionEnabled(id, enabled);
+          this.refreshProxyData();
+          const after: string = this.proxyManager.getSnapshot().lastError;
+          if (after.length > 0 && after !== before) {
+            errorText = after;
+          }
+          this.publish();
+          return proxyTransitionDone();
+        } catch (err) {
+          // Persist / pool rebuild failures must surface as a sanitized toast,
+          // never as an unhandled rejection from the fire-and-forget wiring.
+          CoreServices.logger.warn(TAG, 'setSubscriptionEnabled failed');
+          failed = true;
+          return proxyTransitionFailed('切换订阅状态失败，请重试');
+        }
+      });
+    if (completion.result.outcome === ProxyTransitionOutcome.SUPERSEDED ||
+      this.lifecycleQueue.isSupersededInLane(PROXY_LANE_SUBSCRIPTION_ENABLED + id,
+        completion.seq)) {
+      return;
+    }
+    if (completion.result.outcome === ProxyTransitionOutcome.BUSY) {
+      this.toast('订阅状态切换繁忙，请稍后重试');
+    } else if (failed || completion.result.outcome === ProxyTransitionOutcome.FAILED) {
       this.toast('切换订阅状态失败，请重试');
+    } else if (errorText.length > 0) {
+      this.toast(toUserFacingProxyError(errorText));
     }
     this.publish();
   }
@@ -3395,19 +4289,50 @@ export class AppCoordinator {
 
   /** P1-APP-6: fire-and-forget boot of the just-required proxy/chain. */
   private kickProxyAcquisition(): void {
-    const acquisition: Promise<void> = this.automationConfig.enabled
-      ? this.proxyManager.applyAutomationNow().then((): void => {
-      })
-      : this.proxyManager.enable().then((): void => {
+    this.lifecycleQueue.enqueue(PROXY_LANE_AUTOMATION, 'automation-acquire',
+      async (seq: number): Promise<ProxyTransitionResult> => {
+        if (this.disposed) {
+          return proxyTransitionDone();
+        }
+        if (this.proxyManager.isBusy()) {
+          return proxyTransitionBusy();
+        }
+        try {
+          // Read the LATEST automation policy at execution time: rapid saves
+          // coalesce into this one intent, so the newest switch decides.
+          if (this.automationConfig.enabled) {
+            await this.proxyManager.applyAutomationNow();
+            this.refreshProxyData();
+            this.syncProxyRequirementFromRuntime();
+            // An automation KEEP decision leaves a dead/idle runtime alone;
+            // the saved manual setting still demands a proxy, so boot it
+            // instead of spinning behind the fail-closed gate forever.
+            if (shouldFallbackEnableOnRetry(this.proxyRequired,
+              this.proxyManager.getSnapshot().state)) {
+              const enableOutcome: EnableTransitionOutcome =
+                await this.enableKernelWithRecovery(true);
+              if (enableOutcome.busy) {
+                return proxyTransitionBusy();
+              }
+            }
+          } else {
+            const enableOutcome: EnableTransitionOutcome =
+              await this.enableKernelWithRecovery(true);
+            if (enableOutcome.busy) {
+              return proxyTransitionBusy();
+            }
+          }
+        } catch (err) {
+          CoreServices.logger.warn(TAG,
+            'proxy acquisition kick failed: ' + this.errText(err));
+          return proxyTransitionFailed(redactSensitiveText(this.errText(err)));
+        }
+        this.refreshProxyData();
+        this.syncProxyRequirementFromRuntime();
+        this.refreshGateView();
+        this.publish();
+        return proxyTransitionDone();
       });
-    acquisition.then((): void => {
-      this.refreshProxyData();
-      this.syncProxyRequirementFromRuntime();
-      this.refreshGateView();
-      this.publish();
-    }).catch((err: Object): void => {
-      CoreServices.logger.warn(TAG, 'proxy acquisition kick failed: ' + this.errText(err));
-    });
   }
 
   private cloneAutomationState(state: UiNetworkAutomationState): UiNetworkAutomationState {
@@ -3517,14 +4442,40 @@ export class AppCoordinator {
   }
 
   async runAutomationNow(): Promise<void> {
-    const decision = await this.proxyManager.applyAutomationNow();
-    this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
-    this.automationState =
-      mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
-    this.refreshProxyData();
-    this.syncProxyRequirementFromRuntime();
-    this.refreshGateView();
-    this.toast(formatDecisionText(decision));
+    let decisionText: string = '';
+    const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
+      PROXY_LANE_AUTOMATION, 'automation-now',
+      async (seq: number): Promise<ProxyTransitionResult> => {
+        if (this.disposed) {
+          return proxyTransitionDone();
+        }
+        if (this.proxyManager.isBusy()) {
+          return proxyTransitionBusy();
+        }
+        try {
+          const decision: AutomationDecision =
+            await this.proxyManager.applyAutomationNow();
+          decisionText = formatDecisionText(decision);
+        } catch (err) {
+          CoreServices.logger.warn(TAG, 'automation apply failed: ' + this.errText(err));
+          return proxyTransitionFailed(redactSensitiveText(this.errText(err)));
+        }
+        this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
+        this.automationState =
+          mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
+        this.refreshProxyData();
+        this.syncProxyRequirementFromRuntime();
+        this.refreshGateView();
+        this.publish();
+        return proxyTransitionDone();
+      });
+    if (completion.result.outcome === ProxyTransitionOutcome.COMPLETED &&
+      !this.lifecycleQueue.isSupersededInLane(PROXY_LANE_AUTOMATION, completion.seq)) {
+      this.toast(decisionText);
+    } else if (completion.result.outcome === ProxyTransitionOutcome.BUSY &&
+      !this.lifecycleQueue.isSupersededInLane(PROXY_LANE_AUTOMATION, completion.seq)) {
+      this.toast('代理切换繁忙，请稍后重试');
+    }
     this.publish();
   }
 
@@ -3575,6 +4526,49 @@ export class AppCoordinator {
     this.publish();
   }
 
+  /**
+   * Iter 51: update ONE optional screening/rules toggle on the draft. The
+   * SmartFilterPanel calls this for multi-verify / scoring / advanced rules;
+   * persistence still happens through saveFilterConfig() (保存偏好), exactly
+   * like every other draft field.
+   */
+  updateFilterToggle(key: string, enabled: boolean): void {
+    const next: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
+    if (key === 'enableMultiVerify') {
+      next.enableMultiVerify = enabled;
+    } else if (key === 'enableScoring') {
+      next.enableScoring = enabled;
+    } else if (key === 'enableAdvancedRules') {
+      next.enableAdvancedRules = enabled;
+    } else {
+      return;
+    }
+    this.filterDraft = next;
+    this.publish();
+  }
+
+  /**
+   * Iter 51: the auto-silent-screen switch is a live runtime policy, not just
+   * a draft field. Apply it to the manager IMMEDIATELY and persist it, so a
+   * toggle takes effect on the very next sticky tick instead of waiting for
+   * 保存偏好. The kernel is untouched (zero disconnect).
+   */
+  async setAutoSilentScreenEnabled(enabled: boolean): Promise<void> {
+    const draft: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
+    draft.autoSilentScreen = enabled;
+    this.filterDraft = draft;
+    const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterConfig);
+    committed.autoSilentScreen = enabled;
+    this.filterConfig = committed;
+    this.syncSilentScreenPolicy(committed);
+    this.publish();
+    try {
+      await CoreServices.prefs.putString(FILTER_CONFIG_JSON, JSON.stringify(committed));
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'persist auto-silent toggle failed');
+    }
+  }
+
   async setChainEnabled(enabled: boolean): Promise<void> {
     const next: ChainAdvancedConfig = this.cloneChainConfig(this.chainConfig);
     next.enabled = enabled;
@@ -3584,31 +4578,90 @@ export class AppCoordinator {
   /**
    * Persist the chain config. A non-empty plaintext secret (or a draft field
    * that is not yet a HUKS envelope) is encrypted via the vault first; cipher
-   * payloads are never logged. Applies the mode switch and restarts if running.
+   * payloads are never logged. Applies the mode switch and restarts/recover
+   * the kernel through the serialized lifecycle queue.
    */
   async saveChainConfig(config: ChainAdvancedConfig, newPlainSecret: string): Promise<void> {
     const settings: ProxySettingsStore | null = this.settings;
     if (settings === null) {
       return;
     }
+    const next: ChainAdvancedConfig = this.cloneChainConfig(config);
+    // Landing HTTP credentials are routinely copy-pasted with a trailing
+    // space/newline. Trim ONCE here so the persisted config, the mihomo
+    // basic-auth header and buildChainInjection() all see the exact same
+    // username; the secret itself is never trimmed (spaces are legal).
+    next.landing.username = normalizeLandingUsername(next.landing.username);
+    // P2-APP-3: an enabled chain with an incomplete landing endpoint can
+    // never boot; reject the save instead of persisting a config that the
+    // fail-closed injection gate will refuse later.
+    if (!chainLandingComplete(next)) {
+      this.chainError = '落地配置不完整，请填写落地服务器与端口后再保存';
+      this.toast(this.chainError);
+      return;
+    }
+    // Optimistic projection: the toggle/save reflects the user's action in
+    // the same frame; the queue serializes persistence + kernel apply behind
+    // any in-flight transition and coalesces rapid repeated saves latest-wins.
+    this.chainConfig = next;
+    const requestSeq: number = ++this.chainSaveRequestSeq;
     this.chainSaving = true;
     this.chainError = '';
     this.publish();
-    try {
-      const next: ChainAdvancedConfig = this.cloneChainConfig(config);
-      // Landing HTTP credentials are routinely copy-pasted with a trailing
-      // space/newline. Trim ONCE here so the persisted config, the mihomo
-      // basic-auth header and buildChainInjection() all see the exact same
-      // username; the secret itself is never trimmed (spaces are legal).
-      next.landing.username = normalizeLandingUsername(next.landing.username);
-      // P2-APP-3: an enabled chain with an incomplete landing endpoint can
-      // never boot; reject the save instead of persisting a config that the
-      // fail-closed injection gate will refuse later.
-      if (!chainLandingComplete(next)) {
-        this.chainError = '落地配置不完整，请填写落地服务器与端口后再保存';
-        this.toast(this.chainError);
-        return;
+    let modeApplied: boolean = true;
+    let restarted: boolean = true;
+    let applyError: string = '';
+    const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
+      PROXY_LANE_CHAIN, 'chain-config',
+      async (seq: number): Promise<ProxyTransitionResult> => {
+        const outcome: ChainConfigTransitionOutcome =
+          await this.runChainConfigTransition(next, newPlainSecret, seq);
+        modeApplied = outcome.modeApplied;
+        restarted = outcome.restarted;
+        applyError = outcome.error;
+        return outcome.result;
+      });
+    const dropped: boolean =
+      completion.result.outcome === ProxyTransitionOutcome.SUPERSEDED;
+    const stale: boolean =
+      this.lifecycleQueue.isSupersededInLane(PROXY_LANE_CHAIN, completion.seq);
+    if (requestSeq === this.chainSaveRequestSeq) {
+      this.chainSaving = false;
+    }
+    if (!dropped) {
+      if (completion.result.outcome === ProxyTransitionOutcome.BUSY) {
+        // The config IS persisted; only the live reload was refused. Suppress
+        // the partial toast when a newer save already owns the final state.
+        if (!stale) {
+          this.toast(formatConfigSavedToast('链式配置', false, false));
+        }
+      } else if (completion.result.outcome === ProxyTransitionOutcome.FAILED) {
+        if (!stale) {
+          this.chainError = applyError.length > 0 ? applyError : '保存失败，请重试';
+          this.toast(this.chainError);
+        }
+      } else if (modeApplied && restarted) {
+        // A persisted success is never misleading, even when superseded.
+        this.toast(formatConfigSavedToast('链式配置', true, true));
+      } else if (!stale) {
+        this.toast(formatConfigSavedToast('链式配置', modeApplied, restarted));
       }
+    }
+    this.publish();
+  }
+
+  /** One serialized chain-config persist + mode-switch + kernel-apply pass. */
+  private async runChainConfigTransition(next: ChainAdvancedConfig,
+    newPlainSecret: string, seq: number): Promise<ChainConfigTransitionOutcome> {
+    const settings: ProxySettingsStore | null = this.settings;
+    if (settings === null || this.disposed) {
+      return this.chainTransitionOutcome(proxyTransitionDone(), true, true, '');
+    }
+    // Capture the kernel baseline BEFORE persisting: a manager-internal boot
+    // that reaches RUNNING during the disk write must not retroactively make
+    // this save look like a no-op (that would leave the old config live).
+    const appliedSignatureBefore: string = this.appliedChainConfigSignature;
+    try {
       // Shared save plan (pure): an explicitly entered secret is ALWAYS
       // re-encrypted into the protocol-appropriate field; an untouched edit
       // (empty newPlainSecret) preserves the existing HUKS envelope 100%
@@ -3635,37 +4688,96 @@ export class AppCoordinator {
           next.landing.uuidOrSecretEncrypted = '';
         }
       }
-      // P2-APP-3: skip the kernel restart when nothing actually changed
-      // (saving the same draft twice must not drop live connections).
-      const persisted: ChainAdvancedConfig = settings.getCached().chainAdvanced;
-      const unchanged: boolean = chainConfigsEqual(persisted, next);
       await settings.saveChainAdvanced(next);
-      this.chainConfig = next;
-      const wasRunning: boolean = this.proxyManager.getSnapshot().state === ProxyRuntimeState.RUNNING;
+      // Last-exit memory: 链式代理开关 = an explicit CHAINED/STANDARD choice.
+      // Persisted with the config so a cold start restores it exactly, never
+      // flipping because a landing server happens to be saved.
+      await this.persistLastProxyMode(lastProxyModeForChainEnabled(next.enabled));
+      // A newer save may already have projected its own (newer) draft while
+      // this one ran: never regress the UI to the older config.
+      if (!this.lifecycleQueue.isSupersededInLane(PROXY_LANE_CHAIN, seq)) {
+        this.chainConfig = next;
+      }
+      if (this.disposed) {
+        return this.chainTransitionOutcome(proxyTransitionDone(), true, true, '');
+      }
+      if (this.proxyManager.isBusy()) {
+        return this.chainTransitionOutcome(proxyTransitionBusy(), false, false, '');
+      }
+      // A newer save is already queued: it persists and applies the final
+      // config, so restarting for this stale one would only drop connections.
+      if (this.lifecycleQueue.isSupersededInLane(PROXY_LANE_CHAIN, seq) &&
+        this.lifecycleQueue.hasPendingForLane(PROXY_LANE_CHAIN)) {
+        this.refreshProxyData();
+        this.publish();
+        return this.chainTransitionOutcome(proxyTransitionDone(), true, true, '');
+      }
+      // P2-APP-3: compare against the config the RUNNING kernel actually
+      // embeds (not the just-persisted cache), so a BUSY retry still reloads
+      // and saving the same draft twice never drops live connections.
+      const unchanged: boolean = JSON.stringify(next) === appliedSignatureBefore;
+      const stateBefore: ProxyRuntimeState = this.proxyManager.getSnapshot().state;
+      const wasRunning: boolean = stateBefore === ProxyRuntimeState.RUNNING;
       const previousMode: ProxyMode = this.proxySnapshot.mode;
       const nextMode: ProxyMode = next.enabled ? ProxyMode.CHAINED : ProxyMode.STANDARD;
       // P2-21: the facade's setMode() is void and SILENTLY refuses while
       // another lifecycle op owns the kernel (it also reverts an internal
-      // restart failure). Snapshot busy first and inspect the post-call
-      // runtime state so both a refused switch and a failed restart are
-      // reported honestly instead of a false 链式配置已保存.
-      const busyBefore: boolean = this.proxyManager.isBusy();
+      // restart failure). Inspect the post-call runtime state so both a
+      // refused switch and a failed restart are reported honestly.
       await this.proxyManager.setMode(nextMode);
-      const modeOk: boolean = modeSwitchApplied(previousMode, nextMode, busyBefore,
-        wasRunning, this.proxyManager.getSnapshot().state);
+      const stateAfterMode: ProxyRuntimeState = this.proxyManager.getSnapshot().state;
+      let modeApplied: boolean = modeSwitchApplied(previousMode, nextMode, false,
+        wasRunning, stateAfterMode);
       let restarted: boolean = true;
-      if (wasRunning && previousMode === nextMode && !unchanged) {
-        restarted = await this.proxyManager.restartIfRunning();
+      if (stateAfterMode === ProxyRuntimeState.RUNNING) {
+        if (previousMode === nextMode && !unchanged) {
+          restarted = await this.proxyManager.restartIfRunning();
+        }
+        // A mode change already restarted inside setMode(); its success is
+        // exactly `stateAfterMode === RUNNING`.
+        if (!restarted && this.proxyRequired && !this.manualDirectIntent) {
+          const recovery: EnableTransitionOutcome = await this.enableKernelWithRecovery(false);
+          if (recovery.busy) {
+            return this.chainTransitionOutcome(proxyTransitionBusy(), modeApplied, false, '');
+          }
+          restarted = recovery.ok;
+        }
+      } else {
+        // ERROR / IDLE: actively recover instead of leaving the runtime dead
+        // because `state !== RUNNING` (the old 内核未重启 wedge).
+        const reload: KernelReloadOutcome = await this.applyKernelConfigChange();
+        if (reload.busy) {
+          return this.chainTransitionOutcome(proxyTransitionBusy(), modeApplied, false, '');
+        }
+        restarted = reload.restarted;
+        // setMode() REVERTS a failed mode switch, so report the mode that is
+        // actually live after the recovery attempt (never a false success).
+        modeApplied = modeApplied &&
+          this.proxyManager.getSnapshot().mode === nextMode;
       }
       this.refreshProxyData();
-      this.toast(formatConfigSavedToast('链式配置', modeOk, restarted));
-    } catch (err) {
-      this.chainError = '保存失败：' + this.errText(err);
-      this.toast(this.chainError);
-    } finally {
-      this.chainSaving = false;
+      this.refreshGateView();
       this.publish();
+      return this.chainTransitionOutcome(
+        restarted ? proxyTransitionDone() : proxyTransitionFailed(''),
+        modeApplied, restarted, '');
+    } catch (err) {
+      const message: string = '保存失败：' + this.errText(err);
+      this.refreshProxyData();
+      this.publish();
+      return this.chainTransitionOutcome(proxyTransitionFailed(message), false, false, message);
     }
+  }
+
+  private chainTransitionOutcome(result: ProxyTransitionResult, modeApplied: boolean,
+    restarted: boolean, error: string): ChainConfigTransitionOutcome {
+    const outcome: ChainConfigTransitionOutcome = {
+      result: result,
+      modeApplied: modeApplied,
+      restarted: restarted,
+      error: error
+    };
+    return outcome;
   }
 
   async runHopAttributionProbe(): Promise<void> {
@@ -3685,15 +4797,34 @@ export class AppCoordinator {
     }
     const result: HopAttributionResult = await attributeChainHealth(chainName, frontName,
       (name: string): Promise<number> => this.proxyManager.pingNode(name));
-    const next: ProxySnapshot = copyProxySnapshot(this.proxySnapshot);
-    next.attribution = result;
-    this.proxySnapshot = next;
+    // Publish through the MANAGER, not just the coordinator copy: the next
+    // manager publish (traffic tick / heartbeat / any state change) replaces
+    // `proxySnapshot` with the manager snapshot, which used to silently revert
+    // this 链路检测 verdict to the stale attribution.
+    this.proxyManager.applyExternalAttribution(result);
+    this.proxySnapshot = this.withActiveSubscription(this.proxyManager.getSnapshot());
     this.publish();
   }
 
   // --------------------------------------------------------------------------
   // smart screening
   // --------------------------------------------------------------------------
+
+  /**
+   * Iter 51: the currently known-alive pool rows (positive measured delay).
+   * Passed to ScreeningPipeline as `previousVetted` so a sweep that finds no
+   * qualified node preserves the existing list instead of wiping it.
+   */
+  private collectPreviouslyVettedNodes(): Array<ProxyNode> {
+    const out: Array<ProxyNode> = [];
+    for (let i = 0; i < this.nodes.length; i++) {
+      const node: ProxyNode = this.nodes[i];
+      if (node.delayMs > 0) {
+        out.push(copyProxyNode(node));
+      }
+    }
+    return out;
+  }
 
   /**
    * P1-APP-2: map live chain targets onto typed screening candidates.
@@ -3719,7 +4850,7 @@ export class AppCoordinator {
     return out;
   }
 
-  async startSmartScreening(): Promise<void> {
+  async startSmartScreening(overrideConfig?: NodeFilterConfig): Promise<void> {
     if (this.screeningActive) {
       return;
     }
@@ -3729,6 +4860,17 @@ export class AppCoordinator {
       this.toast('请先开启代理再筛查');
       return;
     }
+    // Iter 51: screen the EXACT draft the user is looking at (including the
+    // multi-verify / scoring / advanced-rules toggles). A zero-arg caller
+    // (older wiring) falls back to the current draft.
+    const effectiveConfig: NodeFilterConfig = this.cloneFilterConfig(
+      overrideConfig !== undefined ? overrideConfig : this.filterDraft);
+    effectiveConfig.autoSilentScreen = effectiveConfig.autoSilentScreen !== false;
+    effectiveConfig.minAliveThreshold =
+      this.clampMinAliveThreshold(effectiveConfig.minAliveThreshold);
+    effectiveConfig.enableMultiVerify = effectiveConfig.enableMultiVerify === true;
+    effectiveConfig.enableScoring = effectiveConfig.enableScoring === true;
+    effectiveConfig.enableAdvancedRules = effectiveConfig.enableAdvancedRules === true;
     this.screeningActive = true;
     this.hasPendingScreeningResult = false;
     this.screeningReport = null;
@@ -3747,7 +4889,7 @@ export class AppCoordinator {
     const token: CancellationToken = new CancellationToken();
     this.screeningToken = token;
     const pipeline: ScreeningPipeline = new ScreeningPipeline(
-      this.filterConfig,
+      effectiveConfig,
       (name: string, url: string, timeoutMs: number): Promise<number> =>
         this.proxyManager.probeDelay(name, url, timeoutMs),
       token,
@@ -3759,7 +4901,9 @@ export class AppCoordinator {
       },
       SCREENING_SLOTS,
       DEFAULT_CONCURRENCY);
-    const previous: Array<ProxyNode> = [];
+    // Iter 51: a full 0-alive sweep must never erase the known-good list.
+    // Hand the pipeline the REAL currently-alive nodes as `previousVetted`.
+    const previous: Array<ProxyNode> = this.collectPreviouslyVettedNodes();
     try {
       // P1-APP-2: CHAINED mode screens the live landing-chain targets (the
       // real 2-hop routes), never the plain 1-hop subscription names.
@@ -3902,27 +5046,115 @@ export class AppCoordinator {
   }
 
   async saveFilterConfig(config: NodeFilterConfig): Promise<void> {
+    this.filterDraft = this.cloneFilterConfig(config);
+    const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
+    const requestSeq: number = ++this.filterSaveRequestSeq;
     this.filterSaving = true;
     this.filterError = '';
     this.publish();
+    let restarted: boolean = true;
+    let applyError: string = '';
+    const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
+      PROXY_LANE_FILTER, 'filter-config',
+      async (seq: number): Promise<ProxyTransitionResult> => {
+        const outcome: FilterConfigTransitionOutcome =
+          await this.runFilterConfigTransition(committed, seq);
+        restarted = outcome.restarted;
+        applyError = outcome.error;
+        return outcome.result;
+      });
+    const dropped: boolean =
+      completion.result.outcome === ProxyTransitionOutcome.SUPERSEDED;
+    const stale: boolean =
+      this.lifecycleQueue.isSupersededInLane(PROXY_LANE_FILTER, completion.seq);
+    if (requestSeq === this.filterSaveRequestSeq) {
+      this.filterSaving = false;
+    }
+    if (!dropped) {
+      if (completion.result.outcome === ProxyTransitionOutcome.BUSY) {
+        if (!stale) {
+          this.toast(formatConfigSavedToast('筛选配置', true, false));
+        }
+      } else if (completion.result.outcome === ProxyTransitionOutcome.FAILED) {
+        if (!stale) {
+          this.filterError = applyError.length > 0 ? applyError : '保存失败，请重试';
+          this.toast(this.filterError);
+        }
+      } else if (restarted) {
+        // A persisted success is never misleading, even when superseded.
+        this.toast(formatConfigSavedToast('筛选配置', true, true));
+      } else if (!stale) {
+        this.toast(formatConfigSavedToast('筛选配置', true, false));
+      }
+    }
+    this.publish();
+  }
+
+  /** One serialized filter-config persist + live kernel apply pass. */
+  private async runFilterConfigTransition(committed: NodeFilterConfig,
+    seq: number): Promise<FilterConfigTransitionOutcome> {
+    if (this.disposed) {
+      return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
+    }
     try {
-      this.filterDraft = this.cloneFilterConfig(config);
-      const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
       await CoreServices.prefs.putString(FILTER_CONFIG_JSON, JSON.stringify(committed));
       this.filterConfig = committed;
+      // The auto-silent toggle takes effect as soon as the save commits; the
+      // screening engine reads the committed config, so no kernel restart is
+      // needed for this field alone.
+      this.syncSilentScreenPolicy(committed);
+      if (this.disposed) {
+        return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
+      }
+      if (this.proxyManager.isBusy()) {
+        return this.filterTransitionOutcome(proxyTransitionBusy(), false, '');
+      }
+      // A newer filter save is already queued: it applies the final policy.
+      if (this.lifecycleQueue.isSupersededInLane(PROXY_LANE_FILTER, seq) &&
+        this.lifecycleQueue.hasPendingForLane(PROXY_LANE_FILTER)) {
+        this.publish();
+        return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
+      }
       // The committed filter participates in chain building / screening, and
-      // a RUNNING kernel embeds it at config-build time: apply it live.
-      const restarted: boolean = await this.restartIfRunning();
-      // P2-21: the filter IS persisted; only the live kernel reload may have
-      // been refused because another lifecycle op owns it (or failed).
-      this.toast(formatConfigSavedToast('筛选配置', true, restarted));
-    } catch (err) {
-      this.filterError = '保存失败：' + this.errText(err);
-      this.toast(this.filterError);
-    } finally {
-      this.filterSaving = false;
+      // a RUNNING CHAINED kernel embeds it at config-build time: apply it
+      // live. A STANDARD / DIRECT config never reads the filter, so the old
+      // unconditional restart dropped every live connection for a pure
+      // preference write — persist-only there (zero disconnect). ERROR/IDLE
+      // still fall through to the recovery path below.
+      const runtimeNow: ProxySnapshot = this.proxyManager.getSnapshot();
+      if (runtimeNow.state === ProxyRuntimeState.RUNNING &&
+        !filterSaveRequiresKernelRestart(runtimeNow.mode, runtimeNow.state)) {
+        this.refreshProxyData();
+        this.refreshGateView();
+        this.publish();
+        return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
+      }
+      const reload: KernelReloadOutcome = await this.applyKernelConfigChange();
+      if (reload.busy) {
+        return this.filterTransitionOutcome(proxyTransitionBusy(), false, '');
+      }
+      this.refreshProxyData();
+      this.refreshGateView();
       this.publish();
+      return this.filterTransitionOutcome(
+        reload.restarted ? proxyTransitionDone() : proxyTransitionFailed(''),
+        reload.restarted, '');
+    } catch (err) {
+      const message: string = '保存失败：' + this.errText(err);
+      this.refreshProxyData();
+      this.publish();
+      return this.filterTransitionOutcome(proxyTransitionFailed(message), false, message);
     }
+  }
+
+  private filterTransitionOutcome(result: ProxyTransitionResult, restarted: boolean,
+    error: string): FilterConfigTransitionOutcome {
+    const outcome: FilterConfigTransitionOutcome = {
+      result: result,
+      restarted: restarted,
+      error: error
+    };
+    return outcome;
   }
 
   /**
@@ -4689,20 +5921,32 @@ export class AppCoordinator {
     if (!this.initialized || this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
       return;
     }
-    this.proxyManager.ensureKernelAlive()
-      .then((alive: boolean): void => {
-        // A revival replaces the kernel (STARTING -> RUNNING) and re-selects
-        // the live node, so re-read both the proxy snapshot and node cache.
-        this.refreshProxyData();
-        this.syncBackgroundKeeper(this.proxySnapshot.state);
-        this.publish();
-        if (!alive) {
-          CoreServices.logger.warn(TAG,
-            'kernel liveness recovery failed; ArkWeb proxy override removed');
+    // Dedicated lane: a foreground heal must never replace a pending explicit
+    // 重试连接 (the heal intentionally no-ops on ERROR/IDLE).
+    this.lifecycleQueue.enqueue(PROXY_LANE_HEAL, 'foreground-heal',
+      async (seq: number): Promise<ProxyTransitionResult> => {
+        if (this.disposed) {
+          return proxyTransitionDone();
         }
-      })
-      .catch((err: Object): void => {
-        CoreServices.logger.warn(TAG, 'kernel liveness check failed: ' + this.errText(err));
+        if (this.proxyManager.isBusy()) {
+          return proxyTransitionBusy();
+        }
+        try {
+          const alive: boolean = await this.proxyManager.ensureKernelAlive();
+          // A revival replaces the kernel (STARTING -> RUNNING) and re-selects
+          // the live node, so re-read both the proxy snapshot and node cache.
+          this.refreshProxyData();
+          this.syncBackgroundKeeper(this.proxySnapshot.state);
+          this.publish();
+          if (!alive) {
+            CoreServices.logger.warn(TAG,
+              'kernel liveness recovery failed; ArkWeb proxy override removed');
+          }
+        } catch (err) {
+          CoreServices.logger.warn(TAG, 'kernel liveness check failed: ' + this.errText(err));
+          return proxyTransitionFailed(redactSensitiveText(this.errText(err)));
+        }
+        return proxyTransitionDone();
       });
   }
 
@@ -4720,9 +5964,20 @@ export class AppCoordinator {
 
   /** Kernel reload hook for SubscriptionUpdater after an active-provider refresh. */
   private async reloadKernelAfterSubscriptionUpdate(): Promise<boolean> {
-    const restarted: boolean = await this.proxyManager.restartIfRunning();
-    this.refreshProxyData();
-    this.publish();
+    let restarted: boolean = false;
+    await this.lifecycleQueue.enqueue(PROXY_LANE_POOL, 'subscription-reload',
+      async (seq: number): Promise<ProxyTransitionResult> => {
+        if (this.disposed) {
+          return proxyTransitionDone();
+        }
+        if (this.proxyManager.isBusy()) {
+          return proxyTransitionBusy();
+        }
+        restarted = await this.proxyManager.restartIfRunning();
+        this.refreshProxyData();
+        this.publish();
+        return proxyTransitionDone();
+      });
     return restarted;
   }
 
@@ -4788,18 +6043,31 @@ export class AppCoordinator {
     // re-evaluates the CURRENT network and (re)boots the proxy/chain, then the
     // requirement is re-armed before any web request can leave.
     if (this.initialized && this.automationConfig.enabled) {
-      this.proxyManager.applyAutomationNow().then((): void => {
-        this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
-        this.automationState =
-          mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
-        this.refreshProxyData();
-        this.syncProxyRequirementFromRuntime();
-        this.refreshGateView();
-        this.publish();
-      }).catch((err: Object): void => {
-        CoreServices.logger.warn(TAG,
-          'foreground automation apply failed: ' + this.errText(err));
-      });
+      this.lifecycleQueue.enqueue(PROXY_LANE_AUTOMATION, 'foreground-automation',
+        async (seq: number): Promise<ProxyTransitionResult> => {
+          if (this.disposed) {
+            return proxyTransitionDone();
+          }
+          if (this.proxyManager.isBusy()) {
+            return proxyTransitionBusy();
+          }
+          try {
+            await this.proxyManager.applyAutomationNow();
+          } catch (err) {
+            CoreServices.logger.warn(TAG,
+              'foreground automation apply failed: ' + this.errText(err));
+            return proxyTransitionFailed(redactSensitiveText(this.errText(err)));
+          }
+          this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
+          this.automationState =
+            mapAutomationConfig(this.automationConfig,
+              this.proxyManager.getLastAutomationDecision());
+          this.refreshProxyData();
+          this.syncProxyRequirementFromRuntime();
+          this.refreshGateView();
+          this.publish();
+          return proxyTransitionDone();
+        });
     }
   }
 
@@ -4906,6 +6174,8 @@ export class AppCoordinator {
    */
   dispose(): void {
     this.disposed = true;
+    // A silent update check must never fire after teardown.
+    this.clearUpdateCheckTimer();
     // Memory pressure must never reach a dead coordinator.
     this.clearBfCacheRelax();
     // P2-6 / Iter 16D: no idle prefetch timer may outlive the coordinator.
@@ -4923,6 +6193,9 @@ export class AppCoordinator {
       this.proxyUnsubscribe = null;
       this.proxySubscribed = false;
     }
+    // Reject every queued transition before the manager is torn down, so no
+    // stale intent can fire a lifecycle call against a discarded manager.
+    this.lifecycleQueue.dispose();
     // P2-APP-19 / Iter 20A: release the global NetworkWatcher callback AND
     // stop the sticky heartbeat timer plus any manager listeners. A page
     // rebuild must never leave a dead coordinator reacting to network
@@ -5007,7 +6280,8 @@ export class AppCoordinator {
       proxyGateError: this.proxyGateError,
       proxyRequired: this.proxyRequired,
       blanklessSessionEpoch: this.blanklessSessionEpoch,
-      blanklessTransitionTick: this.blanklessTransitionTick
+      blanklessTransitionTick: this.blanklessTransitionTick,
+      updateState: this.updateState
     };
     return snap;
   }

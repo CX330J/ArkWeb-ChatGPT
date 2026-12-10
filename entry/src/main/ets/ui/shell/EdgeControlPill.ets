@@ -32,7 +32,9 @@ import { ProxyMode, ProxyRuntimeState } from '../../contracts/ProxyContracts';
 import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
   Palette,
+  FONT_BADGE,
   FONT_CAPTION,
+  FONT_CONTROL,
   WEIGHT_BOLD,
   WEIGHT_SEMI,
   getPalette,
@@ -68,13 +70,13 @@ const PILL_TEXT_COL_MIN_VP: number = 34;
 const PILL_TEXT_COL_MAX_VP: number = 72;
 /** Safety slack added to the measured label width (vp). */
 const PILL_LABEL_SLACK_VP: number = 4;
-/** Glyph advance for CJK / full-width characters at 12fp (vp). */
+/** Glyph advance for CJK / full-width characters at FONT_CONTROL (12fp) (vp). */
 const PILL_CJK_ADVANCE_VP: number = 12.5;
-/** Glyph advance for CJK / full-width characters at 11fp (vp). */
+/** Glyph advance for CJK / full-width characters at FONT_CAPTION (11fp) (vp). */
 const PILL_CJK_ADVANCE_SMALL_VP: number = 11.5;
 /** Glyph advance for narrow ASCII (space, '.', '·', '-', i, l, 1, I) (vp). */
 const PILL_NARROW_ADVANCE_VP: number = 4.5;
-/** Glyph advance for the remaining ASCII / digits at 12fp (vp). */
+/** Glyph advance for the remaining ASCII / digits at FONT_CONTROL (12fp) (vp). */
 const PILL_ASCII_ADVANCE_VP: number = 7.5;
 /** Mode subtitle row: state dot + gap before the subtitle text (vp). */
 const PILL_SUBTITLE_DOT_VP: number = 5;
@@ -89,6 +91,13 @@ const PILL_EXPANDED_WALL_PADDING_VP: number = 8;
 const PILL_EXPANDED_INNER_PADDING_VP: number = 6;
 /** Status ring stroke width around the badge (vp). */
 const BADGE_RING_WIDTH_VP: number = 2.5;
+/**
+ * App-update notification dot (vp). It is drawn INSIDE the 26vp badge's
+ * bounding box, so the compact collapsed handle stays exactly 34x38vp.
+ */
+const UPDATE_DOT_SIZE_VP: number = 8;
+/** Surface-colored ring separating the dot from the accent badge (vp). */
+const UPDATE_DOT_RING_VP: number = 1.5;
 /** Minimum clearance above (below top inset) and below the pill (vp). */
 const EDGE_MARGIN_VP: number = 56;
 /** Auto-collapse delay after the 1st tap (ms). */
@@ -216,10 +225,10 @@ function measurePillLineWidthVp(text: string, cjkAdvanceVp: number): number {
 /**
  * Content-fitted width of the name/mode text column (vp).
  *
- * The column must fit BOTH the 12fp name line and the 11fp subtitle row
- * (`dot + gap + mode`); the wider of the two wins, clamped to a legible
- * minimum and a bounded maximum so a long custom rename can never bloat the
- * capsule. This is what removes the old hardcoded 84vp slot: "GPT 1" +
+ * The column must fit BOTH the FONT_CONTROL (12fp) name line and the
+ * FONT_CAPTION (11fp) subtitle row (`dot + gap + mode`); the wider of the two
+ * wins, clamped to a legible minimum and a bounded maximum so a long custom
+ * rename can never bloat the capsule. This is what removes the old hardcoded 84vp slot: "GPT 1" +
  * "链式" only needs ~43vp, so the capsule hugs its label instead of leaving
  * a hollow blank band.
  */
@@ -469,6 +478,12 @@ export struct EdgeControlPill {
   @Prop proxyMode: ProxyMode = ProxyMode.DIRECT;
   /** True for the ephemeral incognito session (localized `无痕` label). */
   @Prop isIncognito: boolean = false;
+  /**
+   * True when an app update is available: a crisp 8vp dot is overlaid on the
+   * badge's outward corner. Defaults false so every existing host compiles and
+   * renders unchanged; Stage 2 wires the live update state.
+   */
+  @Prop hasAppUpdate: boolean = false;
   /** Current color mode. */
   @Prop isDark: boolean = false;
   /** Top safe-area inset (vp). Fold/unfold changes re-clamp the pill. */
@@ -733,17 +748,33 @@ export struct EdgeControlPill {
 
   /**
    * The only visual element: a 26vp accent badge with bold white initials,
-   * wrapped in a 2.5vp ring whose color encodes the proxy state.
+   * wrapped in a 2.5vp ring whose color encodes the proxy state. When an app
+   * update is available a crisp 8vp notification dot is overlaid on the
+   * badge's outward corner — it rides on top of the existing circle, so the
+   * compact 34vp handle geometry is completely untouched.
    */
   @Builder
   private badgeCircle() {
     Stack({ alignContent: Alignment.Center }) {
       Text(this.activeProfileBadge)
-        .fontSize(11)
+        // Badge glyph tier: 11fp stays cleanly proportional to the 26vp circle.
+        .fontSize(FONT_BADGE)
         .fontWeight(WEIGHT_BOLD)
         // Ink follows the badge fill so ANY accent stays AA.
         .fontColor(readableForegroundOn(this.activeProfileAccent))
         .maxLines(1)
+      if (this.hasAppUpdate) {
+        // Tiny update indicator: solid accent dot with a hairline surface ring
+        // so it separates cleanly from the accent badge underneath it.
+        Circle()
+          .width(UPDATE_DOT_SIZE_VP)
+          .height(UPDATE_DOT_SIZE_VP)
+          .fill(this.updateDotColor())
+          .stroke(this.pillSurfaceColor())
+          .strokeWidth(UPDATE_DOT_RING_VP)
+          .offset(this.updateDotOffset())
+          .accessibilityText('有新版本可用')
+      }
     }
     .width(BADGE_SIZE_VP)
     .height(BADGE_SIZE_VP)
@@ -757,11 +788,33 @@ export struct EdgeControlPill {
       '，代理状态 ' + proxyStateLabel(this.proxyState))
   }
 
+  /** Update dot fill: the palette danger red — a calm, high-contrast cue. */
+  private updateDotColor(): string {
+    return this.palette().danger;
+  }
+
+  /**
+   * Offset that parks the update dot on the badge's OUTWARD top corner
+   * (mirrors per dock side). `offset` does not participate in layout, so the
+   * 26vp badge and the 34x38vp collapsed handle keep their exact geometry.
+   */
+  private updateDotOffset(): Position {
+    // Keeps the whole 8vp dot (+1.5vp ring) inside the 26vp badge bounding
+    // box: half-badge 13vp minus the dot diameter 8vp = 5vp of shift.
+    const outward: number = BADGE_SIZE_VP / 2 - UPDATE_DOT_SIZE_VP;
+    const position: Position = {
+      x: this.dockSide === PILL_SIDE_LEFT ? -outward : outward,
+      y: -outward
+    };
+    return position;
+  }
+
   /** Wall-side chevron: hugs the docked edge on both sides. */
   @Builder
   private wallChevron() {
     Text(this.dockSide === PILL_SIDE_LEFT ? '❮' : '❯')
-      .fontSize(12)
+      // Compact control tier — matches the name line it sits beside.
+      .fontSize(FONT_CONTROL)
       .fontWeight(WEIGHT_BOLD)
       .fontColor(this.palette().textMuted)
       .maxLines(1)
@@ -777,7 +830,8 @@ export struct EdgeControlPill {
     Column() {
       Text(formatPillLabel(this.activeProfileBadge, this.activeProfileName,
         this.isIncognito))
-        .fontSize(12)
+        // Expanded capsule primary name = compact control tier (12fp).
+        .fontSize(FONT_CONTROL)
         .fontWeight(WEIGHT_SEMI)
         .lineHeight(16)
         .fontColor(this.palette().textPrimary)

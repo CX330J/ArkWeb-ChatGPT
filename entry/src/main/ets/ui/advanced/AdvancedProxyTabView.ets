@@ -24,6 +24,7 @@ import {
   isProxyUiDark,
   ScreenedNodeBrief
 } from '../proxy/ProxyUiModels';
+import { FONT_BADGE, FONT_BODY_SM, FONT_CAPTION, WEIGHT_SEMI } from '../theme/DesignTokens';
 import { SegmentedBar, SegmentOption } from '../proxy/ProxyUiWidgets';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import { DisplaySync120HzBooster } from '../../core/performance/FrameRateHelper';
@@ -60,6 +61,20 @@ export struct AdvancedProxyTabView {
   @Prop filterError: string = '';
   /** True while the proxy kernel is RUNNING (gates the attribution probe). */
   @Prop proxyRunning: boolean = true;
+  /**
+   * STANDARD vs CHAINED: drives the unmistakable `当前：…` badge and the
+   * mode-specific guidance copy under both sub-tabs.
+   */
+  @Prop isChainedMode: boolean = false;
+  /**
+   * Optional screening / rules switches, forwarded verbatim to
+   * SmartFilterPanel. Safe defaults keep every existing host call site
+   * compiling unchanged.
+   */
+  @Prop autoSilentScreen: boolean = true;
+  @Prop enableMultiVerify: boolean = false;
+  @Prop enableScoring: boolean = false;
+  @Prop enableAdvancedRules: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- callbacks ----------------------------------------------------------
@@ -72,12 +87,18 @@ export struct AdvancedProxyTabView {
    * assignable (the parameter is optional).
    */
   onChainSave: (config?: ChainAdvancedConfig) => void = () => {};
-  onStartScreening: () => void = () => {};
+  /** Optional argument carries the exact draft being screened. */
+  onStartScreening: (config?: NodeFilterConfig) => void = () => {};
   onCancelScreening: () => void = () => {};
   onApplyResult: () => void = () => {};
   onApplyScreenedNode: (nodeName: string) => void = () => {};
   onFilterConfigChange: (config: NodeFilterConfig) => void = () => {};
-  onFilterSave: () => void = () => {};
+  /** Optional argument carries the exact draft being saved. */
+  onFilterSave: (config?: NodeFilterConfig) => void = () => {};
+  onToggleAutoSilentScreen: (enabled: boolean) => void = () => {};
+  onToggleMultiVerify: (enabled: boolean) => void = () => {};
+  onToggleScoring: (enabled: boolean) => void = () => {};
+  onToggleAdvancedRules: (enabled: boolean) => void = () => {};
 
   // ---- local state --------------------------------------------------------
   @State subTab: AdvancedSubTab = AdvancedSubTab.CHAINED;
@@ -99,15 +120,66 @@ export struct AdvancedProxyTabView {
     this.scrollBooster.dispose();
   }
 
+  /**
+   * Effective mode. `isChainedMode` is authoritative when a host passes it;
+   * the existing `chainEnabled` switch (already wired by every host) is the
+   * fallback so Tab 3 can never show `当前：普通模式` while the chain is on.
+   */
+  private effectiveChainedMode(): boolean {
+    return this.isChainedMode || this.chainEnabled;
+  }
+
+  /**
+   * Mode + sub-tab aware guidance line. The chained studio and the smart
+   * filter never show the same sentence, so the active mode is unmistakable
+   * on BOTH sub-tabs.
+   */
+  private modeGuidanceText(): string {
+    if (this.subTab === AdvancedSubTab.CHAINED) {
+      return this.effectiveChainedMode()
+        ? '双跳链路：前置中转 → 落地出口'
+        : '单跳直连：链式设置需先启用链式代理';
+    }
+    return this.effectiveChainedMode()
+      ? '为链式代理挑选落地出口节点'
+      : '为普通模式挑选单跳直连节点';
+  }
+
   build() {
     Column({ space: 10 }) {
+      // Unmistakable STANDARD vs CHAINED banner above the sub-segments.
+      Row({ space: 8 }) {
+        Text(this.effectiveChainedMode() ? '当前：链式代理模式' : '当前：普通模式')
+          // Mode banner chip tier (11fp badge).
+          .fontSize(FONT_BADGE)
+          .fontWeight(WEIGHT_SEMI)
+          .fontColor(this.effectiveChainedMode() ? ProxyUiColors.warn(this.darkMode)
+            : ProxyUiColors.primary(this.darkMode))
+          .backgroundColor(this.effectiveChainedMode() ? ProxyUiColors.warnSoft(this.darkMode)
+            : ProxyUiColors.primarySoft(this.darkMode))
+          .borderRadius(8)
+          .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+          .maxLines(1)
+        Text(this.modeGuidanceText())
+          .fontSize(FONT_CAPTION)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          .maxLines(2)
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 6 })
+      .alignItems(VerticalAlign.Center)
+      .accessibilityText((this.effectiveChainedMode() ? '当前链式代理模式，' : '当前普通模式，')
+        + this.modeGuidanceText())
+
       // Sub-segment bar — inset 16vp so it aligns flush with the cards below.
       Column() {
         SegmentedBar({
           options: SUB_TAB_SEGMENTS,
           selectedValue: this.subTab === AdvancedSubTab.CHAINED ? 'chained' : 'filter',
           barHeight: 36,
-          segmentFontSize: 13,
+          // Segmented tab-bar label tier (13fp body-sm).
+          segmentFontSize: FONT_BODY_SM,
           // Navigation-level bar: the shared elevated neutral style keeps it
           // from clashing with the blue action buttons below.
           onSelect: (value: string) => {
@@ -153,13 +225,29 @@ export struct AdvancedProxyTabView {
                 topNodes: this.screeningTopNodes,
                 lastError: this.filterError,
                 saving: this.filterSaving,
-                onStartScreening: () => this.onStartScreening(),
+                isChainedMode: this.effectiveChainedMode(),
+                autoSilentScreen: this.autoSilentScreen,
+                enableMultiVerify: this.enableMultiVerify,
+                enableScoring: this.enableScoring,
+                enableAdvancedRules: this.enableAdvancedRules,
+                // Forward the exact draft the panel emitted (zero-arg hosts
+                // remain assignable and simply ignore the argument).
+                onStartScreening: (config?: NodeFilterConfig): void =>
+                  this.onStartScreening(config),
                 onCancelScreening: () => this.onCancelScreening(),
                 onApplyResult: () => this.onApplyResult(),
                 onApplyScreenedNode: (nodeName: string) =>
                   this.onApplyScreenedNode(nodeName),
                 onConfigChange: (config: NodeFilterConfig) => this.onFilterConfigChange(config),
-                onSave: () => this.onFilterSave()
+                onSave: (config?: NodeFilterConfig): void => this.onFilterSave(config),
+                onToggleAutoSilentScreen: (enabled: boolean): void =>
+                  this.onToggleAutoSilentScreen(enabled),
+                onToggleMultiVerify: (enabled: boolean): void =>
+                  this.onToggleMultiVerify(enabled),
+                onToggleScoring: (enabled: boolean): void =>
+                  this.onToggleScoring(enabled),
+                onToggleAdvancedRules: (enabled: boolean): void =>
+                  this.onToggleAdvancedRules(enabled)
               })
             }
             .width('100%')

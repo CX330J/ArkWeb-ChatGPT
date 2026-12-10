@@ -16,6 +16,7 @@ import { OAuthSheet } from '../component/OAuthSheet'
 import { AppCoordinator, AppUiSnapshot, buildDefaultAppUiSnapshot } from '../app/AppCoordinator';
 import { ControlHubModalHost, FingerprintSheetHost, SubscriptionSheetHost } from '../app/ShellPanels';
 import { HubTab, isFingerprintSelfTestUrl } from '../ui/hub/ControlHubSheet';
+import { shouldShowUpdateBadge } from '../core/update/GitHubUpdateChecker';
 import { EdgeControlPill } from '../ui/shell/EdgeControlPill';
 import { MuseAccountProfile } from '../contracts/ProfileContracts';
 import { ProxyRuntimeState } from '../contracts/ProxyContracts';
@@ -2479,6 +2480,8 @@ struct WebComponent {
           isIncognito: this.ui.activeProfile.isIncognito,
           proxyState: this.ui.proxySnapshot.state,
           proxyMode: this.ui.proxySnapshot.mode,
+          // Crisp 8vp accent dot whenever a non-dismissed release is waiting.
+          hasAppUpdate: shouldShowUpdateBadge(this.ui.updateState),
           isDark: this.sysIsDark,
           topInsetVp: this.topInsetVp(),
           bottomInsetVp: this.bottomInsetVp(),

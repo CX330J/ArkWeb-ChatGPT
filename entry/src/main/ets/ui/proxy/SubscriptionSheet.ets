@@ -39,6 +39,8 @@ import {
 import {
   EMPTY_SUBSCRIPTION_HEADER,
   computePooledNodeCount,
+  didSubscriptionRefreshComplete,
+  isAcceptableSubscriptionUrl,
   isSubscriptionEnabledInPool
 } from './SubscriptionSheetLogic';
 import { CARD_BORDER, CARD_RADIUS } from '../theme/DesignTokens';
@@ -160,8 +162,9 @@ export struct SubscriptionSheet {
    */
   @State private optimisticActiveId: string = '';
 
-  /** Node count captured when the refresh started (detects completion). */
+  /** Node count / timestamp captured when the refresh started (completion). */
   private refreshStartCount: number = -1;
+  private refreshStartUpdatedAt: number = -1;
   private refreshTimer: number = -1;
   /** Safety timeout that retires the optimistic 普通 selection. */
   private optimisticTimer: number = -1;
@@ -212,11 +215,14 @@ export struct SubscriptionSheet {
         this.refreshingId = '';
       });
     this.refreshStartCount = -1;
+    this.refreshStartUpdatedAt = -1;
   }
 
   /**
-   * Host snapshot arrived: a node-count change (or a deleted record) means
-   * the refresh completed, so the per-row spinner can stop.
+   * Host snapshot arrived: a node-count OR timestamp change (or a deleted
+   * record) means the refresh completed, so the per-row spinner can stop.
+   * `updatedAt` covers the common "same node count, fresh credentials" case
+   * that used to keep the spinner alive until the 6 s safety timeout.
    */
   private onSubscriptionsChanged(): void {
     if (this.refreshingId.length === 0) {
@@ -225,7 +231,8 @@ export struct SubscriptionSheet {
     for (let i = 0; i < this.subscriptions.length; i++) {
       const record: SubscriptionRecord = this.subscriptions[i];
       if (record.id === this.refreshingId) {
-        if (record.nodeCount !== this.refreshStartCount) {
+        if (didSubscriptionRefreshComplete(this.refreshStartCount,
+          this.refreshStartUpdatedAt, record)) {
           this.finishRefresh();
         }
         return;
@@ -236,6 +243,7 @@ export struct SubscriptionSheet {
 
   private beginRefresh(record: SubscriptionRecord): void {
     this.refreshStartCount = record.nodeCount;
+    this.refreshStartUpdatedAt = record.updatedAt;
     // Paint the spinner on the tap frame, then start the host refresh.
     animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
@@ -288,7 +296,8 @@ export struct SubscriptionSheet {
         this.errorText = '请粘贴订阅链接';
         return;
       }
-      if (url.indexOf('http://') !== 0 && url.indexOf('https://') !== 0) {
+      const lowerUrl: string = url.toLowerCase();
+      if (!isAcceptableSubscriptionUrl(lowerUrl)) {
         this.errorText = '订阅链接必须以 http:// 或 https:// 开头';
         return;
       }

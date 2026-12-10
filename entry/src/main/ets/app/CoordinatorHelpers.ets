@@ -655,6 +655,62 @@ export function chainConfigsEqual(a: ChainAdvancedConfig, b: ChainAdvancedConfig
 }
 
 // --------------------------------------------------------------------------
+// cross-layer apply decisions (connected audit)
+// --------------------------------------------------------------------------
+
+/**
+ * Resolve the persisted `enableAdvancedRules` toggle with its documented
+ * TRI-STATE semantics:
+ *  - explicit `true`  → strict rules ON;
+ *  - explicit `false` → relaxed (the shipped default, always written by new
+ *    saves);
+ *  - field ABSENT / invalid (a registry persisted before the toggle existed)
+ *    → strict rules ON, exactly like `FilterEngine.strictRulesActive()`.
+ *
+ * The old load path folded "absent" into the shipped default (`false`), so a
+ * legacy install silently LOST its blocked-region / multiplier / ambiguity
+ * rules after upgrading while the in-memory engine contract still promised
+ * strict behavior for configs that omit the field.
+ */
+export function resolveAdvancedRulesOnLoad(value: boolean | undefined): boolean {
+  return typeof value === 'boolean' ? value : true;
+}
+
+/**
+ * Whether saving the node-filter config requires a LIVE kernel restart.
+ *
+ * Only CHAINED configs embed the filter (via `buildChainInjection` →
+ * `applyStaticFiltersNeverEmpty` → `ChainBuilder`). In STANDARD / DIRECT the
+ * generated mihomo config never reads the filter, so the old unconditional
+ * `applyKernelConfigChange()` restart dropped every live connection for a
+ * pure preference write. ERROR / IDLE still flow through the regular recovery
+ * path in the caller (this helper only suppresses the RUNNING restart).
+ */
+export function filterSaveRequiresKernelRestart(mode: ProxyMode,
+  state: ProxyRuntimeState): boolean {
+  return mode === ProxyMode.CHAINED && state === ProxyRuntimeState.RUNNING;
+}
+
+/**
+ * Whether an active-subscription switch must go through the SIGNATURE-GUARDED
+ * pool reload (`ProxyManager.notifyPoolChanged()`) instead of an unconditional
+ * kernel restart.
+ *
+ * In CHAINED mode the built config is composed from the ENABLED pool, not the
+ * single active subscription, so switching the active record normally changes
+ * nothing in the kernel config — the old unconditional restart dropped live
+ * connections for a pure UI preference. `notifyPoolChanged()` compares the
+ * real candidate-pool signature and only reloads when the (rare) duplicate-
+ * name disambiguation ordering actually changed. STANDARD still needs the
+ * restart (the active subscription IS the node pool), and a non-RUNNING
+ * runtime keeps the existing ERROR/IDLE recovery path.
+ */
+export function subscriptionActivationUsesPoolSignatureGuard(mode: ProxyMode,
+  state: ProxyRuntimeState): boolean {
+  return mode === ProxyMode.CHAINED && state === ProxyRuntimeState.RUNNING;
+}
+
+// --------------------------------------------------------------------------
 // Landing credential policy (pure)
 // --------------------------------------------------------------------------
 

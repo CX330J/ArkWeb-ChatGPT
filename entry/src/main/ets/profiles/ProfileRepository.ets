@@ -18,9 +18,11 @@ import {
 } from '../contracts/CoreContracts';
 import {
   IProfileRepository,
+  CookieRecord,
   MobileUsFingerprint,
   MuseAccountProfile,
   ProfileVaultPayload,
+  StorageSnapshot,
   UsTimezoneId
 } from '../contracts/ProfileContracts';
 import {
@@ -274,6 +276,10 @@ export class ProfileRepository implements IProfileRepository {
   private indexPath: string;
   private index: ProfileIndexFile;
   private initialized: boolean;
+  /** Memoized synthesized fingerprints for index entries missing one. */
+  private fallbackFingerprints: Map<string, MobileUsFingerprint>;
+  /** Stable id for the empty-index fallback profile (see buildFallbackProfile). */
+  private emptyIndexFallbackId: string;
 
   constructor(vault: ISecureVault, logger: ILogger) {
     this.vault = vault;
@@ -282,6 +288,8 @@ export class ProfileRepository implements IProfileRepository {
     this.indexPath = '';
     this.initialized = false;
     this.index = emptyProfileIndex();
+    this.fallbackFingerprints = new Map<string, MobileUsFingerprint>();
+    this.emptyIndexFallbackId = '';
   }
 
   async init(filesDir: string): Promise<void> {
@@ -534,6 +542,24 @@ export class ProfileRepository implements IProfileRepository {
   }
 
   private entryToProfile(entry: ProfileIndexEntry): MuseAccountProfile {
+    // Iter 51: `fingerprint` can be missing on a hand-edited / legacy index
+    // entry that bypassed normalizeProfileIndex. Synthesize a valid one here
+    // so no consumer can ever dereference `profile.fingerprint.userAgent`.
+    const rawFp: MobileUsFingerprint | null =
+      (entry.fingerprint !== undefined && entry.fingerprint !== null) ? entry.fingerprint : null;
+    let fingerprint: MobileUsFingerprint;
+    if (rawFp === null) {
+      fingerprint = this.cachedFallbackFingerprint(entry.id);
+    } else {
+      try {
+        fingerprint = normalizeAndValidateFingerprint(backfillMobileUsFingerprint(rawFp), false);
+      } catch (err) {
+        // Partial/hand-edited fingerprint that normalization cannot heal:
+        // synthesize a valid one rather than letting the read throw.
+        this.logger.warn(TAG, 'profile fingerprint unusable for ' + entry.id + '; regenerating');
+        fingerprint = this.cachedFallbackFingerprint(entry.id);
+      }
+    }
     const profile: MuseAccountProfile = {
       id: entry.id,
       name: entry.name,
@@ -543,12 +569,22 @@ export class ProfileRepository implements IProfileRepository {
       lastUsedAt: entry.lastUsedAt,
       cookieCount: entry.cookieCount,
       lastUrl: entry.lastUrl,
-      fingerprint: entry.fingerprint,
+      fingerprint: fingerprint,
       isIncognito: entry.isIncognito
     };
     return profile;
   }
 
+  /**
+   * Active profile, with a NON-THROWING fallback (Iter 51 crash hardening).
+   *
+   * The contract returns a `MuseAccountProfile`, and every caller (the
+   * coordinator's refreshProfiles / publish path) treats a throw as fatal to
+   * that refresh. An emptied index — a failed delete race, a hand-truncated
+   * file, or a switch that ran while the list was momentarily empty — must
+   * therefore degrade to a synthesized in-memory profile instead of throwing
+   * an uncaught error into the ArkUI render pass.
+   */
   getActiveProfile(): MuseAccountProfile {
     for (let i = 0; i < this.index.profiles.length; i++) {
       if (this.index.profiles[i].id === this.index.activeProfileId) {
@@ -557,10 +593,52 @@ export class ProfileRepository implements IProfileRepository {
     }
     const first: ProfileIndexEntry | undefined = this.index.profiles[0];
     if (first === undefined) {
-      throw new Error('ProfileRepository has no profiles');
+      this.logger.error(TAG, 'getActiveProfile: empty profile index; using in-memory fallback');
+      return this.buildFallbackProfile();
     }
     this.index.activeProfileId = first.id;
     return this.entryToProfile(first);
+  }
+
+  /**
+   * Per-entry memoized fallback fingerprint. `entryToProfile` runs on EVERY
+   * `listProfiles()` / `getActiveProfile()` call (and therefore on every
+   * coordinator publish), so re-rolling a random fingerprint each time would
+   * make the profile's UA/hash flicker across renders. The memo keeps one
+   * synthesized fingerprint per entry id for this repository's lifetime.
+   */
+  private cachedFallbackFingerprint(entryId: string): MobileUsFingerprint {
+    const cached: MobileUsFingerprint | undefined = this.fallbackFingerprints.get(entryId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const generated: MobileUsFingerprint =
+      generateUniqueMobileFingerprint([], undefined, 'America/New_York');
+    this.fallbackFingerprints.set(entryId, generated);
+    return generated;
+  }
+
+  /** In-memory-only fallback profile used when the index is empty. */
+  private buildFallbackProfile(): MuseAccountProfile {
+    const now: number = Date.now();
+    // Stable id so repeated publishes while the index is empty do not churn
+    // the profile identity (and therefore the web mount key).
+    if (this.emptyIndexFallbackId.length === 0) {
+      this.emptyIndexFallbackId = 'fallback-' + now.toString(36);
+    }
+    const profile: MuseAccountProfile = {
+      id: this.emptyIndexFallbackId,
+      name: buildProfileName(1),
+      badgeText: buildBadgeText(1),
+      accentColor: accentColorForSlot(0),
+      createdAt: now,
+      lastUsedAt: now,
+      cookieCount: 0,
+      lastUrl: '',
+      fingerprint: this.cachedFallbackFingerprint(this.emptyIndexFallbackId),
+      isIncognito: false
+    };
+    return profile;
   }
 
   getProfileById(id: string): MuseAccountProfile | null {
@@ -708,7 +786,11 @@ export class ProfileRepository implements IProfileRepository {
     }
     this.index.profiles = remaining;
     if (this.index.activeProfileId === id) {
-      this.index.activeProfileId = this.index.profiles[0].id;
+      // Iter 51: the remaining list is non-empty here (the last-profile guard
+      // above returned early), but never index [0] blind — a concurrent
+      // delete could have emptied it between the guard and this line.
+      const firstRemaining: ProfileIndexEntry | undefined = this.index.profiles[0];
+      this.index.activeProfileId = firstRemaining !== undefined ? firstRemaining.id : '';
     }
     await this.flushIndex();
     this.logger.info(TAG, 'deleted profile ' + id);
@@ -734,7 +816,17 @@ export class ProfileRepository implements IProfileRepository {
     this.assertInitialized();
     const dirPath: string = this.profilesDir + '/' + profileId;
     this.ensureDir(dirPath);
-    const plain: string = JSON.stringify(payload);
+    // Iter 51: a hostile/corrupt payload (null cookie array) must never throw
+    // from JSON.stringify or the `.length` read below.
+    const cookies: Array<CookieRecord> = Array.isArray(payload.cookies) ? payload.cookies : [];
+    const safePayload: ProfileVaultPayload = {
+      profileId: payload.profileId,
+      cookies: cookies,
+      storage: payload.storage,
+      lastUrl: payload.lastUrl,
+      savedAt: payload.savedAt
+    };
+    const plain: string = JSON.stringify(safePayload);
     const cipher: string = await this.vault.encryptString(plain);
     const path: string = this.vaultPath(profileId);
     try {
@@ -745,7 +837,7 @@ export class ProfileRepository implements IProfileRepository {
     }
     const entry: ProfileIndexEntry | null = this.findEntry(profileId);
     if (entry !== null) {
-      entry.cookieCount = payload.cookies.length;
+      entry.cookieCount = cookies.length;
       // P2-APP-8: never persist OAuth callback query/fragment (one-time
       // codes) or non-web URLs in the plaintext index.
       entry.lastUrl = sanitizePersistedLastUrl(payload.lastUrl);
@@ -766,8 +858,30 @@ export class ProfileRepository implements IProfileRepository {
         return null;
       }
       const plain: string = await this.vault.decryptString(cipher);
-      const payload: ProfileVaultPayload = JSON.parse(plain) as ProfileVaultPayload;
-      return payload;
+      // Iter 51: a decrypted blob that is not a JSON object (truncated write,
+      // wrong key, hostile file) must degrade to "no vault" — never a raw
+      // cast whose `.cookies` the caller would dereference.
+      const parsed: ProfileVaultPayload | null = JSON.parse(plain) as ProfileVaultPayload;
+      if (parsed === null || parsed === undefined || typeof parsed !== 'object') {
+        this.logger.warn(TAG, 'loadVault: payload shape invalid for ' + profileId);
+        return null;
+      }
+      if (!Array.isArray(parsed.cookies)) {
+        this.logger.warn(TAG, 'loadVault: cookie array missing for ' + profileId);
+        const storageFallback: StorageSnapshot = {
+          origin: '', localStorage: [], sessionStorage: [], capturedAt: 0
+        };
+        const emptyCookies: ProfileVaultPayload = {
+          profileId: parsed.profileId !== undefined ? parsed.profileId : profileId,
+          cookies: [],
+          storage: parsed.storage !== undefined && parsed.storage !== null
+            ? parsed.storage : storageFallback,
+          lastUrl: parsed.lastUrl !== undefined ? parsed.lastUrl : '',
+          savedAt: parsed.savedAt !== undefined ? parsed.savedAt : 0
+        };
+        return emptyCookies;
+      }
+      return parsed;
     } catch (err) {
       this.logger.error(TAG, 'loadVault failed for ' + profileId + ': ' + JSON.stringify(err));
       return null;

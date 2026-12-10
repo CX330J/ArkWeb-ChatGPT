@@ -98,7 +98,11 @@ export class SubscriptionUpdater {
     const due: Array<SubscriptionRecord> = [];
     for (let i = 0; i < records.length; i++) {
       const s: SubscriptionRecord = records[i];
-      if (subscriptionDue(s.updatedAt, s.updateIntervalHours, now)) {
+      // Paste-only subscriptions and unrecoverable redacted-only records have
+      // no fetchable source: attempting them every interval would only log a
+      // failure and poison the round outcome, so they are never "due".
+      if (subs.hasRefreshableSource(s.id) &&
+        subscriptionDue(s.updatedAt, s.updateIntervalHours, now)) {
         due.push(s);
       }
     }

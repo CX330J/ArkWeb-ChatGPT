@@ -9,6 +9,7 @@
  */
 
 import {
+  HopAttributionStatus,
   ProxyMode,
   ProxyNode,
   ProxyRuntimeState,
@@ -163,6 +164,79 @@ export function isPortConflictError(message: string): boolean {
 }
 
 /**
+ * Rapid stop() -> start() hardening (MihomoCore): a kernel start issued within
+ * this window after a stop waits for the OS to release the mixed/controller
+ * sockets instead of racing the dying listener into EADDRINUSE.
+ */
+export const KERNEL_STOP_START_GRACE_MS: number = 120;
+
+/** One clean retry delay for a start that lost the port to a dying kernel. */
+export const KERNEL_START_RETRY_DELAY_MS: number = 200;
+
+/**
+ * True when a failed kernel start deserves exactly ONE clean retry.
+ * Only transient port-bind conflicts qualify (the previous kernel may still be
+ * releasing the socket); config / credential / load failures must surface
+ * immediately instead of doubling the boot latency.
+ */
+export function shouldRetryKernelStart(error: string, retriesSoFar: number): boolean {
+  if (retriesSoFar >= 1) {
+    return false;
+  }
+  return isPortConflictError(error);
+}
+
+/**
+ * ERROR/IDLE self-healing decision for a config apply (chain save, filter
+ * save, subscription switch) or an explicit enable:
+ *  - a RUNNING runtime only needs a restart to pick the new config up;
+ *  - an ERROR or IDLE runtime must be actively booted when the effective
+ *    policy still demands a proxy — skipping the restart because
+ *    `state !== RUNNING` is exactly what used to leave the proxy stuck in
+ *    `代理启动失败`;
+ *  - an intentional DIRECT (manual off / policy off) is never overridden.
+ */
+export function shouldRecoverRuntimeOnDemand(state: ProxyRuntimeState,
+  proxyRequired: boolean, manualDirectIntent: boolean): boolean {
+  if (!proxyRequired || manualDirectIntent) {
+    return false;
+  }
+  return state === ProxyRuntimeState.ERROR || state === ProxyRuntimeState.IDLE;
+}
+
+/** Lifecycle call a config apply must issue after persisting its payload. */
+export enum ConfigApplyAction {
+  /** Runtime is transitional / intentionally off: persist only. */
+  NONE = 'none',
+  /** Runtime is RUNNING: reload it so the new config takes effect. */
+  RESTART = 'restart',
+  /** Runtime is ERROR/IDLE but a proxy is still required: boot it. */
+  ENABLE = 'enable'
+}
+
+/** Resolve the post-persist lifecycle call for a config apply. */
+export function resolveConfigApplyAction(state: ProxyRuntimeState,
+  proxyRequired: boolean, manualDirectIntent: boolean): ConfigApplyAction {
+  if (state === ProxyRuntimeState.RUNNING) {
+    return ConfigApplyAction.RESTART;
+  }
+  if (shouldRecoverRuntimeOnDemand(state, proxyRequired, manualDirectIntent)) {
+    return ConfigApplyAction.ENABLE;
+  }
+  return ConfigApplyAction.NONE;
+}
+
+/**
+ * After an explicit enable() failed, retry the boot exactly when the runtime
+ * landed in ERROR. A fail-closed refusal that leaves the runtime IDLE (zero
+ * enabled subscriptions, unwired settings) is deterministic and must not be
+ * retried; a STARTING/STOPPING runtime belongs to another owner.
+ */
+export function shouldRetryEnableAfterFailure(stateAfterFailure: ProxyRuntimeState): boolean {
+  return stateAfterFailure === ProxyRuntimeState.ERROR;
+}
+
+/**
  * Foreground liveness decision: recover ONLY when the runtime claims RUNNING,
  * no lifecycle op owns the kernel, and either the controller `/version` probe
  * failed or the native kernel reports it is not running.
@@ -173,6 +247,59 @@ export function isPortConflictError(message: string): boolean {
 export function shouldAutoRecoverKernel(state: ProxyRuntimeState, busy: boolean,
   versionProbeOk: boolean, coreRunning: boolean): boolean {
   return state === ProxyRuntimeState.RUNNING && !busy && (!versionProbeOk || !coreRunning);
+}
+
+/**
+ * True when a pool-change notification must be DEFERRED instead of reloading
+ * the kernel out from under its current owner.
+ *
+ * Besides a lifecycle op (`busy`), a manual auto-select race and a dead-slot
+ * replenish, the silent 30-minute timed pool refresh ALSO rewrites the config
+ * and hot-reloads the kernel. A subscription change that lands while that
+ * refresh is mid-build/mid-reload used to restart the kernel concurrently with
+ * it (two writers, one kernel), so it is now deferred and drained from the
+ * refresh's `finally` via `schedulePendingLifecycleDrain()`.
+ */
+export function shouldDeferPoolChangedNotification(busy: boolean, autoSelecting: boolean,
+  replenishingPool: boolean, timedRefreshRunning: boolean): boolean {
+  return busy || autoSelecting || replenishingPool || timedRefreshRunning;
+}
+
+/**
+ * True while ANY manager-owned operation still owns the live kernel/config.
+ *
+ * The deferred-work drain must keep its pending flags while one of these is
+ * running; every owner's `finally` schedules the drain again, so nothing is
+ * lost. The silent screening pass is included because it issues controller
+ * probes against the live pool (a concurrent restart would turn its samples
+ * into controller-offline noise).
+ */
+export function isLifecycleKernelOwned(busy: boolean, autoSelecting: boolean,
+  replenishingPool: boolean, timedRefreshRunning: boolean,
+  silentScreenRunning: boolean): boolean {
+  return busy || autoSelecting || replenishingPool || timedRefreshRunning ||
+    silentScreenRunning;
+}
+
+/**
+ * Clear every route-projection field that belongs to a PREVIOUS kernel/config.
+ *
+ * Called at the START of `startCore()` — before the config build — so a boot
+ * that fails closed (e.g. the last subscription was deleted while RUNNING)
+ * never publishes a stale `activeNode` / latency / attribution from a pool
+ * that no longer exists. The verified race repopulates these fields on every
+ * successful boot.
+ */
+export function resetRouteProjection(snapshot: ProxySnapshot): void {
+  snapshot.activeNode = '';
+  snapshot.activeDelayMs = 0;
+  snapshot.attribution.status = HopAttributionStatus.UNKNOWN;
+  snapshot.attribution.chainDelayMs = 0;
+  snapshot.attribution.frontDelayMs = 0;
+  snapshot.attribution.overheadMs = 0;
+  snapshot.attribution.activeChainName = '';
+  snapshot.attribution.activeFrontName = '';
+  snapshot.attribution.checkedAt = 0;
 }
 
 /**

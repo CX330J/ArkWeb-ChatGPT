@@ -66,9 +66,17 @@ import {
   NodeRowPartition,
   nodeMatchesActiveKeys,
   nodeMatchesListFilter,
-  partitionNodeRows
+  partitionNodeRows,
+  proxyModeSummaryLabel
 } from './NodeListModel';
-import { FONT_CAPTION } from '../theme/DesignTokens';
+import {
+  FONT_BADGE,
+  FONT_BODY_SM,
+  FONT_CAPTION,
+  FONT_CONTROL,
+  FONT_SECTION,
+  WEIGHT_SEMI
+} from '../theme/DesignTokens';
 import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 /** Flat purity entry the host passes down (Map is not @Prop-friendly). */
 export interface NodePurityEntry {
@@ -405,11 +413,23 @@ export struct NodeExplorerView {
    */
   @Prop chainedEligibleNames: Array<string> = [];
   @Prop isChainedMode: boolean = false;
+  /**
+   * Resolved landing exit name (chained mode only). Shown beside the mode
+   * badge so `落地出口` is always visible; ignored in standard mode.
+   */
+  @Prop landingDisplayName: string = '';
+  /** True while a batch speed test runs (gates the recovery CTA label). */
+  @Prop batchTesting: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- callbacks ----------------------------------------------------------
   onSelectNode: (nodeName: string) => void = () => {};
   onPingNode: (nodeName: string) => void = () => {};
+  /**
+   * Empty-state recovery: one tap asks the host to re-run the screening /
+   * batch speed test. Optional no-op default keeps hosts compiling unchanged.
+   */
+  onRequestAutoScreen: () => void = () => {};
 
   // ---- filter state -------------------------------------------------------
   @State searchText: string = '';
@@ -760,7 +780,8 @@ export struct NodeExplorerView {
   @Builder
   regionPill(bucket: CountryBucket) {
     Text(bucket.label + ' ' + bucket.count.toString())
-      .fontSize(12)
+      // Region pill tier (12fp control).
+      .fontSize(FONT_CONTROL)
       .fontWeight(this.countryKey === bucket.key ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.countryKey === bucket.key ? '#FFFFFF'
         : ProxyUiColors.chipRestText(this.darkMode))
@@ -788,6 +809,151 @@ export struct NodeExplorerView {
   }
 
   /**
+   * Mode banner: STANDARD vs CHAINED is unmistakable at a glance.
+   * Chained-only chrome (pool size + landing exit) never renders in standard
+   * mode, so no `链式池` copy leaks into the single-hop list.
+   */
+  @Builder
+  modeStrip() {
+    Row({ space: 6 }) {
+      Text(proxyModeSummaryLabel(this.isChainedMode))
+        // Mode badge tier (11fp).
+        .fontSize(FONT_BADGE)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.isChainedMode ? ProxyUiColors.warn(this.darkMode)
+          : ProxyUiColors.primary(this.darkMode))
+        .backgroundColor(this.isChainedMode ? ProxyUiColors.warnSoft(this.darkMode)
+          : ProxyUiColors.primarySoft(this.darkMode))
+        .borderRadius(7)
+        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+        .maxLines(1)
+      if (this.isChainedMode && this.chainedEligibleNames.length > 0) {
+        Text('链式池 ' + this.chainedEligibleNames.length.toString() + ' 节点')
+          .fontSize(FONT_CAPTION)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.success(this.darkMode))
+          .backgroundColor(ProxyUiColors.successSoft(this.darkMode))
+          .borderRadius(6)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .maxLines(1)
+      }
+      if (this.isChainedMode && this.landingDisplayName.length > 0) {
+        Text('落地出口：' + this.landingDisplayName)
+          .fontSize(FONT_CAPTION)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+      } else {
+        Blank()
+      }
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+    .accessibilityText(proxyModeSummaryLabel(this.isChainedMode)
+      + (this.isChainedMode && this.chainedEligibleNames.length > 0
+        ? '，链式池 ' + this.chainedEligibleNames.length.toString() + ' 个节点' : '')
+      + (this.isChainedMode && this.landingDisplayName.length > 0
+        ? '，落地出口 ' + this.landingDisplayName : ''))
+  }
+
+  /** Empty-state title: "all timed out" reads differently from "no rows". */
+  private emptyStateTitle(): string {
+    if (this.availableOnly || this.timedOutRows.length > 0) {
+      return '暂无可用节点';
+    }
+    return '暂无节点';
+  }
+
+  /** One calm line explaining WHY the list is empty. */
+  private emptyStateHint(): string {
+    if (this.availableOnly) {
+      return '当前仅显示已测速可用节点，可能尚未测速';
+    }
+    if (this.timedOutRows.length > 0) {
+      return '当前筛选结果均为超时节点，可重新筛查测速';
+    }
+    return '当前订阅没有可显示的节点，可先刷新订阅或筛查测速';
+  }
+
+  /**
+   * Recovery action: drop every list filter so the full pool is visible
+   * again. `availableOnly` is always cleared (the literal contract) and the
+   * search / region pills are reset too, so the button is never a no-op in
+   * the all-timed-out or no-search-match empty states.
+   */
+  private showAllNodes(): void {
+    this.clearSearchDebounce();
+    animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.searchText = '';
+        this.debouncedSearch = '';
+        this.countryKey = 'all';
+        this.availableOnly = false;
+      });
+  }
+
+  /**
+   * Actionable empty state — replaces the dead-end `暂无节点` /
+   * `暂无可用节点` captions. `显示全部节点` flips 仅看可用 off; the other CTA
+   * asks the host to run the screening / batch speed test.
+   */
+  @Builder
+  emptyRecovery() {
+    Column({ space: 8 }) {
+      Text(this.emptyStateTitle())
+        // Empty-state title → body-sm tier (13fp).
+        .fontSize(FONT_BODY_SM)
+        .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+        .width('100%')
+        .textAlign(TextAlign.Center)
+      Text(this.emptyStateHint())
+        .fontSize(FONT_CAPTION)
+        .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+        .maxLines(2)
+        .width('100%')
+        .textAlign(TextAlign.Center)
+      Row({ space: 8 }) {
+        Button('显示全部节点')
+          // Secondary CTA tier (12fp control).
+          .fontSize(FONT_CONTROL)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.primary(this.darkMode))
+          .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+          .borderRadius(8)
+          .height(34)
+          .layoutWeight(1)
+          .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .stateEffect(true)
+          .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+          .onClick(() => this.showAllNodes())
+          .accessibilityText('显示全部节点，清除筛选')
+        Button(this.batchTesting ? '筛查测速中…' : '立即筛查测速')
+          // Secondary CTA tier (12fp control).
+          .fontSize(FONT_CONTROL)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.primary(this.darkMode))
+          .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+          .borderRadius(8)
+          .height(34)
+          .layoutWeight(1)
+          .padding({ left: 0, right: 0 })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .enabled(!this.batchTesting)
+          .stateEffect(true)
+          .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+          .onClick(() => this.onRequestAutoScreen())
+          .accessibilityText(this.batchTesting ? '正在筛查测速' : '立即筛查测速')
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding({ left: 8, right: 8, top: 18, bottom: 14 })
+    .alignItems(HorizontalAlign.Center)
+  }
+
+  /**
    * Compact node card (~50vp). Height is driven by padding + minHeight only:
    * a `.height('100%')` anywhere inside would resolve against the unbounded
    * parent Scroll viewport and inflate every row to full-screen height.
@@ -805,7 +971,8 @@ export struct NodeExplorerView {
             // must not get a second, separate flag badge in front of it.
             if (nodeBadgePrefix(node.name).length > 0) {
               Text(nodeBadgePrefix(node.name))
-                .fontSize(13)
+                // Leading flag glyph rides with the 13fp node name.
+                .fontSize(FONT_BODY_SM)
             } else if (badge.text.length > 0) {
               // Known region: flag emoji. TW always renders as a compact pill
               // because the CN ROM font paints the raw 🇹🇼 pair as a blank.
@@ -820,22 +987,21 @@ export struct NodeExplorerView {
                   .maxLines(1)
               } else {
                 Text(badge.text)
-                  .fontSize(13)
+                  // Flag emoji glyph rides with the 13fp node name.
+                  .fontSize(FONT_BODY_SM)
                   .maxLines(1)
               }
             }
             Text(stripInvisibleTwFlag(node.name))
-              .fontSize(14)
+              // Node row primary name → body-sm tier (13fp).
+              .fontSize(FONT_BODY_SM)
               // The active node reads bolder; its green frame carries the
               // selection so no checkmark glyph eats horizontal space.
               .fontWeight(this.isRowActive(node.name) ? FontWeight.Bold : FontWeight.Medium)
-              // The active row always reads primary; pool-ineligible rows are
-              // gently dimmed while a chained pool is live, so the 60 usable
-              // nodes read at a glance.
-              .fontColor(!this.isRowActive(node.name)
-                && this.showPoolBadges() && !this.isChainedEligible(node.name)
-                ? ProxyUiColors.textTertiary(this.darkMode)
-                : ProxyUiColors.text(this.darkMode))
+              // Out-of-pool rows keep the SAME primary ink as pool members:
+              // `池外` is informational only, never a disabled / warned state,
+              // and every row stays fully selectable + speed-testable.
+              .fontColor(ProxyUiColors.text(this.darkMode))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
@@ -861,7 +1027,8 @@ export struct NodeExplorerView {
             }
             Text(nodeSubTagText(node.type, node.multiplier === undefined ? 0 : node.multiplier,
               node.ispTag === undefined ? '' : node.ispTag, node.isNativeTag))
-              .fontSize(11)
+              // Node secondary line tier (11fp caption).
+              .fontSize(FONT_CAPTION)
               .fontColor(ProxyUiColors.textTertiary(this.darkMode))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -879,7 +1046,8 @@ export struct NodeExplorerView {
           if (this.purityFor(node.name) >= 0) {
             // Honest label: this is the composite score, not a purity figure.
             Text('评分 ' + this.purityFor(node.name).toString())
-              .fontSize(11)
+              // Score badge tier (11fp).
+              .fontSize(FONT_BADGE)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.purityFor(node.name) >= 70
                 ? ProxyUiColors.success(this.darkMode) : ProxyUiColors.warn(this.darkMode))
@@ -894,7 +1062,8 @@ export struct NodeExplorerView {
               .height(6)
               .fill(latencyDotColor(node.delayMs, this.darkMode))
             Text(formatDelayText(node.delayMs))
-              .fontSize(11)
+              // Latency badge tier (11fp).
+              .fontSize(FONT_BADGE)
               .fontWeight(FontWeight.Medium)
               .fontColor(node.delayMs > 0 ? ProxyUiColors.textSecondary(this.darkMode)
                 : (node.delayMs === 0 ? ProxyUiColors.danger(this.darkMode)
@@ -920,7 +1089,8 @@ export struct NodeExplorerView {
       // Right-most: dedicated speed-test button. Always visible — including on
       // the active node — so the user can re-probe the current exit.
       Button(this.pingingNodeName === node.name ? '…' : '测')
-        .fontSize(12)
+        // Compact inline action tier (12fp control).
+        .fontSize(FONT_CONTROL)
         .fontWeight(FontWeight.Medium)
         .fontColor(ProxyUiColors.primary(this.darkMode))
         .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
@@ -956,13 +1126,17 @@ export struct NodeExplorerView {
 
   build() {
     Column({ space: 8 }) {
+      // Mode banner first: 普通模式 vs 链式代理 is never ambiguous.
+      this.modeStrip()
+
       // Compact title row: section title + availability switch on ONE line.
       // ProxyTabView renders no separate title, so this is the only one.
       Row({ space: 8 }) {
         Row({ space: 6 }) {
           Text('节点列表')
-            .fontSize(13)
-            .fontWeight(600)
+            // Section header tier (14fp semibold).
+            .fontSize(FONT_SECTION)
+            .fontWeight(WEIGHT_SEMI)
             .fontColor(ProxyUiColors.text(this.darkMode))
             .maxLines(1)
           Text('按延迟排序')
@@ -976,7 +1150,8 @@ export struct NodeExplorerView {
         .layoutWeight(1)
         .alignItems(VerticalAlign.Center)
         Text('仅看可用')
-          .fontSize(12)
+          // Toggle label tier (12fp control).
+          .fontSize(FONT_CONTROL)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           // Generous tap target: the whole label toggles, not just the switch.
           .padding({ top: 6, bottom: 6, left: 4, right: 2 })
@@ -1013,7 +1188,8 @@ export struct NodeExplorerView {
       // immediately; filtering follows the debounce via debouncedSearch.
       Row({ space: 6 }) {
         TextInput({ placeholder: '搜索节点名 / 地区 / 协议...', text: this.searchText })
-          .fontSize(13)
+          // Search input text tier (13fp body-sm).
+          .fontSize(FONT_BODY_SM)
           .height(34)
           .layoutWeight(1)
           .backgroundColor(ProxyUiColors.field(this.darkMode))
@@ -1026,7 +1202,8 @@ export struct NodeExplorerView {
           })
         if (this.searchText.length > 0) {
           Button('✕')
-            .fontSize(12)
+            // Compact inline action tier (12fp control).
+            .fontSize(FONT_CONTROL)
             .fontColor(ProxyUiColors.textSecondary(this.darkMode))
             .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
             .borderRadius(9)
@@ -1074,21 +1251,14 @@ export struct NodeExplorerView {
       // A plain paginated Column — NOT a second scroll container, because
       // ProxyTabView already owns the tab's single vertical scroll.
       if (this.resultCount === 0 && this.timedOutRows.length === 0) {
-        Text('暂无节点')
-          .fontSize(13)
-          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-          .width('100%')
-          .padding(20)
-          .textAlign(TextAlign.Center)
+        // Dead-end captions are gone: the user always gets a way out.
+        this.emptyRecovery()
       } else {
         Column({ space: 6 }) {
-          if (this.resultCount === 0 && this.timedOutRows.length > 0) {
-            Text('暂无可用节点')
-              .fontSize(13)
-              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-              .width('100%')
-              .padding({ top: 14, bottom: 6 })
-              .textAlign(TextAlign.Center)
+          if (this.resultCount === 0) {
+            // Every filtered row timed out — keep the drawer below, but offer
+            // `立即筛查测速` instead of a dead-end caption.
+            this.emptyRecovery()
           }
 
           ForEach(this.visibleRows, (node: ProxyNode) => {
@@ -1102,7 +1272,8 @@ export struct NodeExplorerView {
           if (this.visibleCount < this.resultCount) {
             Button('展开更多节点 (' + this.visibleCount.toString() + ' / '
               + this.resultCount.toString() + ')')
-              .fontSize(12)
+              // Compact inline action tier (12fp control).
+              .fontSize(FONT_CONTROL)
               .fontWeight(FontWeight.Medium)
               .fontColor(ProxyUiColors.primary(this.darkMode))
               .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
@@ -1123,7 +1294,8 @@ export struct NodeExplorerView {
               Text(this.showTimedOut
                 ? '收起超时节点 ▴'
                 : '已收起 ' + this.timedOutRows.length.toString() + ' 个超时节点 ▾')
-                .fontSize(12)
+                // Timed-out drawer header tier (12fp control).
+                .fontSize(FONT_CONTROL)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(ProxyUiColors.textSecondary(this.darkMode))
                 .maxLines(1)
@@ -1158,7 +1330,8 @@ export struct NodeExplorerView {
                 if (this.timedOutVisibleCount < this.timedOutRows.length) {
                   Button('展开更多超时节点 (' + this.timedOutVisibleCount.toString() + ' / '
                     + this.timedOutRows.length.toString() + ')')
-                    .fontSize(12)
+                    // Compact inline action tier (12fp control).
+                    .fontSize(FONT_CONTROL)
                     .fontWeight(FontWeight.Medium)
                     .fontColor(ProxyUiColors.textSecondary(this.darkMode))
                     .backgroundColor(ProxyUiColors.chipRest(this.darkMode))

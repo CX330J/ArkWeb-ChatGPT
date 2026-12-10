@@ -421,17 +421,53 @@ export function tryDeserializeParsedSubscriptionCache(rawJson: string,
   if (proxyList.length === 0) {
     return null;
   }
-  const first: Object | null = proxyList[0];
-  if (!isPlainJsonObject(first)) {
-    return null;
+  // Every proxy must carry the fields every consumer dereferences. A corrupt
+  // (but fingerprint-valid) cache entry must be a MISS, never a crash inside
+  // ConfigBuilder / the pool signature / the node list.
+  for (let i = 0; i < proxyList.length; i++) {
+    const item: Object | null = proxyList[i];
+    if (!isPlainJsonObject(item)) {
+      return null;
+    }
+    const row: Record<string, Object> = item as Record<string, Object>;
+    if (typeof row['name'] !== 'string' || (row['name'] as string).length === 0) {
+      return null;
+    }
+    if (typeof row['type'] !== 'string' || typeof row['server'] !== 'string' ||
+      typeof row['port'] !== 'number' || !Array.isArray(row['lines'])) {
+      return null;
+    }
+    const proxyLines: Array<Object> = row['lines'] as Array<Object>;
+    if (!isStringArray(proxyLines)) {
+      return null;
+    }
   }
-  const firstNode: Record<string, Object> = first as Record<string, Object>;
-  const firstName: Object | undefined = firstNode['name'];
-  const firstLines: Object | undefined = firstNode['lines'];
-  if (typeof firstName !== 'string' || !Array.isArray(firstLines)) {
+  const groupList: Array<Object> = groups as Array<Object>;
+  for (let i = 0; i < groupList.length; i++) {
+    const item: Object | null = groupList[i];
+    if (!isPlainJsonObject(item)) {
+      return null;
+    }
+    const row: Record<string, Object> = item as Record<string, Object>;
+    if (typeof row['name'] !== 'string' || typeof row['type'] !== 'string' ||
+      !Array.isArray(row['members']) || !isStringArray(row['members'] as Array<Object>)) {
+      return null;
+    }
+  }
+  if (!isStringArray(ruleProviders as Array<Object>) || !isStringArray(rules as Array<Object>)) {
     return null;
   }
   return rawData as ParsedSubscriptionData;
+}
+
+/** True when every element of the array is a string. */
+function isStringArray(values: Array<Object>): boolean {
+  for (let i = 0; i < values.length; i++) {
+    if (typeof values[i] !== 'string') {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Generated group names that subscription groups must never shadow. */
@@ -460,17 +496,40 @@ export function isSubscriptionEnabled(record: SubscriptionRecord): boolean {
  * Rewrite a node block's `name` scalar in place (first occurrence only),
  * preserving indentation. The new name is ALWAYS quoted: disambiguated names
  * start with `[`, which YAML would otherwise parse as a flow sequence.
+ *
+ * A block-scalar name (`name: |` / `>` + indented continuation lines) is
+ * consumed whole: renaming the key while leaving its continuation lines
+ * behind would orphan that text inside the proxy mapping and corrupt the
+ * generated YAML.
  */
 function renameNodeLines(lines: Array<string>, newName: string): Array<string> {
   const quoted: string = q(newName);
   const out: Array<string> = [];
   let replaced: boolean = false;
+  let blockScalarKeyIndent: number = -1;
   for (let i = 0; i < lines.length; i++) {
     const line: string = lines[i];
     const trimmed: string = line.trim();
     const indent: number = line.length - line.trimStart().length;
+    if (blockScalarKeyIndent >= 0) {
+      if (trimmed.length === 0) {
+        continue;
+      }
+      if (indent > blockScalarKeyIndent) {
+        continue;
+      }
+      blockScalarKeyIndent = -1;
+    }
     if (!replaced && (trimmed.startsWith('- name:') || trimmed.startsWith('name:'))) {
-      const dash: string = trimmed.startsWith('- name:') ? '- ' : '';
+      const isItem: boolean = trimmed.startsWith('- name:');
+      const dash: string = isItem ? '- ' : '';
+      const rawValue: string = trimmed.substring((isItem ? '- name:' : 'name:').length).trim();
+      if (rawValue === '|' || rawValue === '|-' || rawValue === '|+' ||
+        rawValue === '>' || rawValue === '>-' || rawValue === '>+') {
+        // Column of the KEY (after '- ' for list items); continuations are
+        // always indented deeper than this.
+        blockScalarKeyIndent = indent + (isItem ? 2 : 0);
+      }
       out.push(' '.repeat(indent) + dash + 'name: ' + quoted);
       replaced = true;
       continue;
@@ -594,6 +653,11 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
       // with `duplicate name`. Decoding here makes the two spellings collide
       // in `usedNames` so the second one is disambiguated up front.
       const decodedName: string = decodeYamlUnicodeEscapes(node.name);
+      // A name that decodes to nothing (or whitespace) cannot be emitted as a
+      // mihomo proxy, so it is dropped with the builtin-named entries.
+      if (decodedName.trim().length === 0) {
+        continue;
+      }
       // A node literally named after a mihomo builtin (DIRECT / REJECT /
       // GLOBAL / COMPATIBLE / PASS / REJECT-DROP) would shadow or resolve to
       // that builtin outbound — DIRECT means a real-IP leak. Such entries are
@@ -850,6 +914,26 @@ export class Subscriptions {
     return out;
   }
 
+  /**
+   * True when this subscription has a REAL network source to refresh: a HUKS
+   * cipher, or a legacy plaintext http(s) URL. Pasted subscriptions (empty
+   * url) and unrecoverable redacted-only records return false, so neither the
+   * batch refresh nor the foreground updater fires pointless failing fetches
+   * at them every interval.
+   */
+  hasRefreshableSource(id: string): boolean {
+    if (this.encryptedUrls.has(id)) {
+      return true;
+    }
+    for (let i = 0; i < this.records.length; i++) {
+      if (this.records[i].id === id) {
+        const url: string = this.records[i].url.trim();
+        return url.length > 0 && url.indexOf('<redacted>') < 0 && isHttpUrl(url);
+      }
+    }
+    return false;
+  }
+
   getActive(): SubscriptionRecord | null {
     for (let i = 0; i < this.records.length; i++) {
       if (this.records[i].id === this.activeId) {
@@ -861,6 +945,8 @@ export class Subscriptions {
 
   /** Switch the active subscription. */
   async setActive(id: string): Promise<void> {
+    // Idempotent: an early UI switch must not run against an empty registry.
+    await this.init();
     this.activeId = id;
     // Active-first ordering changes the merged pool (and its duplicate-name
     // disambiguation), so the enabled-pool cache is stale immediately.
@@ -961,60 +1047,72 @@ export class Subscriptions {
    */
   private async buildPooledData(enabledOnly: boolean): Promise<ParsedSubscriptionData | null> {
     await this.init();
-    const ordered: Array<SubscriptionRecord> = this.orderedRecords();
-    const cacheKey: string = enabledOnly ? this.enabledPoolKey() : '';
-    if (enabledOnly && this.enabledPoolCacheValid && this.enabledPoolCacheKey === cacheKey) {
-      this.enabledPoolHitCount++;
-      const cached: ParsedSubscriptionData | null = this.enabledPoolCache;
-      this.assignPoolView(true,
-        cached !== null ? cached.proxies : [],
-        cached !== null ? cached.groups : []);
-      return cached;
-    }
-    const selected: Array<SubscriptionRecord> = [];
-    for (let i = 0; i < ordered.length; i++) {
-      const record: SubscriptionRecord = ordered[i];
-      if (enabledOnly && !isSubscriptionEnabled(record)) {
+    // A mutation that lands while the per-subscription cache loads below are
+    // in flight would make this snapshot stale. Publishing it would let a
+    // just-disabled/removed provider survive in the synchronous pool view, so
+    // the build is retried (bounded) against the new generation instead.
+    let attempt: number = 0;
+    while (true) {
+      const ordered: Array<SubscriptionRecord> = this.orderedRecords();
+      const generation: number = this.poolGeneration;
+      const cacheKey: string = enabledOnly ? this.enabledPoolKey() : '';
+      if (enabledOnly && this.enabledPoolCacheValid && this.enabledPoolCacheKey === cacheKey) {
+        this.enabledPoolHitCount++;
+        const cached: ParsedSubscriptionData | null = this.enabledPoolCache;
+        this.assignPoolView(true,
+          cached !== null ? cached.proxies : [],
+          cached !== null ? cached.groups : []);
+        return cached;
+      }
+      const selected: Array<SubscriptionRecord> = [];
+      for (let i = 0; i < ordered.length; i++) {
+        const record: SubscriptionRecord = ordered[i];
+        if (enabledOnly && !isSubscriptionEnabled(record)) {
+          continue;
+        }
+        selected.push(record);
+      }
+      // Independent local cache loads: launch them all, then merge in input
+      // order so the deterministic subscription ordering is preserved.
+      const loads: Array<Promise<ParsedSubscriptionData | null>> = [];
+      for (let i = 0; i < selected.length; i++) {
+        loads.push(this.loadCached(selected[i].id));
+      }
+      const loaded: Array<ParsedSubscriptionData | null> = await Promise.all(loads);
+      const inputs: Array<PooledSubscriptionInput> = [];
+      for (let i = 0; i < selected.length; i++) {
+        const data: ParsedSubscriptionData | null = loaded[i];
+        if (data !== null && data.proxies.length > 0) {
+          const input: PooledSubscriptionInput = {
+            subscriptionName: selected[i].name,
+            data: data
+          };
+          inputs.push(input);
+        }
+      }
+      let merged: ParsedSubscriptionData | null = null;
+      if (inputs.length > 0) {
+        merged = mergeSubscriptionPools(inputs);
+      }
+      if (this.poolGeneration !== generation && attempt < 2) {
+        attempt++;
         continue;
       }
-      selected.push(record);
-    }
-    // Independent local cache loads: launch them all, then merge in input
-    // order so the deterministic subscription ordering is preserved.
-    const loads: Array<Promise<ParsedSubscriptionData | null>> = [];
-    for (let i = 0; i < selected.length; i++) {
-      loads.push(this.loadCached(selected[i].id));
-    }
-    const loaded: Array<ParsedSubscriptionData | null> = await Promise.all(loads);
-    const inputs: Array<PooledSubscriptionInput> = [];
-    for (let i = 0; i < selected.length; i++) {
-      const data: ParsedSubscriptionData | null = loaded[i];
-      if (data !== null && data.proxies.length > 0) {
-        const input: PooledSubscriptionInput = {
-          subscriptionName: selected[i].name,
-          data: data
-        };
-        inputs.push(input);
+      if (enabledOnly) {
+        this.enabledPoolBuildCount++;
+        // Cache only when the generation did not move while the loads were in
+        // flight; a concurrent mutation means this result may already be stale.
+        if (this.enabledPoolKey() === cacheKey) {
+          this.enabledPoolCache = merged;
+          this.enabledPoolCacheKey = cacheKey;
+          this.enabledPoolCacheValid = true;
+        }
       }
+      this.assignPoolView(enabledOnly,
+        merged !== null ? merged.proxies : [],
+        merged !== null ? merged.groups : []);
+      return merged;
     }
-    let merged: ParsedSubscriptionData | null = null;
-    if (inputs.length > 0) {
-      merged = mergeSubscriptionPools(inputs);
-    }
-    if (enabledOnly) {
-      this.enabledPoolBuildCount++;
-      // Cache only when the generation did not move while the loads were in
-      // flight; a concurrent mutation means this result may already be stale.
-      if (this.enabledPoolKey() === cacheKey) {
-        this.enabledPoolCache = merged;
-        this.enabledPoolCacheKey = cacheKey;
-        this.enabledPoolCacheValid = true;
-      }
-    }
-    this.assignPoolView(enabledOnly,
-      merged !== null ? merged.proxies : [],
-      merged !== null ? merged.groups : []);
-    return merged;
   }
 
   /**
@@ -1038,6 +1136,13 @@ export class Subscriptions {
     this.enabledPoolCache = null;
     this.enabledPoolCacheKey = '';
     this.enabledPoolCacheValid = false;
+    // The PUBLISHED synchronous view is stale from this instant too. Clearing
+    // the built flag makes getEnabledLoadedNodes() fall back to the active
+    // subscription (safe) instead of serving a provider that was just
+    // disabled/removed until the async rebuild happens to finish.
+    this.enabledPooledBuilt = false;
+    this.enabledPooledNodes = [];
+    this.enabledPooledGroups = [];
   }
 
   /** Numeric-only cache telemetry (unit tests + boot diagnostics). */
@@ -1202,7 +1307,10 @@ export class Subscriptions {
     const targets: Array<SubscriptionRecord> = [];
     for (let i = 0; i < this.records.length; i++) {
       const record: SubscriptionRecord = this.records[i];
-      if (record.url.trim().length > 0 || this.encryptedUrls.has(record.id)) {
+      // Pasted entries and unrecoverable redacted-only records have no
+      // fetchable source; counting them would guarantee a failed batch every
+      // round (and a misleading 订阅刷新失败 toast).
+      if (this.hasRefreshableSource(record.id)) {
         targets.push(record);
       }
     }
@@ -1266,6 +1374,7 @@ export class Subscriptions {
 
   /** Remove a subscription: registry entry, disk cache, memory cache. */
   async remove(id: string): Promise<void> {
+    await this.init();
     const next: Array<SubscriptionRecord> = [];
     for (let i = 0; i < this.records.length; i++) {
       if (this.records[i].id !== id) {
@@ -1765,19 +1874,50 @@ function boolFieldDefault(obj: Object, key: string, fallback: boolean): boolean 
   return typeof v === 'boolean' ? v as boolean : fallback;
 }
 
-/** Guess a display name from the URL (first host segment). */
-function nameFromUrl(url: string): string {
+/**
+ * Guess a display name from the URL (first host label).
+ *
+ * SECRET-SAFE: the URL authority is cut at the LAST `@`, so a userinfo token
+ * (`https://user:pass@host/...`, `https://token@host/...`) can never leak
+ * into the persisted registry name or the subscription card. A URL without a
+ * host (`https://?token=...`) falls back to the generic name.
+ */
+export function nameFromUrl(url: string): string {
   const marker: string = '://';
   let hostStart: number = url.indexOf(marker);
   if (hostStart < 0) {
     return 'subscription';
   }
   hostStart += marker.length;
-  let hostEnd: number = url.indexOf('/', hostStart);
-  if (hostEnd < 0) {
-    hostEnd = url.length;
+  let hostEnd: number = url.length;
+  for (let i = hostStart; i < url.length; i++) {
+    const ch: string = url.charAt(i);
+    if (ch === '/' || ch === '?' || ch === '#') {
+      hostEnd = i;
+      break;
+    }
   }
-  const host: string = url.substring(hostStart, hostEnd);
+  let authority: string = url.substring(hostStart, hostEnd);
+  const at: number = authority.lastIndexOf('@');
+  if (at >= 0) {
+    authority = authority.substring(at + 1);
+  }
+  let host: string = authority;
+  if (host.startsWith('[')) {
+    const close: number = host.indexOf(']');
+    host = close > 0 ? host.substring(1, close) : '';
+  } else {
+    const colon: number = host.lastIndexOf(':');
+    if (colon >= 0) {
+      host = host.substring(0, colon);
+    }
+  }
+  if (host.length === 0) {
+    return 'subscription';
+  }
   const parts: Array<string> = host.split('.');
-  return parts.length > 0 && parts[0].length > 0 ? parts[0] : host;
+  if (parts.length > 0 && parts[0].length > 0) {
+    return parts[0];
+  }
+  return host;
 }

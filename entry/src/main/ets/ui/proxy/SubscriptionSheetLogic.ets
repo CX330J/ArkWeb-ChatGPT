@@ -91,6 +91,26 @@ export function computePooledNodeCount(subscriptions: Array<SubscriptionRecord>,
 }
 
 /**
+ * Add-form URL gate: absolute http(s) only, scheme comparison case-insensitive
+ * (`HTTPS://host/sub` is a valid link and must not be rejected).
+ */
+export function isAcceptableSubscriptionUrl(raw: string): boolean {
+  const lower: string = raw.trim().toLowerCase();
+  return lower.startsWith('http://') || lower.startsWith('https://');
+}
+
+/**
+ * True once the host snapshot proves a per-row refresh finished: the record's
+ * node count OR its updatedAt moved. The timestamp covers a provider that
+ * returned the same number of nodes with rotated credentials — the spinner
+ * used to stay up until the 6 s safety timeout in that case.
+ */
+export function didSubscriptionRefreshComplete(startNodeCount: number,
+  startUpdatedAt: number, record: SubscriptionRecord): boolean {
+  return record.nodeCount !== startNodeCount || record.updatedAt !== startUpdatedAt;
+}
+
+/**
  * The one header sentence for the saved-subscription section.
  *
  * CHAINED: `链式前置池 · 已启用 X/Y 个订阅 · 共 N 节点`

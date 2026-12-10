@@ -116,6 +116,167 @@ export class ArkWebSandboxOps implements WebSandboxOps {
 export const AUTHENTICATED_VAULT_COOKIE_THRESHOLD: number = 20;
 
 /**
+ * Hard bounds on a single vault payload (Iter 51 crash hardening). A
+ * corrupted or hostile vault file, or a pathological cookie jar, must never
+ * be able to allocate an unbounded restore loop or blow up the JS heap while
+ * an account switch is in flight. Excess entries are dropped and logged
+ * numerically — never their values.
+ */
+export const MAX_VAULT_COOKIES: number = 2000;
+export const MAX_VAULT_STORAGE_ENTRIES: number = 5000;
+/** Longest cookie field kept; longer values are dropped, not truncated. */
+export const MAX_COOKIE_FIELD_LENGTH: number = 8192;
+
+/** Runtime-safe string read for JSON-parsed / native-shaped values. */
+function safeString(value: string | undefined | null, fallback: string): string {
+  return (typeof value === 'string') ? value : fallback;
+}
+
+/** Runtime-safe boolean read. */
+function safeBoolean(value: boolean | undefined | null, fallback: boolean): boolean {
+  return (typeof value === 'boolean') ? value : fallback;
+}
+
+/** Runtime-safe finite-number read. */
+function safeNumber(value: number | undefined | null, fallback: number): number {
+  return (typeof value === 'number' && Number.isFinite(value)) ? value : fallback;
+}
+
+/**
+ * Strips every character that could break a cookie header or a native call:
+ * CR, LF, NUL and other C0 controls (header injection / `17100002`). This is
+ * a value-preserving filter for all legitimate cookie names and values.
+ */
+function stripControlChars(value: string): string {
+  let out: string = '';
+  for (let i = 0; i < value.length; i++) {
+    const code: number = value.charCodeAt(i);
+    if (code === 0x0D || code === 0x0A || code === 0x00) {
+      continue;
+    }
+    if (code < 0x20 && code !== 0x09) {
+      continue;
+    }
+    out = out + value.charAt(i);
+  }
+  return out;
+}
+
+/**
+ * Pure, total sanitizer for ONE cookie record coming from a native fetch or a
+ * JSON-parsed vault. Returns `null` for an unusable record (no name, or an
+ * over-long field) so callers can skip it instead of crashing on
+ * `undefined.trim()` or feeding a malformed header to `configCookieSync`.
+ */
+export function sanitizeCookieRecord(raw: CookieRecord | null | undefined): CookieRecord | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const name: string = stripControlChars(safeString(raw.name, ''));
+  if (name.length === 0 || name.length > MAX_COOKIE_FIELD_LENGTH) {
+    return null;
+  }
+  const value: string = stripControlChars(safeString(raw.value, ''));
+  if (value.length > MAX_COOKIE_FIELD_LENGTH) {
+    return null;
+  }
+  const record: CookieRecord = {
+    name: name,
+    value: value,
+    domain: stripControlChars(safeString(raw.domain, '')),
+    path: stripControlChars(safeString(raw.path, '')),
+    expiresDate: stripControlChars(safeString(raw.expiresDate, '')),
+    isSessionCookie: safeBoolean(raw.isSessionCookie, true),
+    isHttpOnly: safeBoolean(raw.isHttpOnly, false),
+    isSecure: safeBoolean(raw.isSecure, true),
+    samesitePolicy: safeNumber(raw.samesitePolicy, 1)
+  };
+  return record;
+}
+
+/**
+ * Pure, total sanitizer for a storage snapshot (captured or restored).
+ * Non-array stores become empty; non-string keys/values are dropped; the
+ * entry count is bounded by `MAX_VAULT_STORAGE_ENTRIES`.
+ */
+export function sanitizeStorageSnapshot(raw: StorageSnapshot | null | undefined): StorageSnapshot {
+  const snapshot: StorageSnapshot = {
+    origin: '',
+    localStorage: [],
+    sessionStorage: [],
+    capturedAt: Date.now()
+  };
+  if (raw === null || raw === undefined) {
+    return snapshot;
+  }
+  snapshot.origin = safeString(raw.origin, '');
+  snapshot.capturedAt = safeNumber(raw.capturedAt, Date.now());
+  const rawLocal: Array<StorageEntry> | undefined | null = raw.localStorage;
+  if (rawLocal !== undefined && rawLocal !== null && Array.isArray(rawLocal)) {
+    for (let i = 0; i < rawLocal.length && i < MAX_VAULT_STORAGE_ENTRIES; i++) {
+      const entry: StorageEntry | null | undefined = rawLocal[i];
+      if (entry === null || entry === undefined) {
+        continue;
+      }
+      const key: string = safeString(entry.key, '');
+      if (key.length === 0) {
+        continue;
+      }
+      const safeEntry: StorageEntry = { key: key, value: safeString(entry.value, '') };
+      snapshot.localStorage.push(safeEntry);
+    }
+  }
+  const rawSession: Array<StorageEntry> | undefined | null = raw.sessionStorage;
+  if (rawSession !== undefined && rawSession !== null && Array.isArray(rawSession)) {
+    for (let i = 0; i < rawSession.length && i < MAX_VAULT_STORAGE_ENTRIES; i++) {
+      const entry: StorageEntry | null | undefined = rawSession[i];
+      if (entry === null || entry === undefined) {
+        continue;
+      }
+      const key: string = safeString(entry.key, '');
+      if (key.length === 0) {
+        continue;
+      }
+      const safeEntry: StorageEntry = { key: key, value: safeString(entry.value, '') };
+      snapshot.sessionStorage.push(safeEntry);
+    }
+  }
+  return snapshot;
+}
+
+/**
+ * Pure, total sanitizer for a vault payload read back from disk (HUKS
+ * decrypt + JSON.parse). A malformed blob (`cookies: null`, primitive
+ * entries, missing `storage`) must degrade to a usable empty payload instead
+ * of crashing the restore loop mid-switch.
+ */
+export function sanitizeVaultPayload(raw: ProfileVaultPayload | null | undefined,
+  fallbackProfileId: string): ProfileVaultPayload | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const cookies: Array<CookieRecord> = [];
+  const rawCookies: Array<CookieRecord> | undefined | null = raw.cookies;
+  if (rawCookies !== undefined && rawCookies !== null && Array.isArray(rawCookies)) {
+    for (let i = 0; i < rawCookies.length && i < MAX_VAULT_COOKIES; i++) {
+      const safeCookie: CookieRecord | null = sanitizeCookieRecord(rawCookies[i]);
+      if (safeCookie !== null) {
+        cookies.push(safeCookie);
+      }
+    }
+  }
+  const profileId: string = safeString(raw.profileId, '');
+  const payload: ProfileVaultPayload = {
+    profileId: profileId.length > 0 ? profileId : fallbackProfileId,
+    cookies: cookies,
+    storage: sanitizeStorageSnapshot(raw.storage),
+    lastUrl: safeString(raw.lastUrl, ''),
+    savedAt: safeNumber(raw.savedAt, 0)
+  };
+  return payload;
+}
+
+/**
  * Iter 44B P0 vault-overwrite guard (pure, side-effect free).
  *
  * A profile switch captures the outgoing live jar into the profile's HUKS
@@ -160,11 +321,18 @@ export function shouldSkipSuspiciousEmptyVaultOverwrite(storedCookieCount: numbe
  * carries `Secure` (browsers reject None without it).
  */
 export function formatCookieForRestore(c: CookieRecord): FormattedCookie {
-  let domain: string = c.domain.trim();
+  const safe: CookieRecord | null = sanitizeCookieRecord(c);
+  if (safe === null) {
+    // Unusable record: emit an empty header so the caller's per-cookie
+    // try/catch skips it instead of feeding a malformed header to native.
+    const rejected: FormattedCookie = { url: '', header: '' };
+    return rejected;
+  }
+  let domain: string = safe.domain.trim();
   if (domain.length === 0) {
     domain = 'localhost';
   }
-  let path: string = c.path.trim();
+  let path: string = safe.path.trim();
   if (path.length === 0) {
     path = '/';
   }
@@ -179,28 +347,28 @@ export function formatCookieForRestore(c: CookieRecord): FormattedCookie {
     urlHost = 'localhost';
   }
   const url: string = 'https://' + urlHost + path;
-  const isHostPrefixed: boolean = c.name.startsWith('__Host-');
-  let header: string = c.name + '=' + c.value;
+  const isHostPrefixed: boolean = safe.name.startsWith('__Host-');
+  let header: string = safe.name + '=' + safe.value;
   if (domain.startsWith('.') && !isHostPrefixed) {
     header = header + '; Domain=' + domain;
   }
   header = header + '; Path=' + path;
-  if (!c.isSessionCookie && c.expiresDate.length > 0) {
-    header = header + '; Expires=' + c.expiresDate;
+  if (!safe.isSessionCookie && safe.expiresDate.length > 0) {
+    header = header + '; Expires=' + safe.expiresDate;
   }
-  if (c.isSecure) {
+  if (safe.isSecure) {
     header = header + '; Secure';
-  } else if (c.samesitePolicy === 0) {
+  } else if (safe.samesitePolicy === 0) {
     // SameSite=None is invalid without Secure; force it.
     header = header + '; Secure';
   }
-  if (c.isHttpOnly) {
+  if (safe.isHttpOnly) {
     header = header + '; HttpOnly';
   }
   // samesitePolicy: 0 = NONE, 1 = LAX, 2 = STRICT (WebHttpCookieSameSitePolicy)
-  if (c.samesitePolicy === 0) {
+  if (safe.samesitePolicy === 0) {
     header = header + '; SameSite=None';
-  } else if (c.samesitePolicy === 2) {
+  } else if (safe.samesitePolicy === 2) {
     header = header + '; SameSite=Strict';
   } else {
     header = header + '; SameSite=Lax';
@@ -566,6 +734,12 @@ export class SessionIsolator implements ISessionIsolator {
    * test run can never mutate the live user's real jar.
    */
   private ops: WebSandboxOps;
+  /**
+   * Iter 51: a second concurrent wipe is never legitimate — two overlapping
+   * capture → wipe → restore pipelines would interleave cookie mutations on
+   * the single shared jar. A re-entrant call fails closed instead.
+   */
+  private sanitizeInFlight: boolean = false;
 
   constructor(repo: IProfileRepository, logger: ILogger, ops?: WebSandboxOps) {
     this.repo = repo;
@@ -610,7 +784,9 @@ export class SessionIsolator implements ISessionIsolator {
     } catch (err) {
       this.logger.warn(TAG, 'vault read failed before capture guard');
     }
-    const storedCount: number = existing !== null ? existing.cookies.length : 0;
+    // Runtime-shape guard: a corrupt vault must never crash the count read.
+    const storedCount: number = (existing !== null && Array.isArray(existing.cookies))
+      ? existing.cookies.length : 0;
     if (existing !== null
       && shouldSkipSuspiciousEmptyVaultOverwrite(storedCount, cookies.length, hasCompletedGptLoad)) {
       // Preserve the existing authenticated vault; counts only, never values.
@@ -623,34 +799,52 @@ export class SessionIsolator implements ISessionIsolator {
     const payload: ProfileVaultPayload = {
       profileId: profileId,
       cookies: cookies,
-      storage: snapshot,
+      storage: sanitizeStorageSnapshot(snapshot),
       lastUrl: activeUrl,
       savedAt: Date.now()
     };
-    await this.repo.saveVault(profileId, payload);
+    // Iter 51: persisting the vault is best-effort at the CAPTURE boundary.
+    // A HUKS / disk failure here must never abort an account switch with an
+    // uncaught rejection — the sandbox wipe that follows is still correct.
+    try {
+      await this.repo.saveVault(profileId, payload);
+    } catch (err) {
+      this.logger.error(TAG, 'saveVault failed during capture: ' + JSON.stringify(err));
+    }
     this.logger.info(TAG, 'captured profile ' + profileId
       + ' cookies=' + cookies.length.toString()
-      + ' ls=' + snapshot.localStorage.length.toString()
-      + ' ss=' + snapshot.sessionStorage.length.toString());
+      + ' ls=' + payload.storage.localStorage.length.toString()
+      + ' ss=' + payload.storage.sessionStorage.length.toString());
     return payload;
   }
 
   private static mapWebCookies(raw: Array<webview.WebHttpCookie>): Array<CookieRecord> {
     const out: Array<CookieRecord> = [];
-    for (let i = 0; i < raw.length; i++) {
+    if (raw === null || raw === undefined || !Array.isArray(raw)) {
+      return out;
+    }
+    for (let i = 0; i < raw.length && i < MAX_VAULT_COOKIES; i++) {
       const c: webview.WebHttpCookie = raw[i];
+      if (c === null || c === undefined) {
+        continue;
+      }
+      // Runtime-shape defensiveness: a native field can be missing on older
+      // engines, and `formatCookieForRestore` must never see undefined.
       const rec: CookieRecord = {
-        name: c.name,
-        value: c.value,
-        domain: c.domain,
-        path: c.path,
-        expiresDate: c.expiresDate,
-        isSessionCookie: c.isSessionCookie,
-        isHttpOnly: c.isHttpOnly,
-        isSecure: c.isSecure,
-        samesitePolicy: c.samesitePolicy
+        name: safeString(c.name, ''),
+        value: safeString(c.value, ''),
+        domain: safeString(c.domain, ''),
+        path: safeString(c.path, ''),
+        expiresDate: safeString(c.expiresDate, ''),
+        isSessionCookie: safeBoolean(c.isSessionCookie, true),
+        isHttpOnly: safeBoolean(c.isHttpOnly, false),
+        isSecure: safeBoolean(c.isSecure, true),
+        samesitePolicy: safeNumber(c.samesitePolicy, 1)
       };
-      out.push(rec);
+      const sanitized: CookieRecord | null = sanitizeCookieRecord(rec);
+      if (sanitized !== null) {
+        out.push(sanitized);
+      }
     }
     return out;
   }
@@ -672,6 +866,23 @@ export class SessionIsolator implements ISessionIsolator {
    * emptied jar.
    */
   async sanitizeWebSandbox(clearCacheFn?: () => void | boolean,
+    runJs?: (script: string) => Promise<string>,
+    onBeforeWipe?: () => void): Promise<boolean> {
+    // Iter 51: overlapping wipes on the ONE shared jar must never interleave.
+    // The second caller fails closed (the first wipe's result is the truth).
+    if (this.sanitizeInFlight) {
+      this.logger.warn(TAG, 'sanitizeWebSandbox re-entered; refusing concurrent wipe');
+      return false;
+    }
+    this.sanitizeInFlight = true;
+    try {
+      return await this.sanitizeWebSandboxInner(clearCacheFn, runJs, onBeforeWipe);
+    } finally {
+      this.sanitizeInFlight = false;
+    }
+  }
+
+  private async sanitizeWebSandboxInner(clearCacheFn?: () => void | boolean,
     runJs?: (script: string) => Promise<string>,
     onBeforeWipe?: () => void): Promise<boolean> {
     // Iter 44B P0: mark the jar dirty BEFORE touching it. The callback is
@@ -719,7 +930,15 @@ export class SessionIsolator implements ISessionIsolator {
         // abort the switch. Otherwise cached M1 HTTP responses stay readable
         // by M2 even though cookies and WebStorage were cleared. A legacy
         // void return counts as success; only an explicit `false` fails.
-        const cacheCleared: boolean = clearCacheFn() !== false;
+        // Iter 51: a THROWING clearCacheFn is caught by this outer catch and
+        // returns false, exactly like an explicit `false` report.
+        let cacheCleared: boolean = true;
+        try {
+          cacheCleared = clearCacheFn() !== false;
+        } catch (cacheErr) {
+          this.logger.error(TAG, 'cache wipe threw; aborting sanitize');
+          return false;
+        }
         if (cacheCleared === false) {
           this.logger.error(TAG, 'cache wipe reported failure; aborting sanitize');
           return false;
@@ -730,11 +949,26 @@ export class SessionIsolator implements ISessionIsolator {
       this.logger.error(TAG, 'sanitizeWebSandbox failed: ' + JSON.stringify(err));
       return false;
     }
-    const residual: boolean = this.ops.existCookie(false);
+    const residual: boolean = this.hasResidualCookies();
     if (residual) {
       this.logger.warn(TAG, 'residual cookies remain after sanitize');
     }
     return !residual;
+  }
+
+  /**
+   * Iter 51: the residual-cookie probe is itself a native cookie-jar call.
+   * A throw there (engine busy / jar torn down by an incognito transition)
+   * must never escape `sanitizeWebSandbox` as an uncaught exception; it is
+   * treated as "residual" so the switch fails closed.
+   */
+  private hasResidualCookies(): boolean {
+    try {
+      return this.ops.existCookie(false);
+    } catch (err) {
+      this.logger.warn(TAG, 'residual cookie probe failed');
+      return true;
+    }
   }
 
   /**
@@ -808,7 +1042,16 @@ export class SessionIsolator implements ISessionIsolator {
   }
 
   async restoreProfileSession(profileId: string): Promise<ProfileVaultPayload | null> {
-    const payload: ProfileVaultPayload | null = await this.repo.loadVault(profileId);
+    let loaded: ProfileVaultPayload | null = null;
+    try {
+      loaded = await this.repo.loadVault(profileId);
+    } catch (err) {
+      // A HUKS decrypt / IO failure must degrade to a fresh session, never
+      // throw into the account-switch flow (which would abort mid-restore).
+      this.logger.error(TAG, 'vault load failed during restore: ' + JSON.stringify(err));
+      return null;
+    }
+    const payload: ProfileVaultPayload | null = sanitizeVaultPayload(loaded, profileId);
     if (payload === null) {
       // CRITICAL SESSION PRESERVATION: a missing vault (first boot of the
       // default GPT 1 profile) is NEVER a reason to wipe. The live ArkWeb jar
@@ -822,9 +1065,15 @@ export class SessionIsolator implements ISessionIsolator {
     // abort restoring the rest of the account's cookies. Each config call is
     // isolated; failures are counted and logged numerically (never values).
     let failures: number = 0;
+    let skipped: number = 0;
     for (let i = 0; i < payload.cookies.length; i++) {
+      const item: FormattedCookie = formatCookieForRestore(payload.cookies[i]);
+      if (item.header.length === 0 || item.url.length === 0) {
+        // sanitizeCookieRecord rejected the record before it reached native.
+        skipped++;
+        continue;
+      }
       try {
-        const item: FormattedCookie = formatCookieForRestore(payload.cookies[i]);
         // (url, header, incognito=false, includeHttpOnly=true) — API 14+ overload.
         this.ops.configCookieSync(item.url, item.header, false, true);
       } catch (err) {
@@ -837,9 +1086,10 @@ export class SessionIsolator implements ISessionIsolator {
     } catch (err) {
       this.logger.error(TAG, 'cookie save failed after restore');
     }
-    if (failures > 0) {
-      this.logger.warn(TAG, 'cookie restore: ' + failures.toString() + ' of '
-        + payload.cookies.length.toString() + ' cookies rejected');
+    if (failures > 0 || skipped > 0) {
+      this.logger.warn(TAG, 'cookie restore: ' + failures.toString() + ' rejected, '
+        + skipped.toString() + ' malformed of '
+        + payload.cookies.length.toString() + ' cookies');
     }
     this.logger.info(TAG, 'restored profile ' + profileId
       + ' cookies=' + payload.cookies.length.toString());

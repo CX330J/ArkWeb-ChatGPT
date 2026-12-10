@@ -21,6 +21,7 @@ import {
   classifyNodeRegion,
   REGION_OTHER
 } from './RegionDict';
+import { parseStructuredName, StructuredNodeName } from '../chain/ChainModel';
 
 /** Reason strings emitted for dropped nodes (stable, unit-tested). */
 export const REASON_METADATA = 'metadata';
@@ -47,6 +48,13 @@ export interface StaticFilterReport {
 /**
  * DEFAULT node filter — the single source of truth for a fresh install.
  *
+ * Relaxed by default (Iter 51): the strict advanced rules (blocked regions,
+ * ambiguous-region drop, multiplier cap) are OFF and `ispFilter` is empty, so
+ * a fresh install keeps the largest usable pool; multi-verify and composite
+ * scoring are opt-in. `blockedRegions` / `preferredRegions` still drive
+ * region CLASSIFICATION (labels / tiers), they are just not used to drop
+ * nodes until `enableAdvancedRules` is switched on.
+ *
  * `ispFilter` is deliberately EMPTY: only a CONCRETE ISP tag (电信 / CN2 / …)
  * may exclude nodes. The legacy placeholder values '' / 'any' / 'all' are
  * normalized to "no ISP restriction" by applyStaticFilters(), so devices that
@@ -69,16 +77,57 @@ export function defaultFilterConfig(): NodeFilterConfig {
     maxMultiplier: 0,
     ispFilter: '',
     nativeOnly: false,
-    requireStrictUnknownNotClean: true,
+    requireStrictUnknownNotClean: false,
     weights: weights,
     minSamples: 6,
     minSuccessRate: 0.65,
     maxEwmaFail: 0.35,
     dwellSeconds: 21600,
     replacePointDelta: 15,
-    replaceRatio: 1.25
+    replaceRatio: 1.25,
+    autoSilentScreen: true,
+    minAliveThreshold: 10,
+    enableMultiVerify: false,
+    enableScoring: false,
+    enableAdvancedRules: false
   };
   return config;
+}
+
+/**
+ * True only when the caller EXPLICITLY enabled the strict advanced rules.
+ *
+ * `false` is the resolved default for any config that omits the optional
+ * field, so UI toggles / new callers can treat `undefined` as "off".
+ */
+export function isAdvancedRulesEnabled(config: NodeFilterConfig): boolean {
+  return config.enableAdvancedRules === true;
+}
+
+/**
+ * Backward-compatible strict-rule gate used by `applyStaticFilters`.
+ *
+ * A config that PREDATES the toggle (field absent) keeps the historical
+ * strict behavior — existing persisted configs and the older unit-test
+ * fixtures construct `NodeFilterConfig` literals without the field and rely
+ * on blocked-region / multiplier / ambiguity rejection. Only an explicit
+ * `false` (what `defaultFilterConfig()` ships) relaxes those rules.
+ */
+function strictRulesActive(config: NodeFilterConfig): boolean {
+  return config.enableAdvancedRules !== false;
+}
+
+/**
+ * True for already-built chained candidates (`<role> | <airport> | <label>`,
+ * e.g. `落地出口 | 机场 | 🇺🇸 US 01`). Their 3-segment names deliberately
+ * combine the transit airport with the landing label, so region
+ * classification can read two countries from one name; and every chain built
+ * on the same front node shares its server:port. Neither may be treated as a
+ * genuine ambiguity / duplicate.
+ */
+function isStructuredChainedName(name: string): boolean {
+  const parsed: StructuredNodeName = parseStructuredName(name);
+  return parsed.role !== 'plain';
 }
 
 /**
@@ -405,15 +454,36 @@ function makeNode(name: string, type: string, server: string, port: number, airp
  * Stage 2 region (blocked, ambiguity) → bonus gates (multiplier/ISP/native)
  * → dedupe by name or server:port. Every dropped node carries its exact
  * reason string.
+ *
+ * Basic hygiene ALWAYS runs: metadata exclusion, protocol allow-list,
+ * metadata enrichment, `nativeOnly` (when explicitly true) and dedupe.
+ * The strict bonus rules — blocked regions, ambiguous-region drop and the
+ * multiplier cap — are gated by `enableAdvancedRules`:
+ * - explicit `true`  → strict rules run;
+ * - explicit `false` → relaxed (the shipped default);
+ * - field ABSENT     → legacy strict behavior (backward compatibility for
+ *   configs persisted before the toggle existed).
+ * A CONCRETE ISP filter is an explicit user constraint and always applies;
+ * only its legacy '' / 'any' / 'all' placeholders mean "no restriction".
+ *
+ * Structured chained candidates (`<role> | <airport> | <label>`) are exempt
+ * from endpoint dedupe and the ambiguous-region drop: they intentionally
+ * share their front node's server:port and mix airport + landing region words
+ * in one name, so those two checks would falsely reject real chains.
  */
 export function applyStaticFilters(nodes: Array<ProxyNode>, config: NodeFilterConfig): StaticFilterReport {
   const kept: Array<ProxyNode> = [];
   const rejected: Array<RejectedNodeEntry> = [];
   const seenNames: Set<string> = new Set<string>();
   const seenEndpoints: Set<string> = new Set<string>();
+  const strict: boolean = strictRulesActive(config);
   // Backward-compat healing: '' / 'any' / 'all' mean "no ISP restriction".
   // Without this, a persisted legacy `ispFilter: 'any'` would reject every
   // node that does not literally carry the tag 'any' (i.e. all of them).
+  // A CONCRETE ISP filter is an explicit user constraint, not a silent strict
+  // bonus rule, so it keeps applying even when advanced rules are off (older
+  // callers rely on it: `defaultFilterConfig()` + `ispFilter: 'CN2'` must
+  // still exclude untagged nodes).
   const ispFilter: string = config.ispFilter.trim();
   const ispNeutral: boolean = isNeutralIspFilter(ispFilter);
   for (const node of nodes) {
@@ -426,15 +496,17 @@ export function applyStaticFilters(nodes: Array<ProxyNode>, config: NodeFilterCo
       continue;
     }
     const enriched = enrichNodeMetadata(node, config);
-    if (enriched.regionTier === RegionTier.BLOCKED) {
+    const structured: boolean = isStructuredChainedName(enriched.name);
+    if (strict && enriched.regionTier === RegionTier.BLOCKED) {
       rejected.push({ node: enriched, reason: REASON_REGION_BLOCKED });
       continue;
     }
-    if (enriched.regionCode === REGION_OTHER && enriched.regionLabel.indexOf('歧义') >= 0) {
+    if (strict && !structured
+      && enriched.regionCode === REGION_OTHER && enriched.regionLabel.indexOf('歧义') >= 0) {
       rejected.push({ node: enriched, reason: REASON_REGION_AMBIGUOUS });
       continue;
     }
-    if (config.maxMultiplier > 0 && enriched.multiplier !== undefined
+    if (strict && config.maxMultiplier > 0 && enriched.multiplier !== undefined
       && enriched.multiplier > config.maxMultiplier) {
       rejected.push({ node: enriched, reason: REASON_MULTIPLIER });
       continue;
@@ -449,6 +521,17 @@ export function applyStaticFilters(nodes: Array<ProxyNode>, config: NodeFilterCo
       continue;
     }
     // Dedupe by name, then by server:port (dedupeMode from config).
+    // Chained candidates only dedupe by their (unique) structured name: many
+    // landing chains legitimately share one front node's server:port.
+    if (structured) {
+      if (seenNames.has(enriched.name)) {
+        rejected.push({ node: enriched, reason: REASON_DUPLICATE });
+        continue;
+      }
+      seenNames.add(enriched.name);
+      kept.push(enriched);
+      continue;
+    }
     const dupName = seenNames.has(enriched.name);
     const endpoint = enriched.server + ':' + enriched.port;
     const dupEndpoint = seenEndpoints.has(endpoint);
@@ -463,4 +546,71 @@ export function applyStaticFilters(nodes: Array<ProxyNode>, config: NodeFilterCo
   }
   const report: StaticFilterReport = { kept: kept, rejected: rejected };
   return report;
+}
+
+/**
+ * Copy of `config` with every strict bonus rule relaxed while basic hygiene
+ * (metadata exclusion, protocol allow-list, name dedupe) stays intact.
+ */
+function relaxedFilterConfig(config: NodeFilterConfig): NodeFilterConfig {
+  const relaxed: NodeFilterConfig = {
+    excludeMetadataNodes: true,
+    allowedProtocols: config.allowedProtocols,
+    blockedRegions: [],
+    preferredRegions: config.preferredRegions,
+    dedupeMode: config.dedupeMode,
+    maxMultiplier: 0,
+    ispFilter: '',
+    nativeOnly: false,
+    requireStrictUnknownNotClean: false,
+    weights: config.weights,
+    minSamples: config.minSamples,
+    minSuccessRate: config.minSuccessRate,
+    maxEwmaFail: config.maxEwmaFail,
+    dwellSeconds: config.dwellSeconds,
+    replacePointDelta: config.replacePointDelta,
+    replaceRatio: config.replaceRatio,
+    autoSilentScreen: config.autoSilentScreen,
+    minAliveThreshold: config.minAliveThreshold,
+    enableMultiVerify: config.enableMultiVerify,
+    enableScoring: config.enableScoring,
+    enableAdvancedRules: false
+  };
+  return relaxed;
+}
+
+/**
+ * Never-empty static filter: `applyStaticFilters` first; if every node was
+ * dropped and the input pool was non-empty, re-run with the strict bonus
+ * rules relaxed (`enableAdvancedRules: false`, `nativeOnly: false`,
+ * `ispFilter: ''`, `maxMultiplier: 0`) while STILL excluding metadata/junk
+ * nodes. If even that keeps nothing (e.g. every node carries an unlisted
+ * protocol), the non-metadata nodes are returned verbatim so the candidate
+ * pool never collapses to zero.
+ */
+export function applyStaticFiltersNeverEmpty(nodes: Array<ProxyNode>,
+  config: NodeFilterConfig): StaticFilterReport {
+  const report: StaticFilterReport = applyStaticFilters(nodes, config);
+  if (report.kept.length > 0 || nodes.length === 0) {
+    return report;
+  }
+  const relaxedConfig: NodeFilterConfig = relaxedFilterConfig(config);
+  const relaxedReport: StaticFilterReport = applyStaticFilters(nodes, relaxedConfig);
+  if (relaxedReport.kept.length > 0) {
+    return relaxedReport;
+  }
+  // Last resort: keep every non-metadata node regardless of protocol so the
+  // pool never collapses to zero.
+  const kept: Array<ProxyNode> = [];
+  const rejected: Array<RejectedNodeEntry> = [];
+  for (const node of nodes) {
+    if (isMetadataNode(node.name)) {
+      rejected.push({ node: node, reason: REASON_METADATA });
+      continue;
+    }
+    enrichNodeMetadata(node, relaxedConfig);
+    kept.push(node);
+  }
+  const out: StaticFilterReport = { kept: kept, rejected: rejected };
+  return out;
 }

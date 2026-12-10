@@ -40,10 +40,11 @@ function issue(code: string, subject: string, message: string): ChainValidationI
 /**
  * Decode the body of a YAML double-quoted scalar.
  *
- * `ConfigBuilder.q()` emits `\\`, `\"`, `\n`, `\r` and `\t` escapes, so the
- * validator MUST decode them before comparing a `dialer-proxy` target with an
- * emitted proxy name. Without this, a node label containing a quote or a
- * backslash produced a false `dangling_dialer_proxy` issue.
+ * `ConfigBuilder.q()` emits `\\`, `\"`, `\n`, `\r`, `\t` and `\xXX` escapes,
+ * so the validator MUST decode them before comparing a `dialer-proxy` target
+ * with an emitted proxy name. Without this, a node label containing a quote,
+ * a backslash or a control character produced a false
+ * `dangling_dialer_proxy` issue.
  */
 function unescapeDoubleQuoted(body: string): string {
   let out: string = '';
@@ -58,18 +59,112 @@ function unescapeDoubleQuoted(body: string): string {
     const esc: string = body.charAt(i + 1);
     if (esc === 'n') {
       out += '\n';
-    } else if (esc === 'r') {
-      out += '\r';
-    } else if (esc === 't') {
-      out += '\t';
-    } else {
-      // `\\` -> `\`, `\"` -> `"`; unknown escapes decode to the escaped char
-      // (identity), matching ConfigBuilder.unquoteYamlScalar().
-      out += esc;
+      i += 2;
+      continue;
     }
+    if (esc === 'r') {
+      out += '\r';
+      i += 2;
+      continue;
+    }
+    if (esc === 't') {
+      out += '\t';
+      i += 2;
+      continue;
+    }
+    if (esc === '0') {
+      out += '\0';
+      i += 2;
+      continue;
+    }
+    if (esc === 'x' && i + 4 <= body.length && isHexRun(body.substring(i + 2, i + 4))) {
+      out += String.fromCharCode(parseInt(body.substring(i + 2, i + 4), 16));
+      i += 4;
+      continue;
+    }
+    // Airports ship flag emoji as `\U0001F1ED\U0001F1F0` or a `🇰`
+    // surrogate pair; both MUST decode to the same rendered name as the raw
+    // emoji so duplicate-name/reference comparisons see one string.
+    if (esc === 'u' && i + 6 <= body.length && isHexRun(body.substring(i + 2, i + 6))) {
+      out += String.fromCharCode(parseInt(body.substring(i + 2, i + 6), 16));
+      i += 6;
+      continue;
+    }
+    if (esc === 'U' && i + 10 <= body.length && isHexRun(body.substring(i + 2, i + 10))) {
+      const codePoint: number = parseInt(body.substring(i + 2, i + 10), 16);
+      if (codePoint >= 0 && codePoint <= 0x10FFFF) {
+        out += String.fromCodePoint(codePoint);
+        i += 10;
+        continue;
+      }
+    }
+    // `\\` -> `\`, `\"` -> `"`; unknown escapes decode to the escaped char
+    // (identity), matching ConfigBuilder.unquoteYamlScalar().
+    out += esc;
     i += 2;
   }
   return out;
+}
+
+/** True for a non-empty run of hex digits. */
+function isHexRun(text: string): boolean {
+  if (text.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < text.length; i++) {
+    const c: number = text.charCodeAt(i);
+    const digit: boolean = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+    if (!digit) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Strip a trailing YAML comment from one scalar value (quote-aware).
+ * Quotes only open a quoted scalar at the start of the value, matching YAML.
+ */
+function stripTrailingComment(value: string): string {
+  if (value.length === 0) {
+    return value;
+  }
+  const first: string = value.charAt(0);
+  if (first === '"' || first === '\'') {
+    let i: number = 1;
+    while (i < value.length) {
+      const ch: string = value.charAt(i);
+      if (first === '"') {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === '"') {
+          i++;
+          break;
+        }
+        i++;
+      } else {
+        if (ch === '\'') {
+          if (i + 1 < value.length && value.charAt(i + 1) === '\'') {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+    }
+    return value.substring(0, i);
+  }
+  for (let i = 0; i < value.length; i++) {
+    if (value.charAt(i) === '#' &&
+      (i === 0 || value.charAt(i - 1) === ' ' || value.charAt(i - 1) === '\t')) {
+      return value.substring(0, i);
+    }
+  }
+  return value;
 }
 
 /** Extract a scalar `key: value` from YAML lines (empty when absent). */
@@ -82,14 +177,15 @@ export function yamlScalar(lines: Array<string>, key: string): string {
       trimmed = trimmed.substring(2).trim();
     }
     if (trimmed.startsWith(key + ':')) {
-      let v = trimmed.substring(key.length + 1).trim();
-      if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
-        v = unescapeDoubleQuoted(v.substring(1, v.length - 1));
-      } else if (v.startsWith("'") && v.endsWith("'") && v.length >= 2) {
-        // YAML single quotes escape an apostrophe by doubling it.
-        v = v.substring(1, v.length - 1).replace(/''/g, "'");
+      const raw: string = stripTrailingComment(trimmed.substring(key.length + 1).trim()).trim();
+      if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
+        return unescapeDoubleQuoted(raw.substring(1, raw.length - 1));
       }
-      return v;
+      if (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) {
+        // YAML single quotes escape an apostrophe by doubling it.
+        return raw.substring(1, raw.length - 1).replace(/''/g, "'");
+      }
+      return raw;
     }
   }
   return '';

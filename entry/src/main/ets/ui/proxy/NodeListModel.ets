@@ -300,6 +300,19 @@ export function buildNodeRowKey(nodeName: string, delayMs: number, alive: boolea
     + '_' + poolMark;
 }
 
+/**
+ * One-line mode summary shared by the proxy hero card and the node explorer
+ * header so both surfaces can never disagree:
+ *   - STANDARD → `普通模式 · 单跳直连节点`
+ *   - CHAINED  → `链式代理 · 双跳落地出口`
+ *
+ * Pure copy (no ArkUI imports) so it is unit-testable and safe to import from
+ * both views without a circular dependency.
+ */
+export function proxyModeSummaryLabel(isChainedMode: boolean): string {
+  return isChainedMode ? '链式代理 · 双跳落地出口' : '普通模式 · 单跳直连节点';
+}
+
 /** Primary rows vs the collapsed timed-out footer. */
 export interface NodeRowPartition {
   /** Alive rows (ascending delay), then never-tested rows. */

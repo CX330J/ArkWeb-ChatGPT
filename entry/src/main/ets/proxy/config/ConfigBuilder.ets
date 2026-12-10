@@ -56,6 +56,8 @@ import {
   ParsedSubscriptionData
 } from '../subscription/SubscriptionLoader';
 import { ProxyGroup, ProxyNode, ProxyMode } from '../../contracts/ProxyContracts';
+import { decodeYamlUnicodeEscapes } from '../chain/ChainModel';
+import { yamlScalar as yamlScalarOf } from '../chain/ChainValidator';
 
 /** Chain-mode injection payload produced by Phase 1D ChainBuilder/FallbackComposer. */
 export interface ChainConfigInjection {
@@ -166,12 +168,13 @@ function isReservedBuiltinName(name: string): boolean {
  *
  * DIRECT is deliberately ABSENT: a subscription group that lists DIRECT can
  * route `chatgpt.com` around the proxy and leak the real device IP. GLOBAL and
- * COMPATIBLE are excluded too because either can resolve to DIRECT. Only the
- * fail-closed / non-routing builtins survive.
+ * COMPATIBLE are excluded too because either can resolve to DIRECT. PASS is
+ * a RULE-ONLY action (it is not a proxy adapter), so listing it as a group
+ * member makes mihomo reject the group. Only the fail-closed builtins survive.
  */
 function isBuiltinTarget(name: string): boolean {
   const upper: string = name.toUpperCase();
-  return upper === 'REJECT' || upper === 'REJECT-DROP' || upper === 'PASS';
+  return upper === 'REJECT' || upper === 'REJECT-DROP';
 }
 
 /**
@@ -262,6 +265,86 @@ export function filterRealProxyNodes(nodes: Array<ProxyNode>): Array<ProxyNode> 
   return kept;
 }
 
+/**
+ * The exact kernel-visible proxy name a preserved node block emits.
+ *
+ * Read from the node's OWN `name:` scalar (that is what this builder emits
+ * verbatim), falling back to the parsed model when a caller supplies
+ * line-less fixtures. YAML/JSON Unicode escapes are decoded because the
+ * kernel decodes them too: `"\U0001F1ED\U0001F1F0 HK"` and `"🇭🇰 HK"` render
+ * the same name and mihomo rejects the second one as a duplicate.
+ */
+function emittedProxyNameOf(node: ProxyNode): string {
+  const fromLines: string = yamlScalarOf(node.lines, 'name');
+  const base: string = fromLines.length > 0 ? fromLines : node.name;
+  return decodeYamlUnicodeEscapes(base);
+}
+
+/**
+ * Every proxy name already rendered by the chain composer. A plain pool node
+ * (or a subscription group) reusing one of these names would collide in the
+ * kernel and make it reject the whole config, so they are treated as taken.
+ */
+function collectPreRenderedProxyNames(entries: Array<string>): Set<string> {
+  const names: Set<string> = new Set<string>();
+  for (let i = 0; i < entries.length; i++) {
+    const raw: string = entries[i];
+    const lines: Array<string> = raw.indexOf('\n') >= 0 ? raw.split('\n') : [raw];
+    for (let k = 0; k < lines.length; k++) {
+      const trimmed: string = lines[k].trim();
+      if (!trimmed.startsWith('- name:')) {
+        continue;
+      }
+      const value: string = yamlScalarOf([lines[k]], 'name');
+      if (value.length > 0) {
+        names.add(decodeYamlUnicodeEscapes(value));
+      }
+    }
+  }
+  return names;
+}
+
+/**
+ * Drop `dialer-proxy:` lines whose target does not exist in the emitted
+ * config. mihomo refuses to boot when a proxy names an unknown dialer, and a
+ * pool rename (duplicate disambiguation), a junk-node filter or a dropped
+ * group member can legitimately strand such a reference. A still-resolvable
+ * dialer-proxy (the subscription's own working chain) is preserved.
+ */
+function sanitizeDanglingDialerProxy(lines: Array<string>,
+  validTargets: Set<string>): Array<string> {
+  const out: Array<string> = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i];
+    let trimmed: string = line.trim();
+    if (trimmed.startsWith('- ')) {
+      trimmed = trimmed.substring(2).trim();
+    }
+    if (trimmed.startsWith('dialer-proxy:')) {
+      const target: string = yamlScalarOf([line], 'dialer-proxy');
+      if (target.length > 0 && !validTargets.has(target)) {
+        continue;
+      }
+    }
+    out.push(line);
+  }
+  return out;
+}
+
+/** mihomo proxy-group types this builder is allowed to emit. */
+const SAFE_GROUP_TYPES: Array<string> = ['select', 'url-test', 'fallback', 'load-balance', 'relay'];
+
+/**
+ * Clamp a subscription-provided group type to a mihomo-supported one.
+ * An unknown type (`type: smart`, a localized value, junk) is a fatal
+ * config-parse error in mihomo, so it degrades to a plain selector rather
+ * than taking the whole kernel down.
+ */
+function normalizeGroupType(type: string): string {
+  const lower: string = type.trim().toLowerCase();
+  return SAFE_GROUP_TYPES.indexOf(lower) >= 0 ? lower : 'select';
+}
+
 /** Read the `name` field out of a pre-rendered group chunk (first block only). */
 function groupNameOfPreRendered(chunk: string): string {
   const lines: Array<string> = chunk.split('\n');
@@ -293,14 +376,40 @@ function groupNameOfPreRendered(chunk: string): string {
  * and `"` are backslash-escaped and line breaks / tabs become `\n`, `\r`,
  * `\t`. A node name or landing password containing `, # : [ ] " \` can then
  * never corrupt the generated YAML or silently reroute a member.
+ *
+ * Remaining C0 control characters (a percent-decoded `%00` in a URI fragment
+ * reaches a node name as a raw NUL) are not legal unescaped inside a YAML
+ * scalar and make the kernel reject the WHOLE document, so they are emitted
+ * as YAML `\xXX` escapes.
  */
 export function q(s: string): string {
-  return '"' + s
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r')
-    .replace(/\t/g, '\\t') + '"';
+  let out: string = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch: string = s.charAt(i);
+    if (ch === '\\') {
+      out += '\\\\';
+    } else if (ch === '"') {
+      out += '\\"';
+    } else if (ch === '\n') {
+      out += '\\n';
+    } else if (ch === '\r') {
+      out += '\\r';
+    } else if (ch === '\t') {
+      out += '\\t';
+    } else {
+      const code: number = s.charCodeAt(i);
+      if (code < 0x20 || code === 0x7F) {
+        let hex: string = code.toString(16);
+        while (hex.length < 2) {
+          hex = '0' + hex;
+        }
+        out += '\\x' + hex;
+      } else {
+        out += ch;
+      }
+    }
+  }
+  return '"' + out + '"';
 }
 
 /** Decode a surrounding YAML quote pair (single or double), honouring escapes. */
@@ -330,17 +439,43 @@ function unquoteYamlScalar(value: string): string {
     const esc: string = body.charAt(i + 1);
     if (esc === 'n') {
       out += '\n';
-    } else if (esc === 'r') {
-      out += '\r';
-    } else if (esc === 't') {
-      out += '\t';
-    } else {
-      // Covers `\\`, `\"` and unknown escapes (identity).
-      out += esc;
+      i += 2;
+      continue;
     }
+    if (esc === 'r') {
+      out += '\r';
+      i += 2;
+      continue;
+    }
+    if (esc === 't') {
+      out += '\t';
+      i += 2;
+      continue;
+    }
+    if (esc === 'x' && i + 4 <= body.length && isHexPair(body.substring(i + 2, i + 4))) {
+      out += String.fromCharCode(parseInt(body.substring(i + 2, i + 4), 16));
+      i += 4;
+      continue;
+    }
+    // Covers `\\`, `\"` and unknown escapes (identity).
+    out += esc;
     i += 2;
   }
   return out;
+}
+
+function isHexPair(text: string): boolean {
+  if (text.length !== 2) {
+    return false;
+  }
+  for (let i = 0; i < 2; i++) {
+    const c: number = text.charCodeAt(i);
+    const digit: boolean = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+    if (!digit) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Count the leading spaces of a line (YAML indent). */
@@ -778,12 +913,17 @@ function splitRuleProviderBlocks(lines: Array<string>): Array<RuleProviderBlock>
   return blocks;
 }
 
+/** Rule-provider types that never touch the network at kernel boot. */
+const LOCAL_PROVIDER_TYPES: Array<string> = ['file', 'inline'];
+
 /**
- * Drop REMOTE `type: http` rule-providers (P2-PROXY-12).
+ * Drop REMOTE `type: http` rule-providers and every provider whose type is
+ * missing / unknown (P2-PROXY-12).
  *
  * A remote provider makes the kernel fetch a rule set over plain HTTP at
  * startup — an unbounded, unauthenticated network fetch that can hang boot
- * and leaks the request pattern outside the proxy. Only local/file/inline
+ * and leaks the request pattern outside the proxy. An empty/unknown type is
+ * an outright config-parse error in mihomo, so only local/file/inline
  * providers survive. Providers that are kept are returned verbatim.
  */
 function filterRemoteHttpRuleProviders(lines: Array<string>): RuleProviderFilterResult {
@@ -794,7 +934,7 @@ function filterRemoteHttpRuleProviders(lines: Array<string>): RuleProviderFilter
   const blocks: Array<RuleProviderBlock> = splitRuleProviderBlocks(lines);
   for (let i = 0; i < blocks.length; i++) {
     const block: RuleProviderBlock = blocks[i];
-    if (block.type === 'http') {
+    if (LOCAL_PROVIDER_TYPES.indexOf(block.type) < 0) {
       continue;
     }
     if (block.name.length > 0) {
@@ -855,13 +995,46 @@ export class ConfigBuilder {
     // Automatic info/banner filtering: provider dummy "nodes" (traffic stats,
     // expiry notices, website/group links, loopback placeholders) must never
     // reach the kernel or the exit-group candidate list.
-    const nodes: Array<ProxyNode> = filterRealProxyNodes(input.parsed.proxies);
+    const realNodes: Array<ProxyNode> = filterRealProxyNodes(input.parsed.proxies);
     const groups: Array<ProxyGroup> = input.parsed.groups;
     const chain: ChainConfigInjection | undefined = input.chainInjection;
     const chainActive: boolean = chain !== undefined && chain.enabled &&
       chain.extraProxiesYaml.length > 0;
     const exitGroup: string = chainActive && chain !== undefined
       ? chain.primaryExitGroupName : STANDARD_EXIT_GROUP;
+
+    // ---------- emitted proxy inventory (resolved BEFORE emission) ----------
+    // mihomo rejects the WHOLE config on ONE duplicate proxy name, one empty
+    // group or one dangling `dialer-proxy:`, so every emitted name is
+    // resolved against this final inventory first.
+    //
+    // ChainBuilder already de-duplicates against the candidate set it sees,
+    // but this builder is also a public pure API (and STANDARD mode feeds it
+    // a single unmerged subscription), so the same kernel contract is
+    // enforced here: the FIRST occurrence of a kernel-visible name wins and
+    // later duplicates (including escaped/raw spellings that decode to the
+    // same name) are dropped instead of poisoning the whole boot.
+    const chainProxyNames: Set<string> = chainActive && chain !== undefined
+      ? collectPreRenderedProxyNames(chain.extraProxiesYaml) : new Set<string>();
+    const nodes: Array<ProxyNode> = [];
+    const nodeNames: Set<string> = new Set<string>();
+    for (let i = 0; i < realNodes.length; i++) {
+      const node: ProxyNode = realNodes[i];
+      // A node named after a mihomo builtin would shadow that outbound
+      // (DIRECT = real-IP leak) and collide with the kernel's own proxy.
+      if (isReservedBuiltinName(node.name)) {
+        continue;
+      }
+      const emittedName: string = emittedProxyNameOf(node);
+      if (emittedName.length === 0) {
+        continue;
+      }
+      if (nodeNames.has(emittedName) || chainProxyNames.has(emittedName)) {
+        continue;
+      }
+      nodeNames.add(emittedName);
+      nodes.push(node);
+    }
 
     // ---------- header ----------
     L.push('# Generated by ArkWeb-ChatGPT ConfigBuilder; regenerated on every start.');
@@ -898,30 +1071,12 @@ export class ConfigBuilder {
     L.push('  enable: false');
     L.push('');
 
-    // ---------- proxies ----------
-    L.push('proxies:');
-    for (let i = 0; i < nodes.length; i++) {
-      emitBlock(nodes[i].lines, '  ', L);
-    }
-    // Chained mode: transit + landing blocks come pre-rendered from Phase 1D.
-    if (chainActive && chain !== undefined) {
-      for (let i = 0; i < chain.extraProxiesYaml.length; i++) {
-        emitPreRendered(chain.extraProxiesYaml[i], '  ', L);
-      }
-    }
-    L.push('');
-
-    // ---------- primary exit group (first group; UI-facing entry point) ----------
+    // ---------- group topology (resolved before emission) ----------
     // Sanitise subscription groups BEFORE they enter any target list: a group
-    // whose name collides with a generated group / node would make mihomo
-    // reject the config ("proxy already exists"), and dangling members
-    // (filtered info nodes, unknown names) make group references invalid.
-    const nodeNames: Set<string> = new Set<string>();
-    for (let i = 0; i < nodes.length; i++) {
-      if (!isReservedBuiltinName(nodes[i].name)) {
-        nodeNames.add(nodes[i].name);
-      }
-    }
+    // whose name collides with a generated group / node / chain proxy would
+    // make mihomo reject the config ("proxy already exists"), and dangling
+    // members (filtered info nodes, unknown names) make group references
+    // invalid.
     // The chain composer already emits a `ChatGPT · 链式出口` select group; the
     // synthetic block below must be skipped in that case or the same group
     // name is defined twice and mihomo keeps only the LAST definition (which
@@ -951,7 +1106,8 @@ export class ConfigBuilder {
     for (let i = 0; i < groups.length; i++) {
       const g: ProxyGroup = groups[i];
       if (nodeNames.has(g.name) || reservedGroupNames.has(g.name) ||
-        emittedGroupNames.has(g.name) || isReservedBuiltinName(g.name)) {
+        emittedGroupNames.has(g.name) || chainProxyNames.has(g.name) ||
+        isReservedBuiltinName(g.name)) {
         continue;
       }
       emittedGroupNames.add(g.name);
@@ -963,13 +1119,52 @@ export class ConfigBuilder {
     // airport controls.
     const allTargets: Array<string> = [];
     for (let i = 0; i < nodes.length; i++) {
-      if (!isReservedBuiltinName(nodes[i].name)) {
-        allTargets.push(nodes[i].name);
-      }
+      allTargets.push(emittedProxyNameOf(nodes[i]));
     }
     for (let i = 0; i < emittedGroups.length; i++) {
       allTargets.push(emittedGroups[i].name);
     }
+    // Every name a `dialer-proxy:` may legally reference. A reference outside
+    // this set (renamed node, filtered junk node, dropped group) is stripped
+    // from the plain node block by sanitizeDanglingDialerProxy below.
+    const dialerTargets: Set<string> = new Set<string>();
+    nodeNames.forEach((name: string): void => {
+      dialerTargets.add(name);
+    });
+    emittedGroupNames.forEach((name: string): void => {
+      dialerTargets.add(name);
+    });
+    chainProxyNames.forEach((name: string): void => {
+      dialerTargets.add(name);
+    });
+    for (let i = 0; i < chainGroupBlocks.length; i++) {
+      const chainGroupName: string = groupNameOfPreRendered(chainGroupBlocks[i].join('\n'));
+      if (chainGroupName.length > 0) {
+        dialerTargets.add(chainGroupName);
+      }
+    }
+    dialerTargets.add(exitGroup);
+    dialerTargets.add(AUTO_GROUP);
+    // Builtin outbounds are always resolvable dialer targets.
+    dialerTargets.add('DIRECT');
+    dialerTargets.add('REJECT');
+    dialerTargets.add('REJECT-DROP');
+    dialerTargets.add('PASS');
+    dialerTargets.add('GLOBAL');
+    dialerTargets.add('COMPATIBLE');
+
+    // ---------- proxies ----------
+    L.push('proxies:');
+    for (let i = 0; i < nodes.length; i++) {
+      emitBlock(sanitizeDanglingDialerProxy(nodes[i].lines, dialerTargets), '  ', L);
+    }
+    // Chained mode: transit + landing blocks come pre-rendered from Phase 1D.
+    if (chainActive && chain !== undefined) {
+      for (let i = 0; i < chain.extraProxiesYaml.length; i++) {
+        emitPreRendered(chain.extraProxiesYaml[i], '  ', L);
+      }
+    }
+    L.push('');
     L.push('proxy-groups:');
     // Skip the synthetic exit group when the chain composer owns that name.
     // The composer block (emitted below at the same 2-space indent) already
@@ -1002,20 +1197,26 @@ export class ConfigBuilder {
     // ---------- auto-select group (chained mode keeps a fast standard path) ----------
     if (chainActive) {
       const autoMembers: Array<string> = ConfigBuilder.orderNodesForAutoSelect(nodes, input.preferUsOrder === true);
-      L.push('  - name: ' + q(AUTO_GROUP));
-      L.push('    type: url-test');
-      // Iteration 16B: mihomo probes every NON-lazy url-test member
-      // immediately when the kernel starts. This group is not the boot path
-      // (the sticky controller owns startup selection), so without `lazy`
-      // the kernel fired up to 180 simultaneous TCP/TLS handshakes that
-      // starved the real exit-verification race. Lazy = probe on first use.
-      L.push('    lazy: true');
-      L.push('    url: ' + q('https://cp.cloudflare.com/generate_204'));
-      L.push('    interval: 300');
-      L.push('    tolerance: 80');
-      L.push('    proxies:');
-      for (let i = 0; i < autoMembers.length; i++) {
-        L.push('      - ' + q(autoMembers[i]));
+      // mihomo rejects a proxy-group with an EMPTY member list
+      // (`proxy group ...: the proxy list is empty`), so a pool that filtered
+      // down to zero nodes must not emit this group at all. The chained exit
+      // groups below still carry the composer's fail-closed REJECT wiring.
+      if (autoMembers.length > 0) {
+        L.push('  - name: ' + q(AUTO_GROUP));
+        L.push('    type: url-test');
+        // Iteration 16B: mihomo probes every NON-lazy url-test member
+        // immediately when the kernel starts. This group is not the boot path
+        // (the sticky controller owns startup selection), so without `lazy`
+        // the kernel fired up to 180 simultaneous TCP/TLS handshakes that
+        // starved the real exit-verification race. Lazy = probe on first use.
+        L.push('    lazy: true');
+        L.push('    url: ' + q('https://cp.cloudflare.com/generate_204'));
+        L.push('    interval: 300');
+        L.push('    tolerance: 80');
+        L.push('    proxies:');
+        for (let i = 0; i < autoMembers.length; i++) {
+          L.push('      - ' + q(autoMembers[i]));
+        }
       }
     }
 
@@ -1027,8 +1228,10 @@ export class ConfigBuilder {
       const sanitized: Array<string> = [];
       for (let k = 0; k < g.members.length; k++) {
         const member: string = g.members[k];
-        if (nodeNames.has(member) || emittedGroupNames.has(member) ||
-          isBuiltinTarget(member)) {
+        // A group listing ITSELF is a topology loop mihomo refuses; a
+        // reference to a dropped node/group is equally fatal.
+        if (member !== g.name && (nodeNames.has(member) || emittedGroupNames.has(member) ||
+          isBuiltinTarget(member))) {
           if (sanitized.indexOf(member) < 0) {
             sanitized.push(member);
           }
@@ -1165,6 +1368,13 @@ export class ConfigBuilder {
       if (head === 'GEOIP' || head === 'GEOSITE' || head === 'GEOIP6' || head === 'MATCH') {
         continue;
       }
+      // A payload rule needs at least TYPE,PAYLOAD,POLICY. A truncated line
+      // (`DOMAIN,foo.example.com`) is a fatal parse error in mihomo, so it is
+      // dropped instead of poisoning the whole rule list. MATCH/FINAL is the
+      // only legal two-field rule and is dropped above.
+      if (parts.length < 3) {
+        continue;
+      }
       if (head === 'RULE-SET' && parts.length >= 2) {
         const providerName: string = parts[1].trim().replace(/^["']|["']$/g, '');
         if (!providerFilter.keptNames.has(providerName)) {
@@ -1232,12 +1442,13 @@ function gLines(g: ProxyGroup): Array<string> {
   // ProxyGroup carries members; rebuild a minimal block from the model to
   // keep the group definition strictly typed (no dynamic access).
   const lines: Array<string> = [];
+  const groupType: string = normalizeGroupType(g.type);
   lines.push('- name: ' + q(g.name));
-  lines.push('  type: ' + g.type);
+  lines.push('  type: ' + groupType);
   // Iteration 16B: never let a subscription probe group fire a cold-start
   // url-test storm. The strict model has no extra fields, so a rebuilt group
   // never already carries `lazy:` — emit it for every probe type.
-  if (isProbeGroupType(g.type)) {
+  if (isProbeGroupType(groupType)) {
     lines.push('  lazy: true');
   }
   lines.push('  proxies:');

@@ -193,7 +193,14 @@ export interface ScoreWeights {
   email: number;
 }
 
-/** Screening pipeline filter configuration. */
+/**
+ * Screening pipeline filter configuration.
+ *
+ * The optional toggle block at the tail is ADDITIVE (Iter 51): configs that
+ * predate it — every existing object literal in tests and callers — keep
+ * compiling and keep their historical behavior. See `defaultFilterConfig()`
+ * and `isAdvancedRulesEnabled()` in FilterEngine for the resolved defaults.
+ */
 export interface NodeFilterConfig {
   excludeMetadataNodes: boolean;
   allowedProtocols: Array<string>;
@@ -211,6 +218,31 @@ export interface NodeFilterConfig {
   dwellSeconds: number;
   replacePointDelta: number;
   replaceRatio: number;
+  /**
+   * Silent low-concurrency background screening when the alive pool drops
+   * below `minAliveThreshold`. Default `true`; optional so legacy configs
+   * compile unchanged.
+   */
+  autoSilentScreen?: boolean;
+  /** Alive-node count that triggers an automatic silent screen. Default 10. */
+  minAliveThreshold?: number;
+  /**
+   * 3-sample `oks >= 2` verification. Default `false`: a single successful
+   * network probe qualifies immediately (fast screening).
+   */
+  enableMultiVerify?: boolean;
+  /**
+   * Composite weighted score ranking (`computeCompositeScore`). Default
+   * `false`: rank by preferred region tier, then lowest latency.
+   */
+  enableScoring?: boolean;
+  /**
+   * Master toggle for the strict advanced rules (blocked regions, ambiguous
+   * region drop, multiplier cap, ISP restriction). Default `false`. A config
+   * that OMITS the field keeps the historical strict behavior for backward
+   * compatibility; only an explicit `false` relaxes it.
+   */
+  enableAdvancedRules?: boolean;
 }
 
 /** One purity measurement from one checking source. */

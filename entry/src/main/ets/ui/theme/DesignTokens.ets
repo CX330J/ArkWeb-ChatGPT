@@ -102,10 +102,62 @@ export const CARD_RADIUS: number = 14;
 /** Hairline card border width (vp) — crisp in both light and dark mode. */
 export const CARD_BORDER: number = 0.5;
 
-/** Typography scale (vp). */
+/**
+ * Canonical six-tier typography scale (fp). Every text node in the capsule and
+ * the Control Hub must use ONE of these tokens — no ad-hoc 10 / 10.5 / 11.5 /
+ * 12.5 sizes anywhere. The tiers map 1:1 to the visual hierarchy:
+ *
+ *   16 TITLE   hub header identity, sheet titles, hero card primary title
+ *   15 BODY    hero exit-node name / dialog body emphasis
+ *   14 SECTION card titles + section headers + the ONE primary CTA per card
+ *   13 BODY_SM row labels, form labels, node/account names, inputs, segments,
+ *              secondary buttons
+ *   12 CONTROL chips / pills / compact inline buttons / metadata lines
+ *   11 CAPTION hints, status descriptions, badges and tiny tags
+ *
+ * `FONT_LABEL` and `FONT_BADGE` are semantic aliases (same values) so call
+ * sites can read intent-first without introducing new numeric steps.
+ */
 export const FONT_CAPTION: number = 11;
+export const FONT_CONTROL: number = 12;
 export const FONT_BODY_SM: number = 13;
+export const FONT_SECTION: number = 14;
 export const FONT_BODY: number = 15;
+export const FONT_TITLE: number = 16;
+
+/** Alias: form/row label tier (13) — identical to `FONT_BODY_SM`. */
+export const FONT_LABEL: number = FONT_BODY_SM;
+/** Alias: badge/tag tier (11) — identical to `FONT_CAPTION`. */
+export const FONT_BADGE: number = FONT_CAPTION;
+/**
+ * Icon glyph tier (fp). Square glyph buttons (`✕` `↻` `⌂` `⋯`) are NOT body
+ * text, so they get one fixed size instead of picking a text tier. Equal to
+ * `FONT_TITLE` by design: a 16fp glyph optically matches 14–16fp labels.
+ */
+export const FONT_ICON: number = 16;
+
+/** The six canonical sizes, smallest → largest. */
+export const TYPOGRAPHY_SCALE: Array<number> = [
+  FONT_CAPTION,
+  FONT_CONTROL,
+  FONT_BODY_SM,
+  FONT_SECTION,
+  FONT_BODY,
+  FONT_TITLE
+];
+
+/** True when `size` is one of the six canonical font sizes. */
+export function isCanonicalFontSize(size: number): boolean {
+  return TYPOGRAPHY_SCALE.indexOf(size) >= 0;
+}
+
+/**
+ * Tier index of a font size (0 = caption … 5 = title); -1 when the size is
+ * not part of the canonical scale (i.e. an ad-hoc value that should be fixed).
+ */
+export function fontTierIndex(size: number): number {
+  return TYPOGRAPHY_SCALE.indexOf(size);
+}
 
 /** Font weight helpers. */
 export const WEIGHT_MEDIUM: number = 500;

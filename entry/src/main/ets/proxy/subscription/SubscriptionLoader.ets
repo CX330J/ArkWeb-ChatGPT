@@ -120,11 +120,41 @@ function isPrivateIpv4Host(host: string): boolean {
 }
 
 /**
+ * Non-canonical numeric host forms that an OS resolver may still treat as an
+ * IPv4 literal: `2130706433` (integer), `0x7f000001` (hex), `127.1` /
+ * `0177.0.0.1` (short / octal dotted forms). They would slip past a strict
+ * dotted-quad private-range check and reach loopback/LAN services, so any
+ * such host is rejected outright.
+ */
+function isAmbiguousNumericHost(host: string): boolean {
+  if (/^[0-9.]+$/.test(host)) {
+    const parts: Array<string> = host.split('.');
+    if (parts.length !== 4) {
+      return true;
+    }
+    for (let i = 0; i < parts.length; i++) {
+      const part: string = parts[i];
+      if (part.length === 0) {
+        return true;
+      }
+      // A leading zero turns `0177` into octal 127 on some resolvers.
+      if (part.length > 1 && part.charAt(0) === '0') {
+        return true;
+      }
+    }
+    return false;
+  }
+  return /^0x[0-9a-f]+$/.test(host);
+}
+
+/**
  * Validate a `proxy-providers` URL before it is fetched.
  *
  * Only `http://` / `https://` are allowed, and loopback / `localhost` /
  * `::1` / RFC1918 / link-local hosts are rejected so a malicious
  * subscription cannot make the device probe its own LAN or local services.
+ * Non-canonical numeric hosts (integer / hex / short / octal IPv4) and
+ * unspecified / IPv4-mapped IPv6 literals are rejected too.
  */
 export function isAllowedProviderUrl(raw: string): boolean {
   const url: string = raw.trim().toLowerCase();
@@ -138,7 +168,12 @@ export function isAllowedProviderUrl(raw: string): boolean {
   if (host === 'localhost' || host === '::1' || host === '0.0.0.0') {
     return false;
   }
-  if (isPrivateIpv4Host(host)) {
+  if (isPrivateIpv4Host(host) || isAmbiguousNumericHost(host)) {
+    return false;
+  }
+  // `::`-prefixed literals cover unspecified and IPv4-mapped loopback
+  // (`::ffff:127.0.0.1`), not just the explicit `::1` above.
+  if (host.startsWith('::')) {
     return false;
   }
   // IPv6 unique-local / link-local literals (only for colon-bearing hosts —
@@ -817,13 +852,191 @@ function buildTrojanProxy(uri: string): Array<string> {
   return lines;
 }
 
+/** Build a Hysteria2 proxy block from a `hysteria2://password@host:port?...` URI. */
+function buildHysteria2Proxy(uri: string): Array<string> {
+  const lines: Array<string> = [];
+  const parsed: ParsedProxyUri = parseProxyUri(uri);
+  if (!parsed.ok || !isRoutableNode(parsed.host, parsed.port)) {
+    return lines;
+  }
+  const query: UriQuery = parseUriQuery(parsed.query);
+  let password: string = parsed.userInfo;
+  if (password.length === 0) {
+    password = queryValue(query, 'auth');
+  }
+  if (password.length === 0) {
+    password = queryValue(query, 'password');
+  }
+  if (password.length === 0) {
+    return lines;
+  }
+  lines.push('- name: ' + q(uriDisplayName(parsed)));
+  lines.push('  type: hysteria2');
+  lines.push('  server: ' + q(parsed.host));
+  lines.push('  port: ' + parsed.port.toString());
+  lines.push('  password: ' + q(password));
+  const sni: string = queryValue(query, 'sni').length > 0
+    ? queryValue(query, 'sni') : queryValue(query, 'peer');
+  if (sni.length > 0) {
+    lines.push('  sni: ' + q(sni));
+  }
+  if (queryFlag(query, 'insecure') || queryFlag(query, 'allowInsecure')) {
+    lines.push('  skip-cert-verify: true');
+  }
+  const obfs: string = queryValue(query, 'obfs');
+  if (obfs.length > 0) {
+    lines.push('  obfs: ' + q(obfs));
+    const obfsPassword: string = queryValue(query, 'obfs-password').length > 0
+      ? queryValue(query, 'obfs-password') : queryValue(query, 'obfsParam');
+    if (obfsPassword.length > 0) {
+      lines.push('  obfs-password: ' + q(obfsPassword));
+    }
+  }
+  lines.push('  udp: true');
+  return lines;
+}
+
+/** Build a TUIC proxy block from a `tuic://uuid:password@host:port?...` URI. */
+function buildTuicProxy(uri: string): Array<string> {
+  const lines: Array<string> = [];
+  const parsed: ParsedProxyUri = parseProxyUri(uri);
+  if (!parsed.ok || parsed.userInfo.length === 0 ||
+    !isRoutableNode(parsed.host, parsed.port)) {
+    return lines;
+  }
+  const query: UriQuery = parseUriQuery(parsed.query);
+  const colon: number = parsed.userInfo.indexOf(':');
+  const uuid: string = colon >= 0 ? parsed.userInfo.substring(0, colon) : '';
+  const password: string = colon >= 0 ? parsed.userInfo.substring(colon + 1) : '';
+  // Legacy TUIC v4 token form (`tuic://token@host:port`).
+  const token: string = colon >= 0 ? '' : parsed.userInfo;
+  if (uuid.length === 0 && token.length === 0) {
+    return lines;
+  }
+  lines.push('- name: ' + q(uriDisplayName(parsed)));
+  lines.push('  type: tuic');
+  lines.push('  server: ' + q(parsed.host));
+  lines.push('  port: ' + parsed.port.toString());
+  if (uuid.length > 0) {
+    lines.push('  uuid: ' + q(uuid));
+  }
+  if (password.length > 0) {
+    lines.push('  password: ' + q(password));
+  }
+  if (token.length > 0) {
+    lines.push('  token: ' + q(token));
+  }
+  const sni: string = queryValue(query, 'sni');
+  if (sni.length > 0) {
+    lines.push('  sni: ' + q(sni));
+  }
+  if (queryFlag(query, 'insecure') || queryFlag(query, 'allowInsecure')) {
+    lines.push('  skip-cert-verify: true');
+  }
+  lines.push('  udp: true');
+  return lines;
+}
+
+/** Build a SOCKS5 proxy block from a `socks5://[user:pass@]host:port` URI. */
+function buildSocksProxy(uri: string): Array<string> {
+  const lines: Array<string> = [];
+  const parsed: ParsedProxyUri = parseProxyUri(uri);
+  if (!parsed.ok || !isRoutableNode(parsed.host, parsed.port)) {
+    return lines;
+  }
+  const colon: number = parsed.userInfo.indexOf(':');
+  const username: string = colon >= 0 ? parsed.userInfo.substring(0, colon) : parsed.userInfo;
+  const password: string = colon >= 0 ? parsed.userInfo.substring(colon + 1) : '';
+  lines.push('- name: ' + q(uriDisplayName(parsed)));
+  lines.push('  type: socks5');
+  lines.push('  server: ' + q(parsed.host));
+  lines.push('  port: ' + parsed.port.toString());
+  if (username.length > 0) {
+    lines.push('  username: ' + q(username));
+    if (password.length > 0) {
+      lines.push('  password: ' + q(password));
+    }
+  }
+  lines.push('  udp: true');
+  return lines;
+}
+
+/** Build an HTTP(S) proxy block from a `http(s)://[user:pass@]host:port` URI. */
+function buildHttpProxy(uri: string, tls: boolean): Array<string> {
+  const lines: Array<string> = [];
+  const parsed: ParsedProxyUri = parseProxyUri(uri);
+  if (!parsed.ok || !isRoutableNode(parsed.host, parsed.port)) {
+    return lines;
+  }
+  const colon: number = parsed.userInfo.indexOf(':');
+  const username: string = colon >= 0 ? parsed.userInfo.substring(0, colon) : parsed.userInfo;
+  const password: string = colon >= 0 ? parsed.userInfo.substring(colon + 1) : '';
+  lines.push('- name: ' + q(uriDisplayName(parsed)));
+  lines.push('  type: http');
+  lines.push('  server: ' + q(parsed.host));
+  lines.push('  port: ' + parsed.port.toString());
+  if (username.length > 0) {
+    lines.push('  username: ' + q(username));
+    if (password.length > 0) {
+      lines.push('  password: ' + q(password));
+    }
+  }
+  if (tls) {
+    lines.push('  tls: true');
+    const sni: string = queryValue(parseUriQuery(parsed.query), 'sni');
+    if (sni.length > 0) {
+      lines.push('  sni: ' + q(sni));
+    }
+  }
+  lines.push('  udp: false');
+  return lines;
+}
+
+/**
+ * True only when an `http(s)://` line is shaped like a PROXY URI rather than
+ * a subscription URL. A subscription URL carries a path (`/api/v1/...`);
+ * proxy list entries are authority-only (`http://user:pass@host:8080#name`).
+ * Without this distinction, pasting a plain subscription URL into the paste
+ * box would be imported as a bogus HTTP proxy instead of being rejected.
+ */
+function isHttpProxyUriLine(line: string): boolean {
+  const lower: string = line.toLowerCase();
+  let rest: string = '';
+  if (lower.startsWith('https://')) {
+    rest = line.substring('https://'.length);
+  } else if (lower.startsWith('http://')) {
+    rest = line.substring('http://'.length);
+  } else {
+    return false;
+  }
+  let body: string = rest;
+  const hash: number = body.indexOf('#');
+  if (hash >= 0) {
+    body = body.substring(0, hash);
+  }
+  if (body.length === 0 || body.indexOf('/') >= 0) {
+    return false;
+  }
+  const queryIdx: number = body.indexOf('?');
+  const authority: string = queryIdx >= 0 ? body.substring(0, queryIdx) : body;
+  return authority.length > 0;
+}
+
 /** True when the text carries at least one supported proxy URI line. */
 function hasProxyUriLine(text: string): boolean {
   const lines: Array<string> = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
-    const lower: string = lines[i].trim().toLowerCase();
+    const line: string = lines[i].trim();
+    const lower: string = line.toLowerCase();
     if (lower.startsWith('ss://') || lower.startsWith('vmess://') ||
-      lower.startsWith('vless://') || lower.startsWith('trojan://')) {
+      lower.startsWith('vless://') || lower.startsWith('trojan://') ||
+      lower.startsWith('hysteria2://') || lower.startsWith('hy2://') ||
+      lower.startsWith('tuic://') || lower.startsWith('socks5://') ||
+      lower.startsWith('socks5h://') || lower.startsWith('socks://')) {
+      return true;
+    }
+    if ((lower.startsWith('http://') || lower.startsWith('https://')) &&
+      isHttpProxyUriLine(line)) {
       return true;
     }
   }
@@ -863,6 +1076,22 @@ function buildYamlFromUriList(text: string): string {
       block = buildVlessProxy(line.substring('vless://'.length));
     } else if (lower.startsWith('trojan://')) {
       block = buildTrojanProxy(line.substring('trojan://'.length));
+    } else if (lower.startsWith('hysteria2://')) {
+      block = buildHysteria2Proxy(line.substring('hysteria2://'.length));
+    } else if (lower.startsWith('hy2://')) {
+      block = buildHysteria2Proxy(line.substring('hy2://'.length));
+    } else if (lower.startsWith('tuic://')) {
+      block = buildTuicProxy(line.substring('tuic://'.length));
+    } else if (lower.startsWith('socks5h://')) {
+      block = buildSocksProxy(line.substring('socks5h://'.length));
+    } else if (lower.startsWith('socks5://')) {
+      block = buildSocksProxy(line.substring('socks5://'.length));
+    } else if (lower.startsWith('socks://')) {
+      block = buildSocksProxy(line.substring('socks://'.length));
+    } else if (lower.startsWith('https://') && isHttpProxyUriLine(line)) {
+      block = buildHttpProxy(line.substring('https://'.length), true);
+    } else if (lower.startsWith('http://') && isHttpProxyUriLine(line)) {
+      block = buildHttpProxy(line.substring('http://'.length), false);
     }
     if (block.length === 0) {
       continue;
@@ -966,28 +1195,89 @@ export function parseSubscriptionTextFallback(text: string): SubscriptionParseRe
 
 /** Extract a scalar field value from a "- key: value" style line. */
 function fieldOf(line: string, key: string): string {
-  const idx: number = line.indexOf(key + ':');
-  if (idx < 0) {
+  let trimmed: string = line.trim();
+  if (trimmed.startsWith('- ')) {
+    trimmed = trimmed.substring(2).trim();
+  }
+  if (!trimmed.startsWith(key + ':')) {
     return '';
   }
-  let value: string = line.substring(idx + key.length + 1);
-  value = value.trim();
+  // YAML requires a space (or line end) after the `:`; otherwise the text is
+  // a plain scalar, not this key. The old substring search also matched
+  // `servername:` for `name:` — a node without a `name:` then inherited its
+  // SNI as a fake name and was emitted name-less (mihomo boot failure).
+  if (trimmed.length > key.length + 1) {
+    const next: string = trimmed.charAt(key.length + 1);
+    if (next !== ' ' && next !== '\t') {
+      return '';
+    }
+  }
+  const value: string = trimmed.substring(key.length + 1).trim();
   return yamlScalar(value);
 }
 
-function yamlScalar(value: string): string {
-  if (value.startsWith('"') && value.endsWith('"')) {
-    return decodeYamlString(value.substring(1, value.length - 1));
+/**
+ * Strip a trailing YAML comment from one scalar value.
+ *
+ * QUOTE-AWARE: a `#` inside a double/single-quoted scalar is data. Quotes
+ * only OPEN a quoted scalar at the start of the value (YAML semantics), so an
+ * apostrophe inside a bare name (`Node's`) never starts quote mode.
+ */
+function stripYamlComment(value: string): string {
+  if (value.length === 0) {
+    return value;
   }
-  if (value.startsWith("'") && value.endsWith("'")) {
-    return value.substring(1, value.length - 1);
+  const first: string = value.charAt(0);
+  if (first === '"' || first === '\'') {
+    let i: number = 1;
+    while (i < value.length) {
+      const ch: string = value.charAt(i);
+      if (first === '"') {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === '"') {
+          i++;
+          break;
+        }
+        i++;
+      } else {
+        if (ch === '\'') {
+          if (i + 1 < value.length && value.charAt(i + 1) === '\'') {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+    }
+    return value.substring(0, i);
   }
-  // Strip trailing comments outside quotes (best effort, common case).
-  const hashIdx: number = value.indexOf(' #');
-  if (hashIdx >= 0) {
-    return value.substring(0, hashIdx).trim();
+  for (let i = 0; i < value.length; i++) {
+    if (value.charAt(i) === '#' &&
+      (i === 0 || value.charAt(i - 1) === ' ' || value.charAt(i - 1) === '\t')) {
+      return value.substring(0, i);
+    }
   }
   return value;
+}
+
+function yamlScalar(value: string): string {
+  // Comments are stripped BEFORE unquoting: `"HK 01" # 香港` used to keep the
+  // literal quote characters in the parsed name, which then never matched the
+  // kernel-visible proxy name and produced dangling group references.
+  const stripped: string = stripYamlComment(value).trim();
+  if (stripped.length >= 2 && stripped.startsWith('"') && stripped.endsWith('"')) {
+    return decodeYamlString(stripped.substring(1, stripped.length - 1));
+  }
+  if (stripped.length >= 2 && stripped.startsWith("'") && stripped.endsWith("'")) {
+    // YAML single quotes escape an apostrophe by doubling it.
+    return stripped.substring(1, stripped.length - 1).replace(/''/g, "'");
+  }
+  return stripped;
 }
 
 /**
@@ -1149,9 +1439,13 @@ function normalizeBlock(block: Array<string>): Array<string> {
 }
 
 /**
- * Slice all lines under a top-level key until the next top-level key.
+ * Slice all lines under a TOP-LEVEL key until the next top-level key.
  * Takes the ALREADY-SPLIT line array so a full subscription YAML is split
  * exactly once (P1-6) instead of once per parsed section.
+ *
+ * A key only starts a section at column 0: a nested field that happens to be
+ * named `rules:` / `proxies:` (for example inside a node or a provider block)
+ * must never shadow the real top-level section that follows it.
  */
 function sliceTopLevel(lines: Array<string>, key: string): Array<string> {
   const out: Array<string> = [];
@@ -1159,11 +1453,10 @@ function sliceTopLevel(lines: Array<string>, key: string): Array<string> {
   for (let i = 0; i < lines.length; i++) {
     const line: string = lines[i];
     const trimmed: string = line.trim();
+    const atTopLevel: boolean = line.length > 0 && line.charAt(0) !== ' ' &&
+      line.charAt(0) !== '\t';
     if (!inside) {
-      if (trimmed === key + ':' || trimmed === key + ':') {
-        inside = true;
-      } else if (trimmed.startsWith(key + ':') &&
-        (trimmed.length === key.length + 1 || trimmed.charAt(key.length + 1) === ' ')) {
+      if (atTopLevel && isSectionKeyLine(trimmed, key)) {
         inside = true;
       }
       continue;
@@ -1174,6 +1467,18 @@ function sliceTopLevel(lines: Array<string>, key: string): Array<string> {
     out.push(line);
   }
   return out;
+}
+
+/** True for `key:` / `key: value` at the start of an already-trimmed line. */
+function isSectionKeyLine(trimmed: string, key: string): boolean {
+  if (!trimmed.startsWith(key + ':')) {
+    return false;
+  }
+  if (trimmed.length === key.length + 1) {
+    return true;
+  }
+  const next: string = trimmed.charAt(key.length + 1);
+  return next === ' ' || next === '\t';
 }
 
 /** Fetch a URL as text with subscription-friendly headers. */
@@ -1441,6 +1746,12 @@ export class SubscriptionLoader {
       if (name.length === 0) {
         continue;
       }
+      // A node without a `type:` can never be a working mihomo outbound and
+      // would make the kernel reject the WHOLE config (`proxy type is
+      // required`), so it is dropped at parse time like other structural junk.
+      if (type.length === 0) {
+        continue;
+      }
       // A node named after a mihomo builtin (DIRECT / GLOBAL / COMPATIBLE /
       // PASS / REJECT) would shadow that outbound — DIRECT means a raw IP
       // leak. Structural junk (no server, loopback / placeholder server or an
@@ -1460,7 +1771,7 @@ export class SubscriptionLoader {
       const region: RegionMatch = classifyNodeRegion(name, server);
       const node: ProxyNode = {
         name: name,
-        type: type.length > 0 ? type : 'unknown',
+        type: type,
         server: server,
         port: !isNaN(portNum) && portNum > 0 ? portNum : 0,
         lines: lines,
@@ -1592,7 +1903,10 @@ export class SubscriptionLoader {
       const line: string = lines[i];
       const t: string = line.trim();
       if (!inside) {
-        if (t.startsWith('rule-providers:')) {
+        // Top-level only: a nested key named `rule-providers:` must never
+        // shadow the real section (same guard as sliceTopLevel).
+        if (t.startsWith('rule-providers:') && line.length > 0 &&
+          line.charAt(0) !== ' ' && line.charAt(0) !== '\t') {
           inside = true;
         }
         continue;

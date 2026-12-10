@@ -282,9 +282,19 @@ export interface StickyHealthPolicy {
   proactiveCooldownSec: number;
   /**
    * Proactive / fast-upgrade switching. Emergency 3-round dead-node failover
-   * is a separate path and ALWAYS stays enabled, even when this is false.
+   * is a separate path and stays enabled while this is false — use
+   * `autoSwitchEnabled` for the user's master switch.
    */
   proactiveEnabled: boolean;
+  /**
+   * User's `自动切换` master switch (the SAME switch surfaced in
+   * ProxyTabView, no extra toggle). When false the route is a STRICT FIXED
+   * IP: the active node is still probed every heartbeat (live latency /
+   * status), but NEITHER proactive upgrades NOR emergency dead-node failover
+   * may switch away from the user's chosen node. The node only changes on an
+   * explicit user tap or a fresh cold-start selection.
+   */
+  autoSwitchEnabled: boolean;
   /** Minimum gap between two emergency failover switches. */
   emergencyMinGapSec: number;
   /** Recently-left node deprioritisation window. */
@@ -357,6 +367,7 @@ export const DEFAULT_MOBILE_STICKY_POLICY: StickyHealthPolicy = {
   switchCooldownSec: 120,
   proactiveCooldownSec: 180,
   proactiveEnabled: true,
+  autoSwitchEnabled: true,
   emergencyMinGapSec: 30,
   abandonCooldownSec: 300,
   quarantineSec: 900,
@@ -702,6 +713,7 @@ function clonePolicy(policy: StickyHealthPolicy): StickyHealthPolicy {
     switchCooldownSec: policy.switchCooldownSec,
     proactiveCooldownSec: policy.proactiveCooldownSec,
     proactiveEnabled: policy.proactiveEnabled,
+    autoSwitchEnabled: policy.autoSwitchEnabled,
     emergencyMinGapSec: policy.emergencyMinGapSec,
     abandonCooldownSec: policy.abandonCooldownSec,
     quarantineSec: policy.quarantineSec,
@@ -1011,8 +1023,13 @@ export class StickyHealthController {
 
   /**
    * Apply the user's auto-optimisation schedule LIVE (no controller rebuild,
-   * no kernel restart). Proactive / fast-upgrade switching can be muted, but
-   * the emergency failover path (`activeFailRounds` misses) is never touched.
+   * no kernel restart).
+   *
+   * `autoSwitchEnabled` is the user's EXISTING `自动切换` switch and the
+   * master gate: when it is OFF the controller runs in STRICT FIXED-IP mode —
+   * proactive upgrades AND emergency dead-node failover are both suppressed
+   * (the active node is still probed for live latency/status). No separate
+   * toggle exists or is needed.
    */
   applyAutoSchedule(probeIntervalSec: number, switchCooldownSec: number,
     autoSwitchEnabled: boolean): void {
@@ -1023,12 +1040,21 @@ export class StickyHealthController {
       next.proactiveCooldownSec = cooldown;
     }
     next.proactiveEnabled = autoSwitchEnabled;
+    next.autoSwitchEnabled = autoSwitchEnabled;
     this.policy = next;
   }
 
   /** True when proactive / fast-upgrade switching is currently allowed. */
   isProactiveEnabled(): boolean {
     return this.policy.proactiveEnabled;
+  }
+
+  /**
+   * True when the user's `自动切换` master switch allows ANY automatic route
+   * change (proactive upgrade or emergency failover). False = strict fixed IP.
+   */
+  isAutoSwitchEnabled(): boolean {
+    return this.policy.autoSwitchEnabled;
   }
 
   /** Current normal switch cooldown (seconds). */
@@ -1196,6 +1222,17 @@ export class StickyHealthController {
    */
   recordProbe(nodeName: string, delayMs: number): void {
     this.recordProbeWithHostPolicy(nodeName, delayMs, true);
+  }
+
+  /**
+   * Record a CHAIN-ONLY probe sample (silent pool screening / background
+   * candidate probes): the node history + EWMA are updated, but the shared
+   * front-host reputation is left untouched. A 2-hop chain failure is not
+   * proof that the shared airport front is bad — the same attribution
+   * protection the fast-boot race uses.
+   */
+  recordChainProbe(nodeName: string, delayMs: number): void {
+    this.recordProbeWithHostPolicy(nodeName, delayMs, false);
   }
 
   /**
@@ -2501,6 +2538,18 @@ export class StickyHealthController {
     if (!this.isSuccess(delay)) {
       this.activeFailRounds = this.activeFailRounds + 1;
       if (this.activeFailRounds >= this.policy.activeFailRounds) {
+        if (!this.policy.autoSwitchEnabled) {
+          // STRICT FIXED IP (用户关闭了 自动切换): keep probing the active
+          // node for live latency/status, but NEVER call `switchFn` — no
+          // proactive upgrade and no failover jump to another node/IP.
+          const fixed: StickyTickDecision =
+            this.baseDecision(STICKY_ACTION_ACTIVE_FAILING, delay);
+          fixed.attributionStatus = attribution;
+          fixed.frontDelayMs = frontDelayMs;
+          fixed.detail = 'fixed mode (自动切换 OFF): failover suppressed, keeping ' +
+            activeName + ' (round=' + this.activeFailRounds.toString() + ')';
+          return fixed;
+        }
         const failed: StickyTickDecision =
           await this.performFailover(probeFn, switchFn, delay, this.activeFailRounds);
         failed.attributionStatus = attribution;
@@ -2877,6 +2926,11 @@ export class StickyHealthController {
     const candidateStats: NodeHealthStats | null = this.computeStats(verified);
     this.applySwitch(verified, verifiedTier, true);
     const decision: StickyTickDecision = this.baseDecision(STICKY_ACTION_FAILOVER_SWITCHED, delayMs);
+    // `baseDecision` reads `this.active`, which `applySwitch` just moved to the
+    // verified REPLACEMENT. A failover decision is ABOUT the route that failed
+    // (its `delayMs` is that route's failed probe), so report the failed route
+    // as `active`; ProxyManager uses it to zero the dead route's stale sample.
+    decision.active = failedActive;
     decision.failRounds = triggerRounds;
     decision.switched = true;
     decision.switchedTo = verified;
@@ -2930,12 +2984,15 @@ export class StickyHealthController {
       noActive.detail = 'no observed active node';
       return noActive;
     }
-    if (!this.policy.proactiveEnabled) {
-      // User muted proactive fast-upgrades. Emergency failover lives in
-      // `tickActiveHealth` and is deliberately NOT gated by this flag.
+    if (!this.policy.proactiveEnabled || !this.policy.autoSwitchEnabled) {
+      // User turned the 自动切换 switch OFF: strict fixed IP. Proactive
+      // upgrades are muted here and emergency failover is gated in
+      // `tickActiveHealth`, so NO automatic switch path remains.
       const disabled: StickyTickDecision =
         this.baseDecision(STICKY_ACTION_SKIPPED, STICKY_PROBE_FAIL);
-      disabled.detail = 'proactive switching disabled by user (emergency failover active)';
+      disabled.detail = this.policy.autoSwitchEnabled
+        ? 'proactive switching disabled by user'
+        : 'fixed mode (自动切换 OFF): proactive switching suppressed';
       return disabled;
     }
     if (this.activeFailRounds > 0) {

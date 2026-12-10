@@ -37,10 +37,20 @@ import {
   UiNetworkEnv,
   UiWifiSsidRule
 } from './ProxyUiModels';
-import { CARD_RADIUS, FONT_CAPTION } from '../theme/DesignTokens';
+import {
+  CARD_RADIUS,
+  FONT_BADGE,
+  FONT_BODY_SM,
+  FONT_CAPTION,
+  FONT_CONTROL,
+  FONT_SECTION,
+  FONT_TITLE,
+  WEIGHT_SEMI
+} from '../theme/DesignTokens';
 import { DEFAULT_LANDING_NAME } from '../../proxy/chain/ChainModel';
 import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../../proxy/core/ProxyConstants';
 import { NodeExplorerView, NodePurityEntry } from './NodeExplorerView';
+import { proxyModeSummaryLabel } from './NodeListModel';
 import { NetworkAutomationCard, defaultAutomationState, defaultNetworkEnv } from './NetworkAutomationCard';
 import {
   ErrorBanner,
@@ -340,7 +350,8 @@ export function autoSchedulePresetLabel(seconds: number): string {
 
 /**
  * One-line status for the collapsed 自动优选巡检 card.
- * `仅故障切换` when proactive switching is off (emergency failover stays on).
+ * `固定当前节点与 IP` when the 自动切换 switch is OFF: the runtime keeps the
+ * user's chosen route strictly fixed (no proactive upgrade AND no failover).
  */
 function autoScheduleLongLabel(seconds: number): string {
   if (seconds < 60) {
@@ -352,10 +363,17 @@ function autoScheduleLongLabel(seconds: number): string {
 export function autoScheduleStatusText(probeIntervalSec: number, switchCooldownSec: number,
   autoSwitchEnabled: boolean): string {
   if (!autoSwitchEnabled) {
-    return '仅故障切换';
+    return '固定当前节点与 IP';
   }
   return '每 ' + autoScheduleLongLabel(probeIntervalSec) + '测速 · '
     + autoScheduleLongLabel(switchCooldownSec) + '切换冷却';
+}
+
+/** Concise helper caption under the 自动切换 switch (strict fixed-IP copy). */
+export function autoSwitchCaption(autoSwitchEnabled: boolean): string {
+  return autoSwitchEnabled
+    ? '延迟过高或断线时自动优选切换'
+    : '已关闭自动切换，严格固定当前节点与 IP';
 }
 
 @Component
@@ -413,6 +431,11 @@ export struct ProxyTabView {
   onToggleProxy: () => void = () => {};
   onSmartSelect: () => void = () => {};
   onBatchTest: () => void = () => {};
+  /**
+   * Empty-state `立即筛查测速`: the host runs ONE gentle silent pool screen
+   * (not the full 60-target batch).
+   */
+  onRequestAutoScreen: () => void = () => {};
   onRefreshSubscription: () => void = () => {};
   onSelectNode: (nodeName: string) => void = () => {};
   onPingNode: (nodeName: string) => void = () => {};
@@ -502,7 +525,8 @@ export struct ProxyTabView {
         Blank()
         Text(heroModeLabel(this.snapshot.mode, this.snapshot.state,
           this.heroChainedConfigured(), this.landingDisplayName))
-          .fontSize(11)
+          // Mode badge tier (11fp).
+          .fontSize(FONT_BADGE)
           .fontWeight(FontWeight.Medium)
           .fontColor(heroModeColor(this.snapshot.mode, this.snapshot.state,
             this.heroChainedConfigured(), this.darkMode))
@@ -514,22 +538,60 @@ export struct ProxyTabView {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       .width('100%')
+      // Status pill (dot + label) and the mode badge share one center line.
+      .alignItems(VerticalAlign.Center)
 
       // Active exit node (CHAINED never renders a 直连 fallback). Display-only
       // strip: the CN ROM paints a raw 🇹🇼 pair as a blank gap, so composite
       // names like `203.0.113.7 | example-airport | 🇹🇼 V-TW 01` must not leave one.
       Text(stripInvisibleTwFlag(heroNodeText(this.snapshot.mode, this.snapshot.activeNode)))
-        .fontSize(15)
-        .fontWeight(600)
+        // Hero card primary title tier (16fp semibold).
+        .fontSize(FONT_TITLE)
+        .fontWeight(WEIGHT_SEMI)
+        .lineHeight(21)
         .fontColor(ProxyUiColors.text(this.darkMode))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .width('100%')
 
+      // Unmistakable mode line: 普通模式 · 单跳直连节点 vs
+      // 链式代理 · 双跳落地出口. In chained mode the resolved landing exit is
+      // shown right next to it; in standard mode no chained-only copy leaks.
+      Row({ space: 6 }) {
+        Text(proxyModeSummaryLabel(this.isChainedMode))
+          // Mode badge tier (11fp).
+          .fontSize(FONT_BADGE)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.isChainedMode ? ProxyUiColors.warn(this.darkMode)
+            : ProxyUiColors.primary(this.darkMode))
+          .backgroundColor(this.isChainedMode ? ProxyUiColors.warnSoft(this.darkMode)
+            : ProxyUiColors.primarySoft(this.darkMode))
+          .borderRadius(7)
+          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+          .maxLines(1)
+        if (this.isChainedMode && this.landingDisplayName.length > 0) {
+          Text('落地出口：' + this.landingDisplayName)
+            // Secondary metadata tier (11fp caption).
+            .fontSize(FONT_CAPTION)
+            .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        } else {
+          Blank()
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .accessibilityText(proxyModeSummaryLabel(this.isChainedMode)
+        + (this.isChainedMode && this.landingDisplayName.length > 0
+          ? '，落地出口 ' + this.landingDisplayName : ''))
+
       // Latency + traffic counters
       Row({ space: 8 }) {
         Text(heroDelayText(this.snapshot))
-          .fontSize(11)
+          // Delay badge tier (11fp).
+          .fontSize(FONT_BADGE)
           .fontWeight(FontWeight.Medium)
           .fontColor(heroDelayForeground(this.snapshot, this.darkMode))
           .backgroundColor(heroDelayBackground(this.snapshot, this.darkMode))
@@ -541,12 +603,14 @@ export struct ProxyTabView {
 
         Text('↑ ' + formatByteSize(this.snapshot.traffic.uploadBytes)
           + '  ↓ ' + formatByteSize(this.snapshot.traffic.downloadBytes))
-          .fontSize(11)
+          // Traffic counter tier (11fp caption).
+          .fontSize(FONT_CAPTION)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(this.snapshot.traffic.activeConnections.toString() + ' 连接')
-          .fontSize(11)
+          // Connection counter tier (11fp caption).
+          .fontSize(FONT_CAPTION)
           .fontColor(ProxyUiColors.textTertiary(this.darkMode))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -562,8 +626,9 @@ export struct ProxyTabView {
       // Actions: three equal-width buttons, zero clipping on narrow phones
       Row({ space: 8 }) {
         Button(this.snapshot.state === ProxyRuntimeState.RUNNING ? '关闭代理' : '开启代理')
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
+          // Primary CTA tier (14fp semibold).
+          .fontSize(FONT_SECTION)
+          .fontWeight(WEIGHT_SEMI)
           .fontColor('#FFFFFF')
           .backgroundColor(this.snapshot.state === ProxyRuntimeState.RUNNING
             ? ProxyUiColors.danger(this.darkMode)
@@ -585,7 +650,8 @@ export struct ProxyTabView {
           .onClick(() => this.onToggleProxy())
 
         Button(this.autoSelecting ? '选优中' : '自动选优')
-          .fontSize(12)
+          // Secondary CTA tier (12fp control).
+          .fontSize(FONT_CONTROL)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
@@ -603,7 +669,8 @@ export struct ProxyTabView {
           .onClick(() => this.onSmartSelect())
 
         Button(this.batchTesting ? '测速中' : '测速')
-          .fontSize(12)
+          // Secondary CTA tier (12fp control).
+          .fontSize(FONT_CONTROL)
           .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
@@ -628,7 +695,8 @@ export struct ProxyTabView {
             .height(14)
             .color(ProxyUiColors.primary(this.darkMode))
           Text(this.progressStatusText())
-            .fontSize(11)
+            // Live progress line tier (11fp caption).
+            .fontSize(FONT_CAPTION)
             .fontColor(ProxyUiColors.textSecondary(this.darkMode))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -640,7 +708,8 @@ export struct ProxyTabView {
       // Idle summary of the last batch test (e.g. `测速完成：38 / 60 可用`).
       if (!this.batchTesting && !this.autoSelecting && this.batchTestStatusText.length > 0) {
         Text(this.batchTestStatusText)
-          .fontSize(11)
+          // Idle summary tier (11fp caption).
+          .fontSize(FONT_CAPTION)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -675,8 +744,9 @@ export struct ProxyTabView {
     // `当前订阅` eyebrow line was redundant and cost a full caption row.
     Row({ space: 8 }) {
       Text(this.subscriptionBarText())
-        .fontSize(13)
-        .fontWeight(600)
+        // Subscription bar primary line → body-sm tier (13fp semibold).
+        .fontSize(FONT_BODY_SM)
+        .fontWeight(WEIGHT_SEMI)
         .fontColor(ProxyUiColors.text(this.darkMode))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -706,7 +776,8 @@ export struct ProxyTabView {
   @Builder
   probePresetChip(seconds: number) {
     Text(autoSchedulePresetLabel(seconds))
-      .fontSize(11)
+      // Preset chip tier (12fp control).
+      .fontSize(FONT_CONTROL)
       .fontWeight(this.autoProbeIntervalSec === seconds ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.autoProbeIntervalSec === seconds ? '#FFFFFF'
         : ProxyUiColors.chipRestText(this.darkMode))
@@ -731,7 +802,8 @@ export struct ProxyTabView {
   @Builder
   cooldownPresetChip(seconds: number) {
     Text(autoSchedulePresetLabel(seconds))
-      .fontSize(11)
+      // Preset chip tier (12fp control).
+      .fontSize(FONT_CONTROL)
       .fontWeight(this.autoSwitchCooldownSec === seconds
         ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.autoSwitchCooldownSec === seconds ? '#FFFFFF'
@@ -764,12 +836,14 @@ export struct ProxyTabView {
     Column({ space: 0 }) {
       Row({ space: 8 }) {
         Text('自动优选巡检')
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
+          // Card title tier (14fp semibold).
+          .fontSize(FONT_SECTION)
+          .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
           .maxLines(1)
         Text(autoScheduleStatusText(this.autoProbeIntervalSec,
           this.autoSwitchCooldownSec, this.autoSwitchEnabled))
+          // Status description tier (11fp caption).
           .fontSize(FONT_CAPTION)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .maxLines(1)
@@ -777,7 +851,8 @@ export struct ProxyTabView {
           .layoutWeight(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(this.scheduleExpanded ? '收起 ▴' : '调整 ▾')
-          .fontSize(11)
+          // Compact inline action tier (12fp control).
+          .fontSize(FONT_CONTROL)
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .maxLines(1)
       }
@@ -800,7 +875,7 @@ export struct ProxyTabView {
       if (this.scheduleExpanded) {
         Column({ space: 8 }) {
           ToggleRow({
-            label: '自动择优切换',
+            label: '自动切换',
             isOn: this.autoSwitchEnabled,
             onToggle: (on: boolean) => {
               if (on === this.autoSwitchEnabled) {
@@ -811,9 +886,20 @@ export struct ProxyTabView {
             }
           })
 
+          // Reassurance caption: OFF = strict fixed node/IP (no proactive
+          // upgrade, no failover jump); ON = automatic preferred switching.
+          Text(autoSwitchCaption(this.autoSwitchEnabled))
+            // Status description tier (11fp caption).
+            .fontSize(FONT_CAPTION)
+            .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+            .maxLines(2)
+            .width('100%')
+            .accessibilityText(autoSwitchCaption(this.autoSwitchEnabled))
+
           Column({ space: 5 }) {
             Text('自动测速间隔')
-              .fontSize(11)
+              // Form field label tier (13fp body-sm).
+              .fontSize(FONT_BODY_SM)
               .fontColor(ProxyUiColors.textSecondary(this.darkMode))
               .width('100%')
             Row({ space: 6 }) {
@@ -829,7 +915,8 @@ export struct ProxyTabView {
 
           Column({ space: 5 }) {
             Text('切换冷却时间')
-              .fontSize(11)
+              // Form field label tier (13fp body-sm).
+              .fontSize(FONT_BODY_SM)
               .fontColor(ProxyUiColors.textSecondary(this.darkMode))
               .width('100%')
             Row({ space: 6 }) {
@@ -905,6 +992,12 @@ export struct ProxyTabView {
               pingingNodeName: this.pingingNodeName,
               chainedEligibleNames: this.chainedEligibleNames,
               isChainedMode: this.isChainedMode,
+              landingDisplayName: this.landingDisplayName,
+              batchTesting: this.batchTesting,
+              // Empty-state recovery: one tap runs the silent pool screen
+              // (the host wires the coordinator; the fallback keeps older
+              // hosts functional through the batch test).
+              onRequestAutoScreen: (): void => this.onRequestAutoScreen(),
               onSelectNode: (nodeName: string) => this.onSelectNode(nodeName),
               onPingNode: (nodeName: string) => this.onPingNode(nodeName)
             })

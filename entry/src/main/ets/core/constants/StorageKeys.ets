@@ -66,6 +66,48 @@ export const DEEP_LINK_URL: string = 'chatgpt.core.deepLinkUrl';
  */
 export const FILTER_CONFIG_JSON: string = 'chatgpt.prefs.filterConfigJson';
 
+// ==================== Preferences: last-exit memory (Iter 51) ====================
+
+/**
+ * Last EXPLICIT proxy mode the user exited in: `'direct' | 'standard' |
+ * 'chained'`. Read on cold start so the app restores exactly the mode the
+ * user left, instead of letting a stale saved landing server flip STANDARD
+ * back to CHAINED. Missing / unknown = legacy install → old behavior.
+ */
+export const LAST_PROXY_MODE: string = 'chatgpt.prefs.lastProxyMode';
+
+/**
+ * Network key (`wifi:<ssid>` / `cellular` / …) the LAST_PROXY_MODE was chosen
+ * on. A cold start on the SAME network always honors the last mode; moving to
+ * a DIFFERENT network lets only an explicit matching Wi-Fi SSID automation
+ * rule override it.
+ */
+export const LAST_PROXY_NETWORK_KEY: string = 'chatgpt.prefs.lastProxyNetworkKey';
+
+/**
+ * `'1'` when the user's last session was an incognito one, `'0'` for a normal
+ * account. A cold start with `'1'` restores directly into a CLEAN ephemeral
+ * incognito profile (stale shared-jar cookies/storage wiped on boot, saved
+ * normal-account vaults untouched).
+ */
+export const LAST_SESSION_INCOGNITO: string = 'chatgpt.prefs.lastSessionIncognito';
+
+// ==================== Preferences: GitHub app update ====================
+
+/**
+ * Tag of the GitHub release the user dismissed (`v1.0.1`; persisted string,
+ * '' = none). Suppresses the badge for that exact tag only — checks keep
+ * running, so a later release still surfaces normally.
+ */
+export const UPDATE_DISMISSED_TAG: string = 'chatgpt.prefs.update.dismissedTag';
+
+/**
+ * Epoch ms of the last SUCCESSFUL GitHub update check (persisted number,
+ * 0 = never). Drives the 6-hour silent auto-check cooldown; a failed check
+ * never advances it, so a transient network error does not suppress retries.
+ */
+export const UPDATE_LAST_CHECKED_AT: string = 'chatgpt.prefs.update.lastCheckedAt';
+
 // ==================== Preferences: locale & behavior ====================
 
 /**
