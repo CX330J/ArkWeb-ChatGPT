@@ -84,8 +84,14 @@ export const GITHUB_MANIFEST_FASTLY_URL: string =
 export const GITHUB_WEB_LATEST_URL: string =
   'https://github.com/CX330J/ArkWeb-ChatGPT/releases/latest';
 
-/** Silent auto-check cooldown: 6 hours. */
-export const UPDATE_CHECK_COOLDOWN_MS: number = 6 * 60 * 60 * 1000;
+/**
+ * Silent auto-check cooldown: 24 hours (once per day).
+ *
+ * The startup check is a quiet background probe, so one check per day keeps
+ * the GitHub release sources out of the startup path without ever leaving the
+ * user on a stale build for long. A manual 检查更新 tap bypasses it entirely.
+ */
+export const UPDATE_CHECK_COOLDOWN_MS: number = 24 * 60 * 60 * 1000;
 
 /** Default connect/read timeout for one update check. */
 export const UPDATE_CHECK_TIMEOUT_MS: number = 10000;
@@ -349,7 +355,7 @@ export function compareSemver(a: string, b: string): number {
  * - A backwards clock (`nowMs < lastCheckedAt`) -> true so a corrected clock
  *   cannot suppress updates indefinitely.
  * - Invalid `nowMs` -> false (never act on a broken clock).
- * - Invalid/negative cooldown -> the 6-hour default.
+ * - Invalid/negative cooldown -> the 24-hour default.
  */
 export function shouldAutoCheckUpdate(lastCheckedAt: number, nowMs: number,
   cooldownMs: number = UPDATE_CHECK_COOLDOWN_MS): boolean {
@@ -1142,7 +1148,7 @@ async function runUpdateChain(currentVersion: string,
  *  - unparsable body on every tier -> ERROR from the parser.
  *
  * `lastCheckedAt` is stamped ONLY on a successful exchange, so a failed check
- * does not suppress the next silent retry for 6 hours.
+ * does not suppress the next silent retry for 24 hours.
  */
 export async function fetchLatestGitHubRelease(currentVersion: string,
   proxyPort: number = 0,

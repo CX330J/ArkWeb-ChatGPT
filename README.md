@@ -53,6 +53,12 @@ hdc -t <device> shell aa test -b com.bowen.chatgpt -m entry_test -s unittest Ope
 
 其他本地验证：安装 Node.js、TypeScript、Python 和 PyYAML，然后运行 `node tools/mihomo/verify-config.cjs` 与 `node tools/mihomo/verify-interaction.cjs`。也可用 `TYPESCRIPT_MODULE` 指定本机 TypeScript 模块位置。网页性能验证另需 Playwright 与 Chrome。
 
+## 网络切换与页面保留
+
+ArkWeb 的 HTTP(S) 请求经过应用内的本地回环代理。切网时，入口立即关闭旧连接。切换后新建的连接最多在本机等待 12 秒，出口获准后才开始解析和转发。已经显示内容的 ChatGPT 聊天页保留原文档，未完成首屏绘制的页面可以在新出口重新加载。
+
+直连 socket 和 DNS 通过 NetConnection NDK 绑定到已批准的网络 ID。链式模式把请求交给已验证的本地代理。出口验证失败时关闭等待中的连接。
+
 ## 文档与来源
 
 - [ChatGPT 适配说明](README_CHATGPT.md)
