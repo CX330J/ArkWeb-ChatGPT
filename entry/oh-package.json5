@@ -1,9 +1,11 @@
 {
   "name": "entry",
   "version": "1.0.0",
-  "description": "Please describe the basic information.",
+  "description": "ArkWeb-ChatGPT entry module: ChatGPT web host and mihomo proxy bridge.",
   "main": "",
   "author": "",
   "license": "",
-  "dependencies": {}
+  "dependencies": {
+    "libmihomo.so": "file:./src/main/cpp/types/libmihomo"
+  }
 }

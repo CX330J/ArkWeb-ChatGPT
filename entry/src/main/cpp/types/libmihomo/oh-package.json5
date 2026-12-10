@@ -1,0 +1,6 @@
+{
+  "name": "libmihomo.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "Type declarations for the mihomo NAPI bridge (libmihomo.so)."
+}

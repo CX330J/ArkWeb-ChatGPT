@@ -1,6 +1,8 @@
 import { AbilityStage } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { webview } from '@kit.ArkWeb';
+import { describeFoundation, FoundationSummary } from '../stage1/FoundationReadiness';
 
 const DOMAIN = 0x0000;
 const TAG = 'WebWarmup';
@@ -23,13 +25,21 @@ export default class MyAbilityStage extends AbilityStage {
   onCreate(): void {
     let startMs: number = Date.now();
     try {
-      // 选择系统最新常青内核（@since 23，本工程 target 6.1.0(23) 可用）。
+      // Stage 1 foundation smoke anchor: keeps the ported contracts/core/proxy
+      // module graph compiled and logs the resolved group/port constants.
+      const foundation: FoundationSummary = describeFoundation();
+      hilog.info(DOMAIN, TAG, 'foundation groups=%{public}s ports=%{public}s modules=%{public}d checks=%{public}d/%{public}d',
+        foundation.groups, foundation.ports, foundation.modules,
+        foundation.checksPassed, foundation.checksTotal);
+      // 选择系统最新常青内核（@since 23，本工程 target 26.0.0 可用）。
       // 必须早于 initializeWebEngine；设备不支持该版本时设置自动失效，
       // 回落到系统默认内核，不影响功能。
-      // 新内核在解析、布局与滚动合成上的优化是整页级别的，
-      // 比任何单点 JS 补丁都更根本。
+      // x86_64 模拟器上的常青内核在 VizCompositor 线程有 NULL 解引用崩溃，
+      // 因此模拟器保持系统默认内核（真机 arm64 仍启用常青内核）。
       try {
-        webview.WebviewController.setActiveWebEngineVersion(webview.ArkWebEngineVersion.ARKWEB_EVERGREEN);
+        if (deviceInfo.abiList.indexOf('x86_64') < 0) {
+          webview.WebviewController.setActiveWebEngineVersion(webview.ArkWebEngineVersion.ARKWEB_EVERGREEN);
+        }
       } catch (engineErr) {
         hilog.warn(DOMAIN, TAG, 'setActiveWebEngineVersion failed: %{public}s', JSON.stringify(engineErr));
       }

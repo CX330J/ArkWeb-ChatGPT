@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.5.0)
-project(bowen_web)
+project(arkweb_chatgpt)
 
 set(NATIVERENDER_ROOT_PATH ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -9,22 +9,27 @@ include_directories(${NATIVERENDER_ROOT_PATH}
 # ArkTS imports this bridge as libmihomo.so.
 add_library(mihomo SHARED napi_init.cpp)
 
-# 链接 OHOS 运行库
+# Link against the OHOS runtime libraries.
 target_link_libraries(mihomo PUBLIC
     libace_napi.z.so
     libhilog_ndk.z.so
 )
 
 # ---------------------------------------------------------------------------
-# 关于 libmihomo_core.so（Go c-shared 内核）
+# About libmihomo_core.so (Go c-shared kernel)
 #
-# 【故意不在这里 add_library IMPORTED 去链接它】
-# 原因：我们的 NAPI 层是运行时 dlopen("libmihomo_core.so") + dlsym 取符号，
-# 而不是编译期绑定。这样做的两个实际好处：
-#   1) 内核缺失/加载失败时，应用仍能正常启动，只在调用代理功能时报错，
-#      而不是整包在动态链接阶段就起不来；
-#   2) 换内核版本只需要替换 libs/arm64-v8a/libmihomo_core.so，不必重编 C++。
+# Deliberately NOT declared here as an IMPORTED library to link against.
+# Our NAPI layer uses runtime dlopen("libmihomo_core.so") + dlsym instead of
+# compile-time binding. Two practical benefits:
+#   1) If the kernel is missing or fails to load, the app still starts normally
+#      and only proxy calls report errors - instead of the whole package failing
+#      at dynamic-link time;
+#   2) Swapping kernel versions only requires replacing
+#      libs/<abi>/libmihomo_core.so, no C++ rebuild needed.
 #
-# libmihomo_core.so 由 hvigor 从 entry/libs/arm64-v8a/ 自动打包进 HAP，
-# 运行时落在 <bundleCodeDir>/libs/arm64-v8a/ 下（见 napi_init.cpp 的路径拼接）。
+# libmihomo_core.so is packaged into the HAP by hvigor from
+# entry/libs/<abi>/ automatically, and lands under
+# <bundleCodeDir>/libs/<abi>/ at runtime (see napi_init.cpp). Only arm64-v8a
+# ships the kernel today; on x86_64 the dlopen fails gracefully and reports
+# { ok: false, error } instead of crashing the app.
 # ---------------------------------------------------------------------------

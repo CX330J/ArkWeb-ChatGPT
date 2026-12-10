@@ -1,6 +1,6 @@
 {
-  "modelVersion": "5.1.0",
-  "description": "Please describe the basic information.",
+  "modelVersion": "26.0.0",
+  "description": "ArkWeb-ChatGPT: ChatGPT web host with mihomo proxy core, chained exits and node screening.",
   "dependencies": {
   },
   "devDependencies": {

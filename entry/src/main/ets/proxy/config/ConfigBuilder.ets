@@ -1,0 +1,1248 @@
+/**
+ * ConfigBuilder.ets — parameterized mihomo YAML generator.
+ *
+ * NO hardcoded ports (mixedPort / controllerPort come from BuildConfigInput),
+ * NO hardcoded ChatGPT host list beyond the protected pin set — routing is
+ * driven by input parameters plus the explicit ChatGPT/OpenAI domain pins.
+ *
+ * YAML indentation contract (the classic failure mode — read before editing):
+ * node/group blocks were normalized by SubscriptionLoader to base indent 0
+ * with INTERNAL relative indentation preserved. This builder re-indents every
+ * line of a block with ONE prefix ("  " for list items under BOTH `proxies:`
+ * and `proxy-groups:`), so "- name" sits at 2 and continuation keys land
+ * aligned under it:
+ *
+ *   blocks: ["- name: A", "  type: vless", "  reality-opts:", "    pk: x"]
+ *   + "  " ->  "  - name: A", "    type: vless", ...
+ *
+ * All items of one YAML sequence MUST share the same indent. Mixing 2-space
+ * (our own exit group) and 4-space (subscription groups) items under the same
+ * `proxy-groups:` key makes yaml.v3 fail with "did not find expected key".
+ *
+ * Group blocks are emitted VERBATIM (only the name field rewritten when the
+ * user persisted a selection) — never rebuilt field-by-field.
+ *
+ * Rules pipeline (in emission order):
+ *   1. airportBypassDomains DIRECT (prevents chain bootstrap loops) plus an
+ *      IP-CIDR /32 bypass when a transit server is a raw IP literal
+ *   2. RFC1918/LAN IP-CIDR DIRECT
+ *   3. explicit ChatGPT/OpenAI domain pinning to the exit group BEFORE any
+ *      subscription rule (a stale airport rule can never hijack the target
+ *      site)
+ *   4. UDP / WebRTC STUN / QUIC leak kill rules — AFTER the LAN bypasses:
+ *      UDP/443 (when rejectOverseasQuic, also in standard mode), STUN/TURN
+ *      ports 3478/5349/19302 and a catch-all NETWORK,UDP,REJECT. Zero
+ *      non-LAN UDP can escape the TCP proxy directly.
+ *   5. subscription rules with GEOIP/GEOSITE dropped when no geo DB exists
+ *      (mihomo crashes at startup otherwise). Rules whose target is DIRECT
+ *      are dropped entirely (an airport rule must never punch a hole in the
+ *      anti-leak shield); every other target is re-pointed to the exit group.
+ *   6. MATCH,<primaryExitGroupName> (guaranteed)
+ *
+ * Exit-group contract: `ChatGPT · 出口` / `ChatGPT · 链式出口` NEVER list
+ * DIRECT.
+ * An empty target set fails closed through REJECT. Subscription groups are
+ * sanitized the same way: DIRECT (and GLOBAL / COMPATIBLE, which can resolve
+ * to DIRECT) are stripped, and an empty member list falls back to REJECT.
+ * Nodes/groups literally named after a mihomo builtin are never referenced.
+ *
+ * Quoting contract: every scalar this builder synthesizes (group names,
+ * group members, secret, rule strings) goes through q() — double-quoted with
+ * `\`, `"`, newline, CR and tab escapes — so airport names containing
+ * `, # : [ ] "` cannot corrupt the YAML or silently reroute a member.
+ */
+
+import {
+  ParsedSubscriptionData
+} from '../subscription/SubscriptionLoader';
+import { ProxyGroup, ProxyNode, ProxyMode } from '../../contracts/ProxyContracts';
+
+/** Chain-mode injection payload produced by Phase 1D ChainBuilder/FallbackComposer. */
+export interface ChainConfigInjection {
+  enabled: boolean;
+  /** Pre-rendered YAML proxy blocks: transit + landing pairs. */
+  extraProxiesYaml: Array<string>;
+  /** Pre-rendered YAML group blocks from the FallbackComposer. */
+  extraGroupsYaml: Array<string>;
+  /** Primary exit group name, e.g. 'ChatGPT · 出口' or 'ChatGPT · 链式出口'. */
+  primaryExitGroupName: string;
+  /** Transit server domains routed DIRECT to avoid chain bootstrap loops. */
+  airportBypassDomains: Array<string>;
+  /** Reject overseas QUIC (UDP/443). */
+  rejectOverseasQuic: boolean;
+  /**
+   * When false, the airport bypass rule block is omitted entirely (the user
+   * disabled direct airport access). Defaults to true when absent.
+   */
+  bypassAirportDomains?: boolean;
+  /**
+   * Structural chain-validation failures. A non-empty list makes the chain
+   * injection unusable (ProxyManager fails closed instead of booting a
+   * partially valid chain pool).
+   */
+  validationErrors?: Array<string>;
+}
+
+/** Everything the builder needs. All ports/paths/selections parameterized. */
+export interface BuildConfigInput {
+  mixedPort: number;
+  controllerPort: number;
+  controllerSecret: string;
+  filesDir: string;
+  parsed: ParsedSubscriptionData;
+  /** Persisted group selections: group name -> chosen member. */
+  groupSelections: Map<string, string>;
+  mode: ProxyMode;
+  chainInjection?: ChainConfigInjection;
+  /** Order US nodes first inside generated auto-select groups. */
+  preferUsOrder?: boolean;
+}
+
+/** Primary exit group name in standard mode. */
+export const STANDARD_EXIT_GROUP: string = 'ChatGPT · 出口';
+/** Auto-select group name emitted before region groups. */
+export const AUTO_GROUP: string = 'ChatGPT · 自动选择';
+
+/**
+ * QUIC/UDP-443 kill rule using the INSTANT `REJECT` action (never
+ * `REJECT-DROP`): an immediate TCP RST makes Chromium fall back to
+ * HTTPS-over-TCP at once, while `REJECT-DROP` would silently black-hole the
+ * packet and stall the first request for seconds.
+ */
+const QUIC_REJECT_RULE: string = 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT';
+/** WebRTC / STUN / TURN / QUIC-over-UDP kill ports (always rejected). */
+const UDP_KILL_RULES: Array<string> = [
+  'AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT',
+  'AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT',
+  'AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT',
+  'NETWORK,UDP,REJECT'
+];
+/**
+ * ChatGPT/OpenAI target domains pinned to the exit group before any
+ * subscription rule. Both the bare host and every subdomain are routed
+ * through the proxy; the same set is protected from airport bypass rules.
+ */
+const CHATGPT_PIN_DOMAINS: Array<string> = [
+  'chatgpt.com',
+  'openai.com',
+  'oaistatic.com',
+  'oaiusercontent.com'
+];
+
+/**
+ * Banner / info keywords used to drop provider-injected dummy "nodes" whose
+ * names carry traffic stats, expiry notices, website/group links, etc.
+ * Matching is case-insensitive (ASCII); Chinese keywords are unaffected.
+ */
+const INFO_JUNK_KEYWORDS: Array<string> = [
+  '剩余流量', '套餐到期', '距离下次重置', '官网', '永久官网', '群', '频道',
+  '失联', '公告', '提示', '说明', '客服', '续费', '流量', '到期',
+  // ExampleAirport2-style dummy announcement nodes (`-若无法使用请更新节点-`,
+  // `若无法使用请更新客户端`). They carry no server and only exist to nag.
+  '若无法使用', '请更新', '更新节点', '更新客户端',
+  'expire', 'traffic', 'reset', 'website', 'channel', 'notice'
+];
+
+/** URL markers that only ever appear on placeholder / info entries. */
+const INFO_JUNK_URL_MARKERS: Array<string> = ['tg://', 'http://', 'https://'];
+
+/** Non-routable loopback / placeholder servers (exact match). */
+const PLACEHOLDER_SERVERS: Array<string> = ['127.0.0.1', 'localhost', '0.0.0.0', '::1', 'example.com'];
+
+/**
+ * Any mihomo builtin outbound name. A subscription node or group carrying one
+ * of these names would shadow / resolve to the builtin (DIRECT = real-IP
+ * leak), so such names are never referenced by generated groups and never
+ * emitted as group definitions.
+ */
+function isReservedBuiltinName(name: string): boolean {
+  const upper: string = name.trim().toUpperCase();
+  return upper === 'DIRECT' || upper === 'REJECT' || upper === 'REJECT-DROP' ||
+    upper === 'PASS' || upper === 'COMPATIBLE' || upper === 'GLOBAL';
+}
+
+/**
+ * Built-in mihomo targets that may appear in a group's member list.
+ *
+ * DIRECT is deliberately ABSENT: a subscription group that lists DIRECT can
+ * route `chatgpt.com` around the proxy and leak the real device IP. GLOBAL and
+ * COMPATIBLE are excluded too because either can resolve to DIRECT. Only the
+ * fail-closed / non-routing builtins survive.
+ */
+function isBuiltinTarget(name: string): boolean {
+  const upper: string = name.toUpperCase();
+  return upper === 'REJECT' || upper === 'REJECT-DROP' || upper === 'PASS';
+}
+
+/**
+ * Strip OUR OWN `[subscription] ` disambiguation annotation before keyword
+ * matching. A subscription literally named "…交流群…" must not make every
+ * disambiguated node look like a banner; the provider's original node name
+ * after the annotation is what matters.
+ */
+function stripPoolAnnotation(text: string): string {
+  if (!text.startsWith('[')) {
+    return text;
+  }
+  const close: number = text.indexOf('] ');
+  if (close > 0 && close + 2 <= text.length) {
+    return text.substring(close + 2);
+  }
+  return text;
+}
+
+/**
+ * Pure text test for banner/info junk (name or server scalar).
+ * Deterministic: no I/O, no state.
+ */
+export function isInfoOrJunkText(text: string): boolean {
+  const lower: string = stripPoolAnnotation(text).toLowerCase();
+  for (let i = 0; i < INFO_JUNK_KEYWORDS.length; i++) {
+    if (lower.indexOf(INFO_JUNK_KEYWORDS[i]) >= 0) {
+      return true;
+    }
+  }
+  for (let i = 0; i < INFO_JUNK_URL_MARKERS.length; i++) {
+    if (lower.indexOf(INFO_JUNK_URL_MARKERS[i]) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when a parsed entry is an info/banner dummy rather than a real proxy:
+ * - name/server carries a banner keyword or URL;
+ * - server is empty / loopback / placeholder;
+ * - port is outside the valid TCP range.
+ */
+export function isInfoOrJunkNode(node: ProxyNode): boolean {
+  if (isInfoOrJunkText(node.name) || isInfoOrJunkText(node.server)) {
+    return true;
+  }
+  const server: string = node.server.trim().toLowerCase();
+  if (server.length === 0) {
+    return true;
+  }
+  for (let i = 0; i < PLACEHOLDER_SERVERS.length; i++) {
+    if (server === PLACEHOLDER_SERVERS[i]) {
+      return true;
+    }
+  }
+  return node.port <= 0 || node.port > 65535;
+}
+
+/**
+ * Filter info/banner dummy nodes out of a candidate list.
+ * Safety fallback: when EVERY node would be dropped (tiny hand-written
+ * subscription), the original list is kept so the user never ends up with
+ * zero proxies.
+ */
+export function filterRealProxyNodes(nodes: Array<ProxyNode>): Array<ProxyNode> {
+  const kept: Array<ProxyNode> = [];
+  for (let i = 0; i < nodes.length; i++) {
+    if (!isInfoOrJunkNode(nodes[i])) {
+      kept.push(nodes[i]);
+    }
+  }
+  if (kept.length === 0 && nodes.length > 0) {
+    // Safety fallback for a tiny hand-written subscription, but ONLY for
+    // entries that can still become a working proxy: a non-empty server and
+    // a valid TCP port. A banner pseudo-node (empty server / port 0) must
+    // never reach the kernel just because every other node looked like junk.
+    const usable: Array<ProxyNode> = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const node: ProxyNode = nodes[i];
+      if (node.server.trim().length > 0 && node.port > 0 && node.port <= 65535) {
+        usable.push(node);
+      }
+    }
+    return usable;
+  }
+  return kept;
+}
+
+/** Read the `name` field out of a pre-rendered group chunk (first block only). */
+function groupNameOfPreRendered(chunk: string): string {
+  const lines: Array<string> = chunk.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed: string = lines[i].trim();
+    let value: string = '';
+    if (trimmed.startsWith('- name:')) {
+      value = trimmed.substring('- name:'.length).trim();
+    } else if (trimmed.startsWith('name:')) {
+      value = trimmed.substring('name:'.length).trim();
+    } else {
+      continue;
+    }
+    if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+      return unquoteYamlScalar(value);
+    }
+    if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
+      return unquoteYamlScalar(value);
+    }
+    return value;
+  }
+  return '';
+}
+
+/**
+ * Quote a YAML scalar with double quotes.
+ *
+ * SINGLE escaping implementation, shared with ChainBuilder (exported): `\`
+ * and `"` are backslash-escaped and line breaks / tabs become `\n`, `\r`,
+ * `\t`. A node name or landing password containing `, # : [ ] " \` can then
+ * never corrupt the generated YAML or silently reroute a member.
+ */
+export function q(s: string): string {
+  return '"' + s
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t') + '"';
+}
+
+/** Decode a surrounding YAML quote pair (single or double), honouring escapes. */
+function unquoteYamlScalar(value: string): string {
+  const v: string = value.trim();
+  if (v.length < 2) {
+    return v;
+  }
+  const first: string = v.charAt(0);
+  const last: string = v.charAt(v.length - 1);
+  if (first === "'" && last === "'") {
+    return v.substring(1, v.length - 1).replace(/''/g, "'");
+  }
+  if (first !== '"' || last !== '"') {
+    return v;
+  }
+  const body: string = v.substring(1, v.length - 1);
+  let out: string = '';
+  let i: number = 0;
+  while (i < body.length) {
+    const ch: string = body.charAt(i);
+    if (ch !== '\\' || i + 1 >= body.length) {
+      out += ch;
+      i++;
+      continue;
+    }
+    const esc: string = body.charAt(i + 1);
+    if (esc === 'n') {
+      out += '\n';
+    } else if (esc === 'r') {
+      out += '\r';
+    } else if (esc === 't') {
+      out += '\t';
+    } else {
+      // Covers `\\`, `\"` and unknown escapes (identity).
+      out += esc;
+    }
+    i += 2;
+  }
+  return out;
+}
+
+/** Count the leading spaces of a line (YAML indent). */
+function leadingSpacesOf(line: string): number {
+  return line.length - line.replace(/^\s+/, '').length;
+}
+
+/**
+ * True when a transit server is a raw IP literal rather than a hostname.
+ * IPv4 gets an `IP-CIDR,<ip>/32` bypass; IPv6 gets `IP-CIDR6,<ip>/128`.
+ */
+function isIpLiteral(server: string): boolean {
+  const value: string = server.trim();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(value)) {
+    return true;
+  }
+  // Hostnames cannot contain ':', so any colon means an IPv6 literal.
+  return value.indexOf(':') >= 0;
+}
+
+/** True when the value is an IPv6 literal (colon present). */
+function isIpv6Literal(server: string): boolean {
+  return server.trim().indexOf(':') >= 0;
+}
+
+/** Append one parsed inline member (quotes stripped, escapes decoded). */
+function pushInlineMember(out: Array<string>, raw: string): void {
+  const name: string = unquoteYamlScalar(raw);
+  if (name.length > 0) {
+    out.push(name);
+  }
+}
+
+/**
+ * Split an inline YAML flow list body (`a, b, "c, d"`) into scalar names.
+ *
+ * QUOTE-AWARE: a comma inside a double- or single-quoted scalar is DATA, not
+ * a separator — airport names routinely look like
+ * `"落地出口 | ExampleAirport | US, Los Angeles"`. A naive `body.split(',')` would cut
+ * that member in half and silently misroute the group.
+ */
+function splitInlineMembers(body: string): Array<string> {
+  const out: Array<string> = [];
+  let current: string = '';
+  let inDouble: boolean = false;
+  let inSingle: boolean = false;
+  let i: number = 0;
+  while (i < body.length) {
+    const ch: string = body.charAt(i);
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < body.length) {
+        current += ch + body.charAt(i + 1);
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = false;
+      }
+      current += ch;
+      i++;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+      current += ch;
+      i++;
+      continue;
+    }
+    // A quote only OPENS a scalar at the start of a member; an apostrophe or
+    // quote in the middle of a bare name (`Node's`) is plain data.
+    if (ch === '"' && current.trim().length === 0) {
+      inDouble = true;
+      current += ch;
+      i++;
+      continue;
+    }
+    if (ch === "'" && current.trim().length === 0) {
+      inSingle = true;
+      current += ch;
+      i++;
+      continue;
+    }
+    if (ch === ',') {
+      pushInlineMember(out, current);
+      current = '';
+      i++;
+      continue;
+    }
+    current += ch;
+    i++;
+  }
+  pushInlineMember(out, current);
+  return out;
+}
+
+/** Join members as a quoted inline YAML flow list body: `"a", "b"`. */
+function quoteMembers(members: Array<string>): string {
+  const quoted: Array<string> = [];
+  for (let i = 0; i < members.length; i++) {
+    quoted.push(q(members[i]));
+  }
+  return quoted.join(', ');
+}
+
+/**
+ * Split pre-rendered chain group lines into one block per `- name:` entry.
+ *
+ * `ChainBuilder` emits `extraGroupsYaml` as a FLAT array of single lines
+ * (tests/legacy callers may pass one multi-line block per entry), so both
+ * shapes are normalized to line arrays here. A new block starts at every
+ * top-level `- name:` line; all following lines belong to that group.
+ */
+function splitChainGroupBlocks(entries: Array<string>): Array<Array<string>> {
+  const blocks: Array<Array<string>> = [];
+  let current: Array<string> | null = null;
+  for (let i = 0; i < entries.length; i++) {
+    const raw: string = entries[i];
+    if (raw.trim().length === 0) {
+      continue;
+    }
+    const lines: Array<string> = raw.indexOf('\n') >= 0 ? raw.split('\n') : [raw];
+    for (let j = 0; j < lines.length; j++) {
+      const line: string = lines[j];
+      if (line.trim().length === 0) {
+        continue;
+      }
+      if (line.trim().startsWith('- name:')) {
+        if (current !== null) {
+          blocks.push(current);
+        }
+        current = [line];
+      } else if (current !== null) {
+        current.push(line);
+      }
+    }
+  }
+  if (current !== null) {
+    blocks.push(current);
+  }
+  return blocks;
+}
+
+/**
+ * Rewrite one pre-rendered chain group block so a persisted
+ * `groupSelections` choice keeps working after deduplication.
+ *
+ * The chain composer emits `proxies: [...]` inline; a block list is also
+ * handled. DIRECT is stripped (the chained exit must never bypass the
+ * proxy) and the selected member is hoisted to the head.
+ *
+ * A plain 1-hop group (`ChatGPT · 自动选择`, a url-test over raw airport nodes)
+ * is NEVER appended: the chained exit group must only ever route through the
+ * 2-hop landing chains. Indentation is preserved exactly, so the rewritten
+ * block still sits on the uniform 2-space grid.
+ */
+function rewriteChainGroupBlock(block: Array<string>, selection: string): Array<string> {
+  let listIndex: number = -1;
+  let inline: boolean = false;
+  for (let i = 0; i < block.length; i++) {
+    const t: string = block[i].trim();
+    if (t.startsWith('proxies:')) {
+      listIndex = i;
+      inline = t.substring('proxies:'.length).trim().startsWith('[');
+      break;
+    }
+  }
+  const members: Array<string> = [];
+  if (listIndex >= 0) {
+    if (inline) {
+      const line: string = block[listIndex];
+      const open: number = line.indexOf('[');
+      const close: number = line.lastIndexOf(']');
+      const body: string = close > open ? line.substring(open + 1, close) : '';
+      const parsed: Array<string> = splitInlineMembers(body);
+      for (let i = 0; i < parsed.length; i++) {
+        members.push(parsed[i]);
+      }
+    } else {
+      let j: number = listIndex + 1;
+      while (j < block.length && block[j].trim().startsWith('- ')) {
+        members.push(unquoteYamlScalar(block[j].trim().substring(2)));
+        j++;
+      }
+    }
+  }
+  // Never preserve a DIRECT member: the chained exit group must not be able
+  // to bypass the proxy chain (an old persisted block may still carry one).
+  let ordered: Array<string> = members.filter(
+    (m: string): boolean => m.trim().toUpperCase() !== 'DIRECT');
+  if (selection.length > 0 && ordered.indexOf(selection) >= 0) {
+    // Persisted user choice moves to the head so the kernel boots on it.
+    ordered = [selection].concat(ordered.filter((m: string): boolean => m !== selection));
+  }
+  if (ordered.length === 0) {
+    // Fail closed instead of silently routing direct.
+    ordered = ['REJECT'];
+  }
+  if (listIndex < 0) {
+    // No proxies list at all: append one on the 2-space grid.
+    const out: Array<string> = [];
+    for (let i = 0; i < block.length; i++) {
+      out.push(block[i]);
+    }
+    out.push('  proxies: [' + quoteMembers(ordered) + ']');
+    return out;
+  }
+  const keyIndent: number = leadingSpacesOf(block[listIndex]);
+  const rebuilt: Array<string> = [];
+  for (let i = 0; i < listIndex; i++) {
+    rebuilt.push(block[i]);
+  }
+  if (inline) {
+    rebuilt.push(' '.repeat(keyIndent) + 'proxies: [' + quoteMembers(ordered) + ']');
+    for (let i = listIndex + 1; i < block.length; i++) {
+      rebuilt.push(block[i]);
+    }
+    return rebuilt;
+  }
+  let end: number = listIndex + 1;
+  while (end < block.length && block[end].trim().startsWith('- ')) {
+    end++;
+  }
+  rebuilt.push(block[listIndex]);
+  for (let i = 0; i < ordered.length; i++) {
+    rebuilt.push(' '.repeat(keyIndent + 2) + '- ' + q(ordered[i]));
+  }
+  for (let i = end; i < block.length; i++) {
+    rebuilt.push(block[i]);
+  }
+  return rebuilt;
+}
+
+/** Emit one normalized block with a uniform prefix (relative indents kept). */
+function emitBlock(block: Array<string>, prefix: string, out: Array<string>): void {
+  for (let i = 0; i < block.length; i++) {
+    const line: string = block[i];
+    if (line.trim().length === 0) {
+      continue;
+    }
+    out.push(prefix + line);
+  }
+}
+
+/**
+ * Emit a pre-rendered YAML chunk at the given base indent.
+ *
+ * ChainBuilder hands us EITHER one line per array entry (production: the
+ * entry already carries its relative indent, e.g. "  type: vless") OR a
+ * multi-line block whose base indent is arbitrary (tests/other callers).
+ * Single-line entries are prefixed as-is so their relative indent survives;
+ * multi-line blocks are shifted to base 0 first, then prefixed.
+ */
+function emitPreRendered(chunk: string, prefix: string, out: Array<string>): void {
+  if (chunk.trim().length === 0) {
+    return;
+  }
+  if (chunk.indexOf('\n') < 0) {
+    out.push(prefix + chunk);
+    return;
+  }
+  const lines: Array<string> = chunk.split('\n');
+  let base: number = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const ln: string = lines[i];
+    if (ln.trim().length === 0) {
+      continue;
+    }
+    const ind: number = ln.length - ln.replace(/^\s+/, '').length;
+    if (base < 0 || ind < base) {
+      base = ind;
+    }
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const ln: string = lines[i];
+    if (ln.trim().length === 0) {
+      continue;
+    }
+    out.push(prefix + (ln.length > base ? ln.substring(base) : ln.trim()));
+  }
+}
+
+/** ASCII letter-only boundary test (digits/punctuation are token breaks). */
+function hasAsciiWordToken(text: string, token: string): boolean {
+  let from: number = 0;
+  while (from <= text.length - token.length) {
+    const idx: number = text.indexOf(token, from);
+    if (idx < 0) {
+      return false;
+    }
+    const beforeCode: number = idx > 0 ? text.charCodeAt(idx - 1) : 0;
+    const beforeLetter: boolean = (beforeCode >= 65 && beforeCode <= 90) ||
+      (beforeCode >= 97 && beforeCode <= 122);
+    const end: number = idx + token.length;
+    const afterCode: number = end < text.length ? text.charCodeAt(end) : 0;
+    const afterLetter: boolean = (afterCode >= 65 && afterCode <= 90) ||
+      (afterCode >= 97 && afterCode <= 122);
+    if (!beforeLetter && !afterLetter) {
+      return true;
+    }
+    from = idx + 1;
+  }
+  return false;
+}
+
+/**
+ * True when the node name marks it as a US exit (name-based heuristic).
+ *
+ * `us` uses a word boundary so `Russia` / `Australia` (both contain the
+ * letters `us`) are never reordered as US nodes.
+ */
+function isUsNodeName(name: string): boolean {
+  const lower: string = name.toLowerCase();
+  return hasAsciiWordToken(lower, 'us') || lower.indexOf('美国') >= 0 ||
+    lower.indexOf('united states') >= 0 || lower.indexOf('🇺🇸') >= 0;
+}
+
+/** Replace a group block's name field value, preserving indentation. */
+function setGroupName(block: Array<string>, newName: string): void {
+  for (let i = 0; i < block.length; i++) {
+    const ln: string = block[i];
+    const trimmed: string = ln.trim();
+    const isNameLine: boolean = trimmed.startsWith('name:');
+    const isItemName: boolean = trimmed.startsWith('- name:');
+    if (isNameLine || isItemName) {
+      const ind: number = ln.length - ln.replace(/^\s+/, '').length;
+      const dash: string = isItemName ? '- ' : '';
+      block[i] = ' '.repeat(ind) + dash + 'name: ' + q(newName);
+      return;
+    }
+  }
+}
+
+/**
+ * Replace a group block's `proxies:` list contents (other fields untouched);
+ * when the block has no proxies list, append one at keyIndent.
+ */
+function setGroupProxies(block: Array<string>, keyIndent: number,
+  names: Array<string>): Array<string> {
+  const out: Array<string> = [];
+  let i: number = 0;
+  let replaced: boolean = false;
+  while (i < block.length) {
+    const ln: string = block[i];
+    const t: string = ln.trim();
+    const ind: number = ln.length - ln.replace(/^\s+/, '').length;
+    if (t.startsWith('proxies:')) {
+      out.push(' '.repeat(ind) + 'proxies:');
+      let j: number = i + 1;
+      while (j < block.length) {
+        const l2: string = block[j];
+        const t2: string = l2.trim();
+        const ind2: number = l2.length - l2.replace(/^\s+/, '').length;
+        if (t2.length === 0) {
+          j++;
+          continue;
+        }
+        // Skip every existing list item, INCLUDING yaml.v3's zero-indent
+        // style where items sit at the same indent as `proxies:` itself
+        // ("  proxies:\n  - NodeA"). A non-list line (next key) ends the list.
+        if ((t2.startsWith('- ') || t2 === '-') && ind2 >= ind) {
+          j++;
+          continue;
+        }
+        break;
+      }
+      const itemIndent: string = ' '.repeat(ind + 2);
+      for (let k = 0; k < names.length; k++) {
+        out.push(itemIndent + '- ' + q(names[k]));
+      }
+      replaced = true;
+      i = j;
+      continue;
+    }
+    out.push(ln);
+    i++;
+  }
+  if (!replaced) {
+    out.push(' '.repeat(keyIndent) + 'proxies:');
+    const itemIndent: string = ' '.repeat(keyIndent + 2);
+    for (let k = 0; k < names.length; k++) {
+      out.push(itemIndent + '- ' + q(names[k]));
+    }
+  }
+  return out;
+}
+
+/** One `rule-providers:` entry (name + normalized lines + declared type). */
+interface RuleProviderBlock {
+  name: string;
+  lines: Array<string>;
+  type: string;
+}
+
+/** Result of the remote-provider strip pass. */
+interface RuleProviderFilterResult {
+  lines: Array<string>;
+  /** Provider names that survived (RULE-SET rules may reference these). */
+  keptNames: Set<string>;
+}
+
+/**
+ * Split normalized `rule-providers:` lines into per-provider blocks.
+ * A top-level (indent 0) `name:` line starts a new block; everything more
+ * indented belongs to it.
+ */
+function splitRuleProviderBlocks(lines: Array<string>): Array<RuleProviderBlock> {
+  const blocks: Array<RuleProviderBlock> = [];
+  let current: RuleProviderBlock | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i];
+    if (line.trim().length === 0) {
+      continue;
+    }
+    const indent: number = leadingSpacesOf(line);
+    const trimmed: string = line.trim();
+    const isTopLevel: boolean = indent === 0 && !trimmed.startsWith('- ') &&
+      trimmed.endsWith(':');
+    if (isTopLevel) {
+      const name: string = trimmed.substring(0, trimmed.length - 1).trim();
+      current = { name: name, lines: [line], type: '' };
+      blocks.push(current);
+      continue;
+    }
+    if (current === null) {
+      current = { name: '', lines: [], type: '' };
+      blocks.push(current);
+    }
+    current.lines.push(line);
+    if (current.type.length === 0 && trimmed.startsWith('type:')) {
+      current.type = unquoteYamlScalar(trimmed.substring('type:'.length).trim()).toLowerCase();
+    }
+  }
+  return blocks;
+}
+
+/**
+ * Drop REMOTE `type: http` rule-providers (P2-PROXY-12).
+ *
+ * A remote provider makes the kernel fetch a rule set over plain HTTP at
+ * startup — an unbounded, unauthenticated network fetch that can hang boot
+ * and leaks the request pattern outside the proxy. Only local/file/inline
+ * providers survive. Providers that are kept are returned verbatim.
+ */
+function filterRemoteHttpRuleProviders(lines: Array<string>): RuleProviderFilterResult {
+  const result: RuleProviderFilterResult = {
+    lines: [],
+    keptNames: new Set<string>()
+  };
+  const blocks: Array<RuleProviderBlock> = splitRuleProviderBlocks(lines);
+  for (let i = 0; i < blocks.length; i++) {
+    const block: RuleProviderBlock = blocks[i];
+    if (block.type === 'http') {
+      continue;
+    }
+    if (block.name.length > 0) {
+      result.keptNames.add(block.name);
+    }
+    for (let k = 0; k < block.lines.length; k++) {
+      result.lines.push(block.lines[k]);
+    }
+  }
+  return result;
+}
+
+/**
+ * Chained exit-group members that are actual 2-hop chain pools.
+ *
+ * These names are canonically owned by ChainBuilder (GROUP_FALLBACK /
+ * GROUP_NEAR / GROUP_REMOTE), but ChainBuilder imports this module's `q()` /
+ * `filterRealProxyNodes()`, so importing it back here would create a cycle.
+ * Keep these literals in lock-step with those exports.
+ */
+const CHAIN_EXIT_MEMBERS: Array<string> = ['自动容灾优选', '邻近优选池', '远端备用池'];
+
+/**
+ * P2-18: hoist a persisted exit-group selection to the head of `targets`.
+ *
+ * A node row tapped while the proxy was IDLE is persisted under the exit
+ * group; the synthetic exit group is a `select` group and mihomo boots every
+ * `select` group on its FIRST member (`profile.store-selected: false`), so
+ * without this hoist the tap was silently ignored on the next boot. A stale
+ * selection that is not a real target is ignored (fail closed: `targets`
+ * order is untouched).
+ */
+function hoistPersistedSelection(targets: Array<string>, selection: string): Array<string> {
+  if (selection.length === 0 || targets.length === 0) {
+    return targets;
+  }
+  const at: number = targets.indexOf(selection);
+  if (at <= 0) {
+    return targets;
+  }
+  const out: Array<string> = [selection];
+  for (let i = 0; i < targets.length; i++) {
+    if (targets[i] !== selection) {
+      out.push(targets[i]);
+    }
+  }
+  return out;
+}
+
+export class ConfigBuilder {
+  /**
+   * Build the complete mihomo config YAML.
+   * Pure function over the input; writes nothing to disk (the caller
+   * persists the returned string).
+   */
+  static buildMihomoConfig(input: BuildConfigInput): string {
+    const L: Array<string> = [];
+    // Automatic info/banner filtering: provider dummy "nodes" (traffic stats,
+    // expiry notices, website/group links, loopback placeholders) must never
+    // reach the kernel or the exit-group candidate list.
+    const nodes: Array<ProxyNode> = filterRealProxyNodes(input.parsed.proxies);
+    const groups: Array<ProxyGroup> = input.parsed.groups;
+    const chain: ChainConfigInjection | undefined = input.chainInjection;
+    const chainActive: boolean = chain !== undefined && chain.enabled &&
+      chain.extraProxiesYaml.length > 0;
+    const exitGroup: string = chainActive && chain !== undefined
+      ? chain.primaryExitGroupName : STANDARD_EXIT_GROUP;
+
+    // ---------- header ----------
+    L.push('# Generated by ArkWeb-ChatGPT ConfigBuilder; regenerated on every start.');
+    L.push('mixed-port: ' + input.mixedPort.toString());
+    L.push('allow-lan: false');
+    L.push('bind-address: 127.0.0.1');
+    L.push('mode: rule');
+    L.push('log-level: info');
+    // Iteration 16B: ArkWeb traffic reaches the kernel through
+    // 127.0.0.1:<mixedPort> and no rule uses PROCESS-NAME, so per-connection
+    // /proc process lookups are pure syscall overhead on the first-request
+    // path. Disabling them trims cold-boot and per-flow cost.
+    L.push('find-process-mode: off');
+    L.push('ipv6: false');
+    L.push('unified-delay: true');
+    // Iteration 12C transport tuning: concurrent TCP racing plus explicit
+    // keep-alive (seconds) so the many small icon/SVG/JS/font requests
+    // multiplexed over the 2-hop chain reuse warm sockets instead of paying
+    // a fresh handshake per asset. `tcp-concurrent` alone already races
+    // dual-stack connects; the keep-alive pair keeps idle tunnels alive
+    // between page navigations without pinning them for minutes.
+    L.push('tcp-concurrent: true');
+    L.push('keep-alive-idle: 60');
+    L.push('keep-alive-interval: 15');
+    L.push('external-controller: 127.0.0.1:' + input.controllerPort.toString());
+    L.push('secret: ' + q(input.controllerSecret));
+    L.push('profile:');
+    L.push('  store-selected: false');
+    L.push('');
+    L.push('tun:');
+    L.push('  enable: false');
+    L.push('');
+    L.push('dns:');
+    L.push('  enable: false');
+    L.push('');
+
+    // ---------- proxies ----------
+    L.push('proxies:');
+    for (let i = 0; i < nodes.length; i++) {
+      emitBlock(nodes[i].lines, '  ', L);
+    }
+    // Chained mode: transit + landing blocks come pre-rendered from Phase 1D.
+    if (chainActive && chain !== undefined) {
+      for (let i = 0; i < chain.extraProxiesYaml.length; i++) {
+        emitPreRendered(chain.extraProxiesYaml[i], '  ', L);
+      }
+    }
+    L.push('');
+
+    // ---------- primary exit group (first group; UI-facing entry point) ----------
+    // Sanitise subscription groups BEFORE they enter any target list: a group
+    // whose name collides with a generated group / node would make mihomo
+    // reject the config ("proxy already exists"), and dangling members
+    // (filtered info nodes, unknown names) make group references invalid.
+    const nodeNames: Set<string> = new Set<string>();
+    for (let i = 0; i < nodes.length; i++) {
+      if (!isReservedBuiltinName(nodes[i].name)) {
+        nodeNames.add(nodes[i].name);
+      }
+    }
+    // The chain composer already emits a `ChatGPT · 链式出口` select group; the
+    // synthetic block below must be skipped in that case or the same group
+    // name is defined twice and mihomo keeps only the LAST definition (which
+    // silently drops the injected members / user selection).
+    const chainGroupBlocks: Array<Array<string>> = chainActive && chain !== undefined
+      ? splitChainGroupBlocks(chain.extraGroupsYaml) : [];
+    let chainDefinesExitGroup: boolean = false;
+    for (let i = 0; i < chainGroupBlocks.length; i++) {
+      if (groupNameOfPreRendered(chainGroupBlocks[i].join('\n')) === exitGroup) {
+        chainDefinesExitGroup = true;
+        break;
+      }
+    }
+    const reservedGroupNames: Set<string> = new Set<string>();
+    reservedGroupNames.add(exitGroup);
+    if (chainActive) {
+      reservedGroupNames.add(AUTO_GROUP);
+      for (let i = 0; i < chainGroupBlocks.length; i++) {
+        const chainGroupName: string = groupNameOfPreRendered(chainGroupBlocks[i].join('\n'));
+        if (chainGroupName.length > 0) {
+          reservedGroupNames.add(chainGroupName);
+        }
+      }
+    }
+    const emittedGroups: Array<ProxyGroup> = [];
+    const emittedGroupNames: Set<string> = new Set<string>();
+    for (let i = 0; i < groups.length; i++) {
+      const g: ProxyGroup = groups[i];
+      if (nodeNames.has(g.name) || reservedGroupNames.has(g.name) ||
+        emittedGroupNames.has(g.name) || isReservedBuiltinName(g.name)) {
+        continue;
+      }
+      emittedGroupNames.add(g.name);
+      emittedGroups.push(g);
+    }
+    // Real nodes FIRST, subscription groups after: even though every emitted
+    // group is DIRECT-free by construction, the exit group's default pick
+    // (first member) must be a concrete proxy, never a group whose wiring the
+    // airport controls.
+    const allTargets: Array<string> = [];
+    for (let i = 0; i < nodes.length; i++) {
+      if (!isReservedBuiltinName(nodes[i].name)) {
+        allTargets.push(nodes[i].name);
+      }
+    }
+    for (let i = 0; i < emittedGroups.length; i++) {
+      allTargets.push(emittedGroups[i].name);
+    }
+    L.push('proxy-groups:');
+    // Skip the synthetic exit group when the chain composer owns that name.
+    // The composer block (emitted below at the same 2-space indent) already
+    // carries the fallback/near/remote pool wiring and any persisted
+    // `groupSelections` are applied to composer groups through their members.
+    if (!chainDefinesExitGroup) {
+      L.push('  - name: ' + q(exitGroup));
+      L.push('    type: select');
+      L.push('    proxies:');
+      if (allTargets.length === 0 || chainActive) {
+        // Fail closed. An empty target set must never DIRECT, and in CHAINED
+        // mode a synthetic exit group (the composer failed to define one)
+        // must never list plain 1-hop airport nodes — that would expose the
+        // airport IP instead of the 2-hop landing chain.
+        L.push('      - ' + q('REJECT'));
+      } else {
+        // P2-18: honour a node the user tapped while the proxy was IDLE.
+        // The selection is only a plain pool name here (STANDARD mode); the
+        // chained exit is never touched because `chainActive` took the
+        // REJECT branch above.
+        const persisted: string | undefined = input.groupSelections.get(exitGroup);
+        const orderedTargets: Array<string> = hoistPersistedSelection(allTargets,
+          persisted !== undefined ? persisted : '');
+        for (let i = 0; i < orderedTargets.length; i++) {
+          L.push('      - ' + q(orderedTargets[i]));
+        }
+      }
+    }
+
+    // ---------- auto-select group (chained mode keeps a fast standard path) ----------
+    if (chainActive) {
+      const autoMembers: Array<string> = ConfigBuilder.orderNodesForAutoSelect(nodes, input.preferUsOrder === true);
+      L.push('  - name: ' + q(AUTO_GROUP));
+      L.push('    type: url-test');
+      // Iteration 16B: mihomo probes every NON-lazy url-test member
+      // immediately when the kernel starts. This group is not the boot path
+      // (the sticky controller owns startup selection), so without `lazy`
+      // the kernel fired up to 180 simultaneous TCP/TLS handshakes that
+      // starved the real exit-verification race. Lazy = probe on first use.
+      L.push('    lazy: true');
+      L.push('    url: ' + q('https://cp.cloudflare.com/generate_204'));
+      L.push('    interval: 300');
+      L.push('    tolerance: 80');
+      L.push('    proxies:');
+      for (let i = 0; i < autoMembers.length; i++) {
+        L.push('      - ' + q(autoMembers[i]));
+      }
+    }
+
+    // ---------- subscription groups (rebuilt from models, selection applied) ----------
+    for (let i = 0; i < emittedGroups.length; i++) {
+      const g: ProxyGroup = emittedGroups[i];
+      const block: Array<string> = gLines(g);
+      // Keep only references that resolve in the emitted config.
+      const sanitized: Array<string> = [];
+      for (let k = 0; k < g.members.length; k++) {
+        const member: string = g.members[k];
+        if (nodeNames.has(member) || emittedGroupNames.has(member) ||
+          isBuiltinTarget(member)) {
+          if (sanitized.indexOf(member) < 0) {
+            sanitized.push(member);
+          }
+        }
+      }
+      let members: Array<string> = sanitized;
+      const selection: string | undefined = input.groupSelections.get(g.name);
+      if (selection !== undefined && selection.length > 0 && members.indexOf(selection) >= 0) {
+        // Persisted user choice moves to the head so the kernel boots on it.
+        members = [selection].concat(members.filter((m: string) => m !== selection));
+      }
+      if (members.length === 0) {
+        // Fail closed: an empty subscription group must never route DIRECT
+        // (real-IP leak) — REJECT keeps the traffic inside the shield.
+        members = ['REJECT'];
+      }
+      setGroupName(block, g.name);
+      const rewritten: Array<string> = setGroupProxies(block, 2, members);
+      // Same 2-space prefix as the exit/auto groups above: one sequence MUST
+      // not mix indentation levels under `proxy-groups:`.
+      emitBlock(rewritten, '  ', L);
+    }
+    // Chained-mode groups from the FallbackComposer arrive pre-rendered.
+    // The block that defines the exit group is deduplicated above (the
+    // synthetic select group is skipped), so apply the persisted selection
+    // and the fast auto-select member HERE instead: otherwise dropping the
+    // synthetic block would silently lose both behaviours.
+    for (let i = 0; i < chainGroupBlocks.length; i++) {
+      let block: Array<string> = chainGroupBlocks[i];
+      const chunkName: string = groupNameOfPreRendered(block.join('\n'));
+      if (chainDefinesExitGroup && chunkName === exitGroup) {
+        const selection: string | undefined = input.groupSelections.get(exitGroup);
+        // A persisted selection is honoured ONLY when it names one of the
+        // real chain pools: a stale plain-node / auto-select selection must
+        // never reintroduce a 1-hop route into the chained exit.
+        const selectedName: string = selection !== undefined &&
+          CHAIN_EXIT_MEMBERS.indexOf(selection) >= 0 ? selection : '';
+        block = rewriteChainGroupBlock(block, selectedName);
+      }
+      emitBlock(block, '  ', L);
+    }
+    L.push('');
+
+    // ---------- rule-providers (must precede rules; only when rules reference them) ----------
+    // REMOTE `type: http` providers are dropped: the kernel must never issue
+    // unbounded direct HTTP fetches at startup (P2-PROXY-12). Rules that
+    // referenced a dropped provider are skipped below so the config stays
+    // self-consistent.
+    const providerFilter: RuleProviderFilterResult =
+      filterRemoteHttpRuleProviders(input.parsed.ruleProviders);
+    const providers: Array<string> = providerFilter.lines;
+    if (providers.length > 0) {
+      L.push('rule-providers:');
+      for (let i = 0; i < providers.length; i++) {
+        let ln: string = providers[i];
+        // Rewrite relative provider paths to the app-private rules dir.
+        const relIdx: number = ln.indexOf('path');
+        if (relIdx >= 0 && ln.indexOf('./') >= 0) {
+          ln = ln.replace('./', input.filesDir + '/rules/');
+        }
+        L.push('  ' + ln);
+      }
+      L.push('');
+    }
+
+    // ---------- rules ----------
+    L.push('rules:');
+    // 1. RFC1918 / LAN direct (no geo DB needed). These MUST stay above the
+    //    UDP kill switch so local/LAN UDP keeps working. They also sit ABOVE
+    //    the airport bypass rules (defense in depth: a bogus bypass can never
+    //    override loopback/LAN handling).
+    L.push('  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve');
+    L.push('  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve');
+    L.push('  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve');
+    L.push('  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve');
+    L.push('  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve');
+    // 2. Explicit ChatGPT/OpenAI pinning BEFORE any airport/subscription
+    //    rule: no stale airport rule (DIRECT, REJECT or a dead group) can
+    //    hijack the target site, and the pin outranks the airport bypass
+    //    block below. Both the bare host and every subdomain are pinned.
+    for (let i = 0; i < CHATGPT_PIN_DOMAINS.length; i++) {
+      const domain: string = CHATGPT_PIN_DOMAINS[i];
+      L.push('  - ' + q('DOMAIN-SUFFIX,' + domain + ',' + exitGroup));
+      L.push('  - ' + q('DOMAIN,' + domain + ',' + exitGroup));
+    }
+    // 3. Airport bypass: transit/landing endpoints must never loop back
+    //    through the proxy itself. Emitted ONLY as an exact `DOMAIN,<host>`
+    //    (a DOMAIN-SUFFIX rule for `ai`/`com` would hand protected target
+    //    domains a real-IP route). IP literals keep their CIDR form. The
+    //    whole block is skipped when the user disabled airport bypasses.
+    const bypassEnabled: boolean = chain !== undefined &&
+      chain.bypassAirportDomains !== false;
+    if (chainActive && chain !== undefined && bypassEnabled) {
+      for (let i = 0; i < chain.airportBypassDomains.length; i++) {
+        const domain: string = chain.airportBypassDomains[i].trim();
+        if (domain.length === 0 || domain.indexOf(',') >= 0 ||
+          domain.indexOf('#') >= 0 || /\s/.test(domain)) {
+          continue;
+        }
+        if (isIpLiteral(domain)) {
+          if (isIpv6Literal(domain)) {
+            L.push('  - IP-CIDR6,' + domain + '/128,DIRECT,no-resolve');
+          } else {
+            L.push('  - IP-CIDR,' + domain + '/32,DIRECT,no-resolve');
+          }
+        } else {
+          L.push('  - DOMAIN,' + domain + ',DIRECT');
+        }
+      }
+    }
+    // 4. UDP / WebRTC STUN / QUIC leak kill rules, AFTER the LAN bypasses so
+    //    zero non-LAN UDP (STUN 3478, TURN 5349, Google STUN 19302, QUIC 443)
+    //    can ever escape outside the TCP proxy. rejectOverseasQuic defaults
+    //    to TRUE and applies to standard mode as well.
+    const wantQuicReject: boolean = chain !== undefined ? chain.rejectOverseasQuic : true;
+    if (wantQuicReject) {
+      L.push('  - ' + q(QUIC_REJECT_RULE));
+    }
+    for (let i = 0; i < UDP_KILL_RULES.length; i++) {
+      L.push('  - ' + q(UDP_KILL_RULES[i]));
+    }
+    // 5. Subscription rules: GEOIP/GEOSITE dropped (no local geo DB — mihomo
+    //    would crash fetching MMDB). DIRECT-target rules are dropped whole:
+    //    a third-party airport rule must never punch a hole in the shield.
+    //    MATCH and PASS rules are ALWAYS dropped: a provider MATCH would end
+    //    the rule list before our own MATCH, and PASS would hand the flow to
+    //    the next rule set (possibly a DIRECT builtin). RULE-SET rules that
+    //    reference a dropped remote provider are skipped too. Every remaining
+    //    target is re-pointed to the exit group.
+    for (let i = 0; i < input.parsed.rules.length; i++) {
+      const raw: string = input.parsed.rules[i];
+      const parts: Array<string> = raw.split(',');
+      const head: string = parts[0].trim().toUpperCase();
+      if (head === 'GEOIP' || head === 'GEOSITE' || head === 'GEOIP6' || head === 'MATCH') {
+        continue;
+      }
+      if (head === 'RULE-SET' && parts.length >= 2) {
+        const providerName: string = parts[1].trim().replace(/^["']|["']$/g, '');
+        if (!providerFilter.keptNames.has(providerName)) {
+          continue;
+        }
+      }
+      let targetIndex: number = parts.length - 1;
+      if (parts[targetIndex].trim().toLowerCase() === 'no-resolve') {
+        targetIndex--;
+      }
+      if (targetIndex >= 0 && parts.length > 1) {
+        const target: string = parts[targetIndex].trim().replace(/^["']|["']$/g, '');
+        const targetUpper: string = target.toUpperCase();
+        if (targetUpper === 'DIRECT' || targetUpper === 'PASS') {
+          continue;
+        }
+        if (targetUpper !== 'REJECT' && targetUpper !== 'REJECT-DROP' &&
+          target !== exitGroup) {
+          parts[targetIndex] = exitGroup;
+        }
+      }
+      L.push('  - ' + q(parts.join(',')));
+    }
+    // 6. Guaranteed MATCH fallback — ALWAYS emitted (subscription MATCH/PASS
+    //    rules can never short-circuit it).
+    L.push('  - ' + q('MATCH,' + exitGroup));
+    L.push('');
+    return L.join('\n');
+  }
+
+  /** Auto-select member order: optionally US-first, then subscription order. */
+  private static orderNodesForAutoSelect(nodes: Array<ProxyNode>, preferUs: boolean): Array<string> {
+    const names: Array<string> = [];
+    const usNames: Array<string> = [];
+    for (let i = 0; i < nodes.length; i++) {
+      // A node named DIRECT/REJECT would resolve to the builtin, so it can
+      // never become a member of the auto-select group.
+      if (isReservedBuiltinName(nodes[i].name)) {
+        continue;
+      }
+      if (preferUs && isUsNodeName(nodes[i].name)) {
+        usNames.push(nodes[i].name);
+      } else {
+        names.push(nodes[i].name);
+      }
+    }
+    return usNames.concat(names);
+  }
+}
+
+/**
+ * True for mihomo group types that run their own background probe loop
+ * (`url-test`, `fallback`, `load-balance`). Those groups MUST be emitted with
+ * `lazy: true`: without it mihomo fires an unsolicited probe of every member
+ * at kernel boot, and a 180-node subscription storm starves the real exit
+ * verification race. `select` groups have no probe loop and are untouched.
+ */
+function isProbeGroupType(type: string): boolean {
+  const lower: string = type.trim().toLowerCase();
+  return lower === 'url-test' || lower === 'fallback' || lower === 'load-balance';
+}
+
+/** Extract a group block's source lines (rebuilt from the strict model). */
+function gLines(g: ProxyGroup): Array<string> {
+  // ProxyGroup carries members; rebuild a minimal block from the model to
+  // keep the group definition strictly typed (no dynamic access).
+  const lines: Array<string> = [];
+  lines.push('- name: ' + q(g.name));
+  lines.push('  type: ' + g.type);
+  // Iteration 16B: never let a subscription probe group fire a cold-start
+  // url-test storm. The strict model has no extra fields, so a rebuilt group
+  // never already carries `lazy:` — emit it for every probe type.
+  if (isProbeGroupType(g.type)) {
+    lines.push('  lazy: true');
+  }
+  lines.push('  proxies:');
+  for (let i = 0; i < g.members.length; i++) {
+    lines.push('    - ' + q(g.members[i]));
+  }
+  return lines;
+}

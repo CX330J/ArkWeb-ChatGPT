@@ -1,0 +1,1783 @@
+/**
+ * Subscriptions.ets — multi-subscription registry with strict local-only
+ * read semantics.
+ *
+ * Data model:
+ *   - Registry metadata (records) persisted via IPreferencesStore as JSON.
+ *   - Raw normalized YAML cached per subscription at
+ *     <filesDir>/subscriptions/<id>.yaml (written ONLY after a successful
+ *     fetch; parsed on demand, never through the network).
+ *   - Parsed result cached beside it at <id>.parsed.json. The JSON envelope
+ *     carries a fingerprint of the exact YAML it was derived from, so any
+ *     YAML rewrite invalidates it; a cold start then deserializes with
+ *     JSON.parse instead of re-running the YAML/region-regex pipeline.
+ *
+ * THE LOCAL-ONLY READ CONTRACT (hard requirement):
+ *   getActiveData() NEVER touches the network. It reads memory cache ->
+ *   disk YAML. Network fetches happen ONLY through explicit
+ *   refreshSubscription(id) / addSubscriptionFromUrl(...) calls, so opening
+ *   a settings page can never silently re-download nodes.
+ */
+
+import { fileIo } from '@kit.CoreFileKit';
+import { ILogger, IPreferencesStore, ISecureVault } from '../../contracts/CoreContracts';
+import {
+  ProxyGroup,
+  ProxyNode,
+  RegionMatch,
+  RegionTier,
+  SubscriptionRecord
+} from '../../contracts/ProxyContracts';
+import { decodeYamlUnicodeEscapes } from '../chain/ChainModel';
+import {
+  GROUP_FALLBACK,
+  GROUP_NEAR,
+  GROUP_PRIMARY,
+  GROUP_REMOTE
+} from '../chain/ChainBuilder';
+import { AUTO_GROUP, q, STANDARD_EXIT_GROUP } from '../config/ConfigBuilder';
+import { appLogger } from '../../core/logging/SafeLogger';
+import { classifyNodeRegion } from '../filter/RegionDict';
+import {
+  ParsedSubscriptionData,
+  SubscriptionLoader,
+  SubscriptionParseResult
+} from './SubscriptionLoader';
+
+const TAG: string = 'Subscriptions';
+
+const KEY_REGISTRY: string = 'chatgpt.subs.registry';
+const KEY_ACTIVE_ID: string = 'chatgpt.subs.active_id';
+const SUB_DIR: string = 'subscriptions';
+
+/** Registry JSON model (IPreferencesStore holds strings). */
+interface RegistryEntry {
+  id: string;
+  name: string;
+  url: string;
+  /**
+   * HUKS cipher payload of the subscription URL. When present, `url` holds a
+   * REDACTED display form only and `urlEncrypted` is the authoritative
+   * source. Legacy records carry a plaintext `url` and no `urlEncrypted`.
+   */
+  urlEncrypted?: string;
+  updatedAt: number;
+  nodeCount: number;
+  updateIntervalHours: number;
+  active: boolean;
+  /**
+   * Chained-pool membership. Always written so the flag round-trips; a
+   * legacy registry entry that predates this field is parsed as `true`.
+   */
+  enabled: boolean;
+}
+
+export interface SubscriptionOpResult {
+  ok: boolean;
+  record?: SubscriptionRecord;
+  data?: ParsedSubscriptionData;
+  error?: string;
+}
+
+/** One subscription's cached data fed into the multi-provider pool merge. */
+export interface PooledSubscriptionInput {
+  subscriptionName: string;
+  data: ParsedSubscriptionData;
+}
+
+/** Fault-isolated batch refresh result (one entry per URL subscription). */
+export interface BatchRefreshSummary {
+  total: number;
+  succeeded: number;
+  failed: number;
+  failedNames: Array<string>;
+}
+
+/**
+ * Numeric-only telemetry for the generation-validated enabled-pool cache.
+ * No ids, names, URLs or node data — safe to log if ever surfaced.
+ */
+export interface PoolCacheStats {
+  /** Monotonic pool-data generation (bumped on EVERY mutation). */
+  generation: number;
+  /** How many enabled-pool merges were actually computed. */
+  builds: number;
+  /** How many getEnabledPooledData() calls were served from the cache. */
+  hits: number;
+}
+
+/** Default worker count for refreshAllSubscriptions() (bounded fan-out). */
+export const DEFAULT_REFRESH_CONCURRENCY: number = 3;
+
+/**
+ * Pure batch summary over one outcome per named subscription.
+ *
+ * A result counts as SUCCESS only when `ok` is true AND no `error` is set.
+ * The `ok: true` + `error` shape is the cache-fallback result (fetch failed,
+ * last-known-good cache kept): the provider did NOT update, so it must be
+ * reported as failed and retried on the next round. Missing outcomes are
+ * treated as failures too, so a name is never silently dropped.
+ */
+export function summarizeBatchResults(names: Array<string>,
+  outcomes: Array<SubscriptionOpResult>): BatchRefreshSummary {
+  const total: number = names.length;
+  let succeeded: number = 0;
+  const failedNames: Array<string> = [];
+  for (let i = 0; i < total; i++) {
+    if (i >= outcomes.length) {
+      failedNames.push(names[i]);
+      continue;
+    }
+    const result: SubscriptionOpResult = outcomes[i];
+    if (result.ok && result.error === undefined) {
+      succeeded++;
+    } else {
+      failedNames.push(names[i]);
+    }
+  }
+  const summary: BatchRefreshSummary = {
+    total: total,
+    succeeded: succeeded,
+    failed: failedNames.length,
+    failedNames: failedNames
+  };
+  return summary;
+}
+
+// --------------------------------------------------------------------------
+// Secret-safe URL redaction (pure; applied to every warning/error log so an
+// airport subscription token can never reach hilog/console).
+// --------------------------------------------------------------------------
+
+/** First `http://` / `https://` at or after `from` in an already-lowered text. */
+function findUrlStart(lower: string, from: number): number {
+  const plain: number = lower.indexOf('http://', from);
+  const secure: number = lower.indexOf('https://', from);
+  if (plain < 0) {
+    return secure;
+  }
+  if (secure < 0) {
+    return plain;
+  }
+  return plain < secure ? plain : secure;
+}
+
+/** Characters that end a URL inside free-form log text. */
+function isUrlTerminator(c: string): boolean {
+  if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+    return true;
+  }
+  if (c === '"' || c === '\'' || c === '<' || c === '>' ||
+    c === ')' || c === ']' || c === '}' || c === ',' || c === ';') {
+    return true;
+  }
+  // Non-ASCII punctuation (e.g. Chinese commas/full stops) ends the URL too.
+  return c.charCodeAt(0) > 126;
+}
+
+function findUrlEnd(text: string, start: number): number {
+  let i: number = start;
+  while (i < text.length && !isUrlTerminator(text.charAt(i))) {
+    i++;
+  }
+  return i;
+}
+
+/** Replace runs of >= 16 alphanumeric chars (secret path tokens) in a path. */
+function redactLongTokens(value: string): string {
+  return value.replace(/[A-Za-z0-9]{16,}/g, '<redacted>');
+}
+
+/**
+ * Redact query values while keeping parameter names: `?token=abc&flag=1` ->
+ * `?token=<redacted>&flag=<redacted>`. A bare parameter is a value too.
+ */
+function redactQueryString(query: string): string {
+  if (query.length === 0) {
+    return query;
+  }
+  const parts: Array<string> = query.split('&');
+  const out: Array<string> = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part: string = parts[i];
+    if (part.length === 0) {
+      out.push('');
+      continue;
+    }
+    const eq: number = part.indexOf('=');
+    if (eq >= 0) {
+      out.push(part.substring(0, eq) + '=<redacted>');
+    } else {
+      out.push('<redacted>');
+    }
+  }
+  return out.join('&');
+}
+
+/** Redact the path/query/fragment portion of a URL (authority excluded). */
+function redactUrlTail(tail: string): string {
+  let path: string = tail;
+  let fragment: string = '';
+  let hasFragment: boolean = false;
+  const hashIdx: number = path.indexOf('#');
+  if (hashIdx >= 0) {
+    fragment = path.substring(hashIdx + 1);
+    path = path.substring(0, hashIdx);
+    hasFragment = true;
+  }
+  let query: string = '';
+  let hasQuery: boolean = false;
+  const queryIdx: number = path.indexOf('?');
+  if (queryIdx >= 0) {
+    query = path.substring(queryIdx + 1);
+    path = path.substring(0, queryIdx);
+    hasQuery = true;
+  }
+  let out: string = redactLongTokens(path);
+  if (hasQuery) {
+    out += '?' + redactQueryString(query);
+  }
+  if (hasFragment) {
+    out += '#' + redactLongTokens(fragment);
+  }
+  return out;
+}
+
+/** Redact ONE URL: userinfo -> `<redacted>@`, then path/query secrets. */
+function redactSingleUrl(url: string): string {
+  const marker: string = '://';
+  const schemeEnd: number = url.indexOf(marker);
+  if (schemeEnd < 0) {
+    return url;
+  }
+  const prefix: string = url.substring(0, schemeEnd + marker.length);
+  const rest: string = url.substring(schemeEnd + marker.length);
+  let authorityEnd: number = rest.length;
+  for (let i = 0; i < rest.length; i++) {
+    const c: string = rest.charAt(i);
+    if (c === '/' || c === '?' || c === '#') {
+      authorityEnd = i;
+      break;
+    }
+  }
+  let authority: string = rest.substring(0, authorityEnd);
+  // Last '@' separates userinfo from host (a password may itself contain '@').
+  const at: number = authority.lastIndexOf('@');
+  if (at >= 0) {
+    authority = '<redacted>@' + authority.substring(at + 1);
+  }
+  return prefix + authority + redactUrlTail(rest.substring(authorityEnd));
+}
+
+/**
+ * SECRET-SAFE URL REDACTION (pure, unit-tested).
+ *
+ * Subscription URLs carry secrets in three shapes:
+ *   1. userinfo      https://user:pass@host/...
+ *   2. query values  https://host/sub?token=...&key=...
+ *   3. path tokens   https://host/sub/<32-hex-token>
+ * Each is rewritten to `<redacted>` while scheme, host and safe path
+ * segments survive, so logs stay diagnosable without exposing tokens.
+ * Text outside `http(s)://…` spans (HTTP status, timeouts, names) is
+ * returned verbatim.
+ */
+export function redactUrlSecrets(text: string): string {
+  if (text.length === 0) {
+    return text;
+  }
+  const lower: string = text.toLowerCase();
+  let out: string = '';
+  let cursor: number = 0;
+  while (cursor < text.length) {
+    const start: number = findUrlStart(lower, cursor);
+    if (start < 0) {
+      out += text.substring(cursor);
+      break;
+    }
+    out += text.substring(cursor, start);
+    const end: number = findUrlEnd(text, start);
+    out += redactSingleUrl(text.substring(start, end));
+    cursor = end;
+  }
+  return out;
+}
+
+/** True when the value is an absolute http(s) URL (case-insensitive). */
+function isHttpUrl(value: string): boolean {
+  const lower: string = value.toLowerCase();
+  return lower.indexOf('http://') === 0 || lower.indexOf('https://') === 0;
+}
+
+// --------------------------------------------------------------------------
+// Parsed subscription JSON cache (pure helpers; NO disk I/O here).
+//
+// Cold start used to re-parse every saved subscription's normalized YAML
+// line-by-line (181 nodes across 3 airports, including the region regex per
+// node). A sibling `<id>.parsed.json` file lets the loader rebuild the exact
+// same ParsedSubscriptionData with native JSON.parse instead. Every entry is
+// fingerprinted against the raw YAML it was derived from, so ANY YAML rewrite
+// (refresh, re-add, provider drift) invalidates it automatically and the
+// caller transparently falls back to SubscriptionLoader.parseYaml().
+// --------------------------------------------------------------------------
+
+/** Bump when the envelope or ParsedSubscriptionData shape changes. */
+export const PARSED_CACHE_SCHEMA_VERSION: number = 1;
+
+/**
+ * Fast deterministic fingerprint of the raw (normalized) YAML cache:
+ * `<length>:<fnv1a32 hex>`. The length stamp plus the 32-bit hash catch every
+ * practical rewrite; a collision could only cost one stale parse, never wrong
+ * data (the parsed result is always derived by re-parsing the YAML anyway).
+ */
+export function computeSubscriptionYamlFingerprint(rawYaml: string): string {
+  let hash: number = 0x811C9DC5;
+  for (let i = 0; i < rawYaml.length; i++) {
+    hash = hash ^ rawYaml.charCodeAt(i);
+    // FNV-1a 32-bit multiply, kept within uint32 using Math.imul.
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  let hex: string = hash.toString(16);
+  while (hex.length < 8) {
+    hex = '0' + hex;
+  }
+  return rawYaml.length.toString() + ':' + hex;
+}
+
+/** On-disk JSON envelope for one parsed subscription cache entry. */
+export interface ParsedSubscriptionCacheEnvelope {
+  version: number;
+  fingerprint: string;
+  data: ParsedSubscriptionData;
+}
+
+/** Serialize one parsed cache entry bound to the exact raw YAML it came from. */
+export function serializeParsedSubscriptionCache(rawYaml: string,
+  data: ParsedSubscriptionData): string {
+  const envelope: ParsedSubscriptionCacheEnvelope = {
+    version: PARSED_CACHE_SCHEMA_VERSION,
+    fingerprint: computeSubscriptionYamlFingerprint(rawYaml),
+    data: data
+  };
+  return JSON.stringify(envelope);
+}
+
+/** True for a non-null, non-array JSON object safe to probe field-by-field. */
+function isPlainJsonObject(value: Object | null | undefined): boolean {
+  return value !== null && value !== undefined && typeof value === 'object' &&
+    !Array.isArray(value);
+}
+
+/**
+ * Validate + deserialize one parsed cache entry.
+ *
+ * Returns the cached ParsedSubscriptionData ONLY when the envelope version
+ * matches, the fingerprint still matches `expectedYaml`, and the payload has
+ * the arrays every consumer needs. ANY problem — malformed/truncated JSON,
+ * schema bump, changed YAML, corrupt shape — returns null so the caller falls
+ * back to SubscriptionLoader.parseYaml() exactly as before.
+ *
+ * Never logs or echoes cache contents: node lines carry credentials.
+ */
+export function tryDeserializeParsedSubscriptionCache(rawJson: string,
+  expectedYaml: string): ParsedSubscriptionData | null {
+  if (rawJson.length === 0) {
+    return null;
+  }
+  let parsed: Object | null = null;
+  try {
+    parsed = JSON.parse(rawJson) as Object | null;
+  } catch (err) {
+    return null;
+  }
+  if (!isPlainJsonObject(parsed)) {
+    return null;
+  }
+  const envelope: Record<string, Object> = parsed as Record<string, Object>;
+  const version: Object | undefined = envelope['version'];
+  if (typeof version !== 'number' || (version as number) !== PARSED_CACHE_SCHEMA_VERSION) {
+    return null;
+  }
+  const fingerprint: Object | undefined = envelope['fingerprint'];
+  if (typeof fingerprint !== 'string') {
+    return null;
+  }
+  if ((fingerprint as string) !== computeSubscriptionYamlFingerprint(expectedYaml)) {
+    return null;
+  }
+  const rawData: Object | undefined = envelope['data'];
+  if (!isPlainJsonObject(rawData)) {
+    return null;
+  }
+  const data: Record<string, Object> = rawData as Record<string, Object>;
+  const proxies: Object | undefined = data['proxies'];
+  const groups: Object | undefined = data['groups'];
+  const ruleProviders: Object | undefined = data['ruleProviders'];
+  const rules: Object | undefined = data['rules'];
+  if (!Array.isArray(proxies) || !Array.isArray(groups) ||
+    !Array.isArray(ruleProviders) || !Array.isArray(rules)) {
+    return null;
+  }
+  const proxyList: Array<Object> = proxies as Array<Object>;
+  if (proxyList.length === 0) {
+    return null;
+  }
+  const first: Object | null = proxyList[0];
+  if (!isPlainJsonObject(first)) {
+    return null;
+  }
+  const firstNode: Record<string, Object> = first as Record<string, Object>;
+  const firstName: Object | undefined = firstNode['name'];
+  const firstLines: Object | undefined = firstNode['lines'];
+  if (typeof firstName !== 'string' || !Array.isArray(firstLines)) {
+    return null;
+  }
+  return rawData as ParsedSubscriptionData;
+}
+
+/** Generated group names that subscription groups must never shadow. */
+const RESERVED_GROUP_NAMES: Array<string> = [
+  STANDARD_EXIT_GROUP, GROUP_PRIMARY, AUTO_GROUP,
+  GROUP_FALLBACK, GROUP_NEAR, GROUP_REMOTE
+];
+
+/** Placeholder airport tags replaced by the owning subscription's name. */
+function isGenericAirportTag(tag: string): boolean {
+  const t: string = tag.trim().toLowerCase();
+  return t.length === 0 || t === 'airport' || t === 'unknown' || t === 'default';
+}
+
+/**
+ * Chained-pool membership for one record. A legacy record that predates the
+ * `enabled` field (or any registry JSON written before this flag existed) is
+ * ENABLED, preserving the pre-9F "all saved airports form the chain pool"
+ * behavior for existing installs.
+ */
+export function isSubscriptionEnabled(record: SubscriptionRecord): boolean {
+  return record.enabled !== false;
+}
+
+/**
+ * Rewrite a node block's `name` scalar in place (first occurrence only),
+ * preserving indentation. The new name is ALWAYS quoted: disambiguated names
+ * start with `[`, which YAML would otherwise parse as a flow sequence.
+ */
+function renameNodeLines(lines: Array<string>, newName: string): Array<string> {
+  const quoted: string = q(newName);
+  const out: Array<string> = [];
+  let replaced: boolean = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i];
+    const trimmed: string = line.trim();
+    const indent: number = line.length - line.trimStart().length;
+    if (!replaced && (trimmed.startsWith('- name:') || trimmed.startsWith('name:'))) {
+      const dash: string = trimmed.startsWith('- name:') ? '- ' : '';
+      out.push(' '.repeat(indent) + dash + 'name: ' + quoted);
+      replaced = true;
+      continue;
+    }
+    out.push(line);
+  }
+  if (!replaced) {
+    out.unshift('- name: ' + quoted);
+  }
+  return out;
+}
+
+/** Clone a node into the pooled view with a unique name + airport tag. */
+function cloneNodeForPool(node: ProxyNode, newName: string, airport: string): ProxyNode {
+  const lines: Array<string> = newName !== node.name
+    ? renameNodeLines(node.lines, newName)
+    : node.lines.slice();
+  // Enrich at merge/load time: a raw node with an empty region is classified
+  // from its name + server so the filter pills and alias search always have
+  // a real code to work with. Already-classified nodes are never re-guessed.
+  let regionCode: string = node.regionCode;
+  let regionLabel: string = node.regionLabel;
+  let regionTier: RegionTier = node.regionTier;
+  if (regionCode.length === 0) {
+    const match: RegionMatch = classifyNodeRegion(node.name, node.server);
+    regionCode = match.code;
+    regionLabel = match.label;
+    regionTier = match.tier;
+  }
+  const pooled: ProxyNode = {
+    name: newName,
+    type: node.type,
+    server: node.server,
+    port: node.port,
+    lines: lines,
+    airport: isGenericAirportTag(node.airport) ? airport : node.airport,
+    regionCode: regionCode,
+    regionLabel: regionLabel,
+    regionTier: regionTier,
+    isNativeTag: node.isNativeTag,
+    delayMs: node.delayMs,
+    alive: node.alive
+  };
+  if (node.multiplier !== undefined) {
+    pooled.multiplier = node.multiplier;
+  }
+  if (node.ispTag !== undefined) {
+    pooled.ispTag = node.ispTag;
+  }
+  return pooled;
+}
+
+function findGroup(groups: Array<ProxyGroup>, name: string): ProxyGroup | null {
+  for (let i = 0; i < groups.length; i++) {
+    if (groups[i].name === name) {
+      return groups[i];
+    }
+  }
+  return null;
+}
+
+/**
+ * mihomo builtin outbound names. A merged node or group carrying one of
+ * these names would shadow / resolve to the builtin (DIRECT = real-IP leak),
+ * so such names are never merged as group definitions and never resolve as
+ * group members.
+ */
+function isReservedBuiltinName(name: string): boolean {
+  const upper: string = name.trim().toUpperCase();
+  return upper === 'DIRECT' || upper === 'REJECT' || upper === 'REJECT-DROP' ||
+    upper === 'PASS' || upper === 'COMPATIBLE' || upper === 'GLOBAL';
+}
+
+/**
+ * Built-in mihomo targets allowed as members of a MERGED subscription group.
+ *
+ * DIRECT is deliberately absent: a merged airport group that lists DIRECT
+ * would give `chatgpt.com` (and every unmatched flow) a route around the proxy
+ * and leak the real device IP. GLOBAL / COMPATIBLE / PASS are excluded too:
+ * the first two can resolve to DIRECT and PASS only makes sense in rules.
+ * A group left with no members is dropped by the merge loop below.
+ */
+function isBuiltinGroupTarget(name: string): boolean {
+  const upper: string = name.toUpperCase();
+  return upper === 'REJECT' || upper === 'REJECT-DROP';
+}
+
+/**
+ * Merge ALL saved subscriptions into ONE ParsedSubscriptionData (pure):
+ * - every node's `airport` becomes its subscription name (unless the node
+ *   already carries a real airport tag), so FallbackComposer can alternate
+ *   providers;
+ * - duplicate node names are disambiguated as `[<subName>] <origName>` in
+ *   BOTH `node.name` and the block's `name:` scalar line;
+ * - groups are merged by name, members are remapped through the renames and
+ *   dangling references (to filtered/missing nodes or dropped groups) are
+ *   removed. `DIRECT` members are stripped (an airport group must never be
+ *   able to leak the real IP) and a group left empty is dropped. Input data
+ *   is never mutated (nodes are cloned).
+ *
+ * Rules / rule-providers are intentionally NOT merged: providers ship
+ * conflicting rule sets and this app proxies only its own WebView, so the
+ * generated ConfigBuilder rules (bypass + QUIC reject + MATCH) are the
+ * authoritative routing set for the pooled config.
+ */
+export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): ParsedSubscriptionData {
+  const proxies: Array<ProxyNode> = [];
+  const groups: Array<ProxyGroup> = [];
+  const usedNames: Set<string> = new Set<string>();
+  for (let s = 0; s < inputs.length; s++) {
+    const input: PooledSubscriptionInput = inputs[s];
+    const trimmedName: string = input.subscriptionName.trim();
+    const subName: string = trimmedName.length > 0
+      ? trimmedName : '订阅' + (s + 1).toString();
+    const renames: Map<string, string> = new Map<string, string>();
+    for (let i = 0; i < input.data.proxies.length; i++) {
+      const node: ProxyNode = input.data.proxies[i];
+      // YAML/JSON Unicode escapes are normalized BEFORE deduplication:
+      // airports ship `\U0001F1F9\U0001F1FC 台湾01` and a raw `🇹🇼 台湾01`
+      // sibling, which the kernel later sees as the SAME name and rejects
+      // with `duplicate name`. Decoding here makes the two spellings collide
+      // in `usedNames` so the second one is disambiguated up front.
+      const decodedName: string = decodeYamlUnicodeEscapes(node.name);
+      // A node literally named after a mihomo builtin (DIRECT / REJECT /
+      // GLOBAL / COMPATIBLE / PASS / REJECT-DROP) would shadow or resolve to
+      // that builtin outbound — DIRECT means a real-IP leak. Such entries are
+      // dropped from the pooled `proxies` list ENTIRELY, not merely hidden
+      // from the name index.
+      if (isReservedBuiltinName(decodedName)) {
+        continue;
+      }
+      let name: string = decodedName;
+      if (usedNames.has(name)) {
+        let candidate: string = '[' + subName + '] ' + decodedName;
+        let suffix: number = 2;
+        while (usedNames.has(candidate)) {
+          candidate = '[' + subName + ' #' + suffix.toString() + '] ' + decodedName;
+          suffix++;
+        }
+        name = candidate;
+      }
+      // Group members reference the ORIGINAL scalar, so every rename (escape
+      // normalization or duplicate disambiguation) is recorded.
+      if (name !== node.name) {
+        renames.set(node.name, name);
+      }
+      usedNames.add(name);
+      proxies.push(cloneNodeForPool(node, name, subName));
+    }
+    for (let g = 0; g < input.data.groups.length; g++) {
+      const src: ProxyGroup = input.data.groups[g];
+      if (RESERVED_GROUP_NAMES.indexOf(src.name) >= 0 || isReservedBuiltinName(src.name)) {
+        continue;
+      }
+      let target: ProxyGroup;
+      const existing: ProxyGroup | null = findGroup(groups, src.name);
+      if (existing === null) {
+        const created: ProxyGroup = {
+          name: src.name,
+          type: src.type,
+          members: [],
+          now: ''
+        };
+        groups.push(created);
+        target = created;
+      } else {
+        target = existing;
+      }
+      for (let m = 0; m < src.members.length; m++) {
+        const rawMember: string = src.members[m];
+        const renamed: string | undefined = renames.get(rawMember);
+        const member: string = renamed !== undefined ? renamed : rawMember;
+        if (member.length > 0 && target.members.indexOf(member) < 0) {
+          target.members.push(member);
+        }
+      }
+    }
+  }
+  // Drop references to names that do not exist in the merged config, then
+  // drop groups that became empty (mihomo rejects an empty proxies list).
+  const nodeNames: Set<string> = new Set<string>();
+  for (let i = 0; i < proxies.length; i++) {
+    if (!isReservedBuiltinName(proxies[i].name)) {
+      nodeNames.add(proxies[i].name);
+    }
+  }
+  const groupNames: Set<string> = new Set<string>();
+  for (let i = 0; i < groups.length; i++) {
+    groupNames.add(groups[i].name);
+  }
+  let changed: boolean = true;
+  let guard: number = 0;
+  while (changed && guard < 4) {
+    changed = false;
+    guard++;
+    for (let i = groups.length - 1; i >= 0; i--) {
+      const g: ProxyGroup = groups[i];
+      const kept: Array<string> = [];
+      for (let m = 0; m < g.members.length; m++) {
+        const member: string = g.members[m];
+        if (nodeNames.has(member) || groupNames.has(member) || isBuiltinGroupTarget(member)) {
+          kept.push(member);
+        } else {
+          changed = true;
+        }
+      }
+      g.members = kept;
+      if (g.members.length === 0) {
+        groups.splice(i, 1);
+        groupNames.delete(g.name);
+        changed = true;
+      }
+    }
+  }
+  const merged: ParsedSubscriptionData = {
+    proxies: proxies,
+    groups: groups,
+    ruleProviders: [],
+    rules: []
+  };
+  return merged;
+}
+
+/** Shared cursor for the bounded batch-refresh worker pool. */
+class BatchRefreshState {
+  cursor: number = 0;
+}
+
+export class Subscriptions {
+  private prefs: IPreferencesStore | null = null;
+  private logger: ILogger | null = null;
+  private vault: ISecureVault | null = null;
+  private filesDir: string = '';
+  private records: Array<SubscriptionRecord> = [];
+  private activeId: string = '';
+  /** id -> HUKS cipher payload of the subscription URL (never logged). */
+  private encryptedUrls: Map<string, string> = new Map();
+  /** id -> parsed data memory cache (populated by local reads and fetches). */
+  private dataCache: Map<string, ParsedSubscriptionData> = new Map();
+  /** Merged view over ALL saved subscriptions (redundant pool). */
+  private pooledNodes: Array<ProxyNode> = [];
+  private pooledGroups: Array<ProxyGroup> = [];
+  /**
+   * Merged view over ENABLED subscriptions only (chained-mode pool). Built by
+   * getEnabledPooledData() so ProxyManager.getLoadedNodes() can answer
+   * synchronously without ever exposing a disabled provider.
+   */
+  private enabledPooledNodes: Array<ProxyNode> = [];
+  private enabledPooledGroups: Array<ProxyGroup> = [];
+  private enabledPooledBuilt: boolean = false;
+  /**
+   * Monotonic generation counter for everything that can change the merged
+   * pool: registry edits, enable toggles, active-id ordering, node data
+   * refreshes and on-disk YAML writes. ANY mutation bumps it, which
+   * immediately invalidates the enabled-pool cache below.
+   */
+  private poolGeneration: number = 0;
+  /**
+   * Generation-validated in-memory cache of the merged ENABLED pool.
+   * A cold start used to rebuild this merge (disk YAML / parsed-JSON reads +
+   * per-node cloning) once in the coordinator's automation priming and AGAIN
+   * inside ProxyManager.buildActiveConfig(); with the cache the second pass
+   * is pure memory. Keyed by `(poolGeneration, sortedEnabledIds)`.
+   */
+  private enabledPoolCache: ParsedSubscriptionData | null = null;
+  private enabledPoolCacheKey: string = '';
+  private enabledPoolCacheValid: boolean = false;
+  private enabledPoolBuildCount: number = 0;
+  private enabledPoolHitCount: number = 0;
+  private initialized: boolean = false;
+
+  /**
+   * The optional 4th `vault` argument keeps every existing 3-argument call
+   * site compiling untouched. When supplied, subscription URLs are encrypted
+   * at rest (HUKS) and only a redacted display URL is persisted.
+   */
+  constructor(prefs: IPreferencesStore | null, filesDir: string, logger: ILogger | null,
+    vault?: ISecureVault) {
+    this.prefs = prefs;
+    this.filesDir = filesDir;
+    this.logger = logger;
+    this.vault = vault !== undefined ? vault : null;
+  }
+
+  /** Load registry from preferences (idempotent). */
+  async init(): Promise<void> {
+    if (this.initialized) {
+      return;
+    }
+    const prefs: IPreferencesStore | null = this.prefs;
+    if (prefs === null) {
+      this.initialized = true;
+      return;
+    }
+    try {
+      const raw: string = prefs.getString(KEY_REGISTRY, '[]');
+      this.records = this.parseRegistry(raw);
+      this.activeId = prefs.getString(KEY_ACTIVE_ID, '');
+      if (this.activeId.length === 0 && this.records.length > 0) {
+        this.activeId = this.records[0].id;
+      }
+      // P0-1: upgrade-path migration. Records written by pre-HUKS builds
+      // carry the FULL subscription URL in plaintext. Encrypt them now and
+      // rewrite the persisted registry with redacted display URLs only.
+      await this.migrateLegacyUrls();
+    } catch (err) {
+      this.logWarn('init failed: ' + JSON.stringify(err));
+    }
+    this.initialized = true;
+  }
+
+  /**
+   * One-shot legacy migration: every record that has no `urlEncrypted` but
+   * a real http(s) URL still gets HUKS-encrypted, then its in-memory `url`
+   * is replaced by the redacted display form and the registry re-persisted.
+   *
+   * Failure is fail-closed for PERSISTENCE, not for this session: the URL
+   * stays usable in memory, but `persist()` always redacts the stored `url`
+   * and never writes a plaintext token back to prefs.
+   *
+   * Records whose `url` is already a `<redacted>` placeholder are skipped:
+   * the secret is unrecoverable and re-encrypting the placeholder would be
+   * a lie (they need a re-add, which the UI already allows).
+   */
+  private async migrateLegacyUrls(): Promise<void> {
+    let dirty: boolean = false;
+    for (let i = 0; i < this.records.length; i++) {
+      const record: SubscriptionRecord = this.records[i];
+      if (this.encryptedUrls.has(record.id)) {
+        continue;
+      }
+      const url: string = record.url;
+      if (!isHttpUrl(url)) {
+        continue;
+      }
+      if (url.indexOf('<redacted>') >= 0) {
+        // Redacted display value with no cipher: nothing to recover.
+        continue;
+      }
+      if (this.vault === null) {
+        // Cannot encrypt: leave the record untouched in memory so the URL
+        // stays usable this session, but persist() will redact on write.
+        continue;
+      }
+      try {
+        const cipher: string = await this.vault.encryptString(url);
+        this.encryptedUrls.set(record.id, cipher);
+        record.url = redactUrlSecrets(url);
+        dirty = true;
+      } catch (err) {
+        // Never write the plaintext back; keep it in memory for this session.
+        this.logWarn('legacy subscription url encryption failed');
+      }
+    }
+    if (dirty) {
+      await this.persist();
+    }
+  }
+
+  /** All subscription records (read-only copy semantics by convention). */
+  list(): Array<SubscriptionRecord> {
+    return this.records;
+  }
+
+  getActiveId(): string {
+    return this.activeId;
+  }
+
+  /** IDs of subscriptions that feed the chained pool (`enabled !== false`). */
+  getEnabledSubscriptionIds(): Array<string> {
+    const out: Array<string> = [];
+    for (let i = 0; i < this.records.length; i++) {
+      if (isSubscriptionEnabled(this.records[i])) {
+        out.push(this.records[i].id);
+      }
+    }
+    return out;
+  }
+
+  getActive(): SubscriptionRecord | null {
+    for (let i = 0; i < this.records.length; i++) {
+      if (this.records[i].id === this.activeId) {
+        return this.records[i];
+      }
+    }
+    return this.records.length > 0 ? this.records[0] : null;
+  }
+
+  /** Switch the active subscription. */
+  async setActive(id: string): Promise<void> {
+    this.activeId = id;
+    // Active-first ordering changes the merged pool (and its duplicate-name
+    // disambiguation), so the enabled-pool cache is stale immediately.
+    this.invalidatePoolCache();
+    const prefs: IPreferencesStore | null = this.prefs;
+    if (prefs !== null) {
+      try {
+        await prefs.putString(KEY_ACTIVE_ID, id);
+      } catch (err) {
+        this.logWarn('setActive persist failed: ' + JSON.stringify(err));
+      }
+    }
+    // Active-first ordering changed: refresh the merged redundant pool.
+    await this.getPooledData();
+  }
+
+  /**
+   * Persist one subscription's chained-pool membership.
+   *
+   * Returns false when the id is unknown (registry untouched). Local-only:
+   * no network fetch, only the registry write + enabled-pool rebuild.
+   */
+  async setSubscriptionEnabled(id: string, enabled: boolean): Promise<boolean> {
+    await this.init();
+    let found: boolean = false;
+    for (let i = 0; i < this.records.length; i++) {
+      if (this.records[i].id === id) {
+        this.records[i].enabled = enabled;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return false;
+    }
+    this.invalidatePoolCache();
+    await this.persist();
+    await this.getEnabledPooledData();
+    return true;
+  }
+
+  /**
+   * LOCAL-ONLY read of the active subscription's parsed data.
+   * Memory cache -> disk YAML. NEVER fetches.
+   * Returns null when nothing is cached; callers then point the user at an
+   * explicit refresh action.
+   */
+  async getActiveData(): Promise<ParsedSubscriptionData | null> {
+    const active: SubscriptionRecord | null = this.getActive();
+    if (active === null) {
+      return null;
+    }
+    return this.loadCached(active.id);
+  }
+
+  /**
+   * LOCAL-ONLY merged view over ALL saved subscriptions (redundant pool).
+   *
+   * Memory cache -> disk YAML per record; NEVER touches the network. The
+   * active subscription is merged first so its ordering stays primary.
+   * Nodes are cloned with a unique name and their `airport` tagged with the
+   * owning subscription's display name, so ConfigBuilder/ChainBuilder can
+   * build a genuine multi-provider pool (3-4 airports + VPS).
+   *
+   * Returns null when no saved subscription has cached nodes.
+   */
+  async getPooledData(): Promise<ParsedSubscriptionData | null> {
+    const merged: ParsedSubscriptionData | null = await this.buildPooledData(false);
+    // Rebuild the chained-pool view from the caches just (re)loaded, so a
+    // refresh / activation can never leave getEnabledPooledData() stale.
+    await this.buildPooledData(true);
+    return merged;
+  }
+
+  /**
+   * LOCAL-ONLY merged view over the subscriptions with `enabled !== false`
+   * (the chained-mode transit pool). Disabled providers contribute NO nodes
+   * and NO groups; legacy records without the flag count as enabled.
+   *
+   * Returns null when no enabled subscription has cached nodes.
+   */
+  async getEnabledPooledData(): Promise<ParsedSubscriptionData | null> {
+    return this.buildPooledData(true);
+  }
+
+  /**
+   * Shared pool builder (`enabledOnly` selects the chained-pool view).
+   *
+   * Enabled-pool builds are generation-validated: when neither the pool
+   * generation nor the enabled-id set changed since the last build, the
+   * merged result is served straight from memory (no disk YAML / parsed-JSON
+   * reads, no per-node cloning). Every mutation calls invalidatePoolCache(),
+   * so a stale provider can never survive a toggle/add/remove/refresh.
+   *
+   * Independent per-subscription cache loads run CONCURRENTLY (Promise.all)
+   * and stay in deterministic merge order: Promise.all preserves the input
+   * index order, so the active-first registry ordering is unchanged.
+   */
+  private async buildPooledData(enabledOnly: boolean): Promise<ParsedSubscriptionData | null> {
+    await this.init();
+    const ordered: Array<SubscriptionRecord> = this.orderedRecords();
+    const cacheKey: string = enabledOnly ? this.enabledPoolKey() : '';
+    if (enabledOnly && this.enabledPoolCacheValid && this.enabledPoolCacheKey === cacheKey) {
+      this.enabledPoolHitCount++;
+      const cached: ParsedSubscriptionData | null = this.enabledPoolCache;
+      this.assignPoolView(true,
+        cached !== null ? cached.proxies : [],
+        cached !== null ? cached.groups : []);
+      return cached;
+    }
+    const selected: Array<SubscriptionRecord> = [];
+    for (let i = 0; i < ordered.length; i++) {
+      const record: SubscriptionRecord = ordered[i];
+      if (enabledOnly && !isSubscriptionEnabled(record)) {
+        continue;
+      }
+      selected.push(record);
+    }
+    // Independent local cache loads: launch them all, then merge in input
+    // order so the deterministic subscription ordering is preserved.
+    const loads: Array<Promise<ParsedSubscriptionData | null>> = [];
+    for (let i = 0; i < selected.length; i++) {
+      loads.push(this.loadCached(selected[i].id));
+    }
+    const loaded: Array<ParsedSubscriptionData | null> = await Promise.all(loads);
+    const inputs: Array<PooledSubscriptionInput> = [];
+    for (let i = 0; i < selected.length; i++) {
+      const data: ParsedSubscriptionData | null = loaded[i];
+      if (data !== null && data.proxies.length > 0) {
+        const input: PooledSubscriptionInput = {
+          subscriptionName: selected[i].name,
+          data: data
+        };
+        inputs.push(input);
+      }
+    }
+    let merged: ParsedSubscriptionData | null = null;
+    if (inputs.length > 0) {
+      merged = mergeSubscriptionPools(inputs);
+    }
+    if (enabledOnly) {
+      this.enabledPoolBuildCount++;
+      // Cache only when the generation did not move while the loads were in
+      // flight; a concurrent mutation means this result may already be stale.
+      if (this.enabledPoolKey() === cacheKey) {
+        this.enabledPoolCache = merged;
+        this.enabledPoolCacheKey = cacheKey;
+        this.enabledPoolCacheValid = true;
+      }
+    }
+    this.assignPoolView(enabledOnly,
+      merged !== null ? merged.proxies : [],
+      merged !== null ? merged.groups : []);
+    return merged;
+  }
+
+  /**
+   * Cache key for the enabled-pool view: monotonic generation + the sorted
+   * set of enabled ids. A registry reorder alone does not change the id set,
+   * but every reorder path bumps the generation anyway.
+   */
+  private enabledPoolKey(): string {
+    const ids: Array<string> = this.getEnabledSubscriptionIds();
+    ids.sort();
+    return this.poolGeneration.toString() + '|' + ids.join(',');
+  }
+
+  /**
+   * Invalidate the enabled-pool cache. Called by EVERY mutation (add /
+   * update / remove / toggleEnabled / refresh / registry or YAML disk write)
+   * so a stale merged view can never be served after the source changed.
+   */
+  private invalidatePoolCache(): void {
+    this.poolGeneration++;
+    this.enabledPoolCache = null;
+    this.enabledPoolCacheKey = '';
+    this.enabledPoolCacheValid = false;
+  }
+
+  /** Numeric-only cache telemetry (unit tests + boot diagnostics). */
+  getPoolCacheStats(): PoolCacheStats {
+    const stats: PoolCacheStats = {
+      generation: this.poolGeneration,
+      builds: this.enabledPoolBuildCount,
+      hits: this.enabledPoolHitCount
+    };
+    return stats;
+  }
+
+  /** Publish one pool view (all-provider or enabled-only) as the sync cache. */
+  private assignPoolView(enabledOnly: boolean, nodes: Array<ProxyNode>,
+    groups: Array<ProxyGroup>): void {
+    if (enabledOnly) {
+      this.enabledPooledNodes = nodes;
+      this.enabledPooledGroups = groups;
+      this.enabledPooledBuilt = true;
+      return;
+    }
+    this.pooledNodes = nodes;
+    this.pooledGroups = groups;
+  }
+
+  /** Add a subscription by URL and immediately fetch it (explicit network). */
+  async addSubscriptionFromUrl(url: string, name: string): Promise<SubscriptionOpResult> {
+    await this.init();
+    const trimmed: string = url.trim();
+    if (trimmed.length === 0) {
+      return { ok: false, error: 'url is empty' };
+    }
+    // Duplicate URL -> return the existing record untouched. Encrypted
+    // records are compared through their DECRYPTED form, legacy plaintext
+    // records through `url` directly.
+    for (let i = 0; i < this.records.length; i++) {
+      const existingUrl: string = await this.resolveRecordUrl(this.records[i]);
+      if (existingUrl.length > 0 && existingUrl === trimmed) {
+        await this.getPooledData();
+        return { ok: true, record: this.records[i] };
+      }
+    }
+    const id: string = Date.now().toString() + '_' + Math.floor(Math.random() * 1000).toString();
+    const displayName: string = name.trim().length > 0 ? name.trim() : nameFromUrl(trimmed);
+    let storedUrl: string = trimmed;
+    let urlEncrypted: string = '';
+    if (this.vault !== null) {
+      try {
+        urlEncrypted = await this.vault.encryptString(trimmed);
+      } catch (err) {
+        // Never silently persist a plaintext subscription token.
+        this.logWarn('subscription url encryption failed');
+        return { ok: false, error: 'failed to secure subscription url' };
+      }
+      storedUrl = redactUrlSecrets(trimmed);
+    }
+    const record: SubscriptionRecord = {
+      id: id,
+      name: displayName,
+      url: storedUrl,
+      updatedAt: 0,
+      nodeCount: 0,
+      updateIntervalHours: 0,
+      active: true,
+      enabled: true
+    };
+    if (urlEncrypted.length > 0) {
+      this.encryptedUrls.set(id, urlEncrypted);
+    }
+    // Fetch first: a registration without data is useless to the user.
+    const fetched: SubscriptionOpResult = await this.fetchInto(record);
+    if (!fetched.ok) {
+      this.encryptedUrls.delete(id);
+      return fetched;
+    }
+    this.records.push(record);
+    // Registry changed: the merged enabled pool must be recomputed.
+    this.invalidatePoolCache();
+    if (this.activeId.length === 0) {
+      this.activeId = id;
+    }
+    await this.persist();
+    // Rebuild the merged redundant pool so the new provider is usable.
+    await this.getPooledData();
+    return { ok: true, record: record, data: fetched.data };
+  }
+
+  /** Add a subscription from directly pasted YAML / URI text (no network). */
+  async addSubscriptionFromText(text: string, name: string): Promise<SubscriptionOpResult> {
+    await this.init();
+    if (text.trim().length === 0) {
+      return { ok: false, error: 'pasted content is empty' };
+    }
+    const parsed: SubscriptionParseResult = await SubscriptionLoader.parsePasted(text);
+    if (!parsed.ok) {
+      return { ok: false, error: parsed.error !== undefined ? parsed.error : 'parse failed' };
+    }
+    const id: string = Date.now().toString() + '_' + Math.floor(Math.random() * 1000).toString();
+    const record: SubscriptionRecord = {
+      id: id,
+      name: name.trim().length > 0 ? name.trim() : 'pasted-' + id.substring(id.length - 4),
+      url: '',
+      updatedAt: Date.now(),
+      nodeCount: parsed.data.proxies.length,
+      updateIntervalHours: 0,
+      active: true,
+      enabled: true
+    };
+    await this.writeRawYaml(id, parsed.rawYaml, parsed.data);
+    this.dataCache.set(id, parsed.data);
+    this.records.push(record);
+    // New provider + fresh node data: invalidate the merged pool cache.
+    this.invalidatePoolCache();
+    if (this.activeId.length === 0) {
+      this.activeId = id;
+    }
+    await this.persist();
+    // Rebuild the merged redundant pool so the new provider is usable.
+    await this.getPooledData();
+    return { ok: true, record: record, data: parsed.data };
+  }
+
+  /**
+   * EXPLICIT network refresh of one subscription (the ONLY network path
+   * besides addSubscriptionFromUrl). Falls back to the previous cache when
+   * the fetch fails, so a provider outage never wipes local nodes.
+   */
+  async refreshSubscription(id: string): Promise<SubscriptionOpResult> {
+    await this.init();
+    let target: SubscriptionRecord | null = null;
+    for (let i = 0; i < this.records.length; i++) {
+      if (this.records[i].id === id) {
+        target = this.records[i];
+        break;
+      }
+    }
+    if (target === null) {
+      return { ok: false, error: 'subscription not found' };
+    }
+    const result: SubscriptionOpResult = await this.fetchInto(target);
+    if (result.ok) {
+      await this.persist();
+    }
+    // Cache may have changed (or fallen back to disk): refresh the pool.
+    await this.getPooledData();
+    return result;
+  }
+
+  /**
+   * FAULT-ISOLATED batch refresh over ALL URL-backed subscriptions.
+   *
+   * A bounded worker pool (default concurrency 3) refreshes every saved
+   * airport that has a source URL; paste-only records (empty url) are
+   * skipped. Failures are isolated per subscription: one airport timing out
+   * or returning HTTP 500 neither aborts the batch nor touches that record's
+   * last-known-good cached YAML / node count / updatedAt. The merged
+   * redundant pool is rebuilt exactly ONCE at the end, and only when at
+   * least one fetch actually succeeded.
+   */
+  async refreshAllSubscriptions(concurrency?: number): Promise<BatchRefreshSummary> {
+    await this.init();
+    const targets: Array<SubscriptionRecord> = [];
+    for (let i = 0; i < this.records.length; i++) {
+      const record: SubscriptionRecord = this.records[i];
+      if (record.url.trim().length > 0 || this.encryptedUrls.has(record.id)) {
+        targets.push(record);
+      }
+    }
+    const total: number = targets.length;
+    if (total === 0) {
+      return { total: 0, succeeded: 0, failed: 0, failedNames: [] };
+    }
+    const names: Array<string> = [];
+    for (let i = 0; i < total; i++) {
+      names.push(targets[i].name);
+    }
+    const requested: number = concurrency !== undefined && concurrency > 0
+      ? Math.floor(concurrency) : DEFAULT_REFRESH_CONCURRENCY;
+    const limit: number = requested > 0 ? requested : DEFAULT_REFRESH_CONCURRENCY;
+    const workerCount: number = Math.min(limit, total);
+    const results: Array<SubscriptionOpResult | null> = [];
+    for (let i = 0; i < total; i++) {
+      results.push(null);
+    }
+    const state: BatchRefreshState = new BatchRefreshState();
+    const workers: Array<Promise<void>> = [];
+    for (let w = 0; w < workerCount; w++) {
+      workers.push(this.refreshBatchWorker(targets, results, state));
+    }
+    await Promise.all(workers);
+    const outcomes: Array<SubscriptionOpResult> = [];
+    for (let i = 0; i < total; i++) {
+      const result: SubscriptionOpResult | null = results[i];
+      // A worker slot that never produced a result is a failure, not a skip.
+      outcomes.push(result !== null ? result : { ok: false, error: 'refresh did not run' });
+    }
+    const summary: BatchRefreshSummary = summarizeBatchResults(names, outcomes);
+    if (summary.succeeded > 0) {
+      // One registry flush + one pool rebuild for the whole batch.
+      await this.persist();
+      await this.getPooledData();
+    }
+    return summary;
+  }
+
+  /** Worker body: claim the next index, refresh it, record the result. */
+  private async refreshBatchWorker(targets: Array<SubscriptionRecord>,
+    results: Array<SubscriptionOpResult | null>, state: BatchRefreshState): Promise<void> {
+    while (true) {
+      const index: number = state.cursor;
+      if (index >= targets.length) {
+        return;
+      }
+      state.cursor = index + 1;
+      let result: SubscriptionOpResult;
+      try {
+        result = await this.fetchInto(targets[index]);
+      } catch (err) {
+        // Last-resort isolation: fetchInto is defensive, but one provider
+        // must never be able to reject the whole batch.
+        result = { ok: false, error: 'refresh failed unexpectedly' };
+      }
+      results[index] = result;
+    }
+  }
+
+  /** Remove a subscription: registry entry, disk cache, memory cache. */
+  async remove(id: string): Promise<void> {
+    const next: Array<SubscriptionRecord> = [];
+    for (let i = 0; i < this.records.length; i++) {
+      if (this.records[i].id !== id) {
+        next.push(this.records[i]);
+      }
+    }
+    this.records = next;
+    this.dataCache.delete(id);
+    this.encryptedUrls.delete(id);
+    // Registry changed: the merged enabled pool must be recomputed.
+    this.invalidatePoolCache();
+    if (this.activeId === id) {
+      this.activeId = this.records.length > 0 ? this.records[0].id : '';
+      const prefs: IPreferencesStore | null = this.prefs;
+      if (prefs !== null) {
+        try {
+          await prefs.putString(KEY_ACTIVE_ID, this.activeId);
+        } catch (err) {
+          this.logWarn('remove: activeId persist failed: ' + JSON.stringify(err));
+        }
+      }
+    }
+    const path: string = this.cachePath(id);
+    try {
+      if (fileIo.accessSync(path)) {
+        fileIo.unlinkSync(path);
+      }
+    } catch (err) {
+      this.logWarn('remove: cache unlink failed: ' + JSON.stringify(err));
+    }
+    // A stale atomic-write temp file must never outlive its subscription.
+    this.unlinkQuietly(path + '.tmp');
+    // The sibling parsed JSON cache (and its temp) must not linger either.
+    const parsedPath: string = this.parsedCachePath(id);
+    this.unlinkQuietly(parsedPath);
+    this.unlinkQuietly(parsedPath + '.tmp');
+    await this.persist();
+    // Rebuild the merged redundant pool without the removed provider.
+    await this.getPooledData();
+  }
+
+  /**
+   * Latest loaded node list: the merged pool across ALL saved subscriptions
+   * once it has been built, else the active subscription's cache (empty when
+   * none).
+   *
+   * Mode-aware callers (ProxyManager) use getActiveLoadedNodes() for STANDARD
+   * mode and getEnabledLoadedNodes() for CHAINED mode instead of this legacy
+   * all-provider view.
+   */
+  getLoadedNodes(): Array<ProxyNode> {
+    if (this.pooledNodes.length > 0) {
+      return this.pooledNodes;
+    }
+    const active: SubscriptionRecord | null = this.getActive();
+    if (active === null) {
+      return [];
+    }
+    const data: ParsedSubscriptionData | undefined = this.dataCache.get(active.id);
+    return data !== undefined ? data.proxies : [];
+  }
+
+  /** Latest loaded group list (merged pool first, else active subscription). */
+  getLoadedGroups(): Array<ProxyGroup> {
+    if (this.pooledGroups.length > 0) {
+      return this.pooledGroups;
+    }
+    const active: SubscriptionRecord | null = this.getActive();
+    if (active === null) {
+      return [];
+    }
+    const data: ParsedSubscriptionData | undefined = this.dataCache.get(active.id);
+    return data !== undefined ? data.groups : [];
+  }
+
+  /**
+   * STANDARD-mode node view: ONLY the single active subscription's cached
+   * nodes. This deliberately never falls back to the merged pool, so another
+   * provider's airports can never leak into the standard node list.
+   */
+  getActiveLoadedNodes(): Array<ProxyNode> {
+    const active: SubscriptionRecord | null = this.getActive();
+    if (active === null) {
+      return [];
+    }
+    const data: ParsedSubscriptionData | undefined = this.dataCache.get(active.id);
+    return data !== undefined ? data.proxies : [];
+  }
+
+  /** STANDARD-mode group view: ONLY the active subscription's groups. */
+  getActiveLoadedGroups(): Array<ProxyGroup> {
+    const active: SubscriptionRecord | null = this.getActive();
+    if (active === null) {
+      return [];
+    }
+    const data: ParsedSubscriptionData | undefined = this.dataCache.get(active.id);
+    return data !== undefined ? data.groups : [];
+  }
+
+  /**
+   * CHAINED-mode node view: the enabled-only merged pool once
+   * getEnabledPooledData() has built it. Before that first async build, the
+   * active subscription is the only safe sync answer (and only while it is
+   * itself enabled), so a disabled provider can never reach the UI.
+   */
+  getEnabledLoadedNodes(): Array<ProxyNode> {
+    if (this.enabledPooledBuilt) {
+      return this.enabledPooledNodes;
+    }
+    const active: SubscriptionRecord | null = this.getActive();
+    if (active === null || !isSubscriptionEnabled(active)) {
+      return [];
+    }
+    const data: ParsedSubscriptionData | undefined = this.dataCache.get(active.id);
+    return data !== undefined ? data.proxies : [];
+  }
+
+  /** CHAINED-mode group view (enabled-only pool; see getEnabledLoadedNodes). */
+  getEnabledLoadedGroups(): Array<ProxyGroup> {
+    if (this.enabledPooledBuilt) {
+      return this.enabledPooledGroups;
+    }
+    const active: SubscriptionRecord | null = this.getActive();
+    if (active === null || !isSubscriptionEnabled(active)) {
+      return [];
+    }
+    const data: ParsedSubscriptionData | undefined = this.dataCache.get(active.id);
+    return data !== undefined ? data.groups : [];
+  }
+
+  /** Records in merge order: active subscription first, then registry order. */
+  private orderedRecords(): Array<SubscriptionRecord> {
+    const out: Array<SubscriptionRecord> = [];
+    for (let i = 0; i < this.records.length; i++) {
+      if (this.records[i].id === this.activeId) {
+        out.push(this.records[i]);
+        break;
+      }
+    }
+    for (let i = 0; i < this.records.length; i++) {
+      if (this.records[i].id !== this.activeId) {
+        out.push(this.records[i]);
+      }
+    }
+    return out;
+  }
+
+  // --------------------------------------------------------------------------
+  // internals
+  // --------------------------------------------------------------------------
+
+  /**
+   * Resolve a record's REAL source URL: HUKS-decrypted `urlEncrypted` when
+   * present, otherwise the legacy plaintext `url`. Returns '' when neither
+   * yields a usable URL (pasted subscriptions, decrypt failure).
+   */
+  private async resolveRecordUrl(record: SubscriptionRecord): Promise<string> {
+    const encrypted: string | undefined = this.encryptedUrls.get(record.id);
+    if (encrypted !== undefined && encrypted.length > 0) {
+      if (this.vault === null) {
+        this.logWarn('encrypted subscription url present but no secure vault is wired');
+        return '';
+      }
+      try {
+        return await this.vault.decryptString(encrypted);
+      } catch (err) {
+        this.logWarn('subscription url decryption failed');
+        return '';
+      }
+    }
+    return record.url;
+  }
+
+  /** Fetch + cache one record; updates record metadata in place on success. */
+  private async fetchInto(record: SubscriptionRecord): Promise<SubscriptionOpResult> {
+    const sourceUrl: string = await this.resolveRecordUrl(record);
+    if (sourceUrl.length === 0) {
+      // Pasted subscriptions have no source URL; nothing to refresh.
+      return { ok: false, error: 'subscription has no source url (pasted content)' };
+    }
+    const parsed: SubscriptionParseResult = await SubscriptionLoader.fetchAndParse(sourceUrl);
+    if (!parsed.ok) {
+      // Network/parse failure: fall back to whatever cache still exists.
+      const cached: ParsedSubscriptionData | null = await this.loadCached(record.id);
+      if (cached !== null && cached.proxies.length > 0) {
+        return {
+          ok: true,
+          record: record,
+          data: cached,
+          error: 'fetch failed, using local cache (' +
+            (parsed.error !== undefined ? parsed.error : 'unknown') + ')'
+        };
+      }
+      return { ok: false, error: parsed.error !== undefined ? parsed.error : 'fetch failed' };
+    }
+    const cacheWritten: boolean = await this.writeRawYaml(record.id, parsed.rawYaml, parsed.data);
+    this.dataCache.set(record.id, parsed.data);
+    // Fresh node data for this provider: immediately invalidate the merge.
+    this.invalidatePoolCache();
+    if (!cacheWritten) {
+      // The fresh data is usable for this session (memory cache), but the
+      // on-disk last-known-good cache is unchanged. Do NOT advance updatedAt:
+      // that would tell the updater "refreshed" and postpone the retry by a
+      // full interval while a restart would still load the OLD nodes.
+      return {
+        ok: true,
+        record: record,
+        data: parsed.data,
+        error: 'cache write failed; kept previous cache'
+      };
+    }
+    record.updatedAt = Date.now();
+    record.nodeCount = parsed.data.proxies.length;
+    record.updateIntervalHours = parsed.updateIntervalHours;
+    return { ok: true, record: record, data: parsed.data };
+  }
+
+  /** Read from memory cache, else parse the on-disk YAML (no network). */
+  private async loadCached(id: string): Promise<ParsedSubscriptionData | null> {
+    const mem: ParsedSubscriptionData | undefined = this.dataCache.get(id);
+    if (mem !== undefined) {
+      return mem;
+    }
+    const path: string = this.cachePath(id);
+    // A stale `<id>.yaml.tmp` left by an interrupted atomic write is ignored:
+    // only the final path is a valid last-known-good cache.
+    try {
+      if (!fileIo.accessSync(path)) {
+        return null;
+      }
+      const content: string = fileIo.readTextSync(path);
+      if (content.length === 0) {
+        return null;
+      }
+      // Cold-start fast path: a fingerprint-validated JSON sibling rebuilds
+      // the exact parse result with native JSON.parse, skipping the full
+      // line-by-line YAML parse + per-node region regex classification.
+      const cached: ParsedSubscriptionData | null = this.readParsedCache(id, content);
+      if (cached !== null) {
+        this.dataCache.set(id, cached);
+        return cached;
+      }
+      const data: ParsedSubscriptionData = SubscriptionLoader.parseYaml(content);
+      this.dataCache.set(id, data);
+      // Cache MISS: warm the sibling for the next cold start. Best-effort —
+      // a read must never fail because the cache could not be written.
+      this.writeParsedCache(id, content, data);
+      return data;
+    } catch (err) {
+      this.logWarn('loadCached failed: ' + JSON.stringify(err));
+      return null;
+    }
+  }
+
+  private cachePath(id: string): string {
+    return this.filesDir + '/' + SUB_DIR + '/' + id + '.yaml';
+  }
+
+  /** Sibling JSON cache path for one subscription's parsed data. */
+  private parsedCachePath(id: string): string {
+    return this.filesDir + '/' + SUB_DIR + '/' + id + '.parsed.json';
+  }
+
+  /** Read + validate the parsed JSON sibling; null on ANY problem (a miss). */
+  private readParsedCache(id: string, rawYaml: string): ParsedSubscriptionData | null {
+    const path: string = this.parsedCachePath(id);
+    try {
+      if (!fileIo.accessSync(path)) {
+        return null;
+      }
+      const cachedJson: string = fileIo.readTextSync(path);
+      return tryDeserializeParsedSubscriptionCache(cachedJson, rawYaml);
+    } catch (err) {
+      // An unreadable/corrupt cache is a miss, never a load failure.
+      return null;
+    }
+  }
+
+  /**
+   * Best-effort ATOMIC write of the parsed JSON sibling (`.tmp` -> rename).
+   *
+   * Never throws and never fails the caller: the raw YAML stays the
+   * last-known-good source. On any failure both the temp file and the stale
+   * JSON are dropped so a half-written cache can never be read back.
+   */
+  private writeParsedCache(id: string, rawYaml: string, data: ParsedSubscriptionData): void {
+    const dir: string = this.filesDir + '/' + SUB_DIR;
+    const path: string = this.parsedCachePath(id);
+    const tmpPath: string = path + '.tmp';
+    try {
+      if (!fileIo.accessSync(dir)) {
+        fileIo.mkdirSync(dir, true);
+      }
+      const json: string = serializeParsedSubscriptionCache(rawYaml, data);
+      const f = fileIo.openSync(tmpPath,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(f.fd, json);
+      } finally {
+        fileIo.closeSync(f);
+      }
+      // POSIX rename: replaces the destination atomically in one step.
+      fileIo.renameSync(tmpPath, path);
+    } catch (err) {
+      // Intentionally silent: a missing cache only costs one extra YAML parse.
+      this.unlinkQuietly(tmpPath);
+      this.unlinkQuietly(path);
+    }
+  }
+
+  /**
+   * ATOMIC disk persistence: write `<id>.yaml.tmp`, close the descriptor,
+   * then rename it over `<id>.yaml`. A process kill or write failure leaves
+   * the previous last-known-good YAML 100% intact; on any failure the temp
+   * file is unlinked best-effort so it can never be mistaken for a cache.
+   *
+   * `data` is the parse result for `yaml` (both call sites always have it):
+   * after the YAML rename commits, the sibling `<id>.parsed.json` cache is
+   * refreshed (or dropped when no data is supplied) so a restarted process
+   * reads the JSON instead of re-parsing. Cache I/O is always best-effort.
+   *
+   * Returns true only when the rename committed; false means the PREVIOUS
+   * cache (if any) is still authoritative and the caller must not record the
+   * fetch as complete.
+   */
+  private async writeRawYaml(id: string, yaml: string,
+    data?: ParsedSubscriptionData): Promise<boolean> {
+    if (yaml.length === 0) {
+      return false;
+    }
+    const dir: string = this.filesDir + '/' + SUB_DIR;
+    const path: string = this.cachePath(id);
+    const tmpPath: string = path + '.tmp';
+    try {
+      if (!fileIo.accessSync(dir)) {
+        fileIo.mkdirSync(dir, true);
+      }
+      const f = fileIo.openSync(tmpPath,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(f.fd, yaml);
+      } finally {
+        fileIo.closeSync(f);
+      }
+      // POSIX rename: replaces the destination atomically in one step.
+      fileIo.renameSync(tmpPath, path);
+      // The authoritative on-disk node source changed: any merged view is
+      // stale from this instant.
+      this.invalidatePoolCache();
+      if (data !== undefined) {
+        this.writeParsedCache(id, yaml, data);
+      } else {
+        // A rewritten YAML with no parsed payload to pair with: drop the
+        // stale sibling so a restarted process can never trust it.
+        const parsedPath: string = this.parsedCachePath(id);
+        this.unlinkQuietly(parsedPath);
+        this.unlinkQuietly(parsedPath + '.tmp');
+      }
+      return true;
+    } catch (err) {
+      this.logWarn('writeRawYaml failed: ' + JSON.stringify(err));
+      this.unlinkQuietly(tmpPath);
+      return false;
+    }
+  }
+
+  /** Best-effort unlink; a leftover temp file is harmless (never read). */
+  private unlinkQuietly(path: string): void {
+    try {
+      if (fileIo.accessSync(path)) {
+        fileIo.unlinkSync(path);
+      }
+    } catch (err) {
+      // Intentionally ignored: cleanup must never mask the original error.
+    }
+  }
+
+  private parseRegistry(raw: string): Array<SubscriptionRecord> {
+    if (raw.length === 0) {
+      return [];
+    }
+    const out: Array<SubscriptionRecord> = [];
+    let parsed: Object | null = null;
+    try {
+      parsed = JSON.parse(raw) as Object | null;
+    } catch (err) {
+      return out;
+    }
+    if (!Array.isArray(parsed)) {
+      return out;
+    }
+    const arr: Array<Object> = parsed as Array<Object>;
+    this.encryptedUrls = new Map<string, string>();
+    for (let i = 0; i < arr.length; i++) {
+      const item: Object | null = arr[i];
+      if (item === null || item === undefined || typeof item !== 'object') {
+        continue;
+      }
+      const io: Object = item as Object;
+      const id: string = strField(io, 'id');
+      if (id.length === 0) {
+        continue;
+      }
+      const encrypted: string = strField(io, 'urlEncrypted');
+      if (encrypted.length > 0) {
+        this.encryptedUrls.set(id, encrypted);
+      }
+      out.push({
+        id: id,
+        name: strField(io, 'name'),
+        url: strField(io, 'url'),
+        updatedAt: numField(io, 'updatedAt'),
+        nodeCount: numField(io, 'nodeCount'),
+        updateIntervalHours: numField(io, 'updateIntervalHours'),
+        active: boolField(io, 'active'),
+        // Legacy registry entries predate the chained-pool flag: ENABLED.
+        enabled: boolFieldDefault(io, 'enabled', true)
+      });
+    }
+    return out;
+  }
+
+  private async persist(): Promise<void> {
+    // Registry persistence is a source mutation boundary: any merged view
+    // built before this write must not be served afterwards.
+    this.invalidatePoolCache();
+    const prefs: IPreferencesStore | null = this.prefs;
+    if (prefs === null) {
+      return;
+    }
+    try {
+      // Registry entries carry the encrypted URL separately so the persisted
+      // `url` field can stay a redacted display value.
+      const entries: Array<RegistryEntry> = [];
+      for (let i = 0; i < this.records.length; i++) {
+        const record: SubscriptionRecord = this.records[i];
+        const encrypted: string | undefined = this.encryptedUrls.get(record.id);
+        const hasCipher: boolean = encrypted !== undefined && encrypted.length > 0;
+        if (!hasCipher && isHttpUrl(record.url) && record.url.indexOf('<redacted>') < 0) {
+          // Fail-closed backstop: an un-migrated legacy URL must never be
+          // written back in plaintext, even if migration could not run.
+          this.logWarn('refusing to persist plaintext subscription url');
+        }
+        const entry: RegistryEntry = {
+          id: record.id,
+          name: record.name,
+          // Redaction is idempotent and applied on EVERY write, so no code
+          // path can leak a token into preferences.
+          url: redactUrlSecrets(record.url),
+          urlEncrypted: hasCipher ? (encrypted as string) : '',
+          updatedAt: record.updatedAt,
+          nodeCount: record.nodeCount,
+          updateIntervalHours: record.updateIntervalHours,
+          active: record.active,
+          // Materialize the default so the persisted shape is explicit.
+          enabled: isSubscriptionEnabled(record)
+        };
+        entries.push(entry);
+      }
+      await prefs.putString(KEY_REGISTRY, JSON.stringify(entries));
+      await prefs.putString(KEY_ACTIVE_ID, this.activeId);
+    } catch (err) {
+      this.logWarn('persist failed: ' + JSON.stringify(err));
+    }
+  }
+
+  private logWarn(msg: string): void {
+    // Central choke point: every warning/error log in this file is scrubbed
+    // of subscription credentials, query tokens and long path secrets.
+    const safe: string = redactUrlSecrets(msg);
+    if (this.logger !== null) {
+      this.logger.warn(TAG, safe);
+    } else {
+      appLogger.warn(TAG, safe);
+    }
+  }
+}
+
+function strField(obj: Object, key: string): string {
+  const v: Object | undefined = (obj as Record<string, Object>)[key];
+  return typeof v === 'string' ? v as string : '';
+}
+
+function numField(obj: Object, key: string): number {
+  const v: Object | undefined = (obj as Record<string, Object>)[key];
+  return typeof v === 'number' ? v as number : 0;
+}
+
+function boolField(obj: Object, key: string): boolean {
+  const v: Object | undefined = (obj as Record<string, Object>)[key];
+  return typeof v === 'boolean' ? v as boolean : false;
+}
+
+/** Boolean field with an explicit fallback for legacy/absent values. */
+function boolFieldDefault(obj: Object, key: string, fallback: boolean): boolean {
+  const v: Object | undefined = (obj as Record<string, Object>)[key];
+  return typeof v === 'boolean' ? v as boolean : fallback;
+}
+
+/** Guess a display name from the URL (first host segment). */
+function nameFromUrl(url: string): string {
+  const marker: string = '://';
+  let hostStart: number = url.indexOf(marker);
+  if (hostStart < 0) {
+    return 'subscription';
+  }
+  hostStart += marker.length;
+  let hostEnd: number = url.indexOf('/', hostStart);
+  if (hostEnd < 0) {
+    hostEnd = url.length;
+  }
+  const host: string = url.substring(hostStart, hostEnd);
+  const parts: Array<string> = host.split('.');
+  return parts.length > 0 && parts[0].length > 0 ? parts[0] : host;
+}
