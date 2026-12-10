@@ -6,6 +6,9 @@ import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 // 白白拉长首帧关键路径。这里只在 onDestroy 真正用到时才求值。
 import lazy { ProxyManager } from '../mihomo/ProxyManager';
 import lazy { BackgroundKeeper } from '../mihomo/BackgroundKeeper';
+// 内存压力：策略是纯函数模块（无 Kit 调用），桥接层只在 onMemoryLevel 里用。
+import { MemoryPressurePolicy, MemoryTrimPlan } from '../core/performance/MemoryPressurePolicy';
+import { WebMemoryTrimSink } from '../web/WebMemoryTrim';
 
 const DOMAIN = 0x0000;
 const TAG = 'EntryAbility';
@@ -18,6 +21,9 @@ const FALLBACK_STATUS_BAR_PX: number = 126;
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
+  // 内存压力策略：3s 去抖 + 30s 前台 RAM flush 冷却（见 MemoryPressurePolicy）。
+  // 只做决策，不直接操作控制器；实际下发经 WebMemoryTrimSink 转到当前页面。
+  private readonly memoryPolicy: MemoryPressurePolicy = new MemoryPressurePolicy();
   // 监听回调保存为具名成员：window.off 只有在传入同一个函数引用时才能精确注销，
   // 否则重复进入 UIAbility 时监听器会不断累积（长时间使用后越来越卡的主因之一）。
   private onAvoidAreaChangeCallback: ((data: window.AvoidAreaOptions) => void) | null = null;
@@ -38,6 +44,24 @@ export default class EntryAbility extends UIAbility {
 
     // Web 引擎预热与 BFCache 已前移到 MyAbilityStage.onCreate（更早，且不占 UIAbility 关键路径）
     AppStorage.setOrCreate('abilityWant', want);
+
+    // ===== 流畅度基准模式（Stage 3 用）=====
+    // 启动参数：aa start -b com.bowen.chatgpt -a EntryAbility --ps benchMode 1
+    // 置位后 Index 页改为加载 rawfile 的 chatgpt_fluency_bench.html，
+    // 并对该页执行同一套生产注入脚本 + 打开 onConsole 日志通道。
+    // 正常启动路径（无该参数）完全不受影响。
+    let benchMode: boolean = false;
+    const wantParams: Record<string, Object> | undefined = want.parameters;
+    if (wantParams !== undefined) {
+      const rawBench: Object | undefined = wantParams['benchMode'];
+      if (rawBench !== undefined && rawBench.toString() === '1') {
+        benchMode = true;
+      }
+    }
+    AppStorage.setOrCreate('benchMode', benchMode);
+    if (benchMode) {
+      hilog.info(DOMAIN, TAG, '%{public}s', 'benchMode enabled: local fluency bench page will be loaded');
+    }
 
     // 冷启动深链：解析出允许域名的 https 链接时写入 AppStorage，供 Index 页读取
     let coldStartUrl: string = this.extractUrlFromWant(want);
@@ -162,6 +186,34 @@ export default class EntryAbility extends UIAbility {
     // 这两个上下文只在 Index 页面里（见 Index.onPageHide）。
     // 窗口监听也保持不动：回到前台时系统会重新上报 avoidArea/size，
     // 提前注销反而会让回前台首帧拿不到最新安全区。
+  }
+
+  /**
+   * 系统内存压力回调。
+   *
+   * 链路：onMemoryLevel -> MemoryPressurePolicy.evaluate（纯函数，3s 去抖 +
+   * 30s 前台 RAM flush 冷却）-> WebMemoryTrimSink.apply -> ArkWeb 引擎。
+   *
+   * 硬性约束（由策略层保证）：
+   *   · 活跃会话 Cookie / localStorage / 磁盘缓存永不清除；
+   *   · 前台页面（chatgpt.com 的活 WebView）永不销毁；
+   *   · removeCache 只清 RAM（clearRom=false），且 30s 内最多一次，
+   *     避免滚动中反复重解码可见图片。
+   */
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    try {
+      const plan: MemoryTrimPlan | null = this.memoryPolicy.evaluate(level, Date.now());
+      if (plan === null) {
+        return;
+      }
+      WebMemoryTrimSink.apply(plan);
+      hilog.info(DOMAIN, TAG,
+        'memory trim level=%{public}s purge=%{public}s ram=%{public}s bf=%{public}s',
+        plan.levelName, plan.purgeInactiveWebCaches ? '1' : '0',
+        plan.clearRamCache ? '1' : '0', plan.trimWebBackForwardCache ? '1' : '0');
+    } catch (err) {
+      this.logError('onMemoryLevel exception', err as Object);
+    }
   }
 
   // 解析 want 中的深链 URL，仅接受允许域名列表内的 https 链接
@@ -415,9 +467,13 @@ export default class EntryAbility extends UIAbility {
     this.applyWindowBackground(windowClass, isDark);
     this.applySystemBarStyle(windowClass, isDark);
 
-    // 键盘避让：OFFSET 整体上移窗口内容，网页视口不缩放，避免 ChatGPT 输入框被二次避让顶到屏幕顶部
+    // 键盘避让（Stage 2 / P0-1）：RESIZE 让窗口布局按 IME 高度收缩一次。
+    // 配合 Index 侧 <Web> 的 keyboardAvoidMode(RETURN_TO_UICONTEXT)（ArkWeb 不再做
+    // 组件级避让），整个链路只发生一次避让 —— 旧组合 OFFSET + ArkWeb 默认
+    // RESIZE_CONTENT 会把固定输入框抬两遍、页面顶部钻到状态栏下面，
+    // 并在收起键盘的动画里把点击目标移走（“第一次点 + 没反应”的成因之一）。
     try {
-      windowClass.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.OFFSET);
+      windowClass.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
     } catch (err) {
       this.logError('setKeyboardAvoidMode exception', err);
     }

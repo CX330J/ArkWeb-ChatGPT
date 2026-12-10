@@ -4,10 +4,13 @@
  * 三个脚本的分工与注入时机：
  *   · PASSIVE_ROOT_LISTENERS_JS —— documentStart：在网页框架挂载之前安装。
  *     把根节点（window/document/documentElement/body）上**省略 options** 的
- *     touchstart / touchmove / wheel / scroll 监听默认改成 passive。
- *     这样页面后续注册的滚动相关监听不会阻塞合成线程，滚动帧率直接受益。
+ *     scroll 监听默认改成 passive。这样页面后续注册的滚动监听不会阻塞合成线程，
+ *     滚动帧率直接受益。
  *     只动根节点、只动"没写 options"的注册：元素级监听（SPA 虚拟列表、抽屉、
  *     拖拽库）保持原语义，网页自己的 preventDefault 不会被静默吞掉。
+ *     【Stage 2 / P2-10】只被动化 scroll。touchstart/touchmove/wheel 是可取消事件，
+ *     滚动锁库（菜单/弹窗打开时锁背景滚动）依赖它们的 preventDefault；
+ *     强行 passive 会让“菜单打开时背景仍能滚动”这类行为改变，收益却无法证明。
  *
  *   · SCROLL_PERF_JS —— documentEnd：滚动期间暂停重型动画与毛玻璃过渡，
  *     并补上元素级 scroll 监听的 passive 降级。
@@ -31,12 +34,11 @@ const SUPPORT_GUARD: string =
  *   补丁只能影响"之后注册"的那部分。放到 documentStart，页面脚本一行都还没执行，
  *   后续所有根节点监听都会经过这里。
  *
- * 为什么只改根节点：
- *   touchstart/touchmove/wheel 是可取消事件。元素级监听常被网页用来 preventDefault
- *   （阻止滚动链、自定义下拉、横向滑动），强行 passive 会让那些逻辑静默失效。
- *   根节点监听绝大多数只是"读一下滚动位置"，被动化不影响行为，却能让滚动不再等主线程。
- *   scroll 事件规范上不可取消，被动化在任何层级都零行为影响；这里先覆盖根节点，
- *   元素级 scroll 由 documentEnd 的 SCROLL_PERF_JS 补上。
+ * 为什么只改根节点、且只改 scroll（Stage 2 / P2-10）：
+ *   scroll 事件规范上不可取消，被动化在任何层级都零行为影响。
+ *   touchstart/touchmove/wheel 可取消，网页常用 preventDefault 做滚动锁、下拉、
+ *   阻止滚动链；把根节点上的它们静默改成 passive，会让“菜单/弹窗打开时背景不该滚”
+ *   变成“照样滚”，属于改行为。收益（滚动起步快一点）无法抵消这个风险，故移除。
  *
  * 只处理 options 省略（undefined/null）的调用：
  *   显式传入 {passive:false} 或布尔 capture 的注册保持原样 —— 那是网页明确的意图。
@@ -46,7 +48,7 @@ export const PASSIVE_ROOT_LISTENERS_JS: string = '(function(){try{'
   + 'if(typeof EventTarget==="undefined"||!EventTarget.prototype)return;'
   + 'var proto=EventTarget.prototype,orig=proto.addEventListener;'
   + 'if(!orig)return;'
-  + 'var passiveTypes={touchstart:1,touchmove:1,wheel:1,scroll:1};'
+  + 'var passiveTypes={scroll:1};'
   + 'function isRoot(t){'
   + 'return t===window||t===document||t===document.documentElement||t===document.body;}'
   + 'proto.addEventListener=function(type,listener,options){'
@@ -77,6 +79,17 @@ export const PASSIVE_ROOT_LISTENERS_JS: string = '(function(){try{'
  *   仅当文档足够大（高度或节点数超阈值）时才把 article / main>section /
  *   [role=article] / pre / table 也纳入观察。短页面不做任何额外扫描，
  *   避免为了一点收益给每个页面都加一层 MutationObserver/ResizeObserver 负担。
+ *
+ * 【Stage 2 的四项根因修复】
+ *   P0-3 Radix portal 排除：打开 + 菜单时 MutationObserver 不再对弹层子树跑
+ *        querySelectorAll；关闭时也不做 forget() 遍历。
+ *   P0-3 流式快路径：流式 token 的 mutation.target 一定在已登记消息内部，
+ *        一条 closest() 直接跳过，不再每个节点扫描一次。
+ *   P0-3 交互闸门：pointerdown 后 300ms 内不跑 flush()（队列保留、稍后补扫），
+ *        点击帧上零 querySelectorAll。
+ *   P0-4 ResizeObserver 一次性测量：量到真实高度、写入 --ohos-block-size 后立即
+ *        unobserve。引擎的 contain-intrinsic-size:auto 会记住最后一次真实尺寸，
+ *        继续在流式输出时每帧重写变量只会让整棵消息子树反复样式失效。
  */
 export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(window.__ohosMeasuredRender)return;' + SUPPORT_GUARD
@@ -90,6 +103,15 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + '[aria-roledescription=sortable],[data-pinned-content-tab-drop-key]";'
   + 'var genSel="article,main>section,[role=article],pre,table";'
   + 'var selector=msgSel+","+sideSel;'
+  // 浮层根：Radix portal / dialog / menu / 输入条。这些子树与消息/侧栏无关，
+  // 挂载与卸载都不应触发任何扫描（打开 + 菜单的动画帧必须干净）。
+  + 'var OVERLAY_SEL="[data-radix-popper-content-wrapper],[role=menu],[role=menubar],'
+  + '[role=dialog],[role=alertdialog],[role=listbox],[role=tooltip],'
+  + '[data-radix-portal],[data-headlessui-portal],[data-floating-ui-portal],'
+  + '[data-testid*=composer],[id=composer-plus-btn]";'
+  // 交互闸门：pointerdown 之后这段时间内不跑 flush（由 CHAT_INPUT_FOCUS_JS
+  // 写入 window.__ohosInteractionAt）。
+  + 'var INTERACT_GATE=300;'
   + 'var host=d.head||d.documentElement;if(!host)return;window.__ohosMeasuredRender=1;'
   + 'var style=d.createElement("style");style.id="ohos-measured-render";'
   // contain-intrinsic-size 用 auto，浏览器会记住上次真实高度，回滚时不会跳。
@@ -109,12 +131,23 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   //
   // 通用大页面块（article/pre/table）同样不能用固定兜底：高度差异太大，
   // 必须等 ResizeObserver 量到真实高度后走 =ready 规则。
+  //
+  // 【var(--ohos-block-size,600px) 兜底（P1-9）】
+  // 如果变量因为任何原因没写上，var() 在计算值阶段失效 -> 整条声明变成 none ->
+  // 被跳过的元素高度塌成 0，滚动锚点会大幅跳动。给一个 600px 的合法兜底，
+  // 最坏情况只是估高偏差，不会塌陷。
+  //
+  // 【最后 3 条消息永不跳过（P1-9）】
+  // 流式追加只发生在最新消息里；跳过它会让 content-visibility 和 token append
+  // 抢同一帧布局。最新 3 条强制 visible，彻底消除这条竞态。
   + 'style.textContent='
   + '"nav [role=listitem],aside [role=listitem],[role=navigation] [role=listitem],'
   + '[aria-roledescription=sortable],[data-sidebar-cycle-item],[data-pinned-content-tab-drop-key]{'
   + 'content-visibility:auto;contain-intrinsic-block-size:auto 40px;}'
   + '[data-ohos-render-skip=ready]:not(:focus-within){'
-  + 'content-visibility:auto;contain-intrinsic-block-size:auto var(--ohos-block-size);}";'
+  + 'content-visibility:auto;contain-intrinsic-block-size:auto var(--ohos-block-size,600px);}'
+  + 'main article:nth-last-child(-n+3),main [data-message-id]:nth-last-child(-n+3){'
+  + 'content-visibility:visible!important;contain-intrinsic-block-size:auto!important;}";'
   + 'host.appendChild(style);'
   + 'var sizes=new WeakMap();'
   // 常量集中声明：4ms 是每帧给 DOM 扫描的预算；通用模式的两个触发阈值
@@ -125,16 +158,24 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'function now(){return window.performance&&window.performance.now?window.performance.now():Date.now();}'
   // 高度只有在真正变化时才写变量：ResizeObserver 在滚动中也会触发，
   // 无条件写 style 会让每帧都有一次样式失效。
+  //
+  // 【P0-4 一次性测量】第一次量到有效高度时写入 --ohos-block-size 并立刻
+  // unobserve：contain-intrinsic-block-size:auto 会由引擎持续维护
+  // “最后一次真实尺寸”，流式输出期间再写变量不会改变任何渲染结果，
+  // 却会让整棵消息子树每帧样式失效（长消息流式输出卡顿的直接来源）。
   + 'var resize=new ResizeObserver(function(entries){'
   + 'for(var i=0;i<entries.length;i++){var e=entries[i],el=e.target;'
   + 'if(!el.isConnected){resize.unobserve(el);sizes.delete(el);el.removeAttribute(mark);continue;}'
   + 'var h=e.contentRect.height;if(h<=0||sizes.get(el)===h)continue;'
+  + 'sizes.set(el,h);'
+  + 'if(el.getAttribute(mark)==="ready"){resize.unobserve(el);continue;}'
   // 通用模式的小块（按钮行、单行代码、短表格）跳过收益极低，观察一次后直接出列，
   // 避免成百上千个小元素常驻 ResizeObserver。
   + 'if(el.getAttribute("data-ohos-general")==="1"&&h<GENERAL_MIN_BLOCK){'
-  + 'sizes.set(el,h);el.setAttribute(mark,"small");resize.unobserve(el);continue;}'
-  + 'sizes.set(el,h);el.style.setProperty("--ohos-block-size",h+"px");'
-  + 'if(el.getAttribute(mark)!=="ready")el.setAttribute(mark,"ready");}});'
+  + 'el.setAttribute(mark,"small");resize.unobserve(el);continue;}'
+  + 'el.style.setProperty("--ohos-block-size",h+"px");'
+  + 'el.setAttribute(mark,"ready");'
+  + 'resize.unobserve(el);}});'
   // 通用块判定：匹配 genSel，但不是消息/侧栏（它们走原逻辑，不按高度过滤）。
   + 'function isGeneralEl(el){'
   + 'return general&&el.matches(genSel)&&!el.matches(msgSel)&&!el.matches(sideSel);}'
@@ -144,7 +185,10 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'el.setAttribute(mark,"pending");resize.observe(el);}'
   // scan 的循环里检查 4ms 预算：一个超大子树 querySelectorAll 出的结果如果太多，
   // 剩余元素先塞回队列，下一帧继续 —— 单帧绝不长时间占住主线程。
+  // 入口处再挡一次浮层子树（P0-3）：observer 已经过滤，这里兜住 fullScan / 未来
+  // 新增调用路径，保证任何扫描都不会走进 popover / dialog / composer。
   + 'function scan(root){if(root.nodeType!==1)return;'
+  + 'if(root.closest&&root.closest(OVERLAY_SEL))return;'
   + 'if(root.matches(selector)){enroll(root,isGeneralEl(root));return;}'
   // 流式回复内部新增的段落不遍历；外层消息已由 ResizeObserver 跟踪。
   + 'if(root.parentElement&&root.parentElement.closest(selector))return;'
@@ -165,9 +209,17 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'function isLarge(checkHeight){try{'
   + 'if(d.getElementsByTagName("*").length>=GENERAL_MIN_NODES)return true;'
   + 'return checkHeight&&d.documentElement.scrollHeight>=GENERAL_MIN_HEIGHT;}catch(e){return false;}}'
+  // 【P0-3 / B.5】只扫真正需要减负的容器（main/nav/aside），不再对整棵文档
+  // 跑 14 条选择器的 querySelectorAll —— 后者在 200 条消息的长会话上是
+  // 注入时最大的一笔同步开销，而且完全覆盖不到 header/composer/portal。
+  + 'function scanRoots(){var list=[],i,r;'
+  + 'var rs=["main","nav","aside","[role=navigation]"];'
+  + 'for(i=0;i<rs.length;i++){r=d.querySelector(rs[i]);if(r)list.push(r);}'
+  + 'for(i=0;i<list.length;i++){scan(list[i]);'
+  + 'if(now()-budgetStart>=BUDGET){for(var j=i+1;j<list.length;j++)queue.push(list[j]);return;}}}'
   + 'function enableGeneral(){if(general)return;general=true;'
   + 'selector=msgSel+","+sideSel+","+genSel;'
-  + 'var prev=budgetStart;budgetStart=now();scan(d.documentElement);budgetStart=prev;'
+  + 'var prev=budgetStart;budgetStart=now();scanRoots();budgetStart=prev;'
   + 'if(queue.length)schedule();}'
   + 'function maybeEnableGeneral(checkHeight){if(general)return;'
   // -1 是"还没检查过"的哨兵：performance.now() 在快页面上可能小于 2000，
@@ -176,10 +228,17 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(isLarge(checkHeight))enableGeneral();}'
   // 滚动中不处理队列：滚动帧优先。SCROLL_PERF_JS 会在停止滚动 120ms 后
   // 移除 data-ohos-scrolling，这里每 150ms 轻量探一次，滚动结束立刻恢复处理。
+  //
+  // 【交互闸门（P0-3 / B.2）】点击 + 打开菜单的那一帧绝不能跑扫描：
+  // pointerdown 后 300ms 内直接推迟（队列原样保留，300ms 后补扫）。
+  // 没有 CHAT_INPUT_FOCUS_JS 时 __ohosInteractionAt 是 undefined，行为不变。
   + 'function flush(){scheduled=0;'
   // fullScan 也必须算作"有活要干"：队列超过上限时会清空并只留 fullScan 标记，
   // 若这里只看 queue/removed，全量扫描会被永久跳过。
   + 'if(!queue.length&&!removed.length&&!fullScan){budgetStart=0;return;}'
+  + 'var t=now();'
+  + 'if(window.__ohosInteractionAt&&t-window.__ohosInteractionAt<INTERACT_GATE){'
+  + 'setTimeout(schedule,INTERACT_GATE);return;}'
   + 'if(d.documentElement.hasAttribute("data-ohos-scrolling")){setTimeout(schedule,150);return;}'
   + 'budgetStart=now();'
   + 'if(removed.length){var gone=removed;removed=[];'
@@ -201,16 +260,37 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 主线程被这些扫描切碎，表现为滚动和打字都发涩。改为把新增节点攒进队列，
   // 每帧最多处理 4ms；一帧内新增 50 个节点也只付一次调度开销。
   //
-  // 【队列上限】滚动中队列只进不出，极端页面（无限滚动 + 流式输出）可能积到很大。
-  // 超过 600 条就清空并标记一次全量扫描：内存有界，滚动结束后补一次扫描即可，
-  // 不会漏掉新内容。
-  + 'var mutations=new MutationObserver(function(records){for(var i=0;i<records.length;i++){'
-  + 'var r=records[i],j;for(j=0;j<r.removedNodes.length;j++)removed.push(r.removedNodes[j]);'
-  + 'for(j=0;j<r.addedNodes.length;j++)queue.push(r.addedNodes[j]);}'
-  + 'if(queue.length>600){queue.length=0;fullScan=1;}'
+  // 【P0-3 快速路径】三条过滤，全部是 O(1) 的 matches/closest：
+  //   · 浮层子树（portal/menu/dialog/composer）：挂载、卸载、内部更新全部忽略；
+  //   · 已登记消息内部的变更（流式 token）：mutation.target 命中 selector -> 跳过；
+  //   · 浮层内部节点的卸载：不对其做 forget() 遍历。
+  // 打开 + 菜单时 dirty 保持 0，不调度 flush —— 弹层动画帧上零 querySelectorAll。
+  //
+  // 【队列上限】滚动中队列只进不出，极端页面（无限滚动）可能积到很大。
+  // 超过 1500 条就清空并标记一次全量扫描：内存有界，滚动结束后补一次扫描即可。
+  + 'var mutations=new MutationObserver(function(records){'
+  + 'var dirty=0,i,j;'
+  + 'for(i=0;i<records.length;i++){var r=records[i],tgt=r.target;'
+  + 'for(j=0;j<r.removedNodes.length;j++){var x=r.removedNodes[j];'
+  + 'if(!x||x.nodeType!==1)continue;'
+  // A closing portal cannot affect tracked content; never queue it.
+  + 'if(x.matches&&x.matches(OVERLAY_SEL))continue;'
+  + 'removed.push(x);}'
+  // Portal roots live on body; their mount is never a message/sidebar row.
+  + 'if(tgt&&tgt.nodeType===1&&tgt.closest&&tgt.closest(OVERLAY_SEL))continue;'
+  // Streaming: every added token/paragraph is inside an already-enrolled message.
+  // One closest() per mutation record instead of one querySelectorAll per node.
+  + 'if(tgt&&tgt.nodeType===1&&tgt.closest&&tgt.closest(selector))continue;'
+  + 'for(j=0;j<r.addedNodes.length;j++){var n=r.addedNodes[j];'
+  + 'if(!n||n.nodeType!==1)continue;'
+  + 'if(n.matches&&n.matches(OVERLAY_SEL))continue;'
+  + 'if(n.closest&&n.closest(OVERLAY_SEL))continue;'
+  + 'queue.push(n);dirty=1;}}'
+  + 'if(!dirty&&!removed.length)return;'
+  + 'if(queue.length>1500){queue.length=0;fullScan=1;}'
   + 'schedule();});'
   + 'mutations.observe(d.documentElement,{childList:true,subtree:true});'
-  + 'budgetStart=now();maybeEnableGeneral(true);if(!general)scan(d.documentElement);'
+  + 'budgetStart=now();maybeEnableGeneral(true);if(!general)scanRoots();'
   + 'budgetStart=0;if(queue.length)schedule();'
   + '})();';
 
@@ -229,6 +309,12 @@ export const MEASURED_RENDER_JS: string = '(function(){'
  *      元素级强行 passive 会让那些 preventDefault 静默失效，属于改行为，不做。
  *   2) 在滚动进行中给 <html> 加一个标记类，配合 CSS 冻结重型动画/毛玻璃过渡。
  *      滚动结束后 120ms 移除，属于"滚动时不画、停下再画"的常见做法。
+ *
+ * 【Stage 2 / P1-8：定时器截止时间代替每次 clearTimeout+setTimeout】
+ * 旧版每个 scroll 事件都 clearTimeout + setTimeout 一次；120Hz 惯性滑动时
+ * 每秒约 240 次定时器操作，全在渲染主线程。现在每次滚动只更新一个时间戳，
+ * 已经有一个 120ms 的定时器在跑时不再动它；到期时若期间又有滚动，
+ * 按剩余时间再排一次。每个滚动事件只付一次时间读取 + 一次属性读取。
  *
  * 注意：不改任何点击/长按行为，手势屏蔽仍由 ArkTS 侧的 onGestureRecognizerJudgeBegin 负责。
  */
@@ -251,7 +337,7 @@ export const SCROLL_PERF_JS: string = '(function(){'
   //    这几类一旦被暂停，用户会看到进度不动或光标消失，属于过度优化。
   //    backdrop-blur 元素只停 transition，不摘掉 blur 本身 ——
   //    摘掉会在滚动开始/结束瞬间产生明显的视觉跳变。
-  + 'var host=d.documentElement,timer=0;'
+  + 'var host=d.documentElement,timer=0,lastScrollAt=0;'
   + 'var css="html[data-ohos-scrolling] [class*=animate-]:not([class*=progress])'
   + ':not([class*=caret]):not([class*=cursor]):not([role=progressbar])'
   + '{animation-play-state:paused!important;}'
@@ -260,10 +346,15 @@ export const SCROLL_PERF_JS: string = '(function(){'
   + 'if(!style){style=d.createElement("style");style.id="ohos-scroll-perf";'
   + 'style.textContent=css;(d.head||host).appendChild(style);}'
   + 'else{style.textContent=css;}'
-  + 'function end(){if(timer){clearTimeout(timer);timer=0;}host.removeAttribute("data-ohos-scrolling");}'
-  + 'function begin(){if(timer){clearTimeout(timer);}'
+  + 'function nowMs(){return (window.performance&&performance.now)?performance.now():Date.now();}'
+  // 截止时间 + 单个定时器：滚动事件只刷新 lastScrollAt，不重建定时器。
+  + 'function end(){timer=0;'
+  + 'var left=120-(nowMs()-lastScrollAt);'
+  + 'if(left>0){timer=setTimeout(end,left);return;}'
+  + 'host.removeAttribute("data-ohos-scrolling");}'
+  + 'function begin(){lastScrollAt=nowMs();'
   + 'if(!host.hasAttribute("data-ohos-scrolling"))host.setAttribute("data-ohos-scrolling","1");'
-  + 'timer=setTimeout(end,120);}'
+  + 'if(!timer)timer=setTimeout(end,120);}'
   // 用 capture 在最外层收滚动事件，不依赖具体滚动容器在哪。
   + 'd.addEventListener("scroll",begin,{capture:true,passive:true});'
   + '})();';

@@ -1,23 +1,51 @@
 /** 网页输入框只接受用户主动聚焦，覆盖聊天、设置搜索和网页弹窗。 */
 export const CHAT_INPUT_FOCUS_JS: string = '(function(){'
   + 'if(window.__ohosInputFocus)return;window.__ohosInputFocus=1;'
-  + 'var intent=0,intentField=null,tabIntent=0;'
+  + 'var intent=0,intentField=null,tabIntent=0,amnesty=0;'
   + 'function editable(el){if(!el||!el.closest)return null;'
   + 'var field=el.closest("input,textarea,[contenteditable]:not([contenteditable=false])");'
   + 'if(field&&field.tagName==="INPUT"&&/^(button|submit|reset|checkbox|radio|range|color|file|image|hidden)$/i.test(field.type))return null;return field;}'
-  + 'function allowed(field){return field===intentField&&Date.now()-intent<1200||Date.now()-tabIntent<1200;}'
-  // 点击发送/提交按钮时不能在 pointerdown 阶段先 blur 输入框。
-  // blur 会让 ArkWeb 先收起输入法，部分移动端页面随后重建提交按钮，导致同一次触摸
-  // 没有机会继续派发 click，表现为“第一次只收键盘，第二次才发送”。
-  // 非操作控件仍保留主动失焦，避免点到空白处时键盘一直挡住页面。
-  + 'function action(el){return !!(el&&el.closest&&el.closest("button,a,[role=button],[type=submit],[data-testid*=send]"));}'
-  + 'document.addEventListener("pointerdown",function(e){intentField=e.isTrusted?editable(e.target):null;intent=intentField?Date.now():0;tabIntent=0;'
-  + 'var active=editable(document.activeElement);if(active&&active!==intentField&&!action(e.target))active.blur();},{capture:true,passive:true});'
-  + 'document.addEventListener("keydown",function(e){if(!e.isTrusted)return;if(e.key==="Tab")tabIntent=Date.now();'
+  // 【pointerdown 阶段绝不能先失焦（Stage 2 / P0-2）】
+  // 旧版 action() 只认 button/a/[role=button]/[type=submit]/send，点中 + 菜单里的
+  // [role=menuitem]、[data-radix-collection-item]、label（上传行）或 popper 包装层时，
+  // pointerdown 会把输入框 blur 掉：
+  //   ① ChatGPT 的 React onBlur 先跑，输入法开始收起；
+  //   ② Radix DismissableLayer 收到 focusOutside，在 click 派发之前就把菜单卸载；
+  //   ③ 随后的 touchend/click 落在已不存在的节点上 -> “第一次点击没反应，第二次才行”。
+  // 现在的规则：操作控件 + 浮层内部一律不 blur；普通空白区域仍然主动失焦（收起键盘）。
+  // ACTION：任何可点击/可选中的控件（含嵌套 <svg>/<span>，closest 会向上找）。
+  + 'var ACTION="button,a,[role=button],[role=menuitem],[role=menuitemradio],'
+  + '[role=menuitemcheckbox],[role=option],[role=tab],[role=switch],[role=checkbox],'
+  + '[aria-haspopup],[data-radix-collection-item],[data-testid*=composer],label,summary,[type=submit]";'
+  // OVERLAY：popover / dialog / menu / listbox 根节点，其内部任意节点都禁止触发 blur。
+  + 'var OVERLAY="[data-radix-popper-content-wrapper],[role=menu],[role=menubar],'
+  + '[role=dialog],[role=alertdialog],[role=listbox],[role=tooltip],[data-radix-portal],'
+  + '[data-headlessui-portal],[data-floating-ui-portal]";'
+  + 'function inAction(el){return !!(el&&el.closest&&el.closest(ACTION));}'
+  + 'function inOverlay(el){return !!(el&&el.closest&&el.closest(OVERLAY));}'
+  + 'function nowMs(){return (window.performance&&performance.now)?performance.now():Date.now();}'
+  // 给渲染减负脚本（MEASURED_RENDER_JS）用的“刚刚发生过交互”时间戳：
+  // 每次 pointerdown 只写一个属性，不做任何 DOM 查询。
+  + 'function markInteraction(){try{window.__ohosInteractionAt=nowMs();}catch(e){}}'
+  // 聚焦特赦：点过操作控件后的 800ms 内，页面脚本主动 focus() 不被拦截
+  // （例如“编辑消息”先挂载编辑器再 textarea.focus()）。没有手势的自动 focus 仍被拦截。
+  + 'function allowed(field){var t=Date.now();'
+  + 'return (field===intentField&&t-intent<1200)||t-tabIntent<1200||t-amnesty<800;}'
+  + 'document.addEventListener("pointerdown",function(e){'
+  + 'if(!e.isTrusted)return;markInteraction();'
+  + 'var t=e.target;intentField=editable(t);intent=intentField?Date.now():0;tabIntent=0;'
+  + 'var active=editable(document.activeElement);'
+  + 'if(!active||active===intentField)return;'
+  + 'if(inAction(t)||inOverlay(t)){amnesty=Date.now();return;}'
+  + 'active.blur();},{capture:true,passive:true});'
+  + 'document.addEventListener("keydown",function(e){if(!e.isTrusted)return;'
+  + 'if(e.key==="Tab")tabIntent=Date.now();'
   + 'else if(editable(e.target)){intentField=editable(e.target);intent=Date.now();}},true);'
   + 'var original=HTMLElement.prototype.focus;'
-  + 'HTMLElement.prototype.focus=function(){var field=editable(this);if(field&&!allowed(field))return;return original.apply(this,arguments);};'
-  + 'document.addEventListener("focusin",function(e){var field=editable(e.target);if(field&&!allowed(field))field.blur();},true);'
+  + 'HTMLElement.prototype.focus=function(){var field=editable(this);'
+  + 'if(field&&!allowed(field))return;return original.apply(this,arguments);};'
+  + 'document.addEventListener("focusin",function(e){var field=editable(e.target);'
+  + 'if(field&&!allowed(field))field.blur();},true);'
   + '})();';
 
 /**
@@ -26,9 +54,27 @@ export const CHAT_INPUT_FOCUS_JS: string = '(function(){'
  * 全部是静态 CSS：只在样式解析时参与一次规则匹配，滚动期间不产生任何
  * 布局读取、样式写入或事件监听，对帧率零开销。
  * touch-action:manipulation 只关掉双击缩放等待，不改变滚动方向与惯性。
+ *
+ * 【覆盖面（Stage 2 / P1-5）】旧版只覆盖 button/a/[role=button]，Radix 菜单项
+ * （div[role=menuitem]）、[aria-haspopup] 触发器、label 上传行、输入框都还带着
+ * Chromium 的 300ms 双击缩放等待 —— 这正是“菜单项第一下点着发虚”的来源。
+ * 这里补齐全部交互元素；**不能**用 *{touch-action:manipulation}，
+ * 代码块横向滚动、图片裁剪等手势面需要保留自己的 touch-action。
+ *
+ * 【注入时机】由 HOVER_FIX_JS 在 documentStart 注入（不再是 documentEnd）：
+ * 页面刚出现、onPageEnd 之前的第一次点击也能立刻享受零延迟。
  */
 export const TOUCH_RESPONSE_CSS: string =
-  'button,a,[role="button"]{touch-action:manipulation;}'
+  'a,button,[role="button"],[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"],'
+  + '[role="option"],[role="tab"],[role="switch"],[role="checkbox"],[aria-haspopup],'
+  + '[data-radix-collection-item],[data-testid*="composer"],'
+  + 'input,textarea,select,summary,label,[tabindex]{'
+  + 'touch-action:manipulation;-webkit-tap-highlight-color:transparent;}'
+  // 触摸端的 sticky :hover 不再做过渡动画（颜色瞬时切换，不会“粘住”一段动画）。
+  + '@media (hover:none){'
+  + 'a:hover,button:hover,[role="button"]:hover,[role="menuitem"]:hover,[aria-haspopup]:hover,'
+  + 'input:hover,textarea:hover,select:hover,summary:hover,[tabindex]:hover{'
+  + 'transition-duration:0s!important;transition-delay:0s!important;}}'
   + '@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto;}}';
 
 /**
@@ -56,6 +102,12 @@ export const TOUCH_RESPONSE_CSS: string =
  *   · 真正需要画的时候，transform 与 stroke-dashoffset 通过 requestAnimationFrame
  *     合并成"每帧最多一次"写入，快速下滑/回滑不会同步触发布局抖动；
  *   · 从未触发过下拉时，圆环 DOM 根本不会被创建（paint(0) 直接返回）。
+ *
+ * 【交互起点排除（Stage 2 / P2-12）】
+ *   旧版只排除输入框。从 composer（form）、+ 菜单、dialog、按钮、label 上往下拖
+ *   同样会点亮刷新圆环，甚至最终触发整页刷新、丢掉正在流式输出的回答。
+ *   现在 touchstart 先做一次 closest(SKIP)：命中交互控件/浮层就直接不跟踪，
+ *   每次触摸只多一次 closest（选择器已缓存，无布局、无样式读取）。
  *
  * 与 ArkTS 侧手势屏蔽的关系：
  *   onGestureRecognizerJudgeBegin 拦的是 PAN/DRAG/LONG_PRESS 手势识别器（原生侧），
@@ -99,7 +151,7 @@ export const PULL_REFRESH_JS: string = '(function(){'
   + '+"<circle cx=\\\"22\\\" cy=\\\"22\\\" r=\\\"18\\\" fill=\\\"none\\\" stroke=\\\"rgba(128,128,128,.28)\\\" stroke-width=\\\"3\\\"/>"'
   + '+"<circle id=\\\"ohos-pull-arc\\\" cx=\\\"22\\\" cy=\\\"22\\\" r=\\\"18\\\" fill=\\\"none\\\" stroke=\\\"#10a37f\\\" stroke-width=\\\"3\\\"'
   + ' stroke-linecap=\\\"round\\\" stroke-dasharray=\\\"113.1\\\" stroke-dashoffset=\\\"113.1\\\"'
-  + ' transform=\\\"rotate(-90 22 22)\\\" style=\\\"transition:stroke .15s linear\\\"/>"'
+  + ' transform=\\\"rotate(-90 22 22)\\\" style=\\\"transition:stroke .15s linear\\"/>"'
   + '+"</svg>";'
   // 挂到 body：documentElement 上若被站点设了 transform/filter 会形成层叠上下文，
   // 把 fixed 子元素关进去，看起来就是"元素存在但看不见"。
@@ -152,12 +204,16 @@ export const PULL_REFRESH_JS: string = '(function(){'
   // 统一走 pos() 归一化，touch 与 pointer 两条分支共用同一套坐标。
   + 'function pos(e){var t=e.touches&&e.touches.length?e.touches[0]:e;'
   + 'return {y:(t.clientY!==undefined?t.clientY:t.pageY),x:(t.clientX!==undefined?t.clientX:t.pageX)};}'
-  + 'function isEditable(tgt){'
-  + 'return !!(tgt&&tgt.closest&&tgt.closest("input,textarea,[contenteditable]:not([contenteditable=false])"));}'
+  // 交互起点（composer / 菜单 / 弹窗 / 按钮 / label / 输入框）不参与下拉刷新。
+  + 'var SKIP="form,input,textarea,select,button,a,label,summary,[role=button],'
+  + '[role=menuitem],[role=menu],[role=dialog],[role=listbox],[aria-haspopup],'
+  + '[data-radix-popper-content-wrapper],[data-testid*=composer],'
+  + '[contenteditable]:not([contenteditable=false])";'
+  + 'function isInteractive(tgt){return !!(tgt&&tgt.closest&&tgt.closest(SKIP));}'
   // 按下只记录坐标：滚动容器延迟到"确实在下拉"时再解析，
   // 普通点击/轻触不付任何 DOM 查询与 getComputedStyle 成本。
   + 'function beginAt(e,p){'
-  + 'if(isEditable(e.target)){tracking=false;return;}'
+  + 'if(isInteractive(e.target)){tracking=false;return;}'
   + 'tracking=true;armed=true;dy=0;startY=p.y;startX=p.x;box=null;}'
   + 'function moveTo(e,p){'
   // O(1) 早退：没有在跟踪（普通滚动/点击）直接返回，不碰 DOM。
@@ -212,12 +268,27 @@ export const PULL_REFRESH_JS: string = '(function(){'
 /**
  * 触摸设备的 hover/none 两个查询必须互斥；复用原生 MediaQueryList 的变化事件。
  *
+ * 【Stage 2 / P1-5 + P2-11：documentStart 注入触摸 CSS】
+ * 旧版只包裹 matchMedia，不注入任何样式，而且触摸 CSS 在 documentEnd 才注入 ——
+ * 页面出现后、onPageEnd 之前的第一次点击仍要付 300ms 双击缩放等待。
+ * 现在把 TOUCH_RESPONSE_CSS（JSON.stringify 转义，避免引号拼接错误）在
+ * documentStart 就写进 <head>，并给粗指针设备挂 html.ohos-touch；
+ * matchMedia 改写放在样式注入之后执行。
+ *
  * 开销说明：这里只包裹 window.matchMedia 一个函数，不注册任何滚动/触摸监听；
  * 页面不调用 matchMedia 时连函数体都不会执行，滚动期间零布局/绘制开销。
  */
 export const HOVER_FIX_JS: string = '(function(){'
   + 'if(window.__ohosHv)return;window.__ohosHv=1;'
+  + 'var d=document;'
+  + 'function inject(){try{'
+  + 'if(d.getElementById("ohos-touch-css"))return true;'
+  + 'var h=d.head||d.documentElement;if(!h)return false;'
+  + 'var s=d.createElement("style");s.id="ohos-touch-css";s.textContent=' + JSON.stringify(TOUCH_RESPONSE_CSS) + ';'
+  + 'h.appendChild(s);return true;}catch(e){return false;}}'
+  + 'if(!inject()){d.addEventListener("DOMContentLoaded",inject,{once:true});}'
   + 'var mm=window.matchMedia;if(!mm||!mm.call(window,"(pointer: coarse)").matches)return;'
+  + 'if(d.documentElement)d.documentElement.classList.add("ohos-touch");'
   + 'var wrap=function(q){var fixed=q;if(typeof q==="string")fixed=q'
   + '.replace(/\\(\\s*(?:any-)?hover\\s*:\\s*hover\\s*\\)/gi,"(pointer: fine)")'
   + '.replace(/\\(\\s*(?:any-)?hover\\s*:\\s*none\\s*\\)/gi,"(pointer: coarse)");'
