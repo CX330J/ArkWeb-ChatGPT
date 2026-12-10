@@ -87,14 +87,19 @@ export class NetworkWatcher {
   private static ssidRetryTimer: number = 0;
   /** Set once the one allowed SSID retry was spent for the current transition. */
   private static ssidRetryUsed: boolean = false;
+  private static transitionListener: (() => void) | null = null;
+  private static transitionPending: boolean = false;
+  private static lastNetId: number = 0;
 
   /** Start listening; idempotent, re-invocations only swap the listener. */
-  static start(listener: NetworkEnvironmentListener): void {
+  static start(listener: NetworkEnvironmentListener, onTransition?: () => void): void {
     NetworkWatcher.listener = listener;
+    NetworkWatcher.transitionListener = onTransition !== undefined ? onTransition : null;
     if (NetworkWatcher.netConnection !== null) {
       return;
     }
     NetworkWatcher.lastEnv = NetworkWatcher.queryCurrentEnvironment();
+    NetworkWatcher.lastNetId = NetworkWatcher.currentNetId();
     try {
       const net: connection.NetConnection = connection.createNetConnection();
       // Register the reference before register(): the callback is async, and
@@ -107,10 +112,10 @@ export class NetworkWatcher {
         NetworkWatcher.handleSystemEvent();
       });
       net.on('netLost', (handle: connection.NetHandle) => {
-        NetworkWatcher.handleSystemEvent();
+        NetworkWatcher.handleSystemEvent(true);
       });
       net.on('netUnavailable', () => {
-        NetworkWatcher.handleSystemEvent();
+        NetworkWatcher.handleSystemEvent(true);
       });
       net.register((err: Object) => {
         if (!err) {
@@ -145,6 +150,9 @@ export class NetworkWatcher {
   /** Stop all listeners and release system registrations. */
   static stop(): void {
     NetworkWatcher.listener = null;
+    NetworkWatcher.transitionListener = null;
+    NetworkWatcher.transitionPending = false;
+    NetworkWatcher.lastNetId = 0;
     NetworkWatcher.lastEnv = null;
     if (NetworkWatcher.debounceTimer !== 0) {
       clearTimeout(NetworkWatcher.debounceTimer);
@@ -210,7 +218,29 @@ export class NetworkWatcher {
   // internals
   // --------------------------------------------------------------------------
 
-  private static handleSystemEvent(): void {
+  static currentNetId(): number {
+    try {
+      return connection.getDefaultNetSync().netId;
+    } catch (err) {
+      return 0;
+    }
+  }
+
+  private static handleSystemEvent(forceBarrier: boolean = false): void {
+    const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+    const previous: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
+    const changed: boolean = forceBarrier || previous === null ||
+      env.networkKey !== previous.networkKey || env.online !== previous.online ||
+      NetworkWatcher.currentNetId() !== NetworkWatcher.lastNetId;
+    if (changed && !NetworkWatcher.transitionPending) {
+      NetworkWatcher.transitionPending = true;
+      // Safety is immediate; the old debounce is kept only for policy/SSID
+      // stabilization. Never wait 350–1200 ms before cutting old sockets.
+      const suspend: (() => void) | null = NetworkWatcher.transitionListener;
+      if (suspend !== null) {
+        suspend();
+      }
+    }
     NetworkWatcher.scheduleFire();
   }
 
@@ -307,13 +337,15 @@ export class NetworkWatcher {
   /** Emit the snapshot to the listener when it represents a real change. */
   private static publish(env: NetworkEnvironmentSnapshot, forced: boolean): void {
     const prev: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
-    if (!forced && prev !== null &&
+    if (!forced && !NetworkWatcher.transitionPending && prev !== null &&
       prev.networkKey === env.networkKey && prev.online === env.online) {
       // Nothing actually changed; keep lastEnv.detectedAt fresh but stay quiet.
       NetworkWatcher.lastEnv = env;
       return;
     }
     NetworkWatcher.lastEnv = env;
+    NetworkWatcher.lastNetId = NetworkWatcher.currentNetId();
+    NetworkWatcher.transitionPending = false;
     const listener: NetworkEnvironmentListener | null = NetworkWatcher.listener;
     if (listener === null) {
       return;
@@ -452,7 +484,7 @@ export class NetworkWatcher {
     try {
       wifiManager.on('wifiConnectionChange', (status: number) => {
         // 0 = disconnected, 1 = connected; both can flip the SSID.
-        NetworkWatcher.handleSystemEvent();
+        NetworkWatcher.handleSystemEvent(status === 0);
       });
       NetworkWatcher.wifiRegistered = true;
     } catch (err) {

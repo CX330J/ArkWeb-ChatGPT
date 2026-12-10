@@ -1,0 +1,147 @@
+/**
+ * Process-owned transport barrier. All ArkWeb HTTP(S), including DIRECT,
+ * enters this loopback proxy. Native socket shutdown preserves the DOM while
+ * closing existing CONNECT/WebSocket/SSE traffic during a network handoff.
+ */
+import { webview } from '@kit.ArkWeb';
+import mihomoNative from 'libmihomo.so';
+import { appLogger } from '../../core/logging/SafeLogger';
+
+export class WebEgressGate {
+  private static port: number = 0;
+  private static ingressApplied: boolean = false;
+  private static initializing: Promise<void> | null = null;
+  private static lastOpenedPort: number = -1;
+  private static waiting: boolean = false;
+  private static epoch: number = 0;
+
+  static generation(): number {
+    return WebEgressGate.epoch;
+  }
+
+  static isOpen(): boolean {
+    return WebEgressGate.lastOpenedPort >= 0;
+  }
+
+  static isWaitingForRoute(): boolean {
+    return WebEgressGate.waiting;
+  }
+
+  static isProtected(): boolean {
+    return WebEgressGate.ingressApplied;
+  }
+
+  static initialize(): Promise<void> {
+    if (WebEgressGate.ingressApplied) {
+      return Promise.resolve();
+    }
+    if (WebEgressGate.initializing !== null) {
+      return WebEgressGate.initializing;
+    }
+    const attempt: Promise<void> = WebEgressGate.applyIngress();
+    WebEgressGate.initializing = attempt;
+    attempt.then((): void => {
+      WebEgressGate.initializing = null;
+    }).catch((): void => {
+      WebEgressGate.initializing = null;
+    });
+    return attempt;
+  }
+
+  private static applyIngress(): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      try {
+        const port: number = mihomoNative.webEgressPort();
+        if (port <= 0) {
+          reject(new Error('本地网络保护入口启动失败'));
+          return;
+        }
+        WebEgressGate.port = port;
+        mihomoNative.webEgressBlock();
+        const config: webview.ProxyConfig = new webview.ProxyConfig();
+        config.clearImplicitRules();
+        // One HTTP proxy also tunnels HTTPS with CONNECT. Never install
+        // DIRECT fallback or bypass rules, including localhost defaults.
+        config.insertProxyRule('http://127.0.0.1:' + port.toString());
+        let expired: boolean = false;
+        const timer: number = setTimeout((): void => {
+          expired = true;
+          WebEgressGate.block();
+          reject(new Error('本地网络保护入口配置超时'));
+        }, 5000);
+        try {
+          webview.ProxyController.applyProxyOverride(config, (): void => {
+            clearTimeout(timer);
+            if (expired) {
+              return;
+            }
+            WebEgressGate.ingressApplied = true;
+            appLogger.info('WebEgressGate', 'ingress ready=1');
+            resolve();
+          });
+        } catch (err) {
+          clearTimeout(timer);
+          reject(new Error('本地网络保护入口配置失败'));
+        }
+      } catch (err) {
+        reject(new Error('本地网络保护模块不可用'));
+      }
+    });
+  }
+
+  /** Native and synchronous: invalidates socket workers before returning. */
+  static block(): void {
+    if (WebEgressGate.isOpen() || WebEgressGate.waiting) {
+      WebEgressGate.epoch++;
+    }
+    WebEgressGate.waiting = false;
+    if (WebEgressGate.port > 0) {
+      mihomoNative.webEgressBlock();
+      if (WebEgressGate.lastOpenedPort >= 0) {
+        appLogger.info('WebEgressGate', 'transport blocked');
+        WebEgressGate.lastOpenedPort = -1;
+      }
+    }
+  }
+
+  static beginHandoff(): void {
+    WebEgressGate.epoch++;
+    WebEgressGate.waiting = WebEgressGate.ingressApplied;
+    WebEgressGate.lastOpenedPort = -1;
+    if (WebEgressGate.port > 0) {
+      mihomoNative.webEgressBlock(WebEgressGate.waiting);
+    }
+    appLogger.info('WebEgressGate', 'cut epoch=' + WebEgressGate.epoch.toString());
+  }
+
+  /**
+   * Called only by the coordinator's authoritative gate projection.
+   * Repeating an allowed route does not disconnect existing streams.
+   */
+  static open(proxyRequired: boolean, mixedPort: number, directNetworkId: number): boolean {
+    if (!WebEgressGate.ingressApplied) {
+      return false;
+    }
+    const port: number = proxyRequired ? mixedPort : 0;
+    if (!proxyRequired && (!Number.isInteger(directNetworkId) || directNetworkId <= 0)) {
+      WebEgressGate.block();
+      return false;
+    }
+    if (proxyRequired && (!Number.isInteger(port) || port <= 0 || port > 65535)) {
+      WebEgressGate.block();
+      return false;
+    }
+    const opened: boolean = mihomoNative.webEgressRoute(port, directNetworkId);
+    WebEgressGate.waiting = false;
+    if (!opened) {
+      WebEgressGate.block();
+      return false;
+    }
+    if (opened && WebEgressGate.lastOpenedPort !== port) {
+      WebEgressGate.lastOpenedPort = port;
+      appLogger.info('WebEgressGate', 'route opened mode=' + (port === 0 ? 'direct' : 'proxy')
+        + ' epoch=' + WebEgressGate.epoch.toString());
+    }
+    return opened;
+  }
+}

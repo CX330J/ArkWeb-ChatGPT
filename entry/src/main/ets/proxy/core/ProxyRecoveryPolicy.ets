@@ -54,6 +54,14 @@ export function computeProxyGateView(initialized: boolean, proxyRequired: boolea
     };
     return booting;
   }
+  if (snapshot.networkTransitionPending === true) {
+    const switching: ProxyGateView = {
+      ready: false,
+      statusText: '网络切换中，已暂时阻断旧出口…',
+      errorText: snapshot.state === ProxyRuntimeState.ERROR ? snapshot.lastError : ''
+    };
+    return switching;
+  }
   if (!proxyRequired) {
     const direct: ProxyGateView = { ready: true, statusText: '', errorText: '' };
     return direct;
