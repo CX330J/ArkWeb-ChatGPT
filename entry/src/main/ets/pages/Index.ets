@@ -9,18 +9,20 @@ import { DownloadConfirmDialog } from '../component/DownloadConfirmDialog'
 import { IAbstractDownloadHandler } from '../delegate/IWebDownloadFile'
 import { EmitterUtil, EmitterCallback } from '../utiles/EmitterUtil'
 import { OAuthSheet } from '../component/OAuthSheet'
-// Mihomo 代理内核封装（阶段 1：仅验证 Go c-shared 内核能否 dlopen）。
-// 独立成模块，避免把 NAPI 相关代码混进这个已经很长的页面文件。
-// 代理 UI 与状态：浮窗（贴右边缘三段式交互）+ 设置面板 + 管理器
-import { ProxyFab } from '../component/ProxyFab';
-import { ProxySettingsPanel } from '../component/ProxySettingsPanel';
-import { ProxyManager, ProxyState, OpResult } from '../mihomo/ProxyManager';
-import { AutoSelect, AutoSelectResult, ProxyHealth } from '../mihomo/AutoSelect';
-import { BackgroundKeeper } from '../mihomo/BackgroundKeeper';
-import { NetworkWatcher } from '../mihomo/NetworkWatcher';
-import { ProxySettingsStore, ProxySettings, defaultProxySettings } from '../mihomo/ProxySettings';
-import { Subscriptions } from '../mihomo/Subscriptions';
-import { SubscriptionUpdater } from '../mihomo/SubscriptionUpdater';
+// ===== Stage 3: ArkWeb-Muse 1:1 shell =====
+// AppCoordinator 持有全部非 UI 服务（核心服务 / HUKS / 账号仓库 / 会话隔离 /
+// 代理管理器 / 订阅 / 指纹脚本 / 下载），每次状态迁移后推送一份不可变
+// AppUiSnapshot；本页只做投影与转发。EntryAbility.onCreate 已预载同一个实例。
+import { AppCoordinator, AppUiSnapshot, buildDefaultAppUiSnapshot } from '../app/AppCoordinator';
+import { ControlHubModalHost, FingerprintSheetHost, SubscriptionSheetHost } from '../app/ShellPanels';
+import { HubTab, isFingerprintSelfTestUrl } from '../ui/hub/ControlHubSheet';
+import { EdgeControlPill } from '../ui/shell/EdgeControlPill';
+import { MuseAccountProfile } from '../contracts/ProfileContracts';
+import { ProxyRuntimeState } from '../contracts/ProxyContracts';
+import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
+import { fingerprintSheetTitle } from '../ui/accounts/FingerprintDetailSheet';
+import { setProxyUiDark } from '../ui/proxy/ProxyUiModels';
+import { Palette, getPalette } from '../ui/theme/DesignTokens';
 import { CHAT_INPUT_FOCUS_JS, HOVER_FIX_JS, PULL_REFRESH_JS } from '../component/WebInteractionScripts';
 import { PASSIVE_ROOT_LISTENERS_JS, MEASURED_RENDER_JS, SCROLL_PERF_JS, SIDEBAR_SCROLL_CSS } from '../component/WebPerformanceScripts';
 // 120Hz 交互窗口：onTouch 采样驱动的 displaySync 泵（零 onScroll IPC）。
@@ -468,6 +470,20 @@ class ContextMenuState {
   imageUrl: string = '';
 }
 
+/** Empty WebLoadState used before the first navigation callback lands. */
+function buildEmptyWebLoadState(): WebLoadState {
+  const state: WebLoadState = {
+    currentUrl: '', title: '', progress: 0, isLoading: false,
+    canGoBack: false, canGoForward: false, hasError: false, errorDescription: ''
+  };
+  return state;
+}
+
+/** Width threshold (vp) below which the Control Hub renders as a bottom sheet. */
+const PHONE_BREAKPOINT_VP: number = 700;
+/** Dock width of the tablet/2in1 Control Hub panel (vp). */
+const TABLET_HUB_WIDTH_VP: number = 380;
+
 
 @Entry
 @Component
@@ -504,6 +520,8 @@ struct WebComponent {
   // benchMode 时加载 rawfile 基准页；onConsole 只在 benchMode 下注册（见 BenchConsoleModifier），
   // 正常启动不会让页面 console 消息跨桥。
   private benchMode: boolean = false;
+  // 热启动（onNewWant --ps benchMode 1/0）通过 AppStorage 通知本页切换。
+  @StorageProp('benchMode') @Watch('onBenchModeFlagChanged') benchModeFlag: boolean = false;
   private benchConsoleModifier: BenchConsoleModifier = new BenchConsoleModifier(false);
   // 下载委托按需创建：页面构造期不再求值 WebDownloadFileImpl
   webDownloadFile: IAbstractDownloadHandler | undefined = undefined;
@@ -538,68 +556,42 @@ struct WebComponent {
   // 系统状态栏高度（px）。EntryAbility 在 loadContent 之前写入 AppStorage，首帧即可读到。
   // 用于给页面容器加顶部让位，避免网页顶栏画到状态栏上（真机实测必须显式让位，隐式安全区不生效）。
   @StorageProp('insets.top') insetsTopPx: number = 0;
-  // 系统深浅色。代理浮窗与设置面板靠它切换配色 —— 它们叠在网页之上，
+  // 底部安全区 / 窗口尺寸 / 软键盘高度（px，EntryAbility 发布）。
+  // EdgeControlPill 需要 vp 值，统一在下面的 *Vp() 方法里换算。
+  @StorageProp('insets.bottom') insetsBottomPx: number = 0;
+  @StorageProp('win.widthPx') winWidthPx: number = 0;
+  @StorageProp('win.heightPx') winHeightPx: number = 0;
+  @StorageProp('ime.heightPx') imeHeightPx: number = 0;
+  // 系统深浅色。浮窗 / 三页签面板 / 半模态都叠在网页之上，
   // 若写死浅色，在深色模式的 ChatGPT 页面上会非常刺眼（实测过）。
-  @StorageProp('sys.isDark') sysIsDark: boolean = false;
-  // 代理浮窗与设置面板的状态。
-  // proxyState 用 @State 承载：它的变化只影响浮窗颜色与文案，
-  // 而浮窗是 Stack 的独立子节点，不会连带重建 Web 子树。
-  @State proxyState: ProxyState = ProxyState.IDLE;
-  @State proxyPanelVisible: boolean = false;
-  private proxyStartupReady: boolean = false;
+  @StorageProp('sys.isDark') @Watch('onSysDarkChanged') sysIsDark: boolean = false;
+  // ===== Stage 3: AppCoordinator 投影 =====
+  // 每次 coordinator.publish() 推一份新的不可变快照；本页只读它，不写。
+  @State @Watch('onUiChanged') ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
+  /** Control Hub 半模态/侧栏是否可见（手机 <700vp 走 bindSheet）。 */
+  @State @Watch('onHubVisibleChanged') hubVisible: boolean = false;
+  /** 三页签当前页（账号 / 代理 / 高级），与 ControlHubModalHost 双向绑定。 */
+  @State hubTab: HubTab = HubTab.ACCOUNTS;
+  /** 指纹详情半模态。 */
+  @State fpVisible: boolean = false;
+  @State fpProfileId: string = '';
+  /** 订阅管理半模态。 */
+  @State subVisible: boolean = false;
+  /** 网页加载状态投影（hub 头部前进/后退按钮 + 指纹自检页顶栏用）。 */
+  @State webLoadState: WebLoadState = buildEmptyWebLoadState();
+  /** 进程共享 coordinator：EntryAbility.onCreate 已预载，这里只 join。 */
+  private readonly coordinator: AppCoordinator = AppCoordinator.acquireShared();
+  private coordinatorUnsub: (() => void) | null = null;
+  /**
+   * 上一次快照里的 webMountKey。账号切换会 bump 它：本页没有 keyed <Web>
+   * 重挂载，所以在变化时主动把 Web 导航到新账号的 lastUrl（或主站）。
+   */
+  private lastWebMountKey: string = '';
   private initialNavigationStarted: boolean = false;
   private pageDisposed: boolean = false;
-  /** 上一次看到的代理状态，用来区分"刚启动"和"运行中换节点"。 */
-  private lastProxyState: ProxyState = ProxyState.IDLE;
-  private readonly proxyListener = (state: ProxyState, routeChanged: boolean): void => {
-    if (this.pageDisposed) { return; }
-    const previous: ProxyState = this.lastProxyState;
-    this.lastProxyState = state;
-    this.proxyState = state;
-    // 代理起来才需要健康探测；关掉代理就停掉，避免空转探测。
-    if (state === ProxyState.RUNNING) {
-      this.startLinkHealth();
-    } else {
-      ProxyHealth.stop();
-      ProxyHealth.reset();
-    }
-    if (routeChanged && this.webAttached && this.initialNavigationStarted) {
-      // RUNNING -> RUNNING 才是"换节点"；STARTING -> RUNNING 是代理刚起来，
-      // 这时无论设置如何都必须刷新，否则页面上的长连接还停留在旧出口。
-      const isSwitch: boolean = previous === ProxyState.RUNNING;
-      if (isSwitch && !this.proxySettings.refreshAfterSwitch) { return; }
-      // 后台不重载：onPageShow 恢复页面时会重新建连；在后台刷新只是把
-      // CPU 和流量花在用户看不见的页面上。标记一下，回到前台再补。
-      if (!this.pageVisible) {
-        this.reloadPendingAfterShow = true;
-        return;
-      }
-      // 现在就要刷新了，之前挂起的补刷作废，避免回到前台再白刷一次。
-      this.reloadPendingAfterShow = false;
-      try {
-        // 网络错误页需要回到失败前的地址；正常页面 refresh 保留 SPA 当前会话地址。
-        const current: string = this.controller.getUrl();
-        if (/^https?:\/\//i.test(current)) { this.controller.refresh(); }
-        else { this.controller.loadUrl(this.currentUrl); }
-      } catch (err) { console.error('代理切换后重载失败:', JSON.stringify(err)); }
-    }
-  };
-
-  private async restoreProxyAtStartup(): Promise<void> {
-    try {
-      await this.loadProxySettings();
-      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      // restore -> enable -> startCore 会登记 pendingAutoSelect，
-      // enable 返回后异步跑自动选路；这里不再补一次（否则启动会测速两遍）。
-      await ProxyManager.restore(ctx);
-    } finally {
-      this.proxyStartupReady = true;
-      if (!this.pageDisposed && this.webAttached && !this.initialNavigationStarted) {
-        this.initialNavigationStarted = true;
-        this.applyUaAndLoad();
-      }
-    }
-  }
+  /** 组合后的 documentStart 脚本缓存（coordinator 快照变化时才重建）。 */
+  private composedStartScriptsCache: Array<ScriptItem> | null = null;
+  private composedStartScriptsSource: Array<ScriptItem> | null = null;
   private previewController: webview.WebviewController = new webview.WebviewController();
   private popupController: webview.WebviewController | undefined = undefined;
   uiContext: UIContext = this.getUIContext();
@@ -608,166 +600,243 @@ struct WebComponent {
   /** 下拉刷新冷却：避免用户连续下拉把页面反复重载（每次重载都会丢失当前流式输出）。 */
   private lastPullRefreshAt: number = 0;
   private readonly pullRefreshCooldownMs: number = 3000;
-  // 自动换路状态：避免"探测失败 -> 换节点 -> 刷新"在短时间内反复触发
-  private autoSwitchInFlight: boolean = false;
-  private lastAutoSwitchAt: number = 0;
-  private readonly autoSwitchCooldownMs: number = 45000;
-  /** 手动选节点后的保护期：这段时间内不做自动换路，尊重用户的选择。 */
-  private readonly manualSelectGraceMs: number = 120000;
-  private proxySettings: ProxySettings = defaultProxySettings();
   /** 回到前台后第一次 onPageShow 已完成（AbilityStage 已预连接，不必重复）。 */
   private firstShowDone: boolean = false;
-  /** 网络恢复触发的修复最近一次时间，用来去抖（Wi-Fi/蜂窝切换会连发多次）。 */
-  private lastNetRecoverAt: number = 0;
-  private readonly netRecoverDebounceMs: number = 5000;
-  /** 页面当前是否可见。健康探测 / 自动换路只在可见时运行，后台不应占用 CPU。 */
+  /** 页面当前是否可见。下拉刷新/自动重载只在可见时执行。 */
   private pageVisible: boolean = true;
-  /** 后台期间发生过"换节点应刷新"，回到前台补做一次。 */
-  private reloadPendingAfterShow: boolean = false;
-  /** 进入后台的时刻；0 表示当前在前台。用来决定回前台时要不要重新下发代理设置。 */
-  private hiddenAt: number = 0;
-  /** 是否曾经进过后台。冷启动的第一次 onPageShow 不该重新下发代理设置。 */
-  private everHidden: boolean = false;
-  /**
-   * 后台超过这个时长才重新下发 ArkWeb 代理设置。
-   * 重新下发会重置 ArkWeb 的网络栈，可能打断正在流式输出的回复；
-   * 短暂切一下（回消息、看时间）代理设置根本没被系统动过，没必要付这个代价。
-   */
-  private readonly reapplyProxyAfterMs: number = 30000;
+
+  // ==================== Stage 3: coordinator 投影与 Web 导航 ====================
+
+  /** 系统深浅色变化：同步代理 UI 调色板（与 ArkWeb-Muse 参考实现一致）。 */
+  private onSysDarkChanged(): void {
+    setProxyUiDark(this.sysIsDark);
+  }
 
   /**
-   * 读取代理设置。自动选路 / 健康探测 / 后台保活都受这些开关控制，
-   * 每次生命周期切换都重新读一次，用户在面板里改了立刻生效。
+   * benchMode 热切换（EntryAbility.onNewWant 带 --ps benchMode 0/1）。
+   * 冷启动路径由 aboutToAppear 直接读取；这里只处理页面已存在的情况：
+   * 切换 onConsole 注册并立即导航到目标页面。
    */
-  private async loadProxySettings(): Promise<void> {
+  private onBenchModeFlagChanged(): void {
+    const next: boolean = this.benchModeFlag === true;
+    if (next === this.benchMode) {
+      return;
+    }
+    this.benchMode = next;
+    this.benchConsoleModifier = new BenchConsoleModifier(next);
+    const target: string = next ? BENCH_PAGE_URL : url;
+    this.currentUrl = target;
+    if (this.webAttached && !this.pageDisposed) {
+      // Same one-frame defer as the profile remount: the bench script list /
+      // onConsole modifier must be applied before the document starts.
+      setTimeout((): void => {
+        if (this.pageDisposed || !this.webAttached) {
+          return;
+        }
+        try {
+          this.controller.loadUrl(target);
+        } catch (err) {
+          console.error('benchMode 切换导航失败:', JSON.stringify(err));
+        }
+      }, 50);
+    }
+    this.perfMark('benchModeSwitch', next ? '1' : '0');
+  }
+
+  /** Hub 打开/关闭：关闭期间 coordinator 跳过纯流量 tick 的 UI 发布。 */
+  private onHubVisibleChanged(): void {
+    this.coordinator.setHubVisible(this.hubVisible);
+  }
+
+  /**
+   * 新快照到达。
+   *
+   * webMountKey 变化 = 账号/指纹切换（coordinator 内部 remountWebHost）：
+   * 本页的 <Web> 不重建，改为加载目标账号的 lastUrl（空则主站）。
+   * 旧账号的 OAuth 弹窗/上下文菜单必须一起收掉，避免跨账号泄漏。
+   */
+  private onUiChanged(): void {
+    const key: string = this.ui.webMountKey;
+    if (key === this.lastWebMountKey) {
+      return;
+    }
+    const firstSeen: boolean = this.lastWebMountKey.length === 0;
+    this.lastWebMountKey = key;
+    if (firstSeen) {
+      return;
+    }
+    // Tear down every overlay belonging to the OUTGOING account.
+    this.oauthVisible = false;
+    this.popupController = undefined;
+    this.hideMenu();
+    if (!this.webAttached || this.pageDisposed || this.benchMode) {
+      return;
+    }
+    const profile: MuseAccountProfile = this.ui.activeProfile;
+    const target: string = profile.lastUrl.length > 0 ? profile.lastUrl : url;
+    // Cold start: init() bumps webMountKey once after bootstrap, while the
+    // first document (chatgpt.com) is already loading. Reloading it for the
+    // same URL would double the startup navigation for no visible gain, so
+    // only navigate when the target actually differs. A real account switch
+    // first loads about:blank, so the live document is blank and we DO load.
+    let liveUrl: string = '';
     try {
-      await ProxySettingsStore.init(this.context);
-      this.proxySettings = await ProxySettingsStore.load();
+      liveUrl = this.controller.getUrl();
     } catch (err) {
-      this.proxySettings = defaultProxySettings();
+      // controller 未绑定：按需要导航处理
+    }
+    const liveBlank: boolean = liveUrl.length === 0 || liveUrl === 'about:blank';
+    if (!liveBlank && this.currentUrl === target) {
+      return;
+    }
+    this.currentUrl = target;
+    // Defer one frame: the new documentStart script list (fingerprint +
+    // localStorage restore) is applied to the <Web> during the rebuild that
+    // follows this state change. Loading synchronously here could start the
+    // new document with the OUTGOING script list.
+    setTimeout((): void => {
+      if (this.pageDisposed || !this.webAttached) {
+        return;
+      }
+      try {
+        this.controller.loadUrl(target);
+        this.perfMark('profileRemountLoad', target);
+      } catch (err) {
+        console.error('账号切换后加载失败:', JSON.stringify(err));
+      }
+    }, 50);
+  }
+
+  private pxToVp(px: number): number {
+    if (!Number.isFinite(px) || px <= 0) {
+      return 0;
+    }
+    try {
+      return this.uiContext.px2vp(px);
+    } catch (err) {
+      return px / FALLBACK_DENSITY;
     }
   }
 
-  /**
-   * 系统网络恢复（换 Wi-Fi、断网重连、飞行模式关闭）时的修复。
-   *
-   * 为什么需要：内核到节点的长连接会随网络切换全部失效，而应用侧状态仍是 RUNNING，
-   * 页面只会表现为"请求一直失败"。等健康探测的下一轮（默认 60 秒）太慢，
-   * 用户体感就是"换了个 Wi-Fi 就再也连不上，得重启应用"。
-   *
-   * 做三件事：确认内核还活着（recover）、重新下发 ArkWeb 代理设置、刷新待补的重载。
-   * 不去做测速选路：网络刚恢复时所有节点都在重新建连，此刻测速结果不可信，
-   * 选出来的节点下一分钟可能又变差。交给常规的健康探测与自动换路。
-   */
-  private onNetworkRecovered(): void {
-    if (this.pageDisposed) {
-      return;
-    }
-    const now: number = Date.now();
-    if (now - this.lastNetRecoverAt < this.netRecoverDebounceMs) {
-      return;
-    }
-    this.perfMark('netRecovered');
-    if (ProxyManager.getState() !== ProxyState.RUNNING) {
-      return;
-    }
-    // 后台不修复：onPageShow 本来就会 recover，在后台还可能触发一次
-    // 重建内核 + 自动选路（十几秒的测速），白白占用后台 CPU。
-    // 注意这里**不能先更新 lastNetRecoverAt**：去抖是为"连发事件"准备的，
-    // 若后台这次就把窗口用掉，紧接着回到前台后的第一个事件会被丢掉。
-    if (!this.pageVisible) {
-      this.reloadPendingAfterShow = true;
-      return;
-    }
-    this.lastNetRecoverAt = now;
-    ProxyManager.recover(this.context, true).then((recovered: OpResult) => {
-      if (this.pageDisposed || !recovered.ok) {
-        return;
+  private topInsetVp(): number {
+    return this.pxToVp(this.insetsTopPx);
+  }
+
+  private bottomInsetVp(): number {
+    return this.pxToVp(this.insetsBottomPx);
+  }
+
+  private screenWidthVp(): number {
+    const vp: number = this.pxToVp(this.winWidthPx);
+    return vp > 0 ? vp : 400;
+  }
+
+  private screenHeightVp(): number {
+    const vp: number = this.pxToVp(this.winHeightPx);
+    return vp > 0 ? vp : 800;
+  }
+
+  private imeHeightVp(): number {
+    return this.pxToVp(this.imeHeightPx);
+  }
+
+  private palette(): Palette {
+    return getPalette(this.sysIsDark);
+  }
+
+  /** 网页加载状态统一入口：更新本页投影并同步给 coordinator（捕获/通知用）。 */
+  private refreshWebLoadState(isLoading: boolean, hasError: boolean, description?: string): void {
+    let canGoBack: boolean = false;
+    let canGoForward: boolean = false;
+    if (this.webAttached) {
+      try {
+        canGoBack = this.controller.accessStep(-1);
+        canGoForward = this.controller.accessStep(1);
+      } catch (err) {
+        // controller 未绑定（17100001）：保持 false
       }
-      this.flushPendingReload();
-    }).catch(() => {});
+    }
+    const state: WebLoadState = {
+      currentUrl: this.currentUrl,
+      title: '',
+      progress: isLoading ? 50 : 100,
+      isLoading: isLoading,
+      canGoBack: canGoBack,
+      canGoForward: canGoForward,
+      hasError: hasError,
+      errorDescription: description !== undefined ? description : ''
+    };
+    this.webLoadState = state;
+    try {
+      this.coordinator.noteWebLoadState(state);
+    } catch (err) {
+      console.error('noteWebLoadState异常:', JSON.stringify(err));
+    }
+  }
+
+  /** Hub 头部的前进/后退/刷新/主页/指纹自检命令。 */
+  private handleNavCommand(command: WebNavCommand): void {
+    if (!this.webAttached) {
+      return;
+    }
+    try {
+      if (command === WebNavCommand.BACK) {
+        if (this.controller.accessStep(-1)) {
+          this.controller.backward();
+        }
+      } else if (command === WebNavCommand.FORWARD) {
+        if (this.controller.accessStep(1)) {
+          this.controller.forward();
+        }
+      } else if (command === WebNavCommand.RELOAD) {
+        this.controller.refresh();
+      } else if (command === WebNavCommand.HOME) {
+        this.currentUrl = url;
+        this.controller.loadUrl(url);
+      } else if (command === WebNavCommand.OPEN_FP_TEST) {
+        const fpUrl: string = 'resource://rawfile/fp_selftest.html';
+        this.currentUrl = fpUrl;
+        this.controller.loadUrl(fpUrl);
+      }
+      this.perfMark('navCommand', command);
+    } catch (err) {
+      console.error('导航命令失败 ' + command + ':', JSON.stringify(err));
+    }
+    this.refreshWebLoadState(false, false);
+  }
+
+  /** True only while the local fingerprint self-test page is on screen. */
+  private selfTestBarVisible(): boolean {
+    return isFingerprintSelfTestUrl(this.webLoadState.currentUrl);
   }
 
   /**
-   * 启动时的自动选路不在这里单独触发。
-   *
-   * ProxyManager.enable / restartIfRunning 已经在释放 busy 之后异步跑了一次
-   * （见 runPendingAutoSelect），覆盖了"冷启动恢复"、"用户开启代理"、"切换订阅"三条路径；
-   * 页面再调一次只会让同一轮测速排队，没有额外收益。
+   * 组合 documentStart 注入：coordinator 的指纹脚本 + localStorage 恢复脚本
+   * 必须最先执行（早于网页任何脚本），随后才是本页的被动监听/聚焦/主题补丁。
+   * 源数组由 coordinator 在账号切换时整体替换，用引用相等做缓存键。
    */
+  private composedStartScripts(): Array<ScriptItem> {
+    if (this.benchMode) {
+      return BENCH_START_SCRIPTS;
+    }
+    const source: Array<ScriptItem> = this.ui.documentStartScripts;
+    if (this.composedStartScriptsSource === source && this.composedStartScriptsCache !== null) {
+      return this.composedStartScriptsCache;
+    }
+    const out: Array<ScriptItem> = [];
+    for (let i = 0; i < source.length; i++) {
+      out.push(source[i]);
+    }
+    for (let i = 0; i < DOC_START_SCRIPTS.length; i++) {
+      out.push(DOC_START_SCRIPTS[i]);
+    }
+    this.composedStartScriptsSource = source;
+    this.composedStartScriptsCache = out;
+    return out;
+  }
 
-  /**
-   * 链路劣化时的自愈：重新测速选一个更优节点，换完刷新。
-   * 仅在"链路确实不通"时触发（ProxyHealth 连续失败），不是定期无脑换路。
-   * 有冷却时间，避免在"两个都很差"的节点之间来回跳。
-   */
-  private onLinkDegraded(): void {
-    if (this.pageDisposed || this.autoSwitchInFlight) {
-      return;
-    }
-    if (!this.proxySettings.autoSwitchOnDegrade) {
-      return;
-    }
-    const now: number = Date.now();
-    if (now - this.lastAutoSwitchAt < this.autoSwitchCooldownMs) {
-      return;
-    }
-    // 用户刚手动选过节点：短期内不要被自动逻辑覆盖，否则"点了不生效"。
-    if (now - ProxyManager.getLastManualSelectAt() < this.manualSelectGraceMs) {
-      return;
-    }
-    this.lastAutoSwitchAt = now;
-    this.autoSwitchInFlight = true;
-    this.perfMark('linkDegraded', 'start auto switch');
-    // 先确认内核还活着。内核死了的情况下测速会全部失败，此时换节点毫无意义，
-    // 必须先重建内核；内核正常时 recover 只是一次本地请求，几乎无成本。
-    ProxyManager.recover(this.context).then((recovered: OpResult) => {
-      if (this.pageDisposed) {
-        this.autoSwitchInFlight = false;
-        return;
-      }
-      if (!recovered.ok) {
-        // 重建失败时不要把 inFlight 永远钉住，否则之后再也不会自愈。
-        this.autoSwitchInFlight = false;
-        this.perfMark('recoverFailed', recovered.error ?? '');
-        return;
-      }
-      // 【负载均衡出口不参与应用层换路】
-      // 用户选择「应用 · 负载均衡 · XX」时，节点切换由内核按健康检查自己做：
-      // 挂了就踢出轮转、下次连接自动换一个，全程无感。
-      // 应用层再插一手只会把出口从"组"改成"单个节点"，均衡失效，
-      // 并且 select 会清连接、发 routeChanged，把网页刷掉 —— 正是用户明确不要的。
-      // 内核已经死掉的情况前面 recover 已经处理过，这里只是不改出口。
-      return ProxyManager.routeUsesBalance().then((balanced: boolean) => {
-        if (this.pageDisposed) {
-          this.autoSwitchInFlight = false;
-          return;
-        }
-        if (balanced) {
-          this.autoSwitchInFlight = false;
-          this.perfMark('autoSwitch', 'skipped: balance group');
-          return;
-        }
-        return AutoSelect.run(this.context).then((result: AutoSelectResult) => {
-          this.autoSwitchInFlight = false;
-          if (this.pageDisposed) {
-            return;
-          }
-          this.perfMark('autoSwitch', (result.ok ? result.node + ' ' + result.latencyMs.toString() + 'ms' :
-            'failed ' + (result.error ?? '')));
-          // 出口真的换了才补一次刷新；"保持当前"不刷新。
-          // 健康探测触发的换路里 previous 已经是 RUNNING，proxyListener 会按设置刷新；
-          // 但冷启动/回前台的第一轮选路不走 proxyListener（它只在 routeChanged 时发），
-          // 这里补上，避免页面还挂在旧出口上。
-          if (result.ok && result.routeChanged === true && this.proxySettings.refreshAfterSwitch) {
-            this.reloadAfterRouteChange();
-          }
-        });
-      });
-    }).catch((err: Object) => {
-      this.autoSwitchInFlight = false;
-      console.error('自动换路异常: ' + JSON.stringify(err));
-    });
+  private composedEndScripts(): Array<ScriptItem> {
+    return this.benchMode ? BENCH_END_SCRIPTS : DOC_END_SCRIPTS;
   }
   // JS 桥配置对象提到成员字段（不再写在 build() 内联位置）。
   // 【如实说明收益】bindPopup/bindSheet 已经移出 Web 节点，Web 节点不再位于任何 @State 的更新路径上，
@@ -935,35 +1004,15 @@ struct WebComponent {
   }
 
   /**
-   * 渲染进程退出后的重载入口：代理仍在运行时先复核再重载。
+   * 渲染进程退出后的重载入口。
    *
-   * 渲染进程退出会连带重建 ArkWeb 的网络栈，应用级代理设置可能丢失；
-   * 若只重载不复查，页面会在"代理已失效"的网络栈上加载，表现为错误页/白屏。
-   * ProxyManager.recover(ctx, true) 内部先探测本地内核：
-   *   · 内核活着 -> 幂等重下发应用级代理设置（代价一次 IPC）；
-   *   · 内核死了 -> 重建内核后再下发。
-   * 复核失败也照常重载：宁可先给用户一个可交互的错误页，也不要把页面永远挂在白屏。
-   * 不阻塞主线程：recover 是异步的，探测本身是 127.0.0.1 的短请求。
+   * Stage 3: proxy acquisition/recovery is owned by AppCoordinator (the
+   * manager re-applies the application proxy on its own lifecycle events), so
+   * the page only has to reload. Kept as a separate entry point because the
+   * visibility gate / render-exit backoff call it from several paths.
    */
   private reloadAfterRenderExitChecked(): void {
-    if (ProxyManager.getState() !== ProxyState.RUNNING) {
-      this.reloadAfterRenderExit();
-      return;
-    }
-    this.perfMark('renderProxyRecheck');
-    ProxyManager.recover(this.context, true).then((recovered: OpResult) => {
-      if (this.pageDisposed) {
-        return;
-      }
-      if (!recovered.ok) {
-        this.perfMark('renderProxyRecheckFail', recovered.error ?? '');
-      }
-      this.reloadAfterRenderExit();
-    }).catch(() => {
-      if (!this.pageDisposed) {
-        this.reloadAfterRenderExit();
-      }
-    });
+    this.reloadAfterRenderExit();
   }
 
   // 文件选择被取消/异常时的收尾：回填空列表让网页的 <input type=file> 结束等待态。
@@ -993,7 +1042,7 @@ struct WebComponent {
     }
     this.currentUrl = this.coldStartUrl;
     // controller 尚未绑定：只记录目标 URL，首次加载统一由 onControllerAttached 发起
-    if (!this.webAttached || !this.proxyStartupReady) {
+    if (!this.webAttached) {
       return;
     }
     try {
@@ -1030,8 +1079,14 @@ struct WebComponent {
       };
       // 代理运行时让原生下载也走本地内核：ArkWeb 的 ProxyController 只覆盖 Web 组件，
       // http.createHttp 需要显式传 usingProxy，否则图片会直连（被墙时保存必然失败）。
-      const proxyOption: http.HttpProxy | undefined = ProxyManager.getHttpProxyOption();
-      if (proxyOption !== undefined) {
+      // Stage 3: the live proxy snapshot (coordinator projection) supplies the
+      // mixed port; DIRECT / non-RUNNING means a plain socket.
+      if (this.ui.proxySnapshot.state === ProxyRuntimeState.RUNNING && this.ui.proxySnapshot.mixedPort > 0) {
+        const proxyOption: http.HttpProxy = {
+          host: '127.0.0.1',
+          port: this.ui.proxySnapshot.mixedPort,
+          exclusionList: []
+        };
         requestOptions.usingProxy = proxyOption;
       }
       const response = await httpInstance.request(url, requestOptions);
@@ -1341,14 +1396,18 @@ struct WebComponent {
   }
 
   onBackPress() {
-    if (this.proxyPanelVisible) { this.proxyPanelVisible = false; return true; }
+    // 最上层模态优先关闭（与 ArkWeb-Muse 参考实现一致）：
+    // 指纹详情 > 订阅管理 > Control Hub > OAuth 半模态 > 网页后退。
+    if (this.fpVisible) { this.fpVisible = false; return true; }
+    if (this.subVisible) { this.subVisible = false; return true; }
+    if (this.hubVisible) { this.hubVisible = false; return true; }
     if (this.oauthVisible) {
       if (this.popupController !== undefined && this.popupController.accessBackward()) {
         this.popupController.backward();
       } else { this.oauthVisible = false; }
       return true;
     }
-    if (this.controller.accessStep(-1)) {
+    if (this.webAttached && this.controller.accessStep(-1)) {
       this.controller.backward();
       return true
     } else {
@@ -1520,17 +1579,23 @@ struct WebComponent {
 
   aboutToAppear(): void {
     this.pageDisposed = false;
+    setProxyUiDark(this.sysIsDark);
     // 网页长距离下拉 -> 刷新当前页。桥对象在构建期就存在，这里只注入回调，
     // 不在回调里捕获 this 之外的东西，避免页面销毁后仍被引用。
     this.jsBridge.onPullRefreshRequest = () => { this.onPullRefresh(); };
-    ProxyManager.subscribe(this.proxyListener);
-    // 网络切换/断网恢复：内核到节点的连接会整体失效，要及时探活并重下发代理设置。
-    NetworkWatcher.start(() => { this.onNetworkRecovered(); });
-    // 不 await：启动链路不能阻塞首帧。restoreProxyAtStartup 内部是 try/finally，
-    // 加 catch 只为吞掉"不该发生但发生了"的异常，避免变成未处理的 Promise 拒绝。
-    this.restoreProxyAtStartup().catch((err: Object) => {
-      console.error('启动恢复代理异常: ' + JSON.stringify(err));
+    // ===== Stage 3: bind the process-shared coordinator =====
+    // EntryAbility.onCreate 已经启动引导；这里只绑 UIContext、订阅快照
+    // （subscribe 会立即回放最新快照，不会丢状态），再 join 同一个 init promise。
+    this.coordinator.bindUiContext(this.uiContext);
+    this.coordinatorUnsub = this.coordinator.subscribe((snap: AppUiSnapshot): void => {
+      this.ui = snap;
     });
+    const host = this.uiContext.getHostContext();
+    if (host !== undefined) {
+      this.coordinator.init(host as common.UIAbilityContext, this.uiContext).catch((err: Error): void => {
+        console.error('AppCoordinator init failed: ' + err.name);
+      });
+    }
     this.perfMark('aboutToAppear');
     // Web 底色与窗口背景色对齐：不透明底色可省去一层混合，视觉与原先的 Transparent 一致。
     // 兜底：EntryAbility 若因异常没写 'sys.isDark'，深色模式下会先画一帧白底（启动白闪）。
@@ -1550,10 +1615,6 @@ struct WebComponent {
       this.currentUrl = BENCH_PAGE_URL;
       this.perfMark('benchMode', BENCH_PAGE_URL);
     }
-    // Mihomo 内核加载（阶段 1：只验证能否 dlopen，不启动任何代理）。
-    // 放在 aboutToAppear 末尾、且不等待结果：它是一次同步 dlopen（47MB 内核），
-    // 但它不影响首帧 —— 首帧由 webBg/Web 组件决定，这里只是提前把内核准备好。
-    // 失败不抛异常，只记录日志；应用在没有代理的情况下照常可用。
   }
 
   // ==================== 前后台生命周期：让 Web 内核跟随应用状态暂停/恢复 ====================
@@ -1566,6 +1627,10 @@ struct WebComponent {
     this.perfMark('pageShow');
     this.pageVisible = true;
     this.setWebActive(true);
+    // Stage 3: coordinator 负责代理恢复 / 后台保活释放 / 流量轮询重启。
+    this.coordinator.onPageShow();
+    // 通知权限不在这里请求：本移植版没有接入 museNotifyBridge（网页通知桥），
+    // 申请通知权限只会弹一个无用的系统框并挡住首屏交互。等真正接入通知桥后再开启。
     // 回到前台先重建到主站的连接：后台期间原有 socket 多半已被系统回收或 NAT 超时，
     // 等网页自己发现"连接已死→重连"要多花一个 RTT 甚至一次超时。预连接不产生页面请求，
     // 只是把 DNS/TCP/TLS 提前做好，页面下一个请求直接复用。
@@ -1576,100 +1641,6 @@ struct WebComponent {
       this.warmConnections();
     }
     this.firstShowDone = true;
-    // 回到前台就释放长时任务：它是为"后台不被回收"申请的，前台还挂着只会白耗电，
-    // 且通知栏会一直保留一条"正在运行"的提示。
-    // 这里**不做 isActive() 判断**：onPageHide 的 acquire 可能还在队列里没跑完，
-    // isActive() 此刻仍是 false，跳过 release 就会让刚申请到的任务一直留到下次切后台。
-    // releaseInner 在未持有时是空操作，无条件调用只是多排一次队，却能把顺序理顺。
-    BackgroundKeeper.release(this.context).catch(() => {});
-    // 回前台时按"后台停留时长"决定是否重新下发代理设置：短切换不值得重置网络栈。
-    // 冷启动的第一次 onPageShow 从没进过后台，此时 restore 可能刚下发过代理设置，
-    // 再下发一次只会重置 ArkWeb 网络栈、打断正在进行的首屏导航。
-    const reapplied: boolean = this.everHidden &&
-      (this.hiddenAt === 0 || (Date.now() - this.hiddenAt) >= this.reapplyProxyAfterMs);
-    this.hiddenAt = 0;
-    // 回到前台：重新读设置（用户可能在面板里改过），再决定要不要重启健康探测。
-    this.loadProxySettings().then(() => {
-      if (this.pageDisposed) {
-        return;
-      }
-      this.startLinkHealth();
-      // 回到前台的第一件事：确认内核还活着。
-      // 后台被系统回收时，状态变量仍是 RUNNING，但 127.0.0.1:7890 已经没人监听 ——
-      // 这时做健康探测只会得到"探测失败"，而探测失败又触发选路，选路同样失败，永远恢复不了。
-      // 所以先 recover（内核不通就重建），再做链路探测。
-      if (ProxyManager.getState() === ProxyState.RUNNING) {
-        // 短时间切后台再回来（everHidden 且未达重新下发的阈值）：内核与网络栈通常都还在，
-        // recover 只会探测。但 ArkWeb 的代理覆盖在个别机型上会随渲染进程重建而丢失，
-        // 这里用更轻的 ensureWebProxyApplied（不重建内核、不抢 busy）补一次下发。
-        // 冷启动的第一次 onPageShow（everHidden=false）必须跳过：那时 MyAbilityStage 刚下发过，
-        // 再下发一次会重置 ArkWeb 网络栈、打断首屏导航。
-        if (this.everHidden && !reapplied) {
-          ProxyManager.ensureWebProxyApplied().catch(() => {});
-        }
-        ProxyManager.recover(this.context, reapplied).then((recovered: OpResult) => {
-          if (this.pageDisposed) {
-            return;
-          }
-          if (!recovered.ok) {
-            this.perfMark('resumeRecoverFail', recovered.error ?? '');
-            // 代理没恢复就别刷新：刷了也只会落到网络错误页，
-            // 而且待补的刷新标记要留住，等真正恢复后再补。
-            // 健康探测照做 —— recover 失败也可能只是"正在切换连接"，
-            // 此时探测返回中性结果，不会误触发换路。
-          } else {
-            // 后台期间发生过换节点：那时没有刷新页面（看不见的页面刷新只是白耗资源），
-            // 现在补一次，让长连接走新出口。放在 recover 之后，避免代理还没恢复就刷新。
-            this.flushPendingReload();
-          }
-          ProxyHealth.check(this.context).then((result) => {
-            // 用"连续失败达到阈值"判决，而不是单次探测结果：
-            // 回前台第一次请求常因连接刚建好而偶发超时，单次失败就换路会在
-            // 正常节点之间来回跳。真正的坏链路由周期探测的第二、三次失败兜住。
-            if (!this.pageDisposed && ProxyHealth.isUnhealthy()) {
-              this.perfMark('resumeHealthFail', result.error ?? '');
-              this.onLinkDegraded();
-            }
-          }).catch(() => {});
-        }).catch(() => {});
-      } else if ((ProxyManager.getState() === ProxyState.ERROR || ProxyManager.getState() === ProxyState.IDLE) &&
-        Subscriptions.isEnabled() && this.proxyStartupReady) {
-        // IDLE 也重试：冷启动时 restore 可能因为一次临时失败（例如读不到本地节点）
-        // 没有把内核拉起来，而用户的开启意愿还在。proxyStartupReady 保证不会和
-        // 冷启动那次 restore 抢同一个内核。
-        this.retryEnableAfterResume();
-      }
-    }).catch(() => {});
-    // 订阅自动更新：按订阅声明的 profile-update-interval（未声明按 24h）判断是否到点。
-    // 内部有 30 分钟节流，这里每次回前台直接调用即可；不 await，失败不影响页面。
-    SubscriptionUpdater.maybeUpdate(this.context).catch(() => {});
-  }
-
-  /**
-   * 出口换掉之后刷新页面，让页面上的长连接走新节点。
-   *
-   * 与 proxyListener 里那段刷新同源，但去掉了"必须是 RUNNING -> RUNNING"的判断：
-   * 那条判断是为了区分"代理刚启动"和"运行中换节点"，而这里的调用方（选路回调）
-   * 已经明确知道"出口真的变了"。后台/不可见时同样只记标记，回到前台再补。
-   */
-  private reloadAfterRouteChange(): void {
-    if (!this.webAttached || !this.initialNavigationStarted) {
-      return;
-    }
-    if (!this.pageVisible) {
-      this.reloadPendingAfterShow = true;
-      return;
-    }
-    this.reloadPendingAfterShow = false;
-    try {
-      const current: string = this.controller.getUrl();
-      if (/^https?:\/\//i.test(current)) {
-        this.controller.refresh();
-        this.perfMark('routeReload', current);
-      }
-    } catch (err) {
-      console.error('换路后重载失败:', JSON.stringify(err));
-    }
   }
 
   /**
@@ -1703,100 +1674,18 @@ struct WebComponent {
   }
 
   /**
-   * 回前台时状态已停在 ERROR：重试一次启动。
-   *
-   * 典型触发路径：重建内核/启动代理的过程中被切到后台，进程被冻结到就绪超时，
-   * 回来时状态已是 ERROR。以前这里什么都不做，ERROR 会一直钉住，只能手动
-   * 去面板里关一次再开。现在自动重试一次；是否该开代理由用户意愿
-   * （Subscriptions.isEnabled）决定，不会擅自打开用户没开过的代理。
-   *
-   * 先等 busy 释放：回前台那一刻可能还有上一次 enable 的收尾在跑，
-   * 立刻调用只会拿到"正在切换连接"。等不到就不重试，交给下一次前台/手动操作。
+   * 回前台/后台的代理恢复、健康探测、订阅更新全部由 AppCoordinator 接管
+   * （proxy/core/ProxyManager + NetworkWatcher + SubscriptionUpdater 在
+   * coordinator 的 onPageShow/onPageHide 里统一调度），页面不再持有这些服务。
    */
-  private retryEnableAfterResume(): void {
-    this.perfMark('resumeRetryEnable');
-    const deadline: number = Date.now() + 15000;
-    const attempt = (): void => {
-      if (this.pageDisposed) { return; }
-      if (ProxyManager.isBusy() && Date.now() < deadline) {
-        setTimeout(attempt, 300);
-        return;
-      }
-      const now: ProxyState = ProxyManager.getState();
-      // 等待期间状态可能已经被别处修好了（例如面板里手动开启），那就什么都不用做。
-      if ((now !== ProxyState.ERROR && now !== ProxyState.IDLE) || !Subscriptions.isEnabled()) {
-        return;
-      }
-      ProxyManager.enable(this.context, false, false).then((retried: OpResult) => {
-        if (this.pageDisposed) { return; }
-        if (retried.ok) {
-          this.flushPendingReload();
-        } else {
-          this.perfMark('resumeRetryFail', retried.error ?? '');
-        }
-      }).catch(() => {});
-    };
-    // 延后一拍：让被冻结前那次 enable 的续体先跑完（它可能刚好失败并落定 ERROR）。
-    setTimeout(attempt, 300);
-  }
-
-  /** 补做后台期间被推迟的刷新；失败不影响功能（页面自己也会建连）。 */
-  private flushPendingReload(): void {
-    if (!this.reloadPendingAfterShow || this.pageDisposed) {
-      return;
-    }
-    // 仍不可见（例如后台里网络刚好恢复）就继续挂着，回到前台再刷。
-    if (!this.pageVisible) {
-      return;
-    }
-    this.reloadPendingAfterShow = false;
-    if (!this.webAttached || !this.initialNavigationStarted) {
-      return;
-    }
-    try {
-      const current: string = this.controller.getUrl();
-      if (/^https?:\/\//i.test(current)) {
-        this.controller.refresh();
-        this.perfMark('deferredReload', current);
-      } else {
-        this.controller.loadUrl(this.currentUrl);
-        this.perfMark('deferredReload', this.currentUrl);
-      }
-    } catch (err) {
-      console.error('延后刷新失败:', JSON.stringify(err));
-    }
-  }
-
   onPageHide(): void {
     this.perfMark('pageHide');
     this.pageVisible = false;
-    this.everHidden = true;
-    this.hiddenAt = Date.now();
     this.setWebActive(false);
     // 页面不可见后不再需要 120Hz：立即停泵，不等 1.6s 空闲超时（省电）。
     this.frameBooster?.stop();
-    // 进后台前的收尾：健康探测在后台没有意义（探测本身要占 CPU），
-    // 但代理链路必须保持，否则回来就是"网页在、网不通"。
-    ProxyHealth.stop();
-    // 用存储层的同步快照，而不是 this.proxySettings：用户可能刚在面板里
-    // 改了开关但面板还没关闭（onDisappear 不会触发），内存副本就是旧的。
-    const cached: ProxySettings | null = ProxySettingsStore.cached();
-    if (cached !== null) {
-      this.proxySettings = cached;
-    }
-    // STARTING 也要保活：这段时间正在重建内核，进程一被冻结重建就断在半路，
-    // 回来时既没有可用内核、状态又停在 ERROR —— 正是"后台回来网不通"的一种。
-    // ERROR 不在其列：那里没有"正在进行的工作"需要保住，回前台会重试启动；
-    // 而配置本身坏掉时（订阅无效、内核起不来）一直续期只会白占一条常驻任务。
-    const state: ProxyState = ProxyManager.getState();
-    const wantsProxy: boolean = state === ProxyState.RUNNING || state === ProxyState.STARTING;
-    if (this.proxySettings.keepAliveInBackground && wantsProxy) {
-      BackgroundKeeper.acquire(this.context).then((r) => {
-        if (!r.ok) {
-          this.perfMark('keepAliveFail', r.error ?? '');
-        }
-      }).catch(() => {});
-    }
+    // coordinator：停流量轮询 / 健康探测，按需申请后台保活。
+    this.coordinator.onPageHide();
   }
 
   /**
@@ -1821,31 +1710,6 @@ struct WebComponent {
         webview.WebviewController.prepareForPageLoad(AUTH_ORIGIN, true, 6);
       } catch (error) { /* 预热失败不影响功能 */ }
     }, 200);
-  }
-
-  /** 按当前设置启动周期健康探测；间隔为 0 或关闭开关时不启动。 */
-  private startLinkHealth(): void {
-    if (this.pageDisposed) {
-      return;
-    }
-    // 后台不探测：onPageHide 里已经停掉，但代理状态回调（例如自动选路完成）
-    // 也可能在后台把探测重新拉起来 —— 那会在后台白耗 CPU，还可能触发一次
-    // 后台换节点 + 刷新。回到前台时 onPageShow 会重新启动。
-    if (!this.pageVisible) {
-      return;
-    }
-    if (!this.proxySettings.autoSwitchOnDegrade || this.proxySettings.healthCheckIntervalMs <= 0) {
-      ProxyHealth.stop();
-      return;
-    }
-    // 不做 isRunning() 早退：ProxyHealth.start 内部已做幂等处理，
-    // 而且重复调用需要刷新回调 —— 页面重建后旧回调还指向上一个已销毁的实例。
-    ProxyHealth.start(this.proxySettings.healthCheckIntervalMs, 2, (healthy: boolean) => {
-      if (!healthy && !this.pageDisposed) {
-        this.perfMark('healthDegraded', 'consecutive failures reached threshold');
-        this.onLinkDegraded();
-      }
-    });
   }
 
   // active=true → onActive()（恢复出帧与 JS 定时器）；false → onInactive()（挂起渲染，省电且不抢 CPU）。
@@ -1940,12 +1804,13 @@ struct WebComponent {
     this.frameBooster = null;
     // 内存压力桥解除对本页控制器的引用，避免 Ability 回调持有已销毁页面。
     WebMemoryTrimSink.detach(this.controller);
-    NetworkWatcher.stop();
-    ProxyManager.unsubscribe(this.proxyListener);
-    // dispose 而不是 stop：页面销毁后静态回调还指着这个实例会延长它的存活期，
-    // 而 stop 只停表（start 重建计时器时也要用它，不能清回调）。
-    ProxyHealth.dispose();
-    BackgroundKeeper.release(this.context).catch(() => {});
+    // Stage 3: only detach THIS page's UI listener. The coordinator is
+    // process-shared and still owns the live proxy/web session; a page
+    // rebuild must not tear it down. EntryAbility.onDestroy() disposes it.
+    if (this.coordinatorUnsub !== null) {
+      this.coordinatorUnsub();
+      this.coordinatorUnsub = null;
+    }
     // 释放权限弹窗互斥锁：页面销毁时挂起的 showDialog promise 可能不会再回来，
     // 不显式复位的话，若本页被重新创建而复用了同一实例状态，后续权限请求会被一直拒绝。
     this.permissionDialogShowing = false;
@@ -1958,13 +1823,17 @@ struct WebComponent {
   }
 
   build() {
-    // 外层用 Stack：底层是原有的 Web 容器，上层叠一个贴右边缘的代理浮窗。
+    // 外层用 Stack：底层是原有的 Web 容器，上层叠一个贴右边缘的账号/代理浮窗。
     // 为什么用 Stack 而不是在 Column 里加子节点：
     //   浮窗要"浮"在网页之上、贴右边缘、且不参与 Web 的布局计算。
     //   若放进 Column，会挤占 Web 的 layoutWeight 空间、改变网页视口宽度，
     //   进而触发网页重排（ChatGPT 是响应式的，宽度变化会重算布局）。
     Stack({ alignContent: Alignment.TopEnd }) {
       Column() {
+      // 指纹自检页的原生返回条：只在该本地页面显示，普通浏览保持全屏沉浸。
+      if (this.selfTestBarVisible()) {
+        this.selfTestTopBar()
+      }
       // src 置空：首次导航延后到 onControllerAttached 里设完 UA 再用 loadUrl 发起，
       // 避免"先按默认 UA 加载一遍、再设 UA 刷新一遍"的整页二次加载。
       // renderMode: ASYNC_RENDER —— GPU 合成脱离 ArkUI 主线程（API 12+；
@@ -2134,10 +2003,23 @@ struct WebComponent {
                   this.applyBackForwardCacheOptions();
                 }
               });
+              // Stage 3: hand the live controller to the shared coordinator
+              // (profile capture/switch, notification routing, downloads).
+              // Note: attachController installs the coordinator's download
+              // delegate; our own WebDownloadFileHelper re-binds on page end,
+              // preserving the existing DownloadConfirmDialog flow.
+              try {
+                this.coordinator.attachController(this.controller);
+              } catch (err) {
+                console.error('attachController异常:', JSON.stringify(err));
+              }
 
               // UA → loadUrl：一次到位。原先 setCustomUserAgent 后延迟 300ms refresh()
               // 会让 chatgpt.com 整页加载两遍（基线 hilog 已证实），是冷启动最大的浪费。
-              if (this.proxyStartupReady && !this.initialNavigationStarted) {
+              // Stage 3: load immediately — no proxy gate wait, so the logged-in
+              // chatgpt.com session (and the local bench page) appears with zero
+              // blocking even when no proxy is configured / on x86_64.
+              if (!this.initialNavigationStarted) {
                 this.initialNavigationStarted = true;
                 this.applyUaAndLoad();
               }
@@ -2149,6 +2031,7 @@ struct WebComponent {
             .onPageBegin((event) => {
               if (/^https?:\/\//i.test(event.url)) { this.currentUrl = event.url; }
               this.perfMark('pageBegin', event.url);
+              this.refreshWebLoadState(true, false);
             })
             .onPageEnd((event) => {
               this.perfMark('pageEnd', event.url);
@@ -2168,9 +2051,17 @@ struct WebComponent {
               // 正常浏览路径上必然晚于 onPageEnd；且下面 FirstContentfulPaint 里还会再做一次
               // 幂等装配（见该回调注释），两条路径谁先到谁生效。
               this.ensureDownloadDelegate();
+              this.refreshWebLoadState(false, false);
               // 为"未来才打开的页面"预取：首屏已结束，此时预取的网络开销不占关键路径，
               // 而用户点 SSO 登录时能直接命中缓存（见 prefetchNextPage 的实测依据）。
               this.prefetchNextPage();
+            })
+            .onTitleReceive((event) => {
+              try {
+                this.coordinator.handleTitleChange(event.title);
+              } catch (err) {
+                // 标题只用于未读通知，失败不影响页面
+              }
             })
             .onFirstContentfulPaint((event) => {
               this.perfMark('FCP', 'fcp=' + event.firstContentfulPaintMs + 'ms navTick=' + event.navigationStartTick);
@@ -2259,11 +2150,12 @@ struct WebComponent {
             // documentStart：主题上报
             // 用 runJavaScriptOnDocumentStart（API 15+）而不是 javaScriptOnDocumentStart：
             // 后者按字典序执行脚本，前者严格按数组顺序，注入顺序才是确定可控的。
-            // benchMode 下同一套脚本改按 resource:// 规则注入（本地基准页）；
-            // 正常启动仍然只命中 ChatGPT/OpenAI 域。
-            .runJavaScriptOnDocumentStart(this.benchMode ? BENCH_START_SCRIPTS : DOC_START_SCRIPTS)
+            // Stage 3: the coordinator's per-profile fingerprint + localStorage
+            // restore scripts run FIRST (index 0..n), then the host patches.
+            // benchMode 下只跑生产脚本的 resource:// 版本（本地基准页）。
+            .runJavaScriptOnDocumentStart(this.composedStartScripts())
             // documentEnd：视口补丁 + 隐藏横幅 + 长会话渲染减负
-            .runJavaScriptOnDocumentEnd(this.benchMode ? BENCH_END_SCRIPTS : DOC_END_SCRIPTS)
+            .runJavaScriptOnDocumentEnd(this.composedEndScripts())
             // 多窗口：OAuth 登录弹窗承载 window.open
             .multiWindowAccess(true)
             .allowWindowOpenMethod(true)
@@ -2491,6 +2383,7 @@ struct WebComponent {
                   const code: number = event.error.getErrorCode();
                   const failUrl: string = event.request.getRequestUrl();
                   console.error('onErrorReceive mainFrame code=' + code + ' url=' + failUrl);
+                  this.refreshWebLoadState(false, true, '加载失败 (' + code + ')');
                   this.loadErrorPage(failUrl, code);
                 }
               } catch (error) {
@@ -2514,6 +2407,8 @@ struct WebComponent {
       // 3) 现在的做法：读取状态栏高度（EntryAbility 已写入 AppStorage 'insets.top'，单位 px），
       //    换算成 vp 后作为容器顶部内边距。这是唯一能同时约束【布局】和【Web 视口尺寸】的方式，
       //    网页拿到的是"整屏减去状态栏"的正确高度，顶栏自然落在状态栏下方。
+      //    benchMode 也保留同一让位：基准脚本通过 -TopInsetPx 把页面坐标换算成
+      //    屏幕像素，页面顶部目标不会被状态栏盖住（否则侧栏开关点不到）。
       .padding({ top: this.statusBarTopVp() })
       .width('100%')
       .height('100%')
@@ -2557,76 +2452,187 @@ struct WebComponent {
         }
       })
 
-      // ===== 代理浮窗（叠在 Web 之上，贴右边缘）=====
-      // 三段式交互：贴边只露一个角 -> 点击展开 -> 再点击进设置页。
-      // 组件内部自己持有展开状态，展开/收起只重建浮窗自身，不影响 Web 子树。
-      ProxyFab({
-        proxyState: this.proxyState,
-        isDark: this.sysIsDark,
-        onOpenSettings: () => {
-          this.proxyPanelVisible = true;
-        }
-      })
-      // 【点击命中说明（踩过坑）】
-      // 曾写 .hitTestBehavior(HitTestMode.Transparent) 想让事件穿透到 Web，
-      // 结果浮窗自己也收不到点击 —— Transparent 表示"本节点不参与命中测试，
-      // 事件直接交给下层"，于是 onClick 永远不触发。
-      // 现在用默认的 HitTestMode.Default：浮窗区域自己处理，其余区域正常落到 Web。
-      // 浮窗宽度只有几十 vp，对网页遮挡极小，不需要事件穿透。
+      // ===== 账号/代理浮窗（叠在 Web 之上，贴右边缘）=====
+      // 与 ArkWeb-Muse 1:1：收起时是带状态环的 G1/G2 徽章，
+      // 第一次点击展开为账号名 + 路由摘要，第二次点击打开 Control Hub。
+      // Hub 打开时隐藏浮窗（不压在遮罩上），与参考实现一致。
+      if (this.ui.initialized && !this.hubVisible) {
+        EdgeControlPill({
+          activeProfileBadge: this.ui.activeProfile.badgeText,
+          activeProfileName: this.ui.activeProfile.name,
+          activeProfileAccent: this.ui.activeProfile.accentColor,
+          isIncognito: this.ui.activeProfile.isIncognito,
+          proxyState: this.ui.proxySnapshot.state,
+          proxyMode: this.ui.proxySnapshot.mode,
+          isDark: this.sysIsDark,
+          topInsetVp: this.topInsetVp(),
+          bottomInsetVp: this.bottomInsetVp(),
+          screenHeightVp: this.screenHeightVp(),
+          screenWidthVp: this.screenWidthVp(),
+          imeHeightVp: this.imeHeightVp(),
+          initialSide: this.ui.edgePillSide,
+          initialYRatio: this.ui.edgePillYRatio,
+          onPositionCommitted: (side: string, yRatio: number): void => {
+            this.coordinator.persistEdgePillPosition(side, yRatio);
+          },
+          onOpenHub: (): void => { this.hubVisible = true; }
+        })
+      }
+
+      // 平板 / 2in1：Control Hub 停靠为右侧 380vp 面板（手机走下面的 bindSheet）。
+      if (this.hubVisible && this.screenWidthVp() >= PHONE_BREAKPOINT_VP) {
+        Column() { this.hubModalBuilder() }
+          .width(TABLET_HUB_WIDTH_VP)
+          .height('100%')
+          .backgroundColor(this.palette().bgPage)
+          .shadow({ radius: 24, color: '#33000000', offsetX: -4, offsetY: 0 })
+      }
+
+      // 手机：Control Hub 半模态（半屏起步，可上滑到全屏）。
+      Stack() {}
+        .width(1).height(1).opacity(0)
+        .bindSheet($$this.hubVisible, this.hubModalBuilder, {
+          detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+          preferType: SheetType.BOTTOM,
+          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
+          dragBar: true,
+          // ControlHubSheet 自带标题栏 ✕，系统关闭按钮会重复。
+          showClose: false,
+          enableOutsideInteractive: false,
+          backgroundColor: this.palette().bgPage,
+          // 跨过 700vp 断点时手机 sheet 被销毁会触发 onDisappear，
+          // 不能把 hubVisible 清掉（平板停靠面板接管）；只有手机布局内的真实消失才关闭。
+          onDisappear: (): void => {
+            if (this.screenWidthVp() < PHONE_BREAKPOINT_VP) {
+              this.hubVisible = false;
+            }
+          }
+        })
+
+      // 指纹详情半模态。
+      Stack() {}
+        .width(1).height(1).opacity(0)
+        .bindSheet($$this.fpVisible, this.fingerprintSheetBuilder, {
+          height: SheetSize.LARGE,
+          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
+          dragBar: true,
+          showClose: true,
+          title: { title: this.fingerprintSheetTitleText() },
+          backgroundColor: this.palette().bgPage,
+          onDisappear: (): void => { this.fpVisible = false; }
+        })
+
+      // 订阅管理半模态。
+      Stack() {}
+        .width(1).height(1).opacity(0)
+        .bindSheet($$this.subVisible, this.subscriptionSheetBuilder, {
+          height: SheetSize.LARGE,
+          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
+          dragBar: true,
+          // SubscriptionSheet 自带标题 + 完成按钮。
+          showClose: false,
+          backgroundColor: this.palette().bgPage,
+          onDisappear: (): void => { this.subVisible = false; }
+        })
     }
     // 【重要】关闭裁剪：浮窗贴在最右边缘，边框与阴影会有 1~6vp 的视觉外扩。
     // Stack 默认 clip(true) 会把超出边界的部分裁掉，之前"浮窗右半看不见"就是这个原因。
     // 关掉裁剪后，浮窗完整可见、点击区域也正确。
     .clip(false)
-    // 代理设置面板：做成半模态，不打断网页状态（返回后 Web 仍在原位置）
-    // 代理设置面板：官方 bindSheet（从下往上弹出）
-    // 配置要点：
-    //   · SheetSize.LARGE：占大部分屏幕，便于浏览上百个节点
-    //   · dragBar: true：顶部拖动条，可下滑关闭
-    //   · showClose: true：使用系统自带的沉浸式关闭按钮（不用自绘 ✕，避免重复）
-    //   · 背景色跟随主题：深色下用黑底，浅色下用浅灰底，与面板内部配色一致
-    .bindSheet($$this.proxyPanelVisible, this.ProxyPanelBuilder(), {
-      height: SheetSize.LARGE,
-      dragBar: true,
-      // showClose 关掉：系统会把关闭按钮浮在内容右上角、压住"启用代理"卡片。
-      // 面板内部标题栏已自带右对齐关闭按钮，布局更干净。
-      showClose: false,
-      backgroundColor: this.sysIsDark ? '#000000' : '#F2F2F7',
-      blurStyle: BlurStyle.NONE,
-      preferType: SheetType.BOTTOM,
-      onDisappear: () => {
-        if (this.pageDisposed) { return; }
-        // 关闭后同步一次浮窗颜色与实际代理状态
-        this.proxyState = ProxyManager.getState();
-        // 面板里改的开关要立刻生效：bindSheet 的关闭不会触发 onPageShow，
-        // 不在这里重读的话，用户关掉"后台保持连接"后要等下次前后台切换才生效。
-        this.loadProxySettings().then(() => {
-          if (this.pageDisposed) { return; }
-          this.startLinkHealth();
-          // 不做 isActive() 判断：队列里可能有一次还没跑完的 acquire，
-          // 此刻 isActive() 仍是 false，跳过就会留下一条前台不需要的常驻任务。
-          if (!this.proxySettings.keepAliveInBackground) {
-            BackgroundKeeper.release(this.context).catch(() => {});
-          }
-        }).catch(() => {});
+  }
+
+  /**
+   * 指纹自检页的原生返回条。只在该本地页面显示，占用状态栏下方的 44vp；
+   * 普通 chatgpt.com 浏览保持全屏沉浸。
+   */
+  @Builder
+  private selfTestTopBar() {
+    Row() {
+      Text('‹ 返回主页')
+        .fontSize(16)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.sysIsDark ? '#93C5FD' : this.palette().accent)
+        .height(44)
+        .padding({ left: 16, right: 12 })
+        .textAlign(TextAlign.Center)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .onClick(() => {
+          this.handleNavCommand(WebNavCommand.HOME);
+        })
+        .accessibilityText('返回主页')
+
+      Text('指纹与 WebRTC 自检')
+        .fontSize(16)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.palette().textPrimary)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .textAlign(TextAlign.End)
+        .layoutWeight(1)
+        .padding({ right: 16 })
+    }
+    .width('100%')
+    .height(44)
+    .backgroundColor(this.sysIsDark ? this.palette().bgPage : this.palette().bgCard)
+    .border({ width: { bottom: 1 }, color: this.palette().border })
+  }
+
+  /** Control Hub 容器：3 页签（账号 / 代理 / 高级）由 host 统一持有快照。 */
+  @Builder
+  private hubModalBuilder() {
+    ControlHubModalHost({
+      coordinator: this.coordinator,
+      isDark: this.sysIsDark,
+      surfaceWidthVp: this.screenWidthVp() < PHONE_BREAKPOINT_VP
+        ? this.screenWidthVp() : TABLET_HUB_WIDTH_VP,
+      webLoadState: this.webLoadState,
+      currentTab: $hubTab,
+      onNavCommand: (command: WebNavCommand): void => { this.handleNavCommand(command); },
+      onClose: (): void => { this.hubVisible = false; },
+      onEditFingerprint: (profileId: string): void => {
+        this.fpProfileId = profileId;
+        this.fpVisible = true;
+      },
+      onManageSubscriptions: (): void => { this.subVisible = true; }
+    })
+  }
+
+  /** Profile targeted by the fingerprint sheet. */
+  private editedFingerprintProfile(): MuseAccountProfile {
+    for (let i = 0; i < this.ui.profiles.length; i++) {
+      if (this.ui.profiles[i].id === this.fpProfileId) {
+        return this.ui.profiles[i];
+      }
+    }
+    return this.ui.activeProfile;
+  }
+
+  /** Dynamic sheet title: Chinese persona → '移动指纹详情', else US label. */
+  private fingerprintSheetTitleText(): string {
+    const profile: MuseAccountProfile = this.editedFingerprintProfile();
+    return fingerprintSheetTitle(profile.fingerprint.locale, profile.fingerprint.timezone);
+  }
+
+  @Builder
+  private fingerprintSheetBuilder() {
+    FingerprintSheetHost({
+      profileId: this.fpProfileId,
+      isDark: this.sysIsDark,
+      coordinator: this.coordinator,
+      onDone: (): void => { this.fpVisible = false; },
+      // 先关 Hub 再导航到自检页，否则 Hub sheet 会盖住 WebView。
+      onSelfTest: (): void => {
+        this.hubVisible = false;
+        this.handleNavCommand(WebNavCommand.OPEN_FP_TEST);
       }
     })
   }
 
-  /** 代理设置面板的构建器。 */
   @Builder
-  ProxyPanelBuilder() {
-    ProxySettingsPanel({
-      isDark: this.sysIsDark,
-      onClose: () => {
-        this.proxyPanelVisible = false;
-      },
-      onStateChanged: (s: ProxyState) => {
-        // 面板的生命周期可能比页面长一截（销毁时 onDisappear 会晚一拍），
-        // 这期间写 @State 会落到已销毁的页面上。
-        if (this.pageDisposed) { return; }
-        this.proxyState = s;
-      }
+  private subscriptionSheetBuilder() {
+    SubscriptionSheetHost({
+      coordinator: this.coordinator,
+      onClose: (): void => { this.subVisible = false; }
     })
   }
 }

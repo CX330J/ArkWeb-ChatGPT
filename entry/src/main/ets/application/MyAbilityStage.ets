@@ -2,7 +2,7 @@ import { AbilityStage } from '@kit.AbilityKit';
 import { deviceInfo, SuppressWarnings, SuppressWarningsType } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { webview } from '@kit.ArkWeb';
-import { describeFoundation, FoundationSummary } from '../stage1/FoundationReadiness';
+import { STAGE_STARTED_AT_MS } from '../core/constants/StorageKeys';
 
 const DOMAIN = 0x0000;
 const TAG = 'WebWarmup';
@@ -52,13 +52,15 @@ function applyBlanklessCacheCapacity(capacityMb: number): number {
 export default class MyAbilityStage extends AbilityStage {
   onCreate(): void {
     let startMs: number = Date.now();
+    // Stage 3: publish the real process-entry timestamp so the shared
+    // AppCoordinator's startup timeline measures from AbilityStage entry,
+    // not from module load / page inflation.
     try {
-      // Stage 1 foundation smoke anchor: keeps the ported contracts/core/proxy
-      // module graph compiled and logs the resolved group/port constants.
-      const foundation: FoundationSummary = describeFoundation();
-      hilog.info(DOMAIN, TAG, 'foundation groups=%{public}s ports=%{public}s modules=%{public}d checks=%{public}d/%{public}d',
-        foundation.groups, foundation.ports, foundation.modules,
-        foundation.checksPassed, foundation.checksTotal);
+      AppStorage.setOrCreate(STAGE_STARTED_AT_MS, startMs);
+    } catch (err) {
+      // Non-UI harnesses have no AppStorage; the coordinator falls back.
+    }
+    try {
       // 选择系统最新常青内核（@since 23，本工程 target 26.0.0 可用）。
       // 必须早于 initializeWebEngine；设备不支持该版本时设置自动失效，
       // 回落到系统默认内核，不影响功能。
@@ -91,26 +93,6 @@ export default class MyAbilityStage extends AbilityStage {
         hilog.info(DOMAIN, TAG, 'site isolation mode = STRICT');
       } catch (isolationErr) {
         hilog.warn(DOMAIN, TAG, 'setSiteIsolationMode failed: %{public}s', JSON.stringify(isolationErr));
-      }
-      try {
-        webview.WebviewController.setConnectionTimeout(WEB_CONNECTION_TIMEOUT_S);
-        hilog.info(DOMAIN, TAG, 'connection timeout = %{public}ds', WEB_CONNECTION_TIMEOUT_S);
-      } catch (connErr) {
-        hilog.warn(DOMAIN, TAG, 'setConnectionTimeout failed: %{public}s', JSON.stringify(connErr));
-      }
-      try {
-        webview.WebviewController.setSocketIdleTimeout(WEB_SOCKET_IDLE_TIMEOUT_S);
-        hilog.info(DOMAIN, TAG, 'socket idle timeout = %{public}ds', WEB_SOCKET_IDLE_TIMEOUT_S);
-      } catch (idleErr) {
-        hilog.warn(DOMAIN, TAG, 'setSocketIdleTimeout failed: %{public}s', JSON.stringify(idleErr));
-      }
-      // 空白加载（blankless loading）持久缓存：整文档导航的首帧直接画缓存帧，
-      // 不再先白屏再绘制。容量 64MB（默认 30MB，SDK 上限 100MB）。
-      const blanklessEffective: number = applyBlanklessCacheCapacity(BLANKLESS_CACHE_CAPACITY_MB);
-      if (blanklessEffective >= 0) {
-        hilog.info(DOMAIN, TAG, 'blankless cache capacity = %{public}dMB', blanklessEffective);
-      } else {
-        hilog.warn(DOMAIN, TAG, 'blankless cache capacity unsupported on this device');
       }
       // CDP 调试端口保持关闭（默认）。
       // 它会让同机任意进程读取网页的全部内容与登录态（Cookie/Storage），

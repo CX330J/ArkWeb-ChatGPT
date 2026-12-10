@@ -2,11 +2,15 @@ import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want 
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
-// lazy import：mihomo 链路依赖 libmihomo.so，顶层 import 会让 .so 在 Ability 创建时就被加载，
-// 白白拉长首帧关键路径。这里只在 onDestroy 真正用到时才求值。
-import lazy { ProxyManager } from '../mihomo/ProxyManager';
-import lazy { BackgroundKeeper } from '../mihomo/BackgroundKeeper';
+// Stage 3: process-shared AppCoordinator (profiles / proxy / sessions).
+// EntryAbility.onCreate() preloads it BEFORE loadContent, so CoreServices,
+// ProfileRepository and the proxy runtime overlap window chrome setup.
+// onDestroy() disposes it (which also shuts the mihomo kernel + keeper down).
+import { AppCoordinator } from '../app/AppCoordinator';
+import { STAGE_STARTED_AT_MS } from '../core/constants/StorageKeys';
+import { APP_FOREGROUND_KEY } from '../core/notifications/NotificationModels';
 // 内存压力：策略是纯函数模块（无 Kit 调用），桥接层只在 onMemoryLevel 里用。
+// 这两条是"coordinator 尚不存在"时的兜底路径（例如 preload 同步失败）。
 import { MemoryPressurePolicy, MemoryTrimPlan } from '../core/performance/MemoryPressurePolicy';
 import { WebMemoryTrimSink } from '../web/WebMemoryTrim';
 
@@ -28,11 +32,14 @@ export default class EntryAbility extends UIAbility {
   // 否则重复进入 UIAbility 时监听器会不断累积（长时间使用后越来越卡的主因之一）。
   private onAvoidAreaChangeCallback: ((data: window.AvoidAreaOptions) => void) | null = null;
   private onWindowSizeChangeCallback: ((size: window.Size) => void) | null = null;
+  // 软键盘高度监听：浮窗（EdgeControlPill）靠它滑到键盘上方。
+  private onKeyboardHeightChangeCallback: ((heightPx: number) => void) | null = null;
   // AppStorage 里已发布的像素值，用于“值没变就不写”，避免无谓的 AppStorage 通知扩散
   private publishedTop: number = -1;
   private publishedBottom: number = -1;
   private publishedWidth: number = -1;
   private publishedHeight: number = -1;
+  private publishedImeHeightPx: number = -1;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     try {
@@ -44,20 +51,25 @@ export default class EntryAbility extends UIAbility {
 
     // Web 引擎预热与 BFCache 已前移到 MyAbilityStage.onCreate（更早，且不占 UIAbility 关键路径）
     AppStorage.setOrCreate('abilityWant', want);
+    // 键盘初始状态：冷启动时一定是收起的，先发布 0 基线，
+    // 避免 Index 的 @StorageProp 在首个 keyboardHeightChange 之前读到 undefined。
+    this.publishedImeHeightPx = 0;
+    AppStorage.setOrCreate('ime.heightPx', 0);
+
+    // ===== Stage 3: preload the process-shared coordinator before loadContent =====
+    // init() is single-flight: Index.aboutToAppear() joins the same promise.
+    try {
+      AppCoordinator.preloadForAbility(this.context, this.resolveLaunchAnchorMs());
+    } catch (err) {
+      this.logError('coordinator preload exception', err);
+    }
 
     // ===== 流畅度基准模式（Stage 3 用）=====
     // 启动参数：aa start -b com.bowen.chatgpt -a EntryAbility --ps benchMode 1
     // 置位后 Index 页改为加载 rawfile 的 chatgpt_fluency_bench.html，
     // 并对该页执行同一套生产注入脚本 + 打开 onConsole 日志通道。
     // 正常启动路径（无该参数）完全不受影响。
-    let benchMode: boolean = false;
-    const wantParams: Record<string, Object> | undefined = want.parameters;
-    if (wantParams !== undefined) {
-      const rawBench: Object | undefined = wantParams['benchMode'];
-      if (rawBench !== undefined && rawBench.toString() === '1') {
-        benchMode = true;
-      }
-    }
+    const benchMode: boolean = this.readBenchModeParam(want) === '1';
     AppStorage.setOrCreate('benchMode', benchMode);
     if (benchMode) {
       hilog.info(DOMAIN, TAG, '%{public}s', 'benchMode enabled: local fluency bench page will be loaded');
@@ -73,6 +85,14 @@ export default class EntryAbility extends UIAbility {
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onNewWant');
+    // benchMode 热启动切换：显式带参数才改写，未带参数的普通 aa start
+    // 不会把已开启的 benchMode 清掉（否则基准脚本的后续 aa start 会打断基准页）。
+    const benchParam: string = this.readBenchModeParam(want);
+    if (benchParam.length > 0) {
+      const benchMode: boolean = benchParam === '1';
+      AppStorage.setOrCreate('benchMode', benchMode);
+      hilog.info(DOMAIN, TAG, 'benchMode warm switch: %{public}s', benchMode ? '1' : '0');
+    }
     // 热启动深链：Index 页通过 @StorageLink+@Watch 感知 coldStartUrl 变化
     let deepLinkUrl: string = this.extractUrlFromWant(want);
     if (deepLinkUrl.length > 0) {
@@ -85,17 +105,14 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onDestroy');
     // onWindowStageDestroy 不一定先于 onDestroy 到达，这里兜底注销，确保监听器不随 UIAbility 回收残留
     this.detachWindowListeners();
-    // 应用被真正销毁（不是切后台）时停内核并释放长时任务：
-    // 切后台走的是 onBackground → BackgroundKeeper.acquire，不会到这里。
-    // shutdown() 不改写"开启意愿"，下次启动仍会自动恢复代理。
+    // 真正的 Ability 退出：销毁进程共享 coordinator（代理管理器监听、流量定时器、
+    // emitter 处理器、后台保活任务），并清空单例，使重建的 Ability 重新预载。
+    // Index.aboutToDisappear() 只解绑本页的 UI 监听，不会销毁共享引导。
     try {
-      ProxyManager.shutdown();
+      AppCoordinator.disposeShared();
     } catch (err) {
-      this.logError('ProxyManager.shutdown exception', err);
+      this.logError('coordinator dispose exception', err);
     }
-    BackgroundKeeper.release(this.context).catch((err: Object) => {
-      hilog.warn(DOMAIN, TAG, 'release background task failed: %{public}s', JSON.stringify(err));
-    });
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
@@ -170,20 +187,17 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onForeground');
-    // 回前台兜底释放长时任务。
-    // 申请由 Index.onPageHide 负责（只有页面能读到 keepAliveInBackground 设置与代理状态）；
-    // 释放则必须无条件：页面若在后台被销毁/重建，onPageShow 可能不会执行，
-    // 通知栏会留下一条永久的"正在运行"任务，持续耗电。
-    // BackgroundKeeper.release 内部串行化且幂等，与 Index.onPageShow 的调用不冲突。
-    BackgroundKeeper.release(this.context).catch((err: Object) => {
-      hilog.warn(DOMAIN, TAG, 'release background task failed: %{public}s', JSON.stringify(err));
-    });
+    // 长时任务的申请/释放由 AppCoordinator 统一管理（onPageShow/onPageHide +
+    // disposeShared），Ability 层不再直接持有 BackgroundKeeper：
+    // 页面若在后台被销毁/重建，coordinator 的 onPageShow 仍会无条件释放。
+    AppStorage.setOrCreate(APP_FOREGROUND_KEY, true);
   }
 
   onBackground(): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onBackground');
+    AppStorage.setOrCreate(APP_FOREGROUND_KEY, false);
     // 这里不申请后台保活：是否保活取决于用户的"后台保持连接"设置和代理状态，
-    // 这两个上下文只在 Index 页面里（见 Index.onPageHide）。
+    // 这两个上下文由 coordinator 在 onPageHide 里读取。
     // 窗口监听也保持不动：回到前台时系统会重新上报 avoidArea/size，
     // 提前注销反而会让回前台首帧拿不到最新安全区。
   }
@@ -202,6 +216,13 @@ export default class EntryAbility extends UIAbility {
    */
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
     try {
+      // Stage 3: the shared coordinator owns the live controller and the
+      // fingerprint-script LRU, so it is the primary trim path.
+      if (AppCoordinator.peekShared() !== null) {
+        AppCoordinator.dispatchMemoryLevel(level);
+        return;
+      }
+      // Fallback (no coordinator yet): the Stage 2-B2 page-local sink.
       const plan: MemoryTrimPlan | null = this.memoryPolicy.evaluate(level, Date.now());
       if (plan === null) {
         return;
@@ -214,6 +235,37 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       this.logError('onMemoryLevel exception', err as Object);
     }
+  }
+
+  /** Reads the benchMode launch parameter ('' when absent, '1' / '0' otherwise). */
+  private readBenchModeParam(want: Want): string {
+    const wantParams: Record<string, Object> | undefined = want.parameters;
+    if (wantParams === undefined) {
+      return '';
+    }
+    const rawBench: Object | undefined = wantParams['benchMode'];
+    if (rawBench === undefined) {
+      return '';
+    }
+    const text: string = rawBench.toString();
+    return text === '1' ? '1' : '0';
+  }
+
+  /**
+   * Monotonic anchor for the shared coordinator's startup timeline.
+   * MyAbilityStage.onCreate() always runs first and publishes the real
+   * process-entry timestamp; the ability's own clock is the fallback.
+   */
+  private resolveLaunchAnchorMs(): number {
+    try {
+      const stageAtMs: number | undefined = AppStorage.get<number>(STAGE_STARTED_AT_MS);
+      if (stageAtMs !== undefined && Number.isFinite(stageAtMs) && stageAtMs > 0) {
+        return stageAtMs;
+      }
+    } catch (err) {
+      // Non-UI harness: fall through to the local clock.
+    }
+    return Date.now();
   }
 
   // 解析 want 中的深链 URL，仅接受允许域名列表内的 https 链接
@@ -326,6 +378,19 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate('win.heightPx', height);
   }
 
+  /**
+   * 软键盘高度（px）。负值/非法样本按 0 处理；值没变不写。
+   * 写入 'ime.heightPx'，Index 侧 px2vp 后交给 EdgeControlPill。
+   */
+  private writeImeHeight(px: number): void {
+    let height: number = (Number.isFinite(px) && px > 0) ? px : 0;
+    if (height === this.publishedImeHeightPx) {
+      return;
+    }
+    this.publishedImeHeightPx = height;
+    AppStorage.setOrCreate('ime.heightPx', height);
+  }
+
   // ==================== 监听器：具名回调 + 精确注销 ====================
 
   private subscribeWindowListeners(windowClass: window.Window): void {
@@ -346,10 +411,19 @@ export default class EntryAbility extends UIAbility {
         if (bottom > 0) {
           this.writeBottomInset(bottom);
         }
+      } else if (data.type === window.AvoidAreaType.TYPE_KEYBOARD) {
+        // 键盘候选条/表情面板的高度变化有时只走 avoidAreaChange，不再触发
+        // keyboardHeightChange；两个信号都写同一个去重入口，重复样本零成本。
+        this.writeImeHeight(data.area.bottomRect.height);
       }
     };
     let sizeCb: (size: window.Size) => void = (size: window.Size): void => {
       this.writeSize(size.width, size.height);
+    };
+    // 软键盘高度（px，0 = 收起）。Index 侧换算成 vp 传给 EdgeControlPill，
+    // 让浮窗滑到键盘上方（KeyboardAvoidMode.RESIZE 只收缩页面，不管浮窗）。
+    let keyboardCb: (heightPx: number) => void = (heightPx: number): void => {
+      this.writeImeHeight(heightPx);
     };
 
     try {
@@ -364,6 +438,12 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       this.logError('windowSizeChange subscribe exception', err);
     }
+    try {
+      windowClass.on('keyboardHeightChange', keyboardCb);
+      this.onKeyboardHeightChangeCallback = keyboardCb;
+    } catch (err) {
+      this.logError('keyboardHeightChange subscribe exception', err);
+    }
   }
 
   private detachWindowListeners(): void {
@@ -371,6 +451,7 @@ export default class EntryAbility extends UIAbility {
     if (windowClass === null) {
       this.onAvoidAreaChangeCallback = null;
       this.onWindowSizeChangeCallback = null;
+      this.onKeyboardHeightChangeCallback = null;
       return;
     }
     let avoidAreaCb: ((data: window.AvoidAreaOptions) => void) | null = this.onAvoidAreaChangeCallback;
@@ -390,6 +471,15 @@ export default class EntryAbility extends UIAbility {
         this.logError('windowSizeChange unsubscribe exception', err);
       }
       this.onWindowSizeChangeCallback = null;
+    }
+    let keyboardCb: ((heightPx: number) => void) | null = this.onKeyboardHeightChangeCallback;
+    if (keyboardCb !== null) {
+      try {
+        windowClass.off('keyboardHeightChange', keyboardCb);
+      } catch (err) {
+        this.logError('keyboardHeightChange unsubscribe exception', err);
+      }
+      this.onKeyboardHeightChangeCallback = null;
     }
   }
 

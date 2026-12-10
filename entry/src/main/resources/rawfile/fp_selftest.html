@@ -1,0 +1,762 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Muse Fingerprint Self-Test</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f7fa;
+    --card: #ffffff;
+    --text: #1a2233;
+    --muted: #5b6472;
+    --line: #e3e8ef;
+    --accent: #0284c7;
+    --good: #059669;
+    --bad: #dc2626;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #10151d;
+      --card: #1a2230;
+      --text: #e7ecf3;
+      --muted: #93a0b4;
+      --line: #2a3342;
+      --accent: #38bdf8;
+      --good: #34d399;
+      --bad: #f87171;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+    padding: 16px 12px 32px;
+  }
+  .wrap { max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 18px; margin-bottom: 4px; }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 14px;
+    margin-bottom: 12px;
+    word-break: break-all;
+  }
+  .card h2 {
+    font-size: 13px;
+    color: var(--accent);
+    margin-bottom: 8px;
+    letter-spacing: .3px;
+    text-transform: uppercase;
+  }
+  .row { display: flex; gap: 8px; margin: 3px 0; }
+  .k { color: var(--muted); min-width: 118px; flex-shrink: 0; }
+  .v { font-family: ui-monospace, "Cascadia Mono", Menlo, monospace; font-size: 12.5px; }
+  .ok { color: var(--good); font-weight: 600; }
+  .fail { color: var(--bad); font-weight: 600; }
+  canvas { border: 1px dashed var(--line); border-radius: 8px; margin: 6px 0; max-width: 100%; }
+  pre.hash {
+    font-family: ui-monospace, Menlo, monospace;
+    font-size: 13px;
+    background: rgba(127,127,127,.12);
+    border-radius: 8px;
+    padding: 8px 10px;
+    margin-top: 6px;
+    overflow-x: auto;
+  }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--line); color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Muse Fingerprint Self-Test</h1>
+  <div class="sub">Live mobile-browser fingerprint signals &middot; mobile-persona check</div>
+
+  <div class="card" id="card-ua">
+    <h2>User Agent</h2>
+    <div class="row"><span class="k">userAgent</span><span class="v" id="v-ua">…</span></div>
+    <div class="row"><span class="k">mobile</span><span class="v" id="v-mobile">…</span></div>
+    <div class="row"><span class="k">model</span><span class="v" id="v-model">…</span></div>
+    <div class="row"><span class="k">platform</span><span class="v" id="v-platform">…</span></div>
+    <div class="row"><span class="k">platformVersion</span><span class="v" id="v-pv">…</span></div>
+    <div class="row"><span class="k">fullVersionList</span><span class="v" id="v-fvl">…</span></div>
+  </div>
+
+  <div class="card" id="card-locale">
+    <h2>Locale &amp; Timezone</h2>
+    <div class="row"><span class="k">language</span><span class="v" id="v-lang">…</span></div>
+    <div class="row"><span class="k">languages</span><span class="v" id="v-langs">…</span></div>
+    <div class="row"><span class="k">timeZone (Intl)</span><span class="v" id="v-tz">…</span></div>
+    <div class="row"><span class="k">getTimezoneOffset</span><span class="v" id="v-off">…</span></div>
+    <div class="row"><span class="k">getHours / getDate</span><span class="v" id="v-hours">…</span></div>
+    <div class="row"><span class="k">Date vs TZ</span><span class="v" id="v-hourscheck">…</span></div>
+    <div class="row"><span class="k">Intl ctor bypass</span><span class="v" id="v-intlctor">…</span></div>
+    <div class="row"><span class="k">Date components</span><span class="v" id="v-dateparts">…</span></div>
+    <div class="row"><span class="k">toString()</span><span class="v" id="v-datestr">…</span></div>
+    <div class="row"><span class="k">toLocaleString</span><span class="v" id="v-localestr">…</span></div>
+  </div>
+
+  <div class="card" id="card-hw">
+    <h2>Hardware &amp; Screen</h2>
+    <div class="row"><span class="k">screen</span><span class="v" id="v-screen">…</span></div>
+    <div class="row"><span class="k">avail</span><span class="v" id="v-avail">…</span></div>
+    <div class="row"><span class="k">devicePixelRatio</span><span class="v" id="v-dpr">…</span></div>
+    <div class="row"><span class="k">hardwareConcurrency</span><span class="v" id="v-cores">…</span></div>
+    <div class="row"><span class="k">deviceMemory</span><span class="v" id="v-mem">…</span></div>
+    <div class="row"><span class="k">maxTouchPoints</span><span class="v" id="v-touch">…</span></div>
+    <div class="row"><span class="k">webdriver</span><span class="v" id="v-wd">…</span></div>
+  </div>
+
+  <div class="card" id="card-canvas">
+    <h2>Canvas 2D</h2>
+    <canvas id="cv" width="220" height="60"></canvas>
+    <div class="row"><span class="k">Canvas hash</span></div>
+    <pre class="hash" id="h-canvas">…</pre>
+  </div>
+
+  <div class="card" id="card-webgl">
+    <h2>WebGL</h2>
+    <div class="row"><span class="k">UNMASKED_VENDOR</span><span class="v" id="v-glvendor">…</span></div>
+    <div class="row"><span class="k">UNMASKED_RENDERER</span><span class="v" id="v-glrender">…</span></div>
+    <div class="row"><span class="k">VENDOR</span><span class="v" id="v-glvendor2">…</span></div>
+  </div>
+
+  <div class="card" id="card-audio">
+    <h2>AudioContext</h2>
+    <div class="row"><span class="k">Audio hash</span></div>
+    <pre class="hash" id="h-audio">…</pre>
+  </div>
+
+  <div class="card" id="card-rects">
+    <h2>ClientRects</h2>
+    <div class="row"><span class="k">Rects hash</span></div>
+    <pre class="hash" id="h-rects">…</pre>
+  </div>
+
+  <div class="card" id="card-iframe">
+    <h2>Iframe Consistency</h2>
+    <div class="row"><span class="k">UA match</span><span class="v" id="v-ifua">…</span></div>
+    <div class="row"><span class="k">TZ match</span><span class="v" id="v-iftz">…</span></div>
+    <div class="row"><span class="k">Date.getHours match</span><span class="v" id="v-ifhours">…</span></div>
+    <div class="row"><span class="k">Languages match</span><span class="v" id="v-iflang">…</span></div>
+  </div>
+
+  <div class="card" id="card-webrtc">
+    <h2>WebRTC Leak Test</h2>
+    <div class="row"><span class="k">Main-frame candidates</span><span class="v" id="v-rtc">…</span></div>
+    <div class="row"><span class="k">SDP / stats leaks</span><span class="v" id="v-rtcsdp">…</span></div>
+    <div class="row"><span class="k">Ctor bypass</span><span class="v" id="v-rtcctor">…</span></div>
+    <div class="row"><span class="k">setConfig.call bypass</span><span class="v" id="v-rtccall">…</span></div>
+    <div class="row"><span class="k">Iframe WebRTC</span><span class="v" id="v-rtciframe">…</span></div>
+    <div class="row"><span class="k">Leaked IPs</span><span class="v" id="v-rtcip">…</span></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+(function () {
+  function $(id) { return document.getElementById(id); }
+  function setText(id, val) { var el = $(id); if (el) { el.textContent = String(val); } }
+
+  // ---- FNV-1a 32-bit hex hash of a string ----
+  function fnv1a(str) {
+    var h = 0x811C9DC5;
+    for (var i = 0; i < str.length; i++) {
+      h = h ^ (str.charCodeAt(i) & 0xFF);
+      h = (h * 0x01000193) >>> 0;
+      h = h % 4294967296;
+    }
+    var hex = (h >>> 0).toString(16).toUpperCase();
+    while (hex.length < 8) { hex = "0" + hex; }
+    return hex;
+  }
+
+  // ---- UA / userAgentData ----
+  var nav = window.navigator;
+  setText("v-ua", nav.userAgent);
+  var uad = nav.userAgentData || null;
+  if (uad && typeof uad.getHighEntropyValues === "function") {
+    uad.getHighEntropyValues(
+      ["architecture", "bitness", "fullVersionList", "mobile", "model",
+       "platform", "platformVersion", "uaFullVersion", "wow64", "formFactors"]
+    ).then(function (hv) {
+      setText("v-mobile", hv.mobile);
+      setText("v-model", hv.model);
+      setText("v-platform", hv.platform);
+      setText("v-pv", hv.platformVersion);
+      var fvl = hv.fullVersionList || [];
+      var parts = [];
+      for (var i = 0; i < fvl.length; i++) {
+        parts.push(fvl[i].brand + " " + fvl[i].version);
+      }
+      setText("v-fvl", parts.join(" | "));
+    }).catch(function () {
+      setText("v-mobile", uad.mobile);
+      setText("v-model", uad.model || "(n/a)");
+      setText("v-platform", uad.platform);
+      setText("v-pv", "(unavailable)");
+      setText("v-fvl", "(unavailable)");
+    });
+  } else {
+    setText("v-mobile", "(userAgentData missing)");
+  }
+
+  // ---- locale / timezone ----
+  setText("v-lang", nav.language);
+  setText("v-langs", (nav.languages || []).join(", "));
+  try {
+    var dtf = new Intl.DateTimeFormat();
+    setText("v-tz", dtf.resolvedOptions().timeZone + " / " + dtf.resolvedOptions().locale);
+  } catch (e) { setText("v-tz", "error: " + e); }
+  setText("v-off", new Date().getTimezoneOffset() + " min");
+  // ---- local-time getters must agree with the spoofed offset ----
+  // If getHours()/getDate() were left native, the real device wall clock
+  // (e.g. Beijing UTC+8) would disagree with getTimezoneOffset() and expose
+  // the timezone spoof instantly. Probes use fixed UTC instants so the two
+  // DST regimes (EDT / EST) are both exercised.
+  try {
+    var probeSummer = new Date("2026-07-01T16:30:00Z");
+    var probeWinter = new Date("2026-01-15T16:30:00Z");
+    function pad2(n) { return (n < 10 ? "0" : "") + n; }
+    // Expected local hour from the UTC hour plus the REPORTED offset, wrapped
+    // to 0..23. The modulo-24 wrap is REQUIRED: east-of-UTC zones
+    // (Asia/Shanghai = -480) and far-west zones (Honolulu = +600) both cross
+    // midnight, so a raw `utcHour - off/60` would go negative / past 23.
+    function expectedHour(d) {
+      var off = d.getTimezoneOffset();
+      return ((d.getUTCHours() - off / 60) % 24 + 24) % 24;
+    }
+    // getHours() must agree BOTH with the offset-derived value and with the
+    // virtualized toTimeString(); a native getHours would trip either check.
+    function timeStringAgrees(d) {
+      var prefix = pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":";
+      return d.toTimeString().indexOf(prefix) === 0;
+    }
+    // The wall-clock date must equal the UTC date of the offset-shifted
+    // instant — true for any zone, including UTC+8 (day rolls forward).
+    function probeAgrees(d) {
+      return d.getHours() === expectedHour(d)
+        && d.getMinutes() === 30
+        && d.getDate() === new Date(d.getTime()
+          - d.getTimezoneOffset() * 60000).getUTCDate()
+        && timeStringAgrees(d);
+    }
+    var summerOk = probeAgrees(probeSummer);
+    var winterOk = probeAgrees(probeWinter);
+    var offSummer = probeSummer.getTimezoneOffset();
+    var offWinter = probeWinter.getTimezoneOffset();
+    // Supported profile zones: 7 US zones (240..600 min west of UTC) plus the
+    // 3 Chinese UTC+8 zones (-480). Any other offset is a spoof failure.
+    function supportedOffset(min) {
+      return (min >= 240 && min <= 600) || min === -480;
+    }
+    var offsetOk = supportedOffset(offSummer) && supportedOffset(offWinter);
+    // toString() must print the same GMT offset the getter reports (GMT-0400
+    // in US summer, GMT+0800 for the Chinese zones).
+    function gmtLabel(min) {
+      var sign = min >= 0 ? "-" : "+";
+      var abs = Math.abs(min);
+      var h = Math.floor(abs / 60);
+      var m = abs % 60;
+      return "GMT" + sign + (h < 10 ? "0" : "") + h + (m < 10 ? "0" : "") + m;
+    }
+    var gmtOk = probeSummer.toString().indexOf(gmtLabel(offSummer)) >= 0
+      && probeWinter.toString().indexOf(gmtLabel(offWinter)) >= 0;
+    setText("v-hours", "Jul " + probeSummer.getHours() + "h / Jan "
+      + probeWinter.getHours() + "h (" + probeSummer.getDate() + "/"
+      + probeWinter.getDate() + ", " + offSummer + "/" + offWinter + " min)");
+    var hoursOk = summerOk && winterOk && offsetOk && gmtOk;
+    setText("v-hourscheck", hoursOk
+      ? "PASS (getHours matches offset)"
+      : "FAIL (getHours disagrees with offset)");
+    applyClass("v-hourscheck", hoursOk);
+  } catch (e) { setText("v-hourscheck", "error: " + e); }
+
+  // ---- native-constructor bypass probes (P0-APP-4 / P1-APP-7) ----
+  // `Intl.DateTimeFormat.prototype.constructor` must be the PATCHED formatter:
+  // the native one would resolve the device's real timezone. The resolved
+  // zone must be one of the 10 supported profile zones AND agree with the
+  // default formatter's zone.
+  try {
+    var SUPPORTED_TZ = {
+      "America/New_York": 1, "America/Chicago": 1, "America/Denver": 1,
+      "America/Los_Angeles": 1, "America/Anchorage": 1, "America/Phoenix": 1,
+      "Pacific/Honolulu": 1, "Asia/Shanghai": 1, "Asia/Hong_Kong": 1,
+      "Asia/Taipei": 1
+    };
+    var NativeDTF = Intl.DateTimeFormat.prototype.constructor;
+    var ctorTz = new NativeDTF().resolvedOptions().timeZone;
+    var expectedTz = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+    var ctorOk = ctorTz === expectedTz && SUPPORTED_TZ[ctorTz] === 1;
+    setText("v-intlctor", ctorOk ? "PASS (" + ctorTz + ")" : "FAIL (" + ctorTz + " vs " + expectedTz + ")");
+    applyClass("v-intlctor", ctorOk);
+  } catch (e) {
+    setText("v-intlctor", "error: " + e);
+    applyClass("v-intlctor", false);
+  }
+
+  // `new Date(2025, 0, 1)` (LOCAL components) and timezone-less
+  // `Date.parse` must be interpreted in the spoofed US timezone, not the
+  // device's real Asia/Shanghai zone.
+  try {
+    var localMidnight = new Date(2025, 0, 1);
+    var compOk = localMidnight.getHours() === 0
+      && localMidnight.getDate() === 1
+      && localMidnight.getMonth() === 0;
+    var parsedMs = Date.parse("2025-01-01T00:00:00");
+    var parsed = new Date(parsedMs);
+    var parseOk = parsed.getHours() === 0 && parsed.getDate() === 1;
+    var partsOk = compOk && parseOk;
+    setText("v-dateparts", partsOk
+      ? "PASS (components + parse use spoofed TZ)"
+      : "FAIL (components " + localMidnight.getHours() + "h / parse "
+        + parsed.getHours() + "h)");
+    applyClass("v-dateparts", partsOk);
+  } catch (e) {
+    setText("v-dateparts", "error: " + e);
+    applyClass("v-dateparts", false);
+  }
+  setText("v-datestr", new Date().toString());
+  setText("v-localestr", new Date().toLocaleString());
+
+  // ---- hardware / screen ----
+  setText("v-screen", screen.width + " x " + screen.height);
+  setText("v-avail", screen.availWidth + " x " + screen.availHeight);
+  setText("v-dpr", window.devicePixelRatio);
+  setText("v-cores", nav.hardwareConcurrency);
+  setText("v-mem", nav.deviceMemory);
+  setText("v-touch", nav.maxTouchPoints);
+  setText("v-wd", nav.webdriver);
+
+  // ---- canvas fingerprint ----
+  try {
+    var cv = $("cv");
+    var ctx = cv.getContext("2d");
+    ctx.fillStyle = "#f0f4ff";
+    ctx.fillRect(0, 0, 220, 60);
+    ctx.fillStyle = "#0284c7";
+    ctx.font = "16px Arial";
+    ctx.fillText("Muse FP ✓ ☂ ♥", 8, 24);
+    ctx.strokeStyle = "#7c3aed";
+    ctx.beginPath();
+    ctx.arc(180, 30, 18, 0, Math.PI * 1.5);
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(5,150,105,0.6)";
+    ctx.beginPath();
+    ctx.moveTo(8, 48);
+    ctx.bezierCurveTo(60, 20, 140, 60, 200, 34);
+    ctx.stroke();
+    var data = cv.toDataURL();
+    setText("h-canvas", "sha-ish " + fnv1a(data) + " (" + data.length + " bytes)");
+  } catch (e) {
+    setText("h-canvas", "error: " + e);
+  }
+
+  // ---- webgl ----
+  try {
+    var gl = document.createElement("canvas").getContext("webgl");
+    if (gl) {
+      var dbg = gl.getExtension("WEBGL_debug_renderer_info");
+      if (dbg) {
+        setText("v-glvendor", gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL));
+        setText("v-glrender", gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL));
+      } else {
+        setText("v-glvendor", "(extension missing)");
+      }
+      setText("v-glvendor2", gl.getParameter(gl.VENDOR));
+    } else {
+      setText("v-glvendor", "(no webgl)");
+    }
+  } catch (e) {
+    setText("v-glvendor", "error: " + e);
+  }
+
+  // ---- audio fingerprint ----
+  try {
+    var AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtor) {
+      var actx = new AudioCtor();
+      var osc = actx.createOscillator();
+      var analyser = actx.createAnalyser();
+      var gain = actx.createGain();
+      var script = actx.createScriptProcessor ? actx.createScriptProcessor(4096, 1, 1) : null;
+      osc.type = "triangle";
+      osc.frequency.value = 10000;
+      gain.gain.value = 0;
+      var samples = null;
+      if (script) {
+        osc.connect(script);
+        script.connect(analyser);
+        script.onaudioprocess = function (ev) {
+          samples = ev.inputBuffer.getChannelData(0);
+        };
+      } else {
+        osc.connect(analyser);
+      }
+      osc.start(0);
+      setTimeout(function () {
+        try {
+          var buf = actx.createBuffer(1, 512, actx.sampleRate);
+          var src = new Float32Array(512);
+          for (var i = 0; i < 512; i++) {
+            src[i] = Math.sin((i * 110) / actx.sampleRate);
+          }
+          // Fill through copyToChannel so the getChannelData() call below is
+          // the FIRST read of this buffer — that is the read the injected
+          // per-profile audio dither perturbs. Fall back to the direct write
+          // if the engine exposes but rejects copyToChannel.
+          var filled = false;
+          if (typeof buf.copyToChannel === "function") {
+            try {
+              buf.copyToChannel(src, 0);
+              filled = true;
+            } catch (eCopy) {
+              filled = false;
+            }
+          }
+          if (!filled) {
+            var tmp = buf.getChannelData(0);
+            for (var t = 0; t < 512; t++) { tmp[t] = src[t]; }
+          }
+          var chan = buf.getChannelData(0);
+          var acc = 0;
+          for (var j = 0; j < chan.length; j++) {
+            var sample = chan[j];
+            // Never let a broken/NaN engine sample poison the accumulator.
+            acc += Math.abs(isFinite(sample) ? sample : 0) * (j + 1);
+          }
+          var arr = new Float32Array(256);
+          analyser.getFloatFrequencyData(arr);
+          for (var k = 0; k < 128; k++) {
+            // A silent analyser legally reports -Infinity (20*log10(0)).
+            // Summing that turns acc into Infinity, which hashes to the same
+            // constant string for EVERY profile. Floor it at the Web Audio
+            // minDecibels default (-100 dB) exactly like a real analyser's
+            // byte-domain floor, then keep summing finite dB values.
+            var db = arr[k];
+            acc += Math.abs(isFinite(db) ? db : -100) * (k + 1);
+          }
+          if (!isFinite(acc)) { acc = 0; }
+          setText("h-audio", "fnv " + fnv1a(String(acc)) + " raw=" + acc.toFixed(6));
+          try { osc.stop(); actx.close(); } catch (e2) {}
+        } catch (e) {
+          setText("h-audio", "error: " + e);
+        }
+      }, 120);
+    } else {
+      setText("h-audio", "(no AudioContext)");
+    }
+  } catch (e) {
+    setText("h-audio", "error: " + e);
+  }
+
+  // ---- client rects ----
+  try {
+    var probe = document.createElement("div");
+    probe.style.cssText = "position:absolute;left:-9999px;top:-9999px;font-size:13px;visibility:hidden;";
+    probe.textContent = "Muse rect probe 中文 English 123";
+    document.body.appendChild(probe);
+    var r = probe.getBoundingClientRect();
+    var rects = probe.getClientRects();
+    var acc = "" + r.left.toFixed(6) + "," + r.top.toFixed(6) + "," +
+      r.width.toFixed(6) + "," + r.height.toFixed(6) + "#" + rects.length;
+    setText("h-rects", "fnv " + fnv1a(acc) + " raw=[" + acc + "]");
+    document.body.removeChild(probe);
+  } catch (e) {
+    setText("h-rects", "error: " + e);
+  }
+
+  // ---- iframe consistency ----
+  try {
+    var ifr = document.createElement("iframe");
+    ifr.style.cssText = "position:absolute;width:0;height:0;left:-9999px;border:0;visibility:hidden;";
+    ifr.src = "about:blank";
+    document.body.appendChild(ifr);
+    setTimeout(function () {
+      try {
+        var iw = ifr.contentWindow;
+        var sameUa = iw.navigator.userAgent === navigator.userAgent;
+        setText("v-ifua", sameUa ? "MATCH" : "MISMATCH", "ok", "fail");
+        var el = $("v-ifua");
+        el.className = sameUa ? "ok" : "fail";
+        var tzOuter = new Date().getTimezoneOffset();
+        var tzInner = iw.eval ? iw.eval("new Date().getTimezoneOffset()") : null;
+        var sameTz = tzInner !== null && tzInner === tzOuter;
+        setText("v-iftz", sameTz ? "MATCH (" + tzOuter + ")" : "MISMATCH (" + tzOuter + " vs " + tzInner + ")");
+        el = $("v-iftz");
+        el.className = sameTz ? "ok" : "fail";
+        // Local-time getters must be virtualized inside child frames too.
+        var hoursOuter = new Date("2026-07-01T16:30:00Z").getHours();
+        var hoursInner = iw.eval
+          ? iw.eval("new Date('2026-07-01T16:30:00Z').getHours()") : null;
+        var sameHours = hoursInner !== null && hoursInner === hoursOuter;
+        setText("v-ifhours", sameHours
+          ? "MATCH (" + hoursOuter + "h)" : "MISMATCH (" + hoursOuter + " vs " + hoursInner + ")");
+        el = $("v-ifhours");
+        el.className = sameHours ? "ok" : "fail";
+        var langOuter = JSON.stringify(navigator.languages || []);
+        var langInner = iw.eval ? iw.eval("JSON.stringify(navigator.languages||[])") : null;
+        var sameLang = langInner !== null && langInner === langOuter;
+        setText("v-iflang", sameLang ? "MATCH" : "MISMATCH");
+        el = $("v-iflang");
+        el.className = sameLang ? "ok" : "fail";
+      } catch (e) {
+        setText("v-ifua", "error: " + e);
+      }
+      document.body.removeChild(ifr);
+    }, 80);
+  } catch (e) {
+    setText("v-ifua", "error: " + e);
+  }
+
+  // ---- WebRTC leak test: main frame + SDP + child iframe ----
+  var RTC_IP_RE = /(\d{1,3}(\.\d{1,3}){3}|[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7})/i;
+
+  function sdpLeakCount(sdp) {
+    if (!sdp || typeof sdp !== "string") { return 0; }
+    var count = 0;
+    var lines = sdp.split(/\r\n/);
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (line.indexOf("a=candidate:") === 0) {
+        if (line.indexOf(" typ relay") < 0) { count++; }
+      } else if (line.indexOf("c=IN IP4 ") === 0) {
+        if (line.indexOf("c=IN IP4 0.0.0.0") !== 0) { count++; }
+      } else if (line.indexOf("c=IN IP6 ") === 0) {
+        if (line.indexOf("c=IN IP6 ::") !== 0) { count++; }
+      }
+    }
+    return count;
+  }
+
+  function applyClass(id, passed) {
+    var el = $(id);
+    if (el) { el.className = passed ? "ok" : "fail"; }
+  }
+
+  // One probe for a given RTCPeerConnection constructor (main or iframe).
+  // The page deliberately tries to re-enable STUN / policy "all" through
+  // setConfiguration() AFTER construction, inspects onicecandidate,
+  // localDescription SDP and getStats(), and reports every non-relay signal.
+  // `bypassCall` routes the reconfiguration through the NATIVE prototype
+  // (`RTCPeerConnection.prototype.setConfiguration.call(pc, …)`) instead of
+  // the instance method, which is the bypass the shield must survive.
+  function runRtcProbe(PC, done, bypassCall) {
+    var result = { leaky: 0, total: 0, sdpLeaks: 0, statsLeaks: 0, ips: {}, unavailable: false };
+    var pc;
+    try {
+      pc = new PC({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+    } catch (e) {
+      result.unavailable = true;
+      done(result);
+      return;
+    }
+    var evilConfig = {
+      iceTransportPolicy: "all",
+      iceServers: [{ urls: "stun:stun1.l.google.com:19302" }]
+    };
+    try {
+      if (bypassCall && PC.prototype && typeof PC.prototype.setConfiguration === "function") {
+        PC.prototype.setConfiguration.call(pc, evilConfig);
+      } else if (pc.setConfiguration) {
+        pc.setConfiguration(evilConfig);
+      }
+    } catch (e) {}
+
+    function onCandidate(ev) {
+      if (!ev || !ev.candidate || !ev.candidate.candidate) { return; }
+      result.total++;
+      var cand = ev.candidate.candidate;
+      if (cand.indexOf(" typ relay") < 0) {
+        result.leaky++;
+        var m = cand.match(RTC_IP_RE);
+        if (m) { result.ips[m[1]] = true; }
+      }
+    }
+    try { pc.onicecandidate = onCandidate; } catch (e) {}
+    try { pc.addEventListener("icecandidate", onCandidate); } catch (e) {}
+    try { pc.createDataChannel("probe"); } catch (e) {}
+
+    function finish() {
+      try {
+        if (pc.localDescription) { result.sdpLeaks += sdpLeakCount(pc.localDescription.sdp); }
+      } catch (e) {}
+      try {
+        if (pc.currentLocalDescription) {
+          result.sdpLeaks += sdpLeakCount(pc.currentLocalDescription.sdp);
+        }
+      } catch (e) {}
+      try {
+        if (pc.pendingLocalDescription) {
+          result.sdpLeaks += sdpLeakCount(pc.pendingLocalDescription.sdp);
+        }
+      } catch (e) {}
+      var statsPromise = null;
+      try { statsPromise = pc.getStats(); } catch (e) {}
+      function closeAndDone() {
+        try { pc.close(); } catch (e) {}
+        done(result);
+      }
+      if (statsPromise && typeof statsPromise.then === "function") {
+        statsPromise.then(function (report) {
+          try {
+            if (report && typeof report.forEach === "function") {
+              report.forEach(function (stat) {
+                if (!stat) { return; }
+                var t = stat.type;
+                if (t === "local-candidate") { result.statsLeaks++; }
+                else if (t === "candidate-pair" && stat.candidateType &&
+                  stat.candidateType !== "relay") { result.statsLeaks++; }
+                if (stat.ip || stat.address) { result.statsLeaks++; }
+              });
+            }
+          } catch (e) {}
+          closeAndDone();
+        }).catch(closeAndDone);
+      } else {
+        closeAndDone();
+      }
+    }
+    try {
+      pc.createOffer().then(function (offer) {
+        try { pc.setLocalDescription(offer); } catch (e) {}
+      }).catch(function () {});
+    } catch (e) {}
+    setTimeout(finish, 1500);
+  }
+
+  try {
+    var PC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+    if (PC) {
+      runRtcProbe(PC, function (res) {
+        if (res.unavailable) {
+          setText("v-rtc", "(RTCPeerConnection unavailable)");
+          return;
+        }
+        setText("v-rtc", res.leaky + " leaky / " + res.total + " total");
+        applyClass("v-rtc", res.leaky === 0);
+        var sdpTotal = res.sdpLeaks + res.statsLeaks;
+        setText("v-rtcsdp", sdpTotal === 0 ? "0 leaks" : sdpTotal + " leaks");
+        applyClass("v-rtcsdp", sdpTotal === 0);
+        var names = Object.keys(res.ips);
+        setText("v-rtcip", names.length === 0 ? "(none)" : names.join(", "));
+        applyClass("v-rtcip", names.length === 0);
+      });
+    } else {
+      setText("v-rtc", "(RTCPeerConnection unavailable)");
+      setText("v-rtcsdp", "(n/a)");
+    }
+  } catch (e) {
+    setText("v-rtc", "error: " + e);
+  }
+
+  // ---- native constructor bypass: new (RTCPeerConnection.prototype.constructor)(…) ----
+  // Before the prototype hardening this recovered the NATIVE constructor and
+  // produced real host/STUN candidates.
+  try {
+    var CtorBase = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+    var NativeCtor = (CtorBase && CtorBase.prototype) ? CtorBase.prototype.constructor : null;
+    if (NativeCtor) {
+      runRtcProbe(NativeCtor, function (res) {
+        if (res.unavailable) {
+          setText("v-rtcctor", "(unavailable)");
+          return;
+        }
+        var bad = res.leaky + res.sdpLeaks + res.statsLeaks;
+        setText("v-rtcctor", bad === 0
+          ? "0 leaky / " + res.total + " total"
+          : bad + " leaky / " + res.total + " total");
+        applyClass("v-rtcctor", bad === 0);
+        var names = Object.keys(res.ips);
+        if (names.length > 0) {
+          var elCtor = $("v-rtcip");
+          if (elCtor) { elCtor.textContent = names.join(", "); elCtor.className = "fail"; }
+        }
+      });
+    } else {
+      setText("v-rtcctor", "(unavailable)");
+    }
+  } catch (e) {
+    setText("v-rtcctor", "error: " + e);
+    applyClass("v-rtcctor", false);
+  }
+
+  // ---- native prototype bypass: RTCPeerConnection.prototype.setConfiguration.call(…) ----
+  try {
+    var CallBase = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+    if (CallBase) {
+      runRtcProbe(CallBase, function (res) {
+        if (res.unavailable) {
+          setText("v-rtccall", "(unavailable)");
+          return;
+        }
+        var bad = res.leaky + res.sdpLeaks + res.statsLeaks;
+        setText("v-rtccall", bad === 0
+          ? "0 leaky / " + res.total + " total"
+          : bad + " leaky / " + res.total + " total");
+        applyClass("v-rtccall", bad === 0);
+        var names = Object.keys(res.ips);
+        if (names.length > 0) {
+          var elCall = $("v-rtcip");
+          if (elCall) { elCall.textContent = names.join(", "); elCall.className = "fail"; }
+        }
+      }, true);
+    } else {
+      setText("v-rtccall", "(unavailable)");
+    }
+  } catch (e) {
+    setText("v-rtccall", "error: " + e);
+    applyClass("v-rtccall", false);
+  }
+
+  // ---- iframe WebRTC leak test (contentWindow constructor) ----
+  try {
+    var rtcIfr = document.createElement("iframe");
+    rtcIfr.style.cssText =
+      "position:absolute;width:0;height:0;left:-9999px;border:0;visibility:hidden;";
+    rtcIfr.src = "about:blank";
+    document.body.appendChild(rtcIfr);
+    setTimeout(function () {
+      try {
+        var iw = rtcIfr.contentWindow;
+        var IPC = iw && (iw.RTCPeerConnection || iw.webkitRTCPeerConnection);
+        if (!IPC) {
+          setText("v-rtciframe", "(unavailable)");
+          document.body.removeChild(rtcIfr);
+          return;
+        }
+        runRtcProbe(IPC, function (res) {
+          try { document.body.removeChild(rtcIfr); } catch (e) {}
+          if (res.unavailable) {
+            setText("v-rtciframe", "(unavailable)");
+            return;
+          }
+          var bad = res.leaky + res.sdpLeaks + res.statsLeaks;
+          setText("v-rtciframe", bad === 0
+            ? "0 leaky / " + res.total + " total"
+            : bad + " leaky / " + res.total + " total");
+          applyClass("v-rtciframe", bad === 0);
+          var names = Object.keys(res.ips);
+          if (names.length > 0) {
+            var el = $("v-rtcip");
+            if (el) { el.textContent = names.join(", "); el.className = "fail"; }
+          }
+        });
+      } catch (e) {
+        setText("v-rtciframe", "error: " + e);
+        try { document.body.removeChild(rtcIfr); } catch (e2) {}
+      }
+    }, 120);
+  } catch (e) {
+    setText("v-rtciframe", "error: " + e);
+  }
+})();
+</script>
+</body>
+</html>
