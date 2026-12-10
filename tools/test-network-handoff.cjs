@@ -1,0 +1,261 @@
+// Executes the real ArkTS watcher, ingress service and manager queue with
+// simulated OS/native boundaries. No internet, device state or account data.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+const ts = require(process.argv[2] || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+require.extensions['.ets'] = (module, filename) => {
+  module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+  }).outputText, filename);
+};
+const callbacks = {};
+const timers = new Map();
+let timerSeq = 0, nativeBlocks = 0, applied = 0, lastNativeRoute = -1, lastDirectNetwork = 0;
+let environment = { netId: 1, bearer: 1, ssid: 'fixture-wifi' };
+const originalTimeout = global.setTimeout;
+const originalClear = global.clearTimeout;
+global.setTimeout = (callback, delay) => { timers.set(++timerSeq, { callback, delay }); return timerSeq; };
+global.clearTimeout = id => timers.delete(id);
+const log = { info() {}, debug() {}, warn() {}, error() {}, fatal() {} };
+const native = {
+  webEgressPort: () => 31999,
+  webEgressBlock: () => { nativeBlocks++; lastNativeRoute = -1; },
+  webEgressRoute: (port, networkId) => {
+    lastNativeRoute = port;
+    lastDirectNetwork = networkId;
+    return port >= 0 && port <= 65535;
+  }
+};
+const connection = {
+  NetBearType: { BEARER_WIFI: 1, BEARER_CELLULAR: 2, BEARER_ETHERNET: 3 },
+  getDefaultNetSync: () => ({ netId: environment.netId }),
+  getNetCapabilitiesSync: () => ({ bearerTypes: [environment.bearer] }),
+  createNetConnection: () => ({
+    on(name, callback) { callbacks[name] = callback; },
+    register(callback) { callback(null); },
+    unregister(callback) { callback(null); }
+  })
+};
+class ProxyConfig {
+  clearImplicitRules() { this.implicitCleared = true; }
+  insertProxyRule(rule) { this.rule = rule; }
+}
+let ingressConfig;
+const kit = {
+  '@kit.ArkWeb': { webview: { ProxyConfig, ProxyController: {
+    applyProxyOverride(config, callback) { applied++; ingressConfig = config; callback(); }
+  } } },
+  '@kit.NetworkKit': { connection, http: { RequestMethod: { GET: 'GET' } } },
+  '@kit.ConnectivityKit': { wifiManager: {
+    getLinkedInfoSync: () => ({ ssid: environment.ssid }),
+    on() {}, off() {}
+  } },
+  '@kit.PerformanceAnalysisKit': { hilog: log },
+  '@kit.CoreFileKit': { fileIo: { OpenMode: {} } },
+  '@kit.ArkTS': { util: { generateRandomUUID: () => 'fixture-random',
+    TextEncoder, TextDecoder } },
+  'libmihomo.so': { default: native }
+};
+const originalLoad = Module._load;
+Module._load = function (name, parent, main) {
+  return Object.hasOwn(kit, name) ? kit[name] : originalLoad.call(this, name, parent, main);
+};
+const root = path.resolve(__dirname, '../entry/src/main/ets');
+const { WebEgressGate } = require(path.join(root, 'proxy/core/WebEgressGate.ets'));
+const { NetworkWatcher } = require(path.join(root, 'proxy/core/NetworkWatcher.ets'));
+const { ProxyManagerImpl } = require(path.join(root, 'proxy/core/ProxyManager.ets'));
+const { ProxyRuntimeState, ProxyMode } = require(path.join(root, 'contracts/ProxyContracts.ets'));
+const flush = () => {
+  const pending = [...timers.values()];
+  timers.clear();
+  for (const timer of pending) timer.callback();
+};
+const ticks = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+let count = 0;
+async function test(name, body) {
+  NetworkWatcher.stop();
+  timers.clear();
+  environment = { netId: 1, bearer: 1, ssid: 'fixture-wifi' };
+  await body();
+  count++;
+  console.log('PASS ' + name);
+}
+async function managerFixture() {
+  const manager = new ProxyManagerImpl(log);
+  manager.state = ProxyRuntimeState.RUNNING;
+  manager.mode = ProxyMode.CHAINED;
+  manager.snapshot.state = ProxyRuntimeState.RUNNING;
+  manager.snapshot.mode = ProxyMode.CHAINED;
+  manager.snapshot.verifiedExitReady = true;
+  manager.verifiedNetworkEpoch = 0;
+  manager.evaluateAndApply = async () => ({ action: 'KEEP' });
+  manager.verifyAndSelectInitialExit = async () => true;
+  manager.startNetworkWatcher();
+  await manager.networkEvaluationTail;
+  return manager;
+}
+function cellular() {
+  environment = { netId: 2, bearer: 2, ssid: '' };
+  callbacks.netAvailable({ netId: 2 });
+}
+(async () => {
+  await test('page painted before page-end survives a cut and rejects old errors', () => {
+    const { HandoffNavigation } = require(path.join(root, 'web/HandoffNavigation.ets'));
+    const page = new HandoffNavigation();
+    const chat = 'https://chatgpt.com/chat/fixture';
+    const home = 'https://chatgpt.com/';
+    page.request(chat, 1);
+    page.present(chat);
+    assert.equal(page.hasContent, true);
+    page.request(home, 1);
+    assert.equal(page.hasContent, true);
+    assert.equal(page.acceptsError(home, 2), false);
+    page.request(home, 2);
+    assert.equal(page.acceptsError(chat, 2), false);
+    assert.equal(page.acceptsError(home, 2), true);
+    page.clear();
+    page.present('about:blank');
+    assert.equal(page.hasContent, false);
+  });
+  await test('ingress is installed once and clears implicit bypass rules', async () => {
+    await Promise.all([WebEgressGate.initialize(), WebEgressGate.initialize()]);
+    assert.equal(applied, 1);
+    assert.equal(ingressConfig.implicitCleared, true);
+    assert.equal(ingressConfig.rule, 'http://127.0.0.1:31999');
+  });
+  await test('invalid proxy port cannot become direct fallback', () => {
+    assert.equal(WebEgressGate.open(true, 0, 1), false);
+    assert.equal(lastNativeRoute, -1);
+    assert.equal(WebEgressGate.open(false, 0, 17), true);
+    assert.equal(lastNativeRoute, 0);
+    assert.equal(lastDirectNetwork, 17);
+    WebEgressGate.block();
+    assert.equal(lastNativeRoute, -1);
+  });
+  await test('missing approved direct network never uses the OS default', () => {
+    assert.equal(WebEgressGate.open(false, 0, 0), false);
+    assert.equal(lastNativeRoute, -1);
+    assert.equal(WebEgressGate.open(false, 0, Number.NaN), false);
+    assert.equal(lastNativeRoute, -1);
+  });
+  await test('raw bearer event blocks before any debounce timer', () => {
+    const events = [];
+    NetworkWatcher.start(() => events.push('settled'), () => events.push('blocked'));
+    cellular();
+    assert.deepEqual(events, ['blocked']);
+    flush();
+    assert.deepEqual(events, ['blocked', 'settled']);
+  });
+  await test('metadata-only capability event does not interrupt a stable route', () => {
+    let cuts = 0, policies = 0;
+    NetworkWatcher.start(() => policies++, () => cuts++);
+    callbacks.netCapabilitiesChange({});
+    flush();
+    assert.equal(cuts, 0);
+    assert.equal(policies, 0);
+  });
+  await test('same-key network bounce still settles an armed barrier', () => {
+    let cuts = 0, policies = 0;
+    NetworkWatcher.start(() => policies++, () => cuts++);
+    callbacks.netLost({});
+    flush();
+    assert.equal(cuts, 1);
+    assert.equal(policies, 1);
+  });
+  await test('SSID stabilization keeps the barrier until bounded retry completes', () => {
+    const events = [];
+    NetworkWatcher.start(() => events.push('settled'), () => events.push('blocked'));
+    environment = { netId: 2, bearer: 1, ssid: '' };
+    callbacks.netAvailable({});
+    flush();
+    assert.deepEqual(events, ['blocked']);
+    environment.ssid = 'fixture-second-wifi';
+    flush();
+    assert.deepEqual(events, ['blocked', 'settled']);
+  });
+  await test('stop invalidates pending timers and old barrier callbacks', () => {
+    let policies = 0;
+    NetworkWatcher.start(() => policies++, () => {});
+    cellular();
+    NetworkWatcher.stop();
+    flush();
+    assert.equal(policies, 0);
+  });
+  await test('manager native cut precedes snapshot publication', async () => {
+    const manager = await managerFixture();
+    const before = nativeBlocks;
+    let publishedAfterCut = false;
+    manager.subscribe(snapshot => {
+      if (snapshot.networkTransitionPending) publishedAfterCut = nativeBlocks > before;
+    });
+    cellular();
+    assert.equal(publishedAfterCut, true);
+    assert.equal(manager.snapshot.verifiedExitReady, false);
+    flush();
+    await manager.networkEvaluationTail;
+    assert.equal(manager.snapshot.networkTransitionPending, false);
+    manager.stopNetworkWatcher();
+  });
+  await test('old verified flag on a new bearer cannot skip re-verification', async () => {
+    const manager = await managerFixture();
+    let probes = 0;
+    manager.verifyAndSelectInitialExit = async () => { probes++; return true; };
+    cellular();
+    manager.snapshot.verifiedExitReady = true; // late old boot callback
+    flush();
+    await manager.networkEvaluationTail;
+    assert.equal(probes, 1);
+    assert.equal(manager.verifiedNetworkEpoch, manager.networkHandoffEpoch);
+    manager.stopNetworkWatcher();
+  });
+  await test('failed exit verification remains blocked without direct fallback', async () => {
+    const manager = await managerFixture();
+    manager.verifyAndSelectInitialExit = async () => false;
+    cellular();
+    flush();
+    await manager.networkEvaluationTail;
+    assert.equal(manager.state, ProxyRuntimeState.ERROR);
+    assert.equal(manager.snapshot.networkTransitionPending, true);
+    assert.equal(lastNativeRoute, -1);
+    manager.stopNetworkWatcher();
+  });
+  await test('late successful verification cannot reopen a newer transition', async () => {
+    const manager = await managerFixture();
+    let finish;
+    manager.verifyAndSelectInitialExit = () => new Promise(resolve => { finish = resolve; });
+    cellular();
+    flush();
+    await ticks();
+    assert.equal(typeof finish, 'function');
+    environment = { netId: 3, bearer: 1, ssid: 'fixture-next-network' };
+    callbacks.netAvailable({});
+    finish(true);
+    await manager.networkEvaluationTail;
+    assert.equal(manager.snapshot.networkTransitionPending, true);
+    assert.equal(lastNativeRoute, -1);
+    manager.stopNetworkWatcher();
+  });
+  await test('busy lifecycle defers handoff verification and drains afterwards', async () => {
+    const manager = await managerFixture();
+    manager.busy = true;
+    cellular();
+    flush();
+    await manager.networkEvaluationTail;
+    assert.equal(manager.pendingAutomationEval, true);
+    assert.equal(manager.snapshot.networkTransitionPending, true);
+    manager.busy = false;
+    manager.drainPendingLifecycleWork();
+    await ticks();
+    await manager.networkEvaluationTail;
+    assert.equal(manager.snapshot.networkTransitionPending, false);
+    manager.stopNetworkWatcher();
+  });
+  console.log('Network handoff: ' + count + ' behavior tests passed.');
+})().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => {
+  NetworkWatcher.stop();
+  global.setTimeout = originalTimeout;
+  global.clearTimeout = originalClear;
+  Module._load = originalLoad;
+});

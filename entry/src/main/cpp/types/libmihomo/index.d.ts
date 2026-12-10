@@ -32,6 +32,12 @@ export interface CoreStatusResult {
 }
 
 export interface MihomoNativeApi {
+  /** Process-wide, initially blocked loopback HTTP ingress (0 = failed). */
+  webEgressPort(): number;
+  /** Synchronously close both legs of every ingress connection. */
+  webEgressBlock(handoff?: boolean): void;
+  /** Open intentional DIRECT (0) or a verified local mixed-proxy port. */
+  webEgressRoute(upstreamPort: number, directNetworkId: number): boolean;
   /** dlopen the Go c-shared kernel. safeDir MUST be set before dlopen (SAFE_PATHS). */
   loadCore(bundleCodeDir: string, safeDir: string): CoreLoadResult;
   /**
