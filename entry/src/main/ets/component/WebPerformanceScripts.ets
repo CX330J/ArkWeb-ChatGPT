@@ -87,9 +87,10 @@ export const PASSIVE_ROOT_LISTENERS_JS: string = '(function(){try{'
  *        一条 closest() 直接跳过，不再每个节点扫描一次。
  *   P0-3 交互闸门：pointerdown 后 300ms 内不跑 flush()（队列保留、稍后补扫），
  *        点击帧上零 querySelectorAll。
- *   P0-4 ResizeObserver 一次性测量：量到真实高度、写入 --ohos-block-size 后立即
- *        unobserve。引擎的 contain-intrinsic-size:auto 会记住最后一次真实尺寸，
- *        继续在流式输出时每帧重写变量只会让整棵消息子树反复样式失效。
+ *   P0-4 高度跟随：ResizeObserver 每次真实高度变化都刷新 --ohos-block-size。
+ *        早期版本"量到第一次就 unobserve"会把 ChatGPT 的骨架占位高度（84px）
+ *        当成最终高度，正文挂载后不再修正，屏幕外消息永久塌缩成 84px，
+ *        文档总高缩水一半，打开会话时视口落进空白 —— 已回退，见脚本内注释。
  */
 export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(window.__ohosMeasuredRender)return;' + SUPPORT_GUARD
@@ -103,6 +104,9 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + '[aria-roledescription=sortable],[data-pinned-content-tab-drop-key]";'
   + 'var genSel="article,main>section,[role=article],pre,table";'
   + 'var selector=msgSel+","+sideSel;'
+  // 与下面 <style> 里"最新 3 条消息永不跳过"那条规则共用同一个选择器字符串：
+  // 两处写死两份很容易改了一处忘了另一处。
+  + 'var NEVER_SKIP="main article:nth-last-child(-n+3),main [data-message-id]:nth-last-child(-n+3)";'
   // 浮层根：Radix portal / dialog / menu / 输入条。这些子树与消息/侧栏无关，
   // 挂载与卸载都不应触发任何扫描（打开 + 菜单的动画帧必须干净）。
   + 'var OVERLAY_SEL="[data-radix-popper-content-wrapper],[role=menu],[role=menubar],'
@@ -159,23 +163,37 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 高度只有在真正变化时才写变量：ResizeObserver 在滚动中也会触发，
   // 无条件写 style 会让每帧都有一次样式失效。
   //
-  // 【P0-4 一次性测量】第一次量到有效高度时写入 --ohos-block-size 并立刻
-  // unobserve：contain-intrinsic-block-size:auto 会由引擎持续维护
-  // “最后一次真实尺寸”，流式输出期间再写变量不会改变任何渲染结果，
-  // 却会让整棵消息子树每帧样式失效（长消息流式输出卡顿的直接来源）。
+  // 【P0-4 一次性测量 —— 已回退】
+  // 旧实现第一次量到有效高度就写入 --ohos-block-size 并立刻 unobserve。
+  // 真机 + CDP 实测证明这个前提不成立：ChatGPT 打开会话的前 1~3 秒先渲染
+  // 骨架占位（每条 82~84px），正文是之后才挂载的。一次性测量正好量在骨架上，
+  // 把 84px 锁死成占位高度并停止观察；正文随后长到 472px / 1995px 再也没人
+  // 改回来。于是屏幕外的消息永久停留在 84px 的塌缩高度，文档总高从 3583px
+  // 变成 1284px，视口正好落进一片空白 —— 这就是"打开会话一片空白，
+  // 必须手动滑一下才出内容"的直接原因。
+  //
+  // 现在的规则：
+  //   · 高度变化 ≥1px 就刷新 --ohos-block-size（ResizeObserver 本来只在尺寸
+  //     变化时回调，稳定后不再有任何开销，所以"稳定后停止观察"没有收益）；
+  //   · 第一次量到高度就标 ready，让 content-visibility 规则立即生效；
+  //   · 只有"通用大页面小块"与已断开节点才 unobserve。
+  // 这样占位高度始终跟着真实高度走，骨架 -> 正文的替换不会再留下错误估高。
   + 'var resize=new ResizeObserver(function(entries){'
   + 'for(var i=0;i<entries.length;i++){var e=entries[i],el=e.target;'
   + 'if(!el.isConnected){resize.unobserve(el);sizes.delete(el);el.removeAttribute(mark);continue;}'
-  + 'var h=e.contentRect.height;if(h<=0||sizes.get(el)===h)continue;'
-  + 'sizes.set(el,h);'
-  + 'if(el.getAttribute(mark)==="ready"){resize.unobserve(el);continue;}'
+  + 'var h=e.contentRect.height;if(h<=0)continue;'
   // 通用模式的小块（按钮行、单行代码、短表格）跳过收益极低，观察一次后直接出列，
   // 避免成百上千个小元素常驻 ResizeObserver。
   + 'if(el.getAttribute("data-ohos-general")==="1"&&h<GENERAL_MIN_BLOCK){'
   + 'el.setAttribute(mark,"small");resize.unobserve(el);continue;}'
-  + 'el.style.setProperty("--ohos-block-size",h+"px");'
-  + 'el.setAttribute(mark,"ready");'
-  + 'resize.unobserve(el);}});'
+  + 'var prev=sizes.get(el);'
+  // 1px 容差：亚像素抖动不写变量，避免流式输出时反复触发样式失效。
+  + 'if(prev!==undefined&&Math.abs(prev-h)<1)continue;'
+  + 'sizes.set(el,h);'
+  // 最新 3 条消息本来就被 CSS 强制 visible，写变量对它们没有任何收益，
+  // 而流式输出恰恰只在这几条里高频改变高度 —— 跳过可省掉每帧的样式失效。
+  + 'if(!el.matches(NEVER_SKIP))el.style.setProperty("--ohos-block-size",h+"px");'
+  + 'el.setAttribute(mark,"ready");}});'
   // 通用块判定：匹配 genSel，但不是消息/侧栏（它们走原逻辑，不按高度过滤）。
   + 'function isGeneralEl(el){'
   + 'return general&&el.matches(genSel)&&!el.matches(msgSel)&&!el.matches(sideSel);}'
