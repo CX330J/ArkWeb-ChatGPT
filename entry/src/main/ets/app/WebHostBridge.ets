@@ -132,6 +132,129 @@ export function isChatGptOrigin(rawUrl: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// Post-gate lean HTTP/2 CDN prewarm (ported from ArkWeb-Muse WebLifecycle)
+// ---------------------------------------------------------------------------
+
+/** One origin preconnect target. */
+export interface PrewarmTarget {
+  url: string;
+  sockets: number;
+}
+
+/**
+ * Origins the first ChatGPT paint touches, warmed ONLY after the fail-closed
+ * proxy gate is verified open. Socket counts are deliberately lean: HTTP/2
+ * multiplexes 100+ concurrent streams over ONE TLS socket, so 2 sockets per
+ * high-traffic origin (1 elsewhere) is ample while leaving the initial
+ * document navigation full priority on the freshly verified proxy exit.
+ *
+ * Total = 8 sockets (well within the lean HTTP/2 budget <= 12).
+ */
+export const POST_GATE_CHATGPT_PREWARM_TARGETS: Array<PrewarmTarget> = [
+  { url: 'https://chatgpt.com', sockets: 2 },
+  { url: 'https://cdn.oaistatic.com', sockets: 2 },
+  { url: 'https://persistent.oaistatic.com', sockets: 2 },
+  { url: 'https://ab.chatgpt.com', sockets: 1 },
+  { url: 'https://auth.openai.com', sockets: 1 }
+];
+
+/**
+ * Delay (ms) between the first post-paint callback (FCP / onPageEnd) and the
+ * secondary-origin warm-up pass. By then the primary document's TLS + HTTP/2
+ * connection is already established, so the warm-up no longer competes with
+ * it for the proxy exit.
+ */
+export const POST_GATE_PREWARM_DEFER_MS: number = 450;
+
+/** Monotonic gate-open epoch allocator (module-wide). */
+let postGateEpochCounter: number = 0;
+/** Last gate-open epoch whose origins were already warmed. */
+let lastPrewarmedPostGateEpoch: number = -1;
+
+/**
+ * Allocate a fresh gate-open epoch. Called exactly once per false→true gate
+ * transition and once per web-host mount while the gate is already open.
+ * Every other state publish keeps the current epoch, so it never re-warms.
+ */
+export function beginPostGatePrewarmEpoch(): number {
+  postGateEpochCounter++;
+  return postGateEpochCounter;
+}
+
+/**
+ * Pure admission policy for the POST-PAINT secondary-origin prewarm.
+ *
+ * Invariants:
+ *   - the fail-closed gate must still be OPEN (no direct prewarm socket);
+ *   - `currentEpoch` must be a real gate-open epoch (> 0);
+ *   - each gate-open epoch warms AT MOST ONCE (`lastWarmedEpoch`), so FCP
+ *     and `onPageEnd` firing back-to-back never double-warm — while a NEW
+ *     gate-open epoch (close → reopen / remount) re-arms normally.
+ */
+export function shouldSchedulePostPaintPrewarm(proxyGateReady: boolean,
+  currentEpoch: number, lastWarmedEpoch: number): boolean {
+  return proxyGateReady && currentEpoch > 0 && currentEpoch !== lastWarmedEpoch;
+}
+
+/**
+ * Pure fail-closed admission policy for the deferred post-paint prewarm timer.
+ * When the timer fires it may only run while BOTH invariants still hold:
+ *   - the proxy gate is still open (`proxyGateReady`), so no prewarm socket
+ *     can ever leave outside the verified tunnel;
+ *   - the gate-open epoch is unchanged, so a close → reopen cycle (or a
+ *     remount) cancels the previous window's warm-up instead of replaying it.
+ * A gate close / unmount before the delay elapses therefore opens ZERO
+ * prewarm sockets (100 % fail-closed).
+ */
+export function shouldRunDeferredPostGatePrewarm(proxyGateReady: boolean,
+  currentEpoch: number, scheduledEpoch: number): boolean {
+  return proxyGateReady && currentEpoch === scheduledEpoch;
+}
+
+/**
+ * Warm every post-gate ChatGPT origin ONCE per gate-open epoch through the
+ * static `prepareForPageLoad(url, true, sockets)` API. Repeated state
+ * publishes while the gate stays open are deduplicated here, so ArkWeb never
+ * spams preconnect calls. Invalid URLs / socket counts throw BusinessError
+ * and are swallowed by design (prewarm is best-effort only).
+ *
+ * Callers MUST invoke this only from a deferred post-paint timer guarded by
+ * `proxyGateReady && gateOpenEpoch === epoch` (see Index.ets), never
+ * synchronously at gate open: the initial document owns the freshly verified
+ * proxy exit until it paints.
+ */
+export function prewarmPostGateChatGptOrigins(epoch: number,
+  nowMs: number = Date.now()): boolean {
+  if (epoch === lastPrewarmedPostGateEpoch) {
+    return false;
+  }
+  lastPrewarmedPostGateEpoch = epoch;
+  for (let i = 0; i < POST_GATE_CHATGPT_PREWARM_TARGETS.length; i++) {
+    const target: PrewarmTarget = POST_GATE_CHATGPT_PREWARM_TARGETS[i];
+    try {
+      webview.WebviewController.prepareForPageLoad(target.url, true, target.sockets);
+    } catch (err) {
+      // Invalid URL / socket count or uninitialized engine — best-effort.
+    }
+  }
+  return true;
+}
+
+/** Sum of sockets requested by ONE post-gate warm pass (8 today). */
+export function postGatePrewarmTotalSockets(): number {
+  let total: number = 0;
+  for (let i = 0; i < POST_GATE_CHATGPT_PREWARM_TARGETS.length; i++) {
+    total += POST_GATE_CHATGPT_PREWARM_TARGETS[i].sockets;
+  }
+  return total;
+}
+
+/** Test hook: forget the warmed epoch so the next call always runs. */
+export function resetPostGatePrewarmEpoch(): void {
+  lastPrewarmedPostGateEpoch = -1;
+}
+
+// ---------------------------------------------------------------------------
 // Back/forward cache + memory trim (subset of web/WebLifecycle.ets)
 // ---------------------------------------------------------------------------
 

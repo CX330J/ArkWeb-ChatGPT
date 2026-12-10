@@ -36,6 +36,29 @@ import { ANR_GRACE_PERIOD_MS, RenderAnrPolicy } from '../web/RenderAnrPolicy';
 import { BenchConsoleModifier, FULLSCREEN_VIDEO_OVERLAY } from '../web/WebAttributeModifiers';
 // 内存压力 -> ArkWeb 桥：EntryAbility.onMemoryLevel 通过静态 sink 找到当前页面控制器。
 import { WebMemoryTrimSink } from '../web/WebMemoryTrim';
+// ===== 冷启动加速（从 ArkWeb-Muse 移植）=====
+// Blankless 首屏快照两阶段协议（get before load / set after load）+ 账号/无痕
+// 隐私隔离；post-gate 精简 CDN 预连接（仅代理门禁验证通过且首屏绘制后）。
+import {
+  BlanklessCommitResult,
+  BlanklessEligibilityInput,
+  BlanklessInfoLike,
+  BlanklessPrepareResult,
+  BlanklessSessionController,
+  clearAllBlanklessCacheSafe,
+  enableBlanklessLoadingSafe,
+  queryBlanklessInfoSafe,
+  shouldDeferSpinnerForActivatedBlankless
+} from '../web/BlanklessLoadingPolicy';
+import {
+  beginPostGatePrewarmEpoch,
+  isChatGptOrigin,
+  POST_GATE_PREWARM_DEFER_MS,
+  prewarmPostGateChatGptOrigins,
+  shouldRunDeferredPostGatePrewarm,
+  shouldSchedulePostPaintPrewarm
+} from '../app/WebHostBridge';
+import { StartupPhase } from '../app/StartupTimingPolicy';
 // 写 mihomo 配置文件用。**必须是普通 import，不能用 lazy**：
 // lazy 导入在 aboutToAppear 阶段可能尚未求值，调用会静默失败（实测踩过）。
 // 与文件后面 `import lazy { fileIo as fs }` 是两个不同的本地名，不冲突。
@@ -621,11 +644,35 @@ struct WebComponent {
   /** 页面当前是否可见。下拉刷新/自动重载只在可见时执行。 */
   private pageVisible: boolean = true;
 
+  // ===== 冷启动加速：Blankless 两阶段 + post-gate 精简预连接 =====
+  /**
+   * Blankless 会话：generation 守卫的 get-before-load / set-after-load。
+   * 账号切换 / 无痕 / 登出 / 主题 / 指纹变化都会 bump generation，任何迟到的
+   * commit 都不能启用旧账号的快照。
+   */
+  private blanklessSession: BlanklessSessionController = new BlanklessSessionController();
+  /** 已处理的 coordinator Blankless 过渡 tick（账号/无痕/登出/清空/主题/指纹）。 */
+  private lastBlanklessTransitionTick: number = 0;
+  /** 当前代理门禁打开 epoch；每次 false→true 分配新值。 */
+  private gateOpenEpoch: number = 0;
+  /** 上一次快照里的 proxyGateReady（检测门禁边沿）。 */
+  private lastGateReady: boolean = false;
+  /** 延迟到首屏绘制后的 post-gate CDN 预连接定时器。 */
+  private postGatePrewarmTimerId: number = -1;
+  /** 已排程预连接的 gate epoch（每个 epoch 最多一次）。 */
+  private postGatePrewarmArmedEpoch: number = -1;
+  /** 首屏是否已经绘制（FCP / onPageEnd）——预连接绝早于它。 */
+  private firstPaintSeen: boolean = false;
+
   // ==================== Stage 3: coordinator 投影与 Web 导航 ====================
 
   /** 系统深浅色变化：同步代理 UI 调色板（与 ArkWeb-Muse 参考实现一致）。 */
   private onSysDarkChanged(): void {
     setProxyUiDark(this.sysIsDark);
+    // Blankless 边界：key 里带主题位，但旧主题像素仍需全局清空；coordinator
+    // 同时 bump 该账号的 epoch，确保任何迟到的 commit 都失效。
+    this.coordinator.noteBlanklessThemeChanged();
+    this.invalidateBlankless('theme', true);
   }
 
   /**
@@ -664,6 +711,172 @@ struct WebComponent {
     this.coordinator.setHubVisible(this.hubVisible);
   }
 
+  // ==================== 冷启动加速：Blankless + post-gate 预连接 ====================
+
+  /** 记录一个启动时间线阶段（纯数字，不包含 URL/账号）。 */
+  private markStartupPhase(phase: StartupPhase): void {
+    try {
+      this.coordinator.getStartupTimeline().mark(phase, Date.now());
+    } catch (err) {
+      // 非 UI 测试环境没有 timeline；忽略即可。
+    }
+  }
+
+  /**
+   * 过渡边界（账号切换 / 无痕 / 登出 / 会话清空 / 主题 / 指纹变化）：
+   * bump generation 取消任何在途 enable；需要时清空引擎全局快照缓存，
+   * 保证旧账号/旧主题的像素不可能跨边界存活。
+   */
+  private invalidateBlankless(reason: string, clearCache: boolean): void {
+    const result = this.blanklessSession.invalidateOnTransition(reason, (): void => {
+      if (clearCache) {
+        clearAllBlanklessCacheSafe();
+      }
+    });
+    this.perfMark('blanklessInvalidate', 'reason=' + reason
+      + ' gen=' + result.generation.toString()
+      + ' cleared=' + (result.cleared ? '1' : '0'));
+  }
+
+  /**
+   * 每次快照都检查两类边界（必须在 webMountKey 早退之前执行）：
+   *  1. coordinator 的 Blankless 过渡 tick：账号/无痕/登出/清空/主题/指纹；
+   *  2. 代理门禁 false→true / true→false 边沿：分配新 epoch / 取消预连接。
+   */
+  private syncBlanklessBoundaries(): void {
+    if (this.ui.blanklessTransitionTick !== this.lastBlanklessTransitionTick) {
+      this.lastBlanklessTransitionTick = this.ui.blanklessTransitionTick;
+      this.invalidateBlankless('coordinator_transition', true);
+    }
+    const gateReady: boolean = this.ui.proxyGateReady;
+    if (gateReady === this.lastGateReady) {
+      return;
+    }
+    this.lastGateReady = gateReady;
+    if (gateReady) {
+      // 新的门禁窗口：预连接只能在这个 epoch 内、且首屏绘制之后排程。
+      this.gateOpenEpoch = beginPostGatePrewarmEpoch();
+      this.perfMark('gateOpenEpoch', this.gateOpenEpoch.toString());
+      // 初始文档可能已在门禁关闭时完成首屏：此时补排一次（仍然是 post-paint）。
+      this.schedulePostPaintPrewarm();
+    } else {
+      // 门禁关闭 = 网络 kill switch：取消预连接并取消在途 Blankless enable。
+      this.clearPostGatePrewarmTimer();
+      this.postGatePrewarmArmedEpoch = -1;
+      this.invalidateBlankless('gate_closed', false);
+    }
+  }
+
+  /** 取消挂起的 post-gate 预连接定时器。 */
+  private clearPostGatePrewarmTimer(): void {
+    if (this.postGatePrewarmTimerId >= 0) {
+      clearTimeout(this.postGatePrewarmTimerId);
+      this.postGatePrewarmTimerId = -1;
+    }
+  }
+
+  /**
+   * 首屏绘制（FCP / onPageEnd）之后才允许排程 post-gate 精简 CDN 预连接：
+   * 此时主文档的 TLS + HTTP/2 连接已经建立，次要域名的 8 个 socket 不再和
+   * 首屏文档抢同一条刚验证过的代理出口。
+   *
+   * 每个 gate-open epoch 最多排程一次；定时器回调再次校验
+   * `proxyGateReady && gateOpenEpoch === epoch`，门禁关闭/页面销毁时零 socket。
+   */
+  private schedulePostPaintPrewarm(): void {
+    if (this.pageDisposed || !this.firstPaintSeen) {
+      return;
+    }
+    const epoch: number = this.gateOpenEpoch;
+    if (!shouldSchedulePostPaintPrewarm(this.ui.proxyGateReady, epoch,
+      this.postGatePrewarmArmedEpoch)) {
+      return;
+    }
+    // 排程时即记账：FCP + onPageEnd 背靠背触发也只排一个定时器。
+    this.postGatePrewarmArmedEpoch = epoch;
+    this.clearPostGatePrewarmTimer();
+    this.postGatePrewarmTimerId = setTimeout((): void => {
+      this.postGatePrewarmTimerId = -1;
+      if (this.pageDisposed) {
+        return;
+      }
+      if (!shouldRunDeferredPostGatePrewarm(this.ui.proxyGateReady,
+        this.gateOpenEpoch, epoch)) {
+        return;
+      }
+      const ran: boolean = prewarmPostGateChatGptOrigins(epoch);
+      this.perfMark('postGatePrewarm', 'epoch=' + epoch.toString()
+        + ' ran=' + (ran ? '1' : '0'));
+    }, POST_GATE_PREWARM_DEFER_MS);
+  }
+
+  /**
+   * 带 Blankless 两阶段协议的导航入口：
+   *   1. 仅在 `proxyGateReady && !isIncognito` 且目标是 chatgpt.com 时，
+   *      在 loadUrl 之前调用 `getBlanklessInfoWithKey`；
+   *   2. 触发 loadUrl；
+   *   3. loadUrl 之后用同一 key 调用 `setBlanklessLoadingWithKey`（get 成功时
+   *      必须配对，true=相似帧插值 / false=完成快照采集）。
+   * 非 ChatGPT / 本地页面 / 门禁关闭时退化为普通 loadUrl，行为不变。
+   */
+  private dispatchBlanklessLoad(target: string): void {
+    if (target.length === 0 || this.pageDisposed || !this.webAttached) {
+      return;
+    }
+    let prepared: BlanklessPrepareResult | null = null;
+    const profile: MuseAccountProfile = this.ui.activeProfile;
+    if (this.ui.proxyGateReady && !profile.isIncognito && isChatGptOrigin(target)) {
+      const input: BlanklessEligibilityInput = {
+        enabledByFeatureFlag: true,
+        isIncognito: profile.isIncognito,
+        proxyGateReady: this.ui.proxyGateReady,
+        profileId: profile.id,
+        sessionEpoch: this.ui.blanklessSessionEpoch,
+        targetUrl: target,
+        isDark: this.sysIsDark,
+        visualRevision: profile.fingerprint.fingerprintHash
+      };
+      prepared = this.blanklessSession.prepareBeforeLoad(input,
+        (key: string): BlanklessInfoLike => queryBlanklessInfoSafe(this.controller, key));
+    }
+    this.markStartupPhase(StartupPhase.LOAD_DISPATCH);
+    try {
+      this.controller.loadUrl(target);
+    } catch (error) {
+      console.error('loadUrl异常:', JSON.stringify(error));
+      return;
+    }
+    if (prepared !== null) {
+      this.commitBlanklessLoad(prepared);
+    }
+  }
+
+  /**
+   * loadUrl 之后的 Blankless 配对阶段。激活成功时 ArkWeb 已经在 <Web> 表面
+   * 画历史首屏；本页没有不透明加载遮罩，因此只记录激活状态（predicate 保持
+   * 与参考实现一致，供未来接入遮罩时复用）。其余结果保持普通加载回退。
+   */
+  private commitBlanklessLoad(prepared: BlanklessPrepareResult): void {
+    if (!prepared.prepared) {
+      this.perfMark('blankless', 'prep=' + prepared.reason + ' sim=0 commit=none');
+      return;
+    }
+    const commit: BlanklessCommitResult = this.blanklessSession.commitAfterLoad(
+      prepared.generation,
+      (key: string, isStart: boolean): number =>
+        enableBlanklessLoadingSafe(this.controller, key, isStart));
+    const similarityPercent: number = Math.round(prepared.info.similarity * 100);
+    this.perfMark('blankless', 'prep=' + prepared.reason
+      + ' sim=' + similarityPercent.toString()
+      + ' commit=' + commit.reason
+      + ' err=' + commit.errorCode.toString());
+    const profile: MuseAccountProfile = this.ui.activeProfile;
+    if (shouldDeferSpinnerForActivatedBlankless(commit.activated,
+      profile.isIncognito, this.ui.proxyGateReady)) {
+      this.perfMark('blanklessActivated', 'gen=' + prepared.generation.toString());
+    }
+  }
+
   /**
    * 新快照到达。
    *
@@ -672,6 +885,9 @@ struct WebComponent {
    * 旧账号的 OAuth 弹窗/上下文菜单必须一起收掉，避免跨账号泄漏。
    */
   private onUiChanged(): void {
+    // Blankless / 门禁边界必须先于 webMountKey 早退处理：主题切换、
+    // 门禁开合等快照变化并不一定改变 webMountKey。
+    this.syncBlanklessBoundaries();
     const key: string = this.ui.webMountKey;
     if (key === this.lastWebMountKey) {
       return;
@@ -715,7 +931,7 @@ struct WebComponent {
         return;
       }
       try {
-        this.controller.loadUrl(target);
+        this.dispatchBlanklessLoad(target);
         this.perfMark('profileRemountLoad', target);
       } catch (err) {
         console.error('账号切换后加载失败:', JSON.stringify(err));
@@ -808,7 +1024,7 @@ struct WebComponent {
         this.controller.refresh();
       } else if (command === WebNavCommand.HOME) {
         this.currentUrl = url;
-        this.controller.loadUrl(url);
+        this.dispatchBlanklessLoad(url);
       } else if (command === WebNavCommand.OPEN_FP_TEST) {
         const fpUrl: string = 'resource://rawfile/fp_selftest.html';
         this.currentUrl = fpUrl;
@@ -945,7 +1161,9 @@ struct WebComponent {
     // prefetchPage 的正确用途是"预取稍后才会打开的页面"（登录后跳转、下一个会话），
     // 而不是"马上要 loadUrl 的同一个 URL"。相关预取已挪到 onPageEnd 里按需发起（见 prefetchNextPage）。
     try {
-      this.controller.loadUrl(this.currentUrl);
+      // Blankless：门禁就绪且目标是 chatgpt.com 时，loadUrl 前 get、后 set；
+      // 其余情况退化为普通 loadUrl（行为与改动前完全一致）。
+      this.dispatchBlanklessLoad(this.currentUrl);
       this.perfMark('loadUrlCalled', this.currentUrl);
     } catch (error) {
       console.error('首次 loadUrl 异常:', JSON.stringify(error));
@@ -1018,7 +1236,7 @@ struct WebComponent {
   private reloadAfterRenderExit(): void {
     this.perfMark('renderReload', this.currentUrl);
     try {
-      this.controller.loadUrl(this.currentUrl);
+      this.dispatchBlanklessLoad(this.currentUrl);
     } catch (error) {
       console.error('渲染进程退出后重载异常:', JSON.stringify(error));
       // loadUrl 失败（如 controller 未绑定）：留到下次可见时再补，避免彻底白屏
@@ -1069,7 +1287,7 @@ struct WebComponent {
       return;
     }
     try {
-      this.controller.loadUrl(this.currentUrl);
+      this.dispatchBlanklessLoad(this.currentUrl);
     } catch (error) {
       console.error('深链loadUrl异常:', JSON.stringify(error));
     }
@@ -1622,6 +1840,13 @@ struct WebComponent {
     this.coordinatorUnsub = this.coordinator.subscribe((snap: AppUiSnapshot): void => {
       this.ui = snap;
     });
+    // 冷启动加速基线：以当前快照为准。门禁若已打开（例如 DIRECT / 已恢复），
+    // 挂载即分配一个 gate-open epoch，后续 FCP/onPageEnd 才能排程预连接。
+    this.lastBlanklessTransitionTick = this.ui.blanklessTransitionTick;
+    this.lastGateReady = this.ui.proxyGateReady;
+    if (this.ui.proxyGateReady) {
+      this.gateOpenEpoch = beginPostGatePrewarmEpoch();
+    }
     const host = this.uiContext.getHostContext();
     if (host !== undefined) {
       this.coordinator.init(host as common.UIAbilityContext, this.uiContext).catch((err: Error): void => {
@@ -1826,6 +2051,10 @@ struct WebComponent {
 
   aboutToDisappear(): void {
     this.pageDisposed = true;
+    // 冷启动加速：销毁后绝不能再打开预连接 socket；迟到的 Blankless commit
+    // 也必须在 generation 上失效（不需要清全局缓存——销毁不是隐私边界）。
+    this.clearPostGatePrewarmTimer();
+    this.invalidateBlankless('unmount', false);
     // ANR 宽限定时器必须随页面销毁取消：否则定时器到期会对已销毁页面调用 terminate。
     if (this.anrTimerId >= 0) {
       clearTimeout(this.anrTimerId);
@@ -2063,6 +2292,7 @@ struct WebComponent {
             .onPageBegin((event) => {
               if (/^https?:\/\//i.test(event.url)) { this.currentUrl = event.url; }
               this.perfMark('pageBegin', event.url);
+              this.markStartupPhase(StartupPhase.PAGE_BEGIN);
               this.refreshWebLoadState(true, false);
             })
             .onPageEnd((event) => {
@@ -2083,6 +2313,11 @@ struct WebComponent {
               // 正常浏览路径上必然晚于 onPageEnd；且下面 FirstContentfulPaint 里还会再做一次
               // 幂等装配（见该回调注释），两条路径谁先到谁生效。
               this.ensureDownloadDelegate();
+              this.markStartupPhase(StartupPhase.PAGE_END);
+              // 首屏绘制完成：本 gate-open epoch 允许排程一次精简 CDN 预连接
+              // （FCP 通常已经排过；predicate 保证每个 epoch 最多一次）。
+              this.firstPaintSeen = true;
+              this.schedulePostPaintPrewarm();
               this.refreshWebLoadState(false, false);
               // 为"未来才打开的页面"预取：首屏已结束，此时预取的网络开销不占关键路径，
               // 而用户点 SSO 登录时能直接命中缓存（见 prefetchNextPage 的实测依据）。
@@ -2097,6 +2332,10 @@ struct WebComponent {
             })
             .onFirstContentfulPaint((event) => {
               this.perfMark('FCP', 'fcp=' + event.firstContentfulPaintMs + 'ms navTick=' + event.navigationStartTick);
+              this.markStartupPhase(StartupPhase.FCP);
+              // 首屏已绘制：主文档连接已建立，允许排程 post-gate 精简预连接。
+              this.firstPaintSeen = true;
+              this.schedulePostPaintPrewarm();
               // FCP 兜底装配下载委托：它一定早于任何用户交互，也覆盖了"主框架 onPageEnd 未触发"
               // （例如页面一直有资源在加载）这一边界。与 onPageEnd 那条路径互为补充，
               // ensureDownloadDelegate 幂等，重复调用不会重复注册回调。

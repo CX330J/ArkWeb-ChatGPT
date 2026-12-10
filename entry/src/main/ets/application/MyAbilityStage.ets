@@ -1,33 +1,50 @@
+/**
+ * MyAbilityStage — application-level lifecycle entry.
+ *
+ * Initializes the ArkWeb engine as early as possible (process-global, once)
+ * so the first <Web> attach does not pay engine startup on the critical path,
+ * and applies HarmonyOS 7 / API 26 web acceleration, isolation and security
+ * defaults.
+ *
+ * Cold-start overlap (ported from ArkWeb-Muse):
+ * - `CoreServices.init()` is started here; only after it resolves does the
+ *   proxy kernel dlopen run on a native libuv worker thread
+ *   (`MihomoCore.loadAsync`, single-flight), overlapping EntryAbility
+ *   onCreate + loadContent instead of blocking the ArkUI main thread later.
+ *
+ * Every warm-up call is individually wrapped in try/catch: a failure or a
+ * missing API on an emulator/older device build must never prevent app
+ * launch — the engine simply runs with its defaults.
+ */
 import { AbilityStage } from '@kit.AbilityKit';
 import { deviceInfo, SuppressWarnings, SuppressWarningsType } from '@kit.BasicServicesKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
 import { webview } from '@kit.ArkWeb';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { STAGE_STARTED_AT_MS } from '../core/constants/StorageKeys';
+import { WEB_CONNECTION_TIMEOUT_S, WEB_SOCKET_IDLE_TIMEOUT_S } from '../core/constants/AppConfig';
+import { CoreServices } from '../core/CoreServices';
+import { appLogger } from '../core/logging/SafeLogger';
+import { MihomoCore } from '../proxy/core/MihomoCore';
+import { CoreLoadResult } from 'libmihomo.so';
 
-const DOMAIN = 0x0000;
-const TAG = 'WebWarmup';
-
-// 需要预连接的站点：主站 + SSO 登录域（登录后跳转最吃这一跳的握手时间）
-const PRECONNECT_URLS: string[] = ['https://chatgpt.com', 'https://auth.openai.com'];
-
-// ===== API 26 引擎级参数 =====
-// 连接超时（秒）：默认 30s。代理链路首包慢时，15s 更早暴露失败并触发重试，
-// 避免页面在"看似加载中"的状态里白等半分钟。
-const WEB_CONNECTION_TIMEOUT_S: number = 15;
-// socket 空闲回收（秒）：SDK 允许范围 [30, 300]，默认 300。
-// 90s 让长会话里闲置的连接更早释放，减少代理内核侧的连接堆积。
-const WEB_SOCKET_IDLE_TIMEOUT_S: number = 90;
-// 空白加载缓存容量（MB）：SDK 范围 0~100，默认 30。
-// 只对"整文档导航"（登录跳转、错误页重载、冷启动）生效，SPA 会话切换不重载文档。
-const BLANKLESS_CACHE_CAPACITY_MB: number = 64;
+const TAG: string = 'WebWarmup';
 
 /**
- * 设置空白加载缓存容量。
+ * Persistent Blankless first-screen cache budget in MB (SDK range 0..100,
+ * default 30). 24 MB bounds both disk use and snapshot memory while leaving
+ * room for a handful of ChatGPT routes. Only whole-document navigations
+ * (cold start, login redirects, error-page reloads) use it — SPA route
+ * changes never reload the document.
+ */
+const BLANKLESS_CACHE_CAPACITY_MB: number = 24;
+
+/**
+ * Applies the engine-global Blankless cache capacity.
  *
- * 该 API 的系统能力只覆盖手机：tablet / 2in1 / wearable 上静态检查会告警，
- * 运行时抛 801（不支持）。用 SuppressWarnings 包住并 try/catch ——
- * 非手机设备自动退化为引擎默认行为，不影响启动。
- * 返回生效值（MB），不支持时返回 -1。
+ * The API's system capability covers phones only: on tablet / 2in1 /
+ * wearable the static analyzer warns and the runtime throws 801. The
+ * suppression + try/catch keeps the module warning-free and degrades to the
+ * engine default on unsupported devices.
  */
 @SuppressWarnings({ rules: [SuppressWarningsType.SYSCAP] })
 function applyBlanklessCacheCapacity(capacityMb: number): number {
@@ -38,97 +55,223 @@ function applyBlanklessCacheCapacity(capacityMb: number): number {
   }
 }
 
-// 冷启动能碰到的最早业务时机。把内核加载与 DNS/TCP/TLS 预连接放在这里，
-// 让它们与 ArkUI 首帧构建并行，而不是等页面 attach 完才开始。
-//
-// 官方约束核对结论：
-// - initializeWebEngine：不可在子线程调用，全局只需要一次 -> 放在 AbilityStage.onCreate（主线程、早于 UIAbility）正确；
-// - enableBackForwardCache：必须在 initializeWebEngine 之前设置 -> 当前顺序正确；
-// - prepareForPageLoad(url, preconnect, socketPoolSize)：同步 API，无 await 语义。
-//   官方另有一条建议：“请勿在同一次冷启动中调用超过 5 次，且两次调用间隔需 > 150ms”，
-//   所以第二个域用 200ms 定时器延后发出 —— 早先两个域背靠背调用，间隔 0ms，违反了该约束。
-//   是否“比实际加载提前 150ms 以上”由调用时机决定：AbilityStage.onCreate 远早于 UIAbility 的
-//   onWindowStageCreate -> onControllerAttached -> loadUrl，因此冷启动链路天然满足。
+/**
+ * Process-global guard. `initializeWebEngine` is documented to take effect
+ * globally and to be needed only once per application lifecycle; the guard
+ * also makes a defensive re-entry a no-op instead of a second engine boot.
+ */
+let webEngineInitialized: boolean = false;
+
 export default class MyAbilityStage extends AbilityStage {
   onCreate(): void {
-    let startMs: number = Date.now();
-    // Stage 3: publish the real process-entry timestamp so the shared
-    // AppCoordinator's startup timeline measures from AbilityStage entry,
-    // not from module load / page inflation.
+    // Publish the real AbilityStage entry timestamp (AppStorage) so
+    // AppCoordinator's monotonic startup timeline measures from this point.
     try {
-      AppStorage.setOrCreate(STAGE_STARTED_AT_MS, startMs);
+      AppStorage.setOrCreate(STAGE_STARTED_AT_MS, Date.now());
     } catch (err) {
       // Non-UI harnesses have no AppStorage; the coordinator falls back.
     }
+    this.initializeCoreServices();
+    this.warmUpWebEngine();
+    this.applyWebEngineOptimizations();
+  }
+
+  /** Starts core services (prefs + HUKS vault); failures are non-fatal. */
+  private initializeCoreServices(): void {
     try {
-      // 选择系统最新常青内核（@since 23，本工程 target 26.0.0 可用）。
-      // 必须早于 initializeWebEngine；设备不支持该版本时设置自动失效，
-      // 回落到系统默认内核，不影响功能。
-      // x86_64 模拟器上的常青内核在 VizCompositor 线程有 NULL 解引用崩溃，
-      // 因此模拟器保持系统默认内核（真机 arm64 仍启用常青内核）。
-      try {
-        if (deviceInfo.abiList.indexOf('x86_64') < 0) {
-          webview.WebviewController.setActiveWebEngineVersion(webview.ArkWebEngineVersion.ARKWEB_EVERGREEN);
-        }
-      } catch (engineErr) {
-        hilog.warn(DOMAIN, TAG, 'setActiveWebEngineVersion failed: %{public}s', JSON.stringify(engineErr));
-      }
-      let features: webview.BackForwardCacheSupportedFeatures = new webview.BackForwardCacheSupportedFeatures();
-      features.nativeEmbed = true;
-      features.mediaTakeOver = true;
-      webview.WebviewController.enableBackForwardCache(features);
-      webview.WebviewController.initializeWebEngine();
-      // ===== API 26 引擎级默认值（每项独立 try/catch：模拟器/旧设备缺 API 时只降级）=====
-      // 多渲染进程模式：每个 <Web> 组件使用独立渲染子进程。
-      // 严格站点隔离（STRICT）要求先进入多进程模式，顺序不能反；
-      // 反过来的话 setSiteIsolationMode 会抛 17100001（已在下面单独兜住）。
-      try {
-        webview.WebviewController.setRenderProcessMode(webview.RenderProcessMode.MULTIPLE);
-        hilog.info(DOMAIN, TAG, 'render process mode = MULTIPLE');
-      } catch (renderModeErr) {
-        hilog.warn(DOMAIN, TAG, 'setRenderProcessMode failed: %{public}s', JSON.stringify(renderModeErr));
-      }
-      try {
-        webview.WebviewController.setSiteIsolationMode(webview.SiteIsolationMode.STRICT);
-        hilog.info(DOMAIN, TAG, 'site isolation mode = STRICT');
-      } catch (isolationErr) {
-        hilog.warn(DOMAIN, TAG, 'setSiteIsolationMode failed: %{public}s', JSON.stringify(isolationErr));
-      }
-      // CDP 调试端口保持关闭（默认）。
-      // 它会让同机任意进程读取网页的全部内容与登录态（Cookie/Storage），
-      // 正式包绝不能开。排障时临时改成 true 即可，不要提交。
-      webview.WebviewController.setWebDebuggingAccess(false);
-      let initDoneMs: number = Date.now();
-      // 第一个域立即预连接（此时离 loadUrl 还远）。
-      let preconnected: number = MyAbilityStage.preconnect(PRECONNECT_URLS[0]);
-      // 其余域按 >150ms 的间隔依次延后，既满足官方约束，又不用把 onCreate 拖住。
-      for (let i = 1; i < PRECONNECT_URLS.length; i++) {
-        const url: string = PRECONNECT_URLS[i];
-        setTimeout(() => {
-          MyAbilityStage.preconnect(url);
-        }, 200 * i);
-      }
-      let endMs: number = Date.now();
-      hilog.info(DOMAIN, TAG, 'web engine warmed, preconnect issued for %{public}d hosts', preconnected);
-      // 性能埋点：hilog 自带毫秒时间戳，PERF 序列即可还原冷启动时间线（initDone 为内核初始化耗时，
-      // total 为内核初始化 + 首个预连接下发耗时；这两段与 ArkUI 首帧并行，不阻塞页面）
-      console.info('PERF warmup | init=' + (initDoneMs - startMs) + 'ms total=' + (endMs - startMs) +
-        'ms preconnect=' + preconnected);
+      CoreServices.init(this.context).then((): void => {
+        // Only AFTER the async init resolved does the core pre-load run —
+        // the `.then` callback executes on a later microtask, so
+        // AbilityStage.onCreate() and the first frame are never blocked.
+        this.preloadProxyCore();
+      }).catch((err: BusinessError) => {
+        appLogger.errorObject(TAG, 'CoreServices.init failed: ' + err.message, err);
+      });
     } catch (err) {
-      hilog.error(DOMAIN, TAG, 'web warmup exception: %{public}s', JSON.stringify(err));
-      console.info('PERF warmup | failed total=' + (Date.now() - startMs) + 'ms');
+      appLogger.errorObject(TAG, 'CoreServices.init exception', err as Object);
     }
   }
 
-  /** 单个域预连接；失败只记日志，预连接本身只是优化。 */
-  private static preconnect(url: string): number {
+  /**
+   * Cold-start overlap: dlopen the mihomo kernel on a native libuv worker
+   * thread while EntryAbility.onCreate + loadContent are still running.
+   * `MihomoCore.loadAsync()` is single-flight, so AppCoordinator /
+   * ProxyManager.startCore() join the exact same in-flight Promise instead
+   * of blocking the ArkUI main JS thread with a second synchronous dlopen.
+   *
+   * Fire-and-forget and fully non-fatal: a missing/broken kernel is reported
+   * in-band (`ok=0`) and simply leaves the proxy unavailable exactly as
+   * before. Only numeric timing is logged — no paths, no secrets.
+   */
+  private preloadProxyCore(): void {
+    if (MihomoCore.isAvailable()) {
+      return;
+    }
     try {
-      webview.WebviewController.prepareForPageLoad(url, true, 6);
-      return 1;
+      const startMs: number = Date.now();
+      MihomoCore.loadAsync(this.context.bundleCodeDir, this.context.filesDir)
+        .then((result: CoreLoadResult): void => {
+          appLogger.info(TAG, 'corePreload ok=' + (result.ok ? '1' : '0')
+            + ' in ' + (Date.now() - startMs).toString() + 'ms');
+        })
+        .catch((err: Object): void => {
+          // loadAsync maps native failures in-band; this only guards an
+          // unexpected harness rejection. Never break launch.
+          appLogger.errorObject(TAG, 'corePreload ok=0 exception', err);
+        });
     } catch (err) {
-      hilog.error(DOMAIN, TAG, 'prepareForPageLoad failed for %{public}s: %{public}s',
-        url, JSON.stringify(err));
-      return 0;
+      // A failed pre-load must never break launch: ProxyManager.startCore()
+      // retries through the same single-flight path and the gate stays closed.
+      appLogger.errorObject(TAG, 'corePreload ok=0 exception', err as Object);
+    }
+  }
+
+  /**
+   * Boots the web engine on the main thread, once, and enables
+   * BackForwardCache with the lean flag set: media takeover ON (instant
+   * media-page restore) and native embed OFF. ChatGPT renders no same-layer
+   * native embeds, so retaining their BFCache surfaces would only pin extra
+   * renderer memory.
+   *
+   * `initializeWebEngine` loads libarkweb.so ahead of the first <Web>
+   * attach. Auto-preconnect is explicitly OFF (see
+   * applyWebEngineOptimizations) so engine startup never opens a direct
+   * connection before the proxy gate is confirmed.
+   */
+  private warmUpWebEngine(): void {
+    try {
+      // Pick the newest evergreen kernel (API 23+). Must run BEFORE
+      // initializeWebEngine. On the x86_64 emulator the evergreen kernel
+      // crashes (VizCompositor NULL deref), so the emulator keeps the system
+      // default kernel; arm64 devices still get ARKWEB_EVERGREEN.
+      try {
+        if (deviceInfo.abiList.indexOf('x86_64') < 0) {
+          webview.WebviewController.setActiveWebEngineVersion(
+            webview.ArkWebEngineVersion.ARKWEB_EVERGREEN);
+          appLogger.info(TAG, 'evergreen engine selected');
+        }
+      } catch (engineErr) {
+        appLogger.warn(TAG, 'setActiveWebEngineVersion failed');
+      }
+      // CDP debugging stays OFF in production: it would let any local
+      // process read page content and the signed-in session.
+      try {
+        if (deviceInfo.abiList.indexOf('x86_64') < 0) {
+          webview.WebviewController.setWebDebuggingAccess(false);
+          appLogger.info(TAG, 'web debugging access disabled');
+        }
+      } catch (debugErr) {
+        appLogger.warn(TAG, 'setWebDebuggingAccess failed');
+      }
+      // API 26 signature is enableBackForwardCache(features), not a pair of
+      // booleans. nativeEmbed OFF / mediaTakeOver ON bounds renderer memory.
+      const features: webview.BackForwardCacheSupportedFeatures =
+        new webview.BackForwardCacheSupportedFeatures();
+      features.nativeEmbed = false;
+      features.mediaTakeOver = true;
+      webview.WebviewController.enableBackForwardCache(features);
+      appLogger.info(TAG, 'back-forward cache enabled (mediaTakeOver only; nativeEmbed off)');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'enableBackForwardCache exception', err as Object);
+    }
+    if (!webEngineInitialized) {
+      try {
+        webview.WebviewController.initializeWebEngine();
+        webEngineInitialized = true;
+        appLogger.info(TAG, 'web engine initialized');
+      } catch (err) {
+        appLogger.errorObject(TAG, 'web engine init exception', err as Object);
+      }
+    }
+  }
+
+  /**
+   * API 26 performance / isolation / security defaults. Each call degrades
+   * safely: unsupported emulator or device builds log and continue.
+   *
+   * NOTE: preconnect (`prepareForPageLoad`) is deliberately NOT called here.
+   * DNS/TCP/TLS warm-up must only run after the proxy gate is confirmed
+   * ready (Index.ets owns that trigger), otherwise startup would open a
+   * direct connection to chatgpt.com and expose the real IP before the
+   * proxy applies. `setAutoPreconnect(false)` guarantees the engine itself
+   * opens ZERO direct sockets before the gate.
+   */
+  private applyWebEngineOptimizations(): void {
+    // Multi-render-process mode: each <Web> component gets its own renderer
+    // subprocess (prerequisite for strict site isolation).
+    try {
+      webview.WebviewController.setRenderProcessMode(webview.RenderProcessMode.MULTIPLE);
+      appLogger.info(TAG, 'render process mode = MULTIPLE');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setRenderProcessMode exception', err as Object);
+    }
+
+    // Strict site isolation: cross-site iframes run in separate processes.
+    try {
+      webview.WebviewController.setSiteIsolationMode(webview.SiteIsolationMode.STRICT);
+      appLogger.info(TAG, 'site isolation mode = STRICT');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setSiteIsolationMode exception', err as Object);
+    }
+
+    // User-Agent Client Hints for modern UA negotiation.
+    try {
+      webview.WebviewController.setUserAgentClientHintsEnabled(true);
+      appLogger.info(TAG, 'user-agent client hints enabled');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setUserAgentClientHintsEnabled exception', err as Object);
+    }
+
+    // Auto-preconnect MUST stay disabled. When enabled, ArkWeb opens direct
+    // TCP/TLS connections to chatgpt.com at process startup — BEFORE the
+    // proxy gate is confirmed — which leaks the user's real IP to the
+    // origin. Preconnecting is instead triggered deliberately by Index.ets
+    // only after the proxy gate is verified ready.
+    try {
+      webview.WebviewController.setAutoPreconnect(false);
+      appLogger.info(TAG, 'setAutoPreconnect(false) (proxy-gate safety)');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setAutoPreconnect exception', err as Object);
+    }
+
+    // Socket connection timeout (seconds). The proxy chain's first packet
+    // can be slow; 15 s surfaces failures earlier and lets the page retry
+    // instead of waiting out the 30 s default.
+    try {
+      webview.WebviewController.setConnectionTimeout(WEB_CONNECTION_TIMEOUT_S);
+      appLogger.info(TAG, 'setConnectionTimeout(' + WEB_CONNECTION_TIMEOUT_S.toString() + 's)');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setConnectionTimeout exception', err as Object);
+    }
+
+    // Socket idle timeout (seconds; engine clamps to [30, 300]). 90 s
+    // releases idle sockets earlier than the 300 s default while keeping
+    // active HTTP/2 sessions warm.
+    try {
+      webview.WebviewController.setSocketIdleTimeout(WEB_SOCKET_IDLE_TIMEOUT_S);
+      appLogger.info(TAG, 'setSocketIdleTimeout(' + WEB_SOCKET_IDLE_TIMEOUT_S.toString() + 's)');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setSocketIdleTimeout exception', err as Object);
+    }
+
+    // Blankless first-screen cache budget (24 MB). Unsupported devices
+    // return -1 and keep normal loading.
+    const blanklessCapacity: number = applyBlanklessCacheCapacity(BLANKLESS_CACHE_CAPACITY_MB);
+    appLogger.info(TAG, 'blankless capacity=' + blanklessCapacity.toString() + 'mb');
+
+    // Advanced security mode (API 26): force WebRTC through the proxy tunnel
+    // (no direct UDP — prevents real-IP leakage). Service Workers stay
+    // ENABLED: ChatGPT's PWA/asset caching depends on them, and the proxy
+    // gate already routes every request through the verified tunnel.
+    try {
+      const securityParams: webview.SecurityParams = {
+        disableNonProxyUDP: true,
+        disableServiceWorker: false
+      };
+      webview.WebviewController.enableAdvancedSecurityMode(securityParams);
+      appLogger.info(TAG, 'advanced security mode enabled (disableNonProxyUDP=1, disableServiceWorker=0)');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'enableAdvancedSecurityMode exception', err as Object);
     }
   }
 }
