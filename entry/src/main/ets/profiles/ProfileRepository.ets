@@ -1,0 +1,820 @@
+/**
+ * ProfileRepository.ets — Phase 1B per-account profile persistence.
+ *
+ * Layout under `<filesDir>`:
+ *   profiles/index.json                    — profile directory metadata
+ *   profiles/<profileId>/vault.enc         — encrypted ProfileVaultPayload
+ *
+ * Writes are atomic: temp file + rename. Vault payloads are encrypted via
+ * the injected ISecureVault (HUKS-backed implementation lives in core/*).
+ * The repository enforces the Mobile-US-Chrome-only invariant on every
+ * write path: `isMobile` is ALWAYS coerced back to true.
+ */
+
+import { fileIo } from '@kit.CoreFileKit';
+import {
+  ILogger,
+  ISecureVault
+} from '../contracts/CoreContracts';
+import {
+  IProfileRepository,
+  MobileUsFingerprint,
+  MuseAccountProfile,
+  ProfileVaultPayload,
+  UsTimezoneId
+} from '../contracts/ProfileContracts';
+import {
+  backfillMobileUsFingerprint,
+  generateUniqueMobileFingerprint,
+  normalizeAndValidateFingerprint,
+  accentColorForSlot,
+  computeFingerprintHash
+} from '../fingerprint/FingerprintGenerator';
+
+const TAG: string = 'ProfileRepository';
+
+/** Canonical home URL used when a persisted `lastUrl` is not acceptable. */
+export const FALLBACK_LAST_URL: string = 'https://chatgpt.com';
+
+/** Metadata entry persisted inside index.json. */
+export interface ProfileIndexEntry {
+  id: string;
+  name: string;
+  badgeText: string;
+  accentColor: string;
+  createdAt: number;
+  lastUsedAt: number;
+  cookieCount: number;
+  lastUrl: string;
+  fingerprint: MobileUsFingerprint;
+  isIncognito: boolean;
+}
+
+/** Root shape of index.json. */
+export interface ProfileIndexFile {
+  version: number;
+  activeProfileId: string;
+  nextBadgeNumber: number;
+  profiles: Array<ProfileIndexEntry>;
+}
+
+/** How `loadOrCreateIndex()` should treat the on-disk index (P1-APP-8). */
+export enum ProfileIndexLoadAction {
+  /** Parsed + normalized successfully — use it as-is. */
+  USE_PARSED = 0,
+  /** Corrupt/partial file: rename to `.corrupt-<ts>` before recreating. */
+  BACKUP_AND_RECREATE = 1,
+  /** No usable file (fresh install / empty profile list): create profile 1. */
+  RECREATE = 2
+}
+
+/** Pure result of classifying the on-disk index state. */
+export interface ProfileIndexLoadPlan {
+  action: ProfileIndexLoadAction;
+  index: ProfileIndexFile | null;
+}
+
+/** Pure helper: builds the badge text for a slot number (M1, M2, ...). */
+export function buildBadgeText(slotNumber: number): string {
+  return 'G' + slotNumber.toString();
+}
+
+/** Pure helper: builds the default profile display name (GPT N). */
+export function buildProfileName(slotNumber: number): string {
+  return 'GPT ' + slotNumber.toString();
+}
+
+/**
+ * Pure helper: backup path for a corrupt/partial index.json. The original
+ * file is renamed to `<index>.corrupt-<epochMs>` before any recreation so a
+ * single parse/IO error can never silently destroy profile metadata
+ * (P1-APP-8).
+ */
+export function buildCorruptIndexBackupPath(indexPath: string, timestampMs: number): string {
+  return indexPath + '.corrupt-' + timestampMs.toString();
+}
+
+/**
+ * Pure helper: sanitizes a URL before it is persisted in the plaintext
+ * `index.json` and replayed as the next launch URL (P2-APP-8).
+ *
+ * OAuth callbacks carry `?code=…` / `#token=…`; persisting them would replay
+ * a one-time authorization code on the next cold start. Query strings and
+ * fragments are stripped, only `https://` survives, and every non-web scheme
+ * (`resource:`, `about:`, `data:`, `blob:`, `file:`, http:) falls back to the
+ * Muse home page. An empty input stays empty ("no last URL").
+ */
+export function sanitizePersistedLastUrl(rawUrl: string): string {
+  const trimmed: string = rawUrl.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  const lower: string = trimmed.toLowerCase();
+  if (!lower.startsWith('https://')) {
+    return FALLBACK_LAST_URL;
+  }
+  let clean: string = trimmed;
+  const hashIndex: number = clean.indexOf('#');
+  if (hashIndex >= 0) {
+    clean = clean.substring(0, hashIndex);
+  }
+  const queryIndex: number = clean.indexOf('?');
+  if (queryIndex >= 0) {
+    clean = clean.substring(0, queryIndex);
+  }
+  if (clean.length <= 'https://'.length) {
+    return FALLBACK_LAST_URL;
+  }
+  return clean;
+}
+
+/** Module-level empty index factory (usable by pure load planning). */
+function emptyProfileIndex(): ProfileIndexFile {
+  const idx: ProfileIndexFile = {
+    version: 1,
+    activeProfileId: '',
+    nextBadgeNumber: 1,
+    profiles: []
+  };
+  return idx;
+}
+
+/** Runtime-safe string read for legacy/partial index entries. */
+function entryString(value: string | undefined | null, fallback: string): string {
+  return (typeof value === 'string' && value.length > 0) ? value : fallback;
+}
+
+/** Runtime-safe finite-number read for legacy/partial index entries. */
+function entryNumber(value: number | undefined | null, fallback: number): number {
+  return (typeof value === 'number' && isFinite(value)) ? value : fallback;
+}
+
+/**
+ * Normalizes a parsed index: validates every entry, backfills legacy
+ * fingerprints through `backfillMobileUsFingerprint` +
+ * `normalizeAndValidateFingerprint` (missing WebRTC/canvas toggles become
+ * ON, `isMobile` becomes true), sanitizes `lastUrl`, drops duplicate ids,
+ * and repairs `activeProfileId` / `nextBadgeNumber`.
+ */
+export function normalizeProfileIndex(parsed: ProfileIndexFile): ProfileIndexFile {
+  const out: ProfileIndexFile = emptyProfileIndex();
+  const entries: Array<ProfileIndexEntry> = [];
+  const seenIds: Set<string> = new Set<string>();
+  const existingFps: Array<MobileUsFingerprint> = [];
+  const rawEntries: Array<ProfileIndexEntry> = parsed.profiles;
+  for (let i = 0; i < rawEntries.length; i++) {
+    const e: ProfileIndexEntry = rawEntries[i];
+    if (e === null || e === undefined) {
+      continue;
+    }
+    const id: string = entryString(e.id, '');
+    if (id.length === 0 || seenIds.has(id)) {
+      continue;
+    }
+    seenIds.add(id);
+    const rawFp: MobileUsFingerprint | null =
+      (e.fingerprint !== undefined && e.fingerprint !== null) ? e.fingerprint : null;
+    let fp: MobileUsFingerprint;
+    if (rawFp === null) {
+      // Missing fingerprint object (very old build): generate a fresh one.
+      fp = generateUniqueMobileFingerprint(existingFps);
+    } else {
+      fp = normalizeAndValidateFingerprint(backfillMobileUsFingerprint(rawFp), false);
+    }
+    existingFps.push(fp);
+    const entry: ProfileIndexEntry = {
+      id: id,
+      name: entryString(e.name, buildProfileName(i + 1)),
+      badgeText: entryString(e.badgeText, buildBadgeText(i + 1)),
+      accentColor: entryString(e.accentColor, accentColorForSlot(i)),
+      createdAt: entryNumber(e.createdAt, Date.now()),
+      lastUsedAt: entryNumber(e.lastUsedAt, Date.now()),
+      cookieCount: Math.max(0, entryNumber(e.cookieCount, 0)),
+      lastUrl: sanitizePersistedLastUrl(entryString(e.lastUrl, '')),
+      fingerprint: fp,
+      isIncognito: e.isIncognito === true
+    };
+    entries.push(entry);
+  }
+  out.profiles = entries;
+  if (entries.length === 0) {
+    return out;
+  }
+  let active: string = entryString(parsed.activeProfileId, '');
+  let activeFound: boolean = false;
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i].id === active) {
+      activeFound = true;
+      break;
+    }
+  }
+  out.activeProfileId = activeFound ? active : entries[0].id;
+  let next: number = entryNumber(parsed.nextBadgeNumber, 1);
+  if (next <= entries.length) {
+    next = entries.length + 1;
+  }
+  out.nextBadgeNumber = next;
+  out.version = entryNumber(parsed.version, 1);
+  return out;
+}
+
+/**
+ * Pure helper: classifies the on-disk index without touching the file
+ * system. Corrupt JSON / empty reads / malformed shapes request a backup
+ * before recreation; an empty profile list is recreated cleanly instead of
+ * leaving `getActiveProfile()` to throw later (P1-APP-8).
+ */
+export function planProfileIndexLoad(raw: string, fileExists: boolean): ProfileIndexLoadPlan {
+  const recreate: ProfileIndexLoadPlan = {
+    action: ProfileIndexLoadAction.RECREATE,
+    index: null
+  };
+  if (!fileExists) {
+    return recreate;
+  }
+  if (raw.length === 0) {
+    const backup: ProfileIndexLoadPlan = {
+      action: ProfileIndexLoadAction.BACKUP_AND_RECREATE,
+      index: null
+    };
+    return backup;
+  }
+  let parsed: ProfileIndexFile | null = null;
+  try {
+    parsed = JSON.parse(raw) as ProfileIndexFile;
+  } catch (err) {
+    parsed = null;
+  }
+  if (parsed === null || parsed === undefined || parsed.profiles === undefined
+    || parsed.profiles === null || !Array.isArray(parsed.profiles)) {
+    const backup: ProfileIndexLoadPlan = {
+      action: ProfileIndexLoadAction.BACKUP_AND_RECREATE,
+      index: null
+    };
+    return backup;
+  }
+  if (parsed.profiles.length === 0) {
+    return recreate;
+  }
+  const normalized: ProfileIndexFile = normalizeProfileIndex(parsed);
+  if (normalized.profiles.length === 0) {
+    return recreate;
+  }
+  const use: ProfileIndexLoadPlan = {
+    action: ProfileIndexLoadAction.USE_PARSED,
+    index: normalized
+  };
+  return use;
+}
+
+export class ProfileRepository implements IProfileRepository {
+  private vault: ISecureVault;
+  private logger: ILogger;
+  private profilesDir: string;
+  private indexPath: string;
+  private index: ProfileIndexFile;
+  private initialized: boolean;
+
+  constructor(vault: ISecureVault, logger: ILogger) {
+    this.vault = vault;
+    this.logger = logger;
+    this.profilesDir = '';
+    this.indexPath = '';
+    this.initialized = false;
+    this.index = emptyProfileIndex();
+  }
+
+  async init(filesDir: string): Promise<void> {
+    this.profilesDir = filesDir + '/profiles';
+    this.indexPath = this.profilesDir + '/index.json';
+    this.ensureDir(this.profilesDir);
+    await this.loadOrCreateIndex();
+    this.initialized = true;
+    this.logger.info(TAG, 'init ok, profiles=' + this.index.profiles.length.toString());
+  }
+
+  private assertInitialized(): void {
+    if (!this.initialized) {
+      throw new Error('ProfileRepository not initialized: call init(filesDir) first');
+    }
+  }
+
+  /**
+   * Create a directory tree, tolerating a concurrent creator. Throws a
+   * contextual error only when the directory still does not exist afterwards.
+   */
+  private ensureDir(dirPath: string): void {
+    try {
+      if (!fileIo.accessSync(dirPath)) {
+        fileIo.mkdirSync(dirPath, true);
+      }
+    } catch (err) {
+      // A racing creator (EEXIST) is success as long as the dir now exists.
+      let exists: boolean = false;
+      try {
+        exists = fileIo.accessSync(dirPath);
+      } catch (accessErr) {
+        exists = false;
+      }
+      if (exists) {
+        return;
+      }
+      this.logger.error(TAG, 'ensure dir failed for ' + dirPath + ': ' + JSON.stringify(err));
+      throw new Error('ensure dir failed for ' + dirPath + ': ' + JSON.stringify(err));
+    }
+  }
+
+  /**
+   * Best-effort unlink used for temp-file cleanup; the temp path is never a
+   * valid last-known-good file, so a failed cleanup is harmless.
+   */
+  private unlinkQuietly(path: string): void {
+    try {
+      if (fileIo.accessSync(path)) {
+        fileIo.unlinkSync(path);
+      }
+    } catch (err) {
+      // Intentionally ignored: cleanup must never mask the original error.
+    }
+  }
+
+  /**
+   * Recursively deletes a directory tree, including every encrypted vault
+   * file (`vault.enc`), `.tmp` leftovers and any nested subdirectory.
+   *
+   * `fileIo.rmdirSync` only removes an EMPTY directory; calling it directly on
+   * `profiles/<id>/` left `vault.enc` (encrypted credential blob) on disk
+   * forever. Children are unlinked first, deepest-last, then the now-empty
+   * directory is removed. Errors are logged by the caller.
+   */
+  private removeDirectoryRecursiveSync(dirPath: string): void {
+    let names: Array<string> = [];
+    try {
+      names = fileIo.listFileSync(dirPath);
+    } catch (err) {
+      // Directory may already be gone; treat as already deleted.
+      let exists: boolean = false;
+      try {
+        exists = fileIo.accessSync(dirPath);
+      } catch (accessErr) {
+        exists = false;
+      }
+      if (!exists) {
+        return;
+      }
+      throw new Error('list dir failed for ' + dirPath + ': ' + JSON.stringify(err));
+    }
+    for (let i = 0; i < names.length; i++) {
+      const childPath: string = dirPath + '/' + names[i];
+      try {
+        const stat: fileIo.Stat = fileIo.statSync(childPath);
+        if (stat.isDirectory()) {
+          this.removeDirectoryRecursiveSync(childPath);
+        } else {
+          fileIo.unlinkSync(childPath);
+        }
+      } catch (err) {
+        throw new Error('remove child failed for ' + childPath + ': ' + JSON.stringify(err));
+      }
+    }
+    try {
+      fileIo.rmdirSync(dirPath);
+    } catch (err) {
+      throw new Error('remove dir failed for ' + dirPath + ': ' + JSON.stringify(err));
+    }
+  }
+
+  /**
+   * ATOMIC file replacement: write `<path>.tmp`, close the descriptor, then
+   * rename it over `<path>`. POSIX rename replaces the destination in ONE
+   * step, so a process kill or write failure at any point leaves the previous
+   * file fully intact (there is no unlink window). The descriptor is always
+   * closed; on failure the temp file is unlinked best-effort and a contextual
+   * error is rethrown.
+   */
+  private writeFileAtomic(path: string, content: string): void {
+    const tmpPath: string = path + '.tmp';
+    let file: fileIo.File | null = null;
+    let committed: boolean = false;
+    try {
+      file = fileIo.openSync(tmpPath,
+        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      fileIo.writeSync(file.fd, content);
+      fileIo.closeSync(file);
+      file = null;
+      fileIo.renameSync(tmpPath, path);
+      committed = true;
+    } catch (err) {
+      throw new Error('atomic write failed for ' + path + ': ' + JSON.stringify(err));
+    } finally {
+      if (file !== null) {
+        try {
+          fileIo.closeSync(file);
+        } catch (closeErr) {
+          // Descriptor may already be unusable; temp cleanup still applies.
+        }
+      }
+      if (!committed) {
+        this.unlinkQuietly(tmpPath);
+      }
+    }
+  }
+
+  private async loadOrCreateIndex(): Promise<void> {
+    let exists: boolean = false;
+    let raw: string = '';
+    let readFailed: boolean = false;
+    try {
+      exists = fileIo.accessSync(this.indexPath);
+      if (exists) {
+        raw = fileIo.readTextSync(this.indexPath);
+      }
+    } catch (err) {
+      // Distinguish a missing file (ENOENT → clean install) from a real IO
+      // failure (lock/permission): the latter must never silently wipe an
+      // existing index without a backup (P1-APP-8).
+      readFailed = true;
+      raw = '';
+      this.logger.warn(TAG, 'index read failed: ' + JSON.stringify(err));
+    }
+    let plan: ProfileIndexLoadPlan;
+    if (readFailed) {
+      const backup: ProfileIndexLoadPlan = {
+        action: ProfileIndexLoadAction.BACKUP_AND_RECREATE,
+        index: null
+      };
+      plan = backup;
+    } else {
+      plan = planProfileIndexLoad(raw, exists);
+    }
+    if (plan.action === ProfileIndexLoadAction.USE_PARSED && plan.index !== null) {
+      this.index = plan.index;
+      // Persist schema migration / lastUrl sanitization when normalization
+      // changed the on-disk representation. Failure is non-fatal: the
+      // in-memory index is already safe and the next write retries.
+      const normalizedJson: string = JSON.stringify(this.index);
+      if (normalizedJson !== raw) {
+        try {
+          this.writeFileAtomic(this.indexPath, normalizedJson);
+        } catch (err) {
+          this.logger.warn(TAG, 'index migration flush failed: ' + JSON.stringify(err));
+        }
+      }
+      return;
+    }
+    if (plan.action === ProfileIndexLoadAction.BACKUP_AND_RECREATE) {
+      this.backupCorruptIndex();
+    }
+    this.index = emptyProfileIndex();
+    await this.createInitialProfile();
+    await this.flushIndex();
+  }
+
+  /**
+   * Renames a corrupt/partial `index.json` to `index.json.corrupt-<ts>`
+   * before the fresh index is written. A failed backup is logged but never
+   * prevents recovery (the alternative is a permanently broken app).
+   */
+  private backupCorruptIndex(): void {
+    try {
+      if (!fileIo.accessSync(this.indexPath)) {
+        return;
+      }
+      const backupPath: string = buildCorruptIndexBackupPath(this.indexPath, Date.now());
+      fileIo.renameSync(this.indexPath, backupPath);
+      this.logger.warn(TAG, 'corrupt index backed up');
+    } catch (err) {
+      this.logger.error(TAG, 'corrupt index backup failed: ' + JSON.stringify(err));
+    }
+  }
+
+  /** Creates the first profile (GPT 1 / G1, New_York) on fresh install. */
+  private async createInitialProfile(): Promise<void> {
+    const existingFps: Array<MobileUsFingerprint> = [];
+    const fp: MobileUsFingerprint =
+      generateUniqueMobileFingerprint(existingFps, undefined, 'America/New_York');
+    const entry: ProfileIndexEntry = {
+      id: this.newProfileId(),
+      name: buildProfileName(1),
+      badgeText: buildBadgeText(1),
+      accentColor: accentColorForSlot(0),
+      createdAt: Date.now(),
+      lastUsedAt: Date.now(),
+      cookieCount: 0,
+      lastUrl: '',
+      fingerprint: fp,
+      isIncognito: false
+    };
+    this.index.profiles.push(entry);
+    this.index.activeProfileId = entry.id;
+    this.index.nextBadgeNumber = 2;
+  }
+
+  private newProfileId(): string {
+    return 'gpt-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 46656).toString(36);
+  }
+
+  /** Atomic index write: temp file → rename (destination replaced in place). */
+  private async flushIndex(): Promise<void> {
+    const json: string = JSON.stringify(this.index);
+    try {
+      this.writeFileAtomic(this.indexPath, json);
+    } catch (err) {
+      this.logger.error(TAG, 'flushIndex failed: ' + JSON.stringify(err));
+      throw err as Error;
+    }
+  }
+
+  listProfiles(): Array<MuseAccountProfile> {
+    const out: Array<MuseAccountProfile> = [];
+    for (let i = 0; i < this.index.profiles.length; i++) {
+      out.push(this.entryToProfile(this.index.profiles[i]));
+    }
+    return out;
+  }
+
+  private entryToProfile(entry: ProfileIndexEntry): MuseAccountProfile {
+    const profile: MuseAccountProfile = {
+      id: entry.id,
+      name: entry.name,
+      badgeText: entry.badgeText,
+      accentColor: entry.accentColor,
+      createdAt: entry.createdAt,
+      lastUsedAt: entry.lastUsedAt,
+      cookieCount: entry.cookieCount,
+      lastUrl: entry.lastUrl,
+      fingerprint: entry.fingerprint,
+      isIncognito: entry.isIncognito
+    };
+    return profile;
+  }
+
+  getActiveProfile(): MuseAccountProfile {
+    for (let i = 0; i < this.index.profiles.length; i++) {
+      if (this.index.profiles[i].id === this.index.activeProfileId) {
+        return this.entryToProfile(this.index.profiles[i]);
+      }
+    }
+    const first: ProfileIndexEntry | undefined = this.index.profiles[0];
+    if (first === undefined) {
+      throw new Error('ProfileRepository has no profiles');
+    }
+    this.index.activeProfileId = first.id;
+    return this.entryToProfile(first);
+  }
+
+  getProfileById(id: string): MuseAccountProfile | null {
+    for (let i = 0; i < this.index.profiles.length; i++) {
+      if (this.index.profiles[i].id === id) {
+        return this.entryToProfile(this.index.profiles[i]);
+      }
+    }
+    return null;
+  }
+
+  private findEntry(id: string): ProfileIndexEntry | null {
+    for (let i = 0; i < this.index.profiles.length; i++) {
+      if (this.index.profiles[i].id === id) {
+        return this.index.profiles[i];
+      }
+    }
+    return null;
+  }
+
+  async createProfile(
+    name?: string,
+    presetId?: string,
+    timezone?: UsTimezoneId
+  ): Promise<MuseAccountProfile> {
+    this.assertInitialized();
+    const existingFps: Array<MobileUsFingerprint> = [];
+    for (let i = 0; i < this.index.profiles.length; i++) {
+      existingFps.push(this.index.profiles[i].fingerprint);
+    }
+    const fp: MobileUsFingerprint =
+      generateUniqueMobileFingerprint(existingFps, presetId, timezone);
+    const slotNumber: number = this.index.nextBadgeNumber;
+    const entry: ProfileIndexEntry = {
+      id: this.newProfileId(),
+      name: (name !== undefined && name.length > 0) ? name : buildProfileName(slotNumber),
+      badgeText: buildBadgeText(slotNumber),
+      accentColor: accentColorForSlot(slotNumber - 1),
+      createdAt: Date.now(),
+      lastUsedAt: Date.now(),
+      cookieCount: 0,
+      lastUrl: '',
+      fingerprint: fp,
+      isIncognito: false
+    };
+    this.index.profiles.push(entry);
+    this.index.nextBadgeNumber = slotNumber + 1;
+    await this.flushIndex();
+    this.logger.info(TAG, 'created profile ' + entry.id + ' preset=' + fp.presetId);
+    return this.entryToProfile(entry);
+  }
+
+  async updateProfileMeta(
+    id: string,
+    name: string,
+    accentColor: string
+  ): Promise<MuseAccountProfile | null> {
+    this.assertInitialized();
+    const entry: ProfileIndexEntry | null = this.findEntry(id);
+    if (entry === null) {
+      return null;
+    }
+    if (name.length > 0) {
+      entry.name = name;
+    }
+    if (accentColor.length > 0) {
+      entry.accentColor = accentColor;
+    }
+    entry.lastUsedAt = Date.now();
+    await this.flushIndex();
+    return this.entryToProfile(entry);
+  }
+
+  async updateProfileFingerprint(
+    id: string,
+    fp: MobileUsFingerprint
+  ): Promise<MuseAccountProfile | null> {
+    this.assertInitialized();
+    const entry: ProfileIndexEntry | null = this.findEntry(id);
+    if (entry === null) {
+      return null;
+    }
+    // CRITICAL: isMobile must ALWAYS end up true (never persist desktop).
+    const normalized: MobileUsFingerprint = normalizeAndValidateFingerprint(fp, false);
+    entry.fingerprint = normalized;
+    await this.flushIndex();
+    this.logger.info(TAG, 'updated fingerprint for ' + id + ' hash=' + normalized.fingerprintHash);
+    return this.entryToProfile(entry);
+  }
+
+  async regenerateFingerprint(id: string, presetId?: string): Promise<MuseAccountProfile | null> {
+    this.assertInitialized();
+    const entry: ProfileIndexEntry | null = this.findEntry(id);
+    if (entry === null) {
+      return null;
+    }
+    const existingFps: Array<MobileUsFingerprint> = [];
+    for (let i = 0; i < this.index.profiles.length; i++) {
+      if (this.index.profiles[i].id !== id) {
+        existingFps.push(this.index.profiles[i].fingerprint);
+      }
+    }
+    let fp: MobileUsFingerprint =
+      generateUniqueMobileFingerprint(existingFps, presetId, undefined);
+    // Re-roll until the hash differs from the current one (guard against
+    // a collision when the same preset is forced).
+    for (let guard = 0; guard < 16; guard++) {
+      if (fp.fingerprintHash !== entry.fingerprint.fingerprintHash) {
+        break;
+      }
+      fp.seed = ((Math.imul(fp.seed, 48271) + 11) >>> 0) & 0x7FFFFFFF;
+      fp.fingerprintHash = computeFingerprintHash(fp);
+    }
+    fp = normalizeAndValidateFingerprint(fp, false);
+    entry.fingerprint = fp;
+    await this.flushIndex();
+    return this.entryToProfile(entry);
+  }
+
+  async deleteProfile(id: string): Promise<boolean> {
+    this.assertInitialized();
+    if (this.index.profiles.length <= 1) {
+      this.logger.warn(TAG, 'refuse to delete the last remaining profile');
+      return false;
+    }
+    const entry: ProfileIndexEntry | null = this.findEntry(id);
+    if (entry === null) {
+      return false;
+    }
+    const dirPath: string = this.profilesDir + '/' + id;
+    try {
+      if (fileIo.accessSync(dirPath)) {
+        // Must recurse: rmdirSync alone refuses a non-empty directory and
+        // would leave vault.enc (encrypted credentials) on disk.
+        this.removeDirectoryRecursiveSync(dirPath);
+      }
+    } catch (err) {
+      this.logger.error(TAG, 'vault dir cleanup failed for ' + id + ': ' + JSON.stringify(err));
+    }
+    const remaining: Array<ProfileIndexEntry> = [];
+    for (let i = 0; i < this.index.profiles.length; i++) {
+      if (this.index.profiles[i].id !== id) {
+        remaining.push(this.index.profiles[i]);
+      }
+    }
+    this.index.profiles = remaining;
+    if (this.index.activeProfileId === id) {
+      this.index.activeProfileId = this.index.profiles[0].id;
+    }
+    await this.flushIndex();
+    this.logger.info(TAG, 'deleted profile ' + id);
+    return true;
+  }
+
+  async setActiveProfileId(id: string): Promise<void> {
+    this.assertInitialized();
+    const entry: ProfileIndexEntry | null = this.findEntry(id);
+    if (entry === null) {
+      return;
+    }
+    this.index.activeProfileId = id;
+    entry.lastUsedAt = Date.now();
+    await this.flushIndex();
+  }
+
+  private vaultPath(profileId: string): string {
+    return this.profilesDir + '/' + profileId + '/vault.enc';
+  }
+
+  async saveVault(profileId: string, payload: ProfileVaultPayload): Promise<void> {
+    this.assertInitialized();
+    const dirPath: string = this.profilesDir + '/' + profileId;
+    this.ensureDir(dirPath);
+    const plain: string = JSON.stringify(payload);
+    const cipher: string = await this.vault.encryptString(plain);
+    const path: string = this.vaultPath(profileId);
+    try {
+      this.writeFileAtomic(path, cipher);
+    } catch (err) {
+      this.logger.error(TAG, 'saveVault failed for ' + profileId + ': ' + JSON.stringify(err));
+      throw err as Error;
+    }
+    const entry: ProfileIndexEntry | null = this.findEntry(profileId);
+    if (entry !== null) {
+      entry.cookieCount = payload.cookies.length;
+      // P2-APP-8: never persist OAuth callback query/fragment (one-time
+      // codes) or non-web URLs in the plaintext index.
+      entry.lastUrl = sanitizePersistedLastUrl(payload.lastUrl);
+      entry.lastUsedAt = Date.now();
+      await this.flushIndex();
+    }
+  }
+
+  async loadVault(profileId: string): Promise<ProfileVaultPayload | null> {
+    this.assertInitialized();
+    const path: string = this.vaultPath(profileId);
+    try {
+      if (!fileIo.accessSync(path)) {
+        return null;
+      }
+      const cipher: string = fileIo.readTextSync(path);
+      if (cipher.length === 0) {
+        return null;
+      }
+      const plain: string = await this.vault.decryptString(cipher);
+      const payload: ProfileVaultPayload = JSON.parse(plain) as ProfileVaultPayload;
+      return payload;
+    } catch (err) {
+      this.logger.error(TAG, 'loadVault failed for ' + profileId + ': ' + JSON.stringify(err));
+      return null;
+    }
+  }
+
+  async clearVault(profileId: string): Promise<void> {
+    this.assertInitialized();
+    const path: string = this.vaultPath(profileId);
+    try {
+      if (fileIo.accessSync(path)) {
+        fileIo.unlinkSync(path);
+      }
+    } catch (err) {
+      this.logger.warn(TAG, 'clearVault failed: ' + JSON.stringify(err));
+    }
+    const entry: ProfileIndexEntry | null = this.findEntry(profileId);
+    if (entry !== null) {
+      entry.cookieCount = 0;
+      entry.lastUrl = '';
+      await this.flushIndex();
+    }
+  }
+
+  /**
+   * Builds an in-memory incognito profile: unique US mobile fingerprint,
+   * never persisted to disk, ephemeral by definition.
+   */
+  createEphemeralIncognitoProfile(): MuseAccountProfile {
+    const existingFps: Array<MobileUsFingerprint> = [];
+    for (let i = 0; i < this.index.profiles.length; i++) {
+      existingFps.push(this.index.profiles[i].fingerprint);
+    }
+    const fp: MobileUsFingerprint = generateUniqueMobileFingerprint(existingFps);
+    const now: number = Date.now();
+    const profile: MuseAccountProfile = {
+      id: 'incognito-' + now.toString(36),
+      name: 'Incognito · US',
+      badgeText: 'IG',
+      accentColor: '#475569',
+      createdAt: now,
+      lastUsedAt: now,
+      cookieCount: 0,
+      lastUrl: '',
+      fingerprint: fp,
+      isIncognito: true
+    };
+    return profile;
+  }
+}

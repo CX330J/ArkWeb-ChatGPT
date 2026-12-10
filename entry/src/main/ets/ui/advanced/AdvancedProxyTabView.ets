@@ -1,0 +1,214 @@
+/**
+ * AdvancedProxyTabView.ets — Tab 3 (高级代理) host.
+ *
+ * A clean 2-way sub-segment (链式代理 | 智能筛选) switching between the
+ * ChainedProxyCard (dialer-proxy studio) and the SmartFilterPanel.
+ * The host shell owns the config state; this view projects it with
+ * callbacks upward.
+ *
+ * Both sub-tab bodies stay mounted (Visibility.Visible / None) so unsaved
+ * form drafts survive every switch — an if/else here used to destroy the
+ * chained-proxy editor (and the filter drawer) on each toggle.
+ */
+
+import {
+  ChainAdvancedConfig,
+  HopAttributionResult,
+  NodeFilterConfig,
+  ProxyNode,
+  ScreeningProgress
+} from '../../contracts/ProxyContracts';
+import {
+  PROXY_UI_DARK_KEY,
+  ProxyUiColors,
+  isProxyUiDark,
+  ScreenedNodeBrief
+} from '../proxy/ProxyUiModels';
+import { SegmentedBar, SegmentOption } from '../proxy/ProxyUiWidgets';
+import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
+import { DisplaySync120HzBooster } from '../../core/performance/FrameRateHelper';
+import { ChainedProxyCard, defaultChainConfig, defaultAttribution } from './ChainedProxyCard';
+import { SmartFilterPanel, defaultProgress } from './SmartFilterPanel';
+
+/** Sub-segment index. */
+enum AdvancedSubTab {
+  CHAINED = 0,
+  SMART_FILTER = 1
+}
+
+/** Sub-tab segments in display order. */
+const SUB_TAB_SEGMENTS: Array<SegmentOption> = [
+  new SegmentOption('chained', '链式代理'),
+  new SegmentOption('filter', '智能筛选')
+];
+
+@Component
+export struct AdvancedProxyTabView {
+  // ---- data ---------------------------------------------------------------
+  @Prop chainEnabled: boolean = false;
+  @Prop chainConfig: ChainAdvancedConfig = defaultChainConfigRef();
+  @Prop attribution: HopAttributionResult = defaultAttributionRef();
+  @Prop transitCandidates: Array<ProxyNode> = [];
+  @Prop filterConfig: NodeFilterConfig = defaultFilterConfigRef();
+  @Prop screeningProgress: ScreeningProgress = defaultProgressRef();
+  @Prop screeningActive: boolean = false;
+  @Prop hasPendingResult: boolean = false;
+  @Prop screeningTopNodes: Array<ScreenedNodeBrief> = [];
+  @Prop chainSaving: boolean = false;
+  @Prop filterSaving: boolean = false;
+  @Prop chainError: string = '';
+  @Prop filterError: string = '';
+  /** True while the proxy kernel is RUNNING (gates the attribution probe). */
+  @Prop proxyRunning: boolean = true;
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
+
+  // ---- callbacks ----------------------------------------------------------
+  onChainToggle: (enabled: boolean) => void = () => {};
+  onRunAttributionProbe: () => void = () => {};
+  onChainConfigChange: (config: ChainAdvancedConfig) => void = () => {};
+  /**
+   * Optional argument carries the freshly emitted chain config, so hosts can
+   * persist the exact draft the user just saved. Zero-arg callbacks remain
+   * assignable (the parameter is optional).
+   */
+  onChainSave: (config?: ChainAdvancedConfig) => void = () => {};
+  onStartScreening: () => void = () => {};
+  onCancelScreening: () => void = () => {};
+  onApplyResult: () => void = () => {};
+  onApplyScreenedNode: (nodeName: string) => void = () => {};
+  onFilterConfigChange: (config: NodeFilterConfig) => void = () => {};
+  onFilterSave: () => void = () => {};
+
+  // ---- local state --------------------------------------------------------
+  @State subTab: AdvancedSubTab = AdvancedSubTab.CHAINED;
+
+  /**
+   * Holds the vsync pump at 120 Hz while the tab scrolls; the idle timeout
+   * relaxes it as soon as the finger lifts (same pattern as AccountTabView).
+   */
+  private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
+
+  aboutToAppear(): void {
+    // A reused/re-appeared instance gets a fresh pump after teardown.
+    if (this.scrollBooster.isDisposed()) {
+      this.scrollBooster = new DisplaySync120HzBooster();
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.scrollBooster.dispose();
+  }
+
+  build() {
+    Column({ space: 10 }) {
+      // Sub-segment bar — inset 16vp so it aligns flush with the cards below.
+      Column() {
+        SegmentedBar({
+          options: SUB_TAB_SEGMENTS,
+          selectedValue: this.subTab === AdvancedSubTab.CHAINED ? 'chained' : 'filter',
+          barHeight: 36,
+          segmentFontSize: 13,
+          // Navigation-level bar: the shared elevated neutral style keeps it
+          // from clashing with the blue action buttons below.
+          onSelect: (value: string) => {
+            this.subTab = value === 'chained' ? AdvancedSubTab.CHAINED : AdvancedSubTab.SMART_FILTER;
+          }
+        })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 2, bottom: 6 })
+
+      Scroll() {
+        Column({ space: 10 }) {
+          // Both bodies stay alive; the hidden one is removed from layout
+          // (Visibility.None) and hit-testing so it can never steal gestures.
+          Stack({ alignContent: Alignment.TopStart }) {
+            Column() {
+              ChainedProxyCard({
+                chainEnabled: this.chainEnabled,
+                config: this.chainConfig,
+                attribution: this.attribution,
+                transitCandidates: this.transitCandidates,
+                saving: this.chainSaving,
+                lastError: this.chainError,
+                proxyRunning: this.proxyRunning,
+                onChainToggle: (enabled: boolean) => this.onChainToggle(enabled),
+                onRunAttributionProbe: (): void => this.onRunAttributionProbe(),
+                onConfigChange: (config: ChainAdvancedConfig) => this.onChainConfigChange(config),
+                onSave: (config?: ChainAdvancedConfig): void => this.onChainSave(config)
+              })
+            }
+            .width('100%')
+            .visibility(this.subTab === AdvancedSubTab.CHAINED
+              ? Visibility.Visible : Visibility.None)
+            .hitTestBehavior(this.subTab === AdvancedSubTab.CHAINED
+              ? HitTestMode.Default : HitTestMode.None)
+
+            Column() {
+              SmartFilterPanel({
+                filterConfig: this.filterConfig,
+                progress: this.screeningProgress,
+                screeningActive: this.screeningActive,
+                hasPendingResult: this.hasPendingResult,
+                topNodes: this.screeningTopNodes,
+                lastError: this.filterError,
+                saving: this.filterSaving,
+                onStartScreening: () => this.onStartScreening(),
+                onCancelScreening: () => this.onCancelScreening(),
+                onApplyResult: () => this.onApplyResult(),
+                onApplyScreenedNode: (nodeName: string) =>
+                  this.onApplyScreenedNode(nodeName),
+                onConfigChange: (config: NodeFilterConfig) => this.onFilterConfigChange(config),
+                onSave: () => this.onFilterSave()
+              })
+            }
+            .width('100%')
+            .visibility(this.subTab === AdvancedSubTab.SMART_FILTER
+              ? Visibility.Visible : Visibility.None)
+            .hitTestBehavior(this.subTab === AdvancedSubTab.SMART_FILTER
+              ? HitTestMode.Default : HitTestMode.None)
+          }
+          .width('100%')
+          .alignContent(Alignment.TopStart)
+
+          Blank().height(24)
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 4, bottom: 12 })
+      }
+      .align(Alignment.Top)
+      .scrollBar(BarState.Off)
+      // 120 Hz pump while the tab scrolls (coalesced; idle-relaxed).
+      .onDidScroll(() => {
+        this.scrollBooster.coalescedBoostFor(120);
+      })
+      // Official sheet gesture handoff: swipe up expands the sheet to
+      // full-screen first, then scrolls the tab content.
+      .nestedScroll({
+        scrollForward: NestedScrollMode.PARENT_FIRST,
+        scrollBackward: NestedScrollMode.SELF_FIRST
+      })
+      .layoutWeight(1)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(ProxyUiColors.bg(this.darkMode))
+  }
+}
+
+/** Forwarding factories re-exported from the sibling files. */
+function defaultChainConfigRef(): ChainAdvancedConfig {
+  return defaultChainConfig();
+}
+
+function defaultAttributionRef(): HopAttributionResult {
+  return defaultAttribution();
+}
+
+function defaultFilterConfigRef(): NodeFilterConfig {
+  return defaultFilterConfig();
+}
+
+function defaultProgressRef(): ScreeningProgress {
+  return defaultProgress();
+}

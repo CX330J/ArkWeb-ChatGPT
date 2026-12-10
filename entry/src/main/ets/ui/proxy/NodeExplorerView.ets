@@ -1,0 +1,1224 @@
+/**
+ * NodeExplorerView.ets — OpenWrt WinUI Card node explorer, ported cleanly to
+ * mobile ArkUI for Tab 2.
+ *
+ * Port of `_refs/analysis-openwrt.md` §3.9.2 (WinUiNodeCard MainWindow):
+ *   - CountryFilter ComboBox  → single-row horizontal region pill strip
+ *   - CardSort ComboBox       → full-width segmented bar (推荐/延迟/纯净度/稳定性)
+ *   - AvailableOnly CheckBox  → 仅看可用 switch in the compact title row
+ *   - search box              → TextInput over name / region / protocol
+ * The region strip scrolls sideways on one row — zero wrapping, zero orphans.
+ *
+ * Performance (Round 3A):
+ *   - Filtering / sorting runs ONLY when a watched input actually changes
+ *     (100ms debounced search included), never inside a scroll frame.
+ *   - `filterAndSortNodes` pre-builds one O(1) purity Map instead of a linear
+ *     scan inside every comparator (was O(N² log N)).
+ *   - The rows are a paginated `ForEach` over a plain `Column` (initial window
+ *     `NODE_PAGE_INITIAL`, growable by `NODE_PAGE_STEP`) — deliberately NOT a
+ *     scrollable `List`. Tab 2 already owns exactly one vertical scroll
+ *     container (ProxyTabView's `List`), and a second vertical `List` nested
+ *     inside it fights the outer scroll in the gesture arena, adding 200–500ms
+ *     of disambiguation delay to every row / chip / button tap.
+ *   - The window is `@State visibleRows` (a FRESH array on every rebuild), not
+ *     a plain field: a country pill / search / 仅看可用 change that leaves the
+ *     row COUNT unchanged still repaints, because the array identity changes.
+ *   - Region pills are keyed by selection state so a tap repaints the two
+ *     affected chips instantly; the sort SegmentedBar keeps its own
+ *     optimistic highlight.
+ *
+ * Performance (Iteration 24B):
+ *   - Region-pill counts come from ONE O(N) bucket tally with a bounded
+ *     region-code memo, not ten full pool scans.
+ *   - Row keys exclude the global 地区 / 仅看可用 filter, so surviving rows are
+ *     reused (not torn down) on a filter tap; a chained-pool bit keeps
+ *     链式池 / 池外 badges accurate.
+ *   - `nodes` / `activeNodeName` / `purityEntries` updates coalesce into one
+ *     microtask rebuild; the active ` | ` label is split once per change and
+ *     the region badge is computed once per row.
+ *   - Tapping a row paints the green selection optimistically on the tap
+ *     frame, then yields to the host echo (2s safety revert).
+ */
+
+import { curves } from '@kit.ArkUI';
+import {
+  ProxyNode,
+  RegionTier
+} from '../../contracts/ProxyContracts';
+import {
+  PROXY_UI_DARK_KEY,
+  ProxyUiColors,
+  NodeRegionBadge,
+  formatDelayText,
+  isProxyUiDark,
+  nodeRegionBadge,
+  regionBadgeText,
+  stripInvisibleTwFlag,
+  nodeSubTagText
+} from './ProxyUiModels';
+import {
+  activeNodeMatchKeys,
+  buildNodeRowKey,
+  computeBucketCountsSinglePass,
+  effectiveRegionCode,
+  isNodeMatchingActive,
+  NODE_REGION_MEMO_CAP,
+  NodeRowPartition,
+  nodeMatchesActiveKeys,
+  nodeMatchesListFilter,
+  partitionNodeRows
+} from './NodeListModel';
+import { FONT_CAPTION } from '../theme/DesignTokens';
+import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+/** Flat purity entry the host passes down (Map is not @Prop-friendly). */
+export interface NodePurityEntry {
+  nodeName: string;
+  compositeScore: number;
+}
+
+/** Country filter buckets mirroring the WinUI CountryFilter ComboBox. */
+class CountryBucket {
+  readonly key: string;
+  readonly label: string;
+  readonly matchCode: string;
+  readonly count: number;
+
+  constructor(key: string, label: string, matchCode: string, count: number = 0) {
+    this.key = key;
+    this.label = label;
+    this.matchCode = matchCode;
+    this.count = count;
+  }
+}
+
+/** Sort selector values, mirroring CardSort in MainWindow.xaml. */
+export enum NodeSortMode {
+  SCORE = 'score',
+  DELAY = 'delay',
+  IPURE = 'ipure',
+  IPCECE = 'ipcece',
+  CURRENT = 'current',
+  NAME = 'name'
+}
+
+/** Maps a segment value back to the typed sort enum (kept for hosts/tests). */
+export function toNodeSortMode(value: string): NodeSortMode {
+  if (value === NodeSortMode.DELAY) {
+    return NodeSortMode.DELAY;
+  }
+  if (value === NodeSortMode.IPURE) {
+    return NodeSortMode.IPURE;
+  }
+  if (value === NodeSortMode.IPCECE) {
+    return NodeSortMode.IPCECE;
+  }
+  return NodeSortMode.SCORE;
+}
+
+/**
+ * Row cap for the filtered result set. 250 covers the 228-node / 3-airport
+ * pool with no artificial truncation while still bounding pathological
+ * subscriptions.
+ */
+export const NODE_LIST_MAX_COUNT: number = 250;
+
+/**
+ * Initially rendered row window. 40 lightweight rows build in <3ms inside the
+ * parent scroll container; the user grows the window with "展开更多节点".
+ */
+export const NODE_PAGE_INITIAL: number = 40;
+
+/** Rows appended per "展开更多节点" tap. */
+export const NODE_PAGE_STEP: number = 60;
+
+/** Search debounce so filtering never competes with a 120Hz scroll frame. */
+const SEARCH_DEBOUNCE_MS: number = 100;
+
+/** Safety window before an un-echoed optimistic selection is retired (ms). */
+const OPTIMISTIC_ACTIVE_TIMEOUT_MS: number = 2000;
+
+/** 120 Hz interpolation windows for chips and the timed-out drawer. */
+const CHIP_ANIM_MS: number = 140;
+const DRAWER_ANIM_MS: number = 180;
+
+/**
+ * Builds the O(1) purity lookup once per rebuild. Duplicate node names keep
+ * the last entry; the host emits one entry per node.
+ */
+export function buildPurityScoreMap(entries: Array<NodePurityEntry>): Map<string, number> {
+  const map: Map<string, number> = new Map<string, number>();
+  for (let i = 0; i < entries.length; i++) {
+    const entry: NodePurityEntry = entries[i];
+    map.set(entry.nodeName, entry.compositeScore);
+  }
+  return map;
+}
+
+/** Purity chip value for a node, or -1 when no snapshot exists. */
+function purityScoreOf(purityByName: Map<string, number>, nodeName: string): number {
+  const score: number | undefined = purityByName.get(nodeName);
+  if (score === undefined) {
+    return -1;
+  }
+  return score;
+}
+
+/** Composite score key: purity snapshot if present, else inverse delay. */
+function sortScoreKey(node: ProxyNode, purityByName: Map<string, number>): number {
+  const score: number | undefined = purityByName.get(node.name);
+  if (score !== undefined) {
+    return score;
+  }
+  if (node.delayMs > 0) {
+    return Math.max(0, 100 - Math.floor(node.delayMs / 10));
+  }
+  return 0;
+}
+
+/** Delay sort key: unmeasured last, timeouts last-but-one. */
+function sortDelayKey(node: ProxyNode): number {
+  if (node.delayMs < 0) {
+    return 999999;
+  }
+  if (node.delayMs === 0) {
+    return 999998;
+  }
+  return node.delayMs;
+}
+
+/**
+ * Active-row matcher — re-exported from `NodeListModel` so the view and the
+ * unit suite share ONE implementation (the pure helper is directly testable
+ * without the ArkUI component graph).
+ *
+ * P2-17: ChainBuilder allows a node LABEL to contain the ` | ` delimiter, so
+ * the plain row name can itself be multi-segment (`🇯🇵AWS-JP10 | ISP-Recommended`).
+ * The helper strips the first two `role | airport` fields and compares the
+ * FULL remainder (plus exact / ` | `-suffix boundaries), so the live row is
+ * highlighted and the `当前` sort hoists it without prefix false positives.
+ */
+export { isNodeMatchingActive } from './NodeListModel';
+
+/**
+ * Sorts in place following MainWindow.xaml.cs semantics:
+ *   ipure  → purity desc (missing = -1), then name
+ *   ipcece → purity desc (missing = -1), then name
+ *   current→ current node first, then delay desc
+ *   name   → name asc
+ *   score  → composite (purity snapshot if present, else inverse delay) desc
+ */
+function applyNodeSort(rows: Array<ProxyNode>, sortMode: NodeSortMode,
+  purityByName: Map<string, number>, activeNodeName: string): void {
+  if (sortMode === NodeSortMode.NAME) {
+    rows.sort((a: ProxyNode, b: ProxyNode) => a.name.localeCompare(b.name));
+    return;
+  }
+  if (sortMode === NodeSortMode.DELAY) {
+    rows.sort((a: ProxyNode, b: ProxyNode) => sortDelayKey(a) - sortDelayKey(b));
+    return;
+  }
+  if (sortMode === NodeSortMode.CURRENT) {
+    rows.sort((a: ProxyNode, b: ProxyNode) => {
+      const aActive: number = isNodeMatchingActive(a.name, activeNodeName) ? 1 : 0;
+      const bActive: number = isNodeMatchingActive(b.name, activeNodeName) ? 1 : 0;
+      if (aActive !== bActive) {
+        return bActive - aActive;
+      }
+      return b.delayMs - a.delayMs;
+    });
+    return;
+  }
+  if (sortMode === NodeSortMode.IPURE || sortMode === NodeSortMode.IPCECE) {
+    rows.sort((a: ProxyNode, b: ProxyNode) => {
+      const diff: number = purityScoreOf(purityByName, b.name)
+        - purityScoreOf(purityByName, a.name);
+      if (diff !== 0) {
+        return diff;
+      }
+      return a.name.localeCompare(b.name);
+    });
+    return;
+  }
+  // SCORE: composite (purity snapshot if present, else inverse delay).
+  rows.sort((a: ProxyNode, b: ProxyNode) => {
+    const diff: number = sortScoreKey(b, purityByName) - sortScoreKey(a, purityByName);
+    if (diff !== 0) {
+      return diff;
+    }
+    return a.name.localeCompare(b.name);
+  });
+}
+
+/**
+ * Pure, unit-testable filter + sort used by the view and the data source.
+ * Builds the purity Map ONCE before sorting (O(N + P + N log N)), applies the
+ * WinUI filter predicate (country AND availability AND search containment),
+ * then caps the result at `maxCount` (default 250).
+ *
+ * Callers that already own a purity lookup (the view rebuilds one per
+ * snapshot for its row chips) pass it as `prebuiltPurityByName` so the map is
+ * NOT rebuilt a second time per filter/refresh. The result is identical
+ * either way — the prebuilt map is only a reuse optimisation.
+ */
+export function filterAndSortNodes(
+  nodes: Array<ProxyNode>,
+  purityEntries: Array<NodePurityEntry>,
+  countryKey: string,
+  searchText: string,
+  availableOnly: boolean,
+  sortMode: NodeSortMode = NodeSortMode.DELAY,
+  activeNodeName: string = '',
+  maxCount: number = NODE_LIST_MAX_COUNT,
+  prebuiltPurityByName?: Map<string, number>
+): Array<ProxyNode> {
+  const purityByName: Map<string, number> = prebuiltPurityByName === undefined
+    ? buildPurityScoreMap(purityEntries) : prebuiltPurityByName;
+  const result: Array<ProxyNode> = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const node: ProxyNode = nodes[i];
+    // Shared predicate: effective region code (never ''), alias-aware search
+    // (LAX / 东京 / 狮城), and 3-state availability (only delayMs > 0).
+    if (!nodeMatchesListFilter(node, countryKey, searchText, availableOnly)) {
+      continue;
+    }
+    result.push(node);
+  }
+  applyNodeSort(result, sortMode, purityByName, activeNodeName);
+  if (maxCount >= 0 && result.length > maxCount) {
+    return result.slice(0, maxCount);
+  }
+  return result;
+}
+
+/**
+ * Paginated row window used by the reactive `@State` row arrays.
+ *
+ * The component keeps the FULL filtered snapshot (`primaryRowsAll`) plus the
+ * current window length (`visibleCount`); this pure helper produces the fresh
+ * array it assigns to `@State visibleRows`. Extracted so the "filter changed
+ * but the row count did not" regression is unit-testable without ArkUI.
+ */
+export function sliceVisibleWindow(all: Array<ProxyNode>, count: number): Array<ProxyNode> {
+  if (count <= 0 || all.length === 0) {
+    return [];
+  }
+  return all.slice(0, count);
+}
+
+/** Typed placeholder returned by getData for an empty data source. */
+function emptyProxyNode(): ProxyNode {
+  const node: ProxyNode = {
+    name: '',
+    type: '',
+    server: '',
+    port: 0,
+    lines: [],
+    airport: '',
+    regionCode: '',
+    regionLabel: '',
+    regionTier: RegionTier.UNKNOWN,
+    isNativeTag: false,
+    delayMs: -1,
+    alive: false
+  };
+  return node;
+}
+
+/**
+ * Paginated node-window helper.
+ *
+ * NOTE: the live component no longer renders from this class — it iterates
+ * `@State visibleRows` / `@State visibleTimedOutRows` so a filter change with
+ * an UNCHANGED row count is still observable to ArkUI. The class is kept
+ * (and unit-tested) as the reference snapshot/slice implementation; do not
+ * wire it back into `ForEach` without also making the window reactive.
+ *
+ * `replaceAll` snapshots the array and notifies every registered listener
+ * with `onDataReloaded()`; registration is idempotent per listener.
+ */
+export class NodeExplorerDataSource implements IDataSource {
+  private data: Array<ProxyNode> = [];
+  private listeners: Array<DataChangeListener> = [];
+
+  totalCount(): number {
+    return this.data.length;
+  }
+
+  getData(index: number): ProxyNode {
+    if (this.data.length === 0) {
+      return emptyProxyNode();
+    }
+    // LazyForEach only asks for in-range indices; clamp defensively so a
+    // stray negative / fractional / NaN index can never yield undefined.
+    let safeIndex: number = Math.floor(index);
+    if (!isFinite(safeIndex) || safeIndex < 0) {
+      safeIndex = 0;
+    }
+    if (safeIndex >= this.data.length) {
+      safeIndex = this.data.length - 1;
+    }
+    return this.data[safeIndex];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) < 0) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const index: number = this.listeners.indexOf(listener);
+    if (index >= 0) {
+      this.listeners.splice(index, 1);
+    }
+  }
+
+  replaceAll(next: Array<ProxyNode>): void {
+    this.data = next.slice();
+    for (let i = 0; i < this.listeners.length; i++) {
+      this.listeners[i].onDataReloaded();
+    }
+  }
+
+  /** Snapshot of `[start, end)` rows for the paginated ForEach window. */
+  slice(start: number, end: number): Array<ProxyNode> {
+    return this.data.slice(start, end);
+  }
+}
+
+@Component
+export struct NodeExplorerView {
+  // ---- data ---------------------------------------------------------------
+  // Data updates preserve the current paginated window; only filter changes
+  // reset it (a live delay refresh must never yank the user back to row 40).
+  // All three feed ONE rebuild: a host publish that flips them together must
+  // coalesce into a single microtask rebuild, not up to three synchronous ones.
+  @Prop @Watch('scheduleDataRebuild') nodes: Array<ProxyNode> = [];
+  @Prop @Watch('scheduleDataRebuild') activeNodeName: string = '';
+  @Prop @Watch('scheduleDataRebuild') purityEntries: Array<NodePurityEntry> = [];
+  /** Name of the node whose single-node probe is in flight ('' = none). */
+  @Prop pingingNodeName: string = '';
+  /**
+   * Live chained-pool membership (exact node names). When non-empty and
+   * `isChainedMode` is true, eligible rows get a `链式池` badge and the rest
+   * a subtle `池外` marker. Optional — existing hosts compile unchanged.
+   */
+  @Prop chainedEligibleNames: Array<string> = [];
+  @Prop isChainedMode: boolean = false;
+  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
+
+  // ---- callbacks ----------------------------------------------------------
+  onSelectNode: (nodeName: string) => void = () => {};
+  onPingNode: (nodeName: string) => void = () => {};
+
+  // ---- filter state -------------------------------------------------------
+  @State searchText: string = '';
+  @State @Watch('onFilterChanged') debouncedSearch: string = '';
+  @State @Watch('onFilterChanged') countryKey: string = 'all';
+  @State @Watch('onFilterChanged') availableOnly: boolean = false;
+  /** Row count after filtering, mirrored from the data source for the empty state. */
+  @State resultCount: number = 0;
+  /** Number of primary rows currently rendered (grows by NODE_PAGE_STEP). */
+  @State visibleCount: number = NODE_PAGE_INITIAL;
+  /**
+   * REACTIVE row window — the single source the main ForEach iterates.
+   *
+   * `visibleCount` alone is NOT enough: when a country pill / search / 仅看可用
+   * changes but the row COUNT stays the same, `visibleCount` keeps its value,
+   * so ArkUI's dependency tracker sees no change and never re-evaluates
+   * `ForEach` over a plain data source. Assigning a FRESH array on every
+   * rebuild makes the filter change observable regardless of count.
+   */
+  @State visibleRows: Array<ProxyNode> = [];
+  /** Full filtered primary row snapshot (paginated into `visibleRows`). */
+  private primaryRowsAll: Array<ProxyNode> = [];
+  /** Timed-out rows (`delayMs === 0`) kept out of the primary list. */
+  @State timedOutRows: Array<ProxyNode> = [];
+  /** REACTIVE timed-out window (same rationale as `visibleRows`). */
+  @State visibleTimedOutRows: Array<ProxyNode> = [];
+  /** Timed-out drawer expanded? Collapsed by default = calm, short list. */
+  @State showTimedOut: boolean = false;
+  /** Rendered timed-out window while expanded (bounded for 50+ timeouts). */
+  @State timedOutVisibleCount: number = NODE_PAGE_INITIAL;
+  /** Region pills with LIVE counts, rebuilt with every filter change. */
+  @State bucketRows: Array<CountryBucket> = [];
+
+  /**
+   * Optimistic node selection. Tapping a row paints its green frame + bold ink
+   * on the VERY NEXT FRAME (0ms perceived latency) instead of waiting for the
+   * host echo; a 2s safety timer retires it if the host rejects/ignores.
+   */
+  @State private pendingActiveName: string = '';
+  /** Safety timeout that retires the optimistic selection (ms handle). */
+  private pendingActiveTimer: number = -1;
+
+  /** O(1) purity lookup for row chips, rebuilt alongside the row snapshot. */
+  private purityByName: Map<string, number> = new Map<string, number>();
+  private searchDebounceTimer: number = -1;
+  /** True while a coalesced rebuild is already queued for this microtask. */
+  private rebuildScheduled: boolean = false;
+  /** True after unmount — queued microtasks / timers must not mutate state. */
+  private disposed: boolean = false;
+  /**
+   * Bounded effective-region memo for the bucket tally. Keys are
+   * `name + NUL + server` (deterministic), so entries are only dropped for
+   * memory hygiene when the pool changes shape or the cap is reached.
+   */
+  private regionMemo: Map<string, string> = new Map<string, string>();
+  private regionMemoPoolSize: number = -1;
+  private regionMemoLeadKey: string = '';
+  /** Trimmed ` | ` segments of the active node label, split ONCE per change. */
+  private activeSegments: Array<string> = [];
+  private activeSegmentsSource: string = '';
+
+  aboutToAppear(): void {
+    this.rebuildDataSource(true);
+  }
+
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.clearSearchDebounce();
+    this.clearPendingActiveTimer();
+  }
+
+  private clearSearchDebounce(): void {
+    if (this.searchDebounceTimer !== -1) {
+      clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = -1;
+    }
+  }
+
+  private scheduleSearchDebounce(value: string): void {
+    this.clearSearchDebounce();
+    this.searchDebounceTimer = setTimeout(() => {
+      this.searchDebounceTimer = -1;
+      this.debouncedSearch = value;
+    }, SEARCH_DEBOUNCE_MS);
+  }
+
+  /** Filter/search/sort changed → rebuild and restart from the first page. */
+  private onFilterChanged(): void {
+    this.rebuildDataSource(true);
+  }
+
+  /**
+   * Node data / active node / purity snapshot changed → rebuild but KEEP the
+   * user's expanded window (clamped only when the result set shrank below
+   * it), so live delay refreshes never collapse the list under the finger.
+   *
+   * Coalesced through ONE microtask: a single host publish typically flips
+   * `nodes`, `activeNodeName` and `purityEntries` together, and @Watch runs
+   * per prop — queueing the rebuild collapses that burst into one pass
+   * instead of up to three.
+   */
+  private scheduleDataRebuild(): void {
+    if (this.disposed || this.rebuildScheduled) {
+      return;
+    }
+    this.rebuildScheduled = true;
+    Promise.resolve().then((): void => {
+      this.rebuildScheduled = false;
+      if (this.disposed) {
+        return;
+      }
+      this.rebuildDataSource(false);
+    });
+  }
+
+  /**
+   * Single rebuild path: filters + sorts OFF the scroll frame, swaps the
+   * data source snapshot, refreshes the purity chip lookup and either resets
+   * or preserves the paginated window.
+   */
+  private rebuildDataSource(resetWindow: boolean): void {
+    // Host echo lands first: retire an optimistic selection it has confirmed.
+    this.reconcilePendingActive();
+    // Cache the active-name split once for this rebuild so isRowActive (up to
+    // 6 calls per row) never re-splits the composite `|` label.
+    this.refreshActiveSegments();
+    this.refreshRegionMemoForPool();
+    // Build the purity lookup ONCE and reuse it for both the sort and the row
+    // chips (previously it was built twice per filter/refresh).
+    this.purityByName = buildPurityScoreMap(this.purityEntries);
+    const rows: Array<ProxyNode> = filterAndSortNodes(this.nodes, this.purityEntries,
+      this.countryKey, this.debouncedSearch, this.availableOnly, NodeSortMode.DELAY,
+      this.activeNodeName, NODE_LIST_MAX_COUNT, this.purityByName);
+    const partition: NodeRowPartition = partitionNodeRows(rows, this.availableOnly);
+    this.primaryRowsAll = partition.primaryRows;
+    this.timedOutRows = partition.timedOutRows;
+    this.resultCount = partition.primaryRows.length;
+    this.rebuildBuckets();
+    if (resetWindow) {
+      this.visibleCount = NODE_PAGE_INITIAL;
+      this.timedOutVisibleCount = NODE_PAGE_INITIAL;
+    } else {
+      if (this.visibleCount > partition.primaryRows.length) {
+        // Keep at least one page so a later data arrival still renders rows.
+        this.visibleCount = Math.max(NODE_PAGE_INITIAL, partition.primaryRows.length);
+      }
+      if (this.timedOutVisibleCount > partition.timedOutRows.length) {
+        this.timedOutVisibleCount = Math.max(NODE_PAGE_INITIAL, partition.timedOutRows.length);
+      }
+    }
+    // ALWAYS assign fresh arrays: this is what makes the filter change
+    // observable to ArkUI even when the row count is unchanged.
+    this.publishVisibleWindows();
+  }
+
+  /** Re-slices both paginated windows into their @State arrays. */
+  private publishVisibleWindows(): void {
+    this.visibleRows = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
+    this.visibleTimedOutRows = sliceVisibleWindow(this.timedOutRows, this.timedOutVisibleCount);
+  }
+
+  /** Safe lookup for a tally that is always seeded but typed optional. */
+  private bucketCount(counts: Map<string, number>, key: string): number {
+    const value: number | undefined = counts.get(key);
+    return value === undefined ? 0 : value;
+  }
+
+  /**
+   * Rebuilds the region pills with LIVE counts from ONE O(N) scan. Counts
+   * honour the current search + 仅看可用 state but ignore the selected country
+   * (so every pill shows what tapping it would yield). 英国 / 德国 appear only
+   * when > 0.
+   */
+  private rebuildBuckets(): void {
+    const counts: Map<string, number> = computeBucketCountsSinglePass(
+      this.nodes, this.debouncedSearch, this.availableOnly, this.regionMemo);
+    const buckets: Array<CountryBucket> = [];
+    buckets.push(new CountryBucket('all', '全部', '', this.bucketCount(counts, 'all')));
+    buckets.push(new CountryBucket('HK', '香港', 'HK', this.bucketCount(counts, 'HK')));
+    buckets.push(new CountryBucket('TW', '台湾', 'TW', this.bucketCount(counts, 'TW')));
+    buckets.push(new CountryBucket('JP', '日本', 'JP', this.bucketCount(counts, 'JP')));
+    buckets.push(new CountryBucket('SG', '新加坡', 'SG', this.bucketCount(counts, 'SG')));
+    buckets.push(new CountryBucket('KR', '韩国', 'KR', this.bucketCount(counts, 'KR')));
+    buckets.push(new CountryBucket('US', '美国', 'US', this.bucketCount(counts, 'US')));
+    const gbCount: number = this.bucketCount(counts, 'GB');
+    if (gbCount > 0 || this.countryKey === 'GB') {
+      buckets.push(new CountryBucket('GB', '英国', 'GB', gbCount));
+    }
+    const deCount: number = this.bucketCount(counts, 'DE');
+    if (deCount > 0 || this.countryKey === 'DE') {
+      buckets.push(new CountryBucket('DE', '德国', 'DE', deCount));
+    }
+    buckets.push(new CountryBucket('other', '其他', '', this.bucketCount(counts, 'other')));
+    this.bucketRows = buckets;
+  }
+
+  /** Grows the rendered window by NODE_PAGE_STEP rows (capped at resultCount). */
+  private expandVisibleRows(): void {
+    const next: number = this.visibleCount + NODE_PAGE_STEP;
+    this.visibleCount = next > this.resultCount ? this.resultCount : next;
+    this.visibleRows = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
+  }
+
+  /** Grows the expanded timed-out drawer window (bounded like the main list). */
+  private expandTimedOutRows(): void {
+    const next: number = this.timedOutVisibleCount + NODE_PAGE_STEP;
+    this.timedOutVisibleCount = next > this.timedOutRows.length
+      ? this.timedOutRows.length : next;
+    this.visibleTimedOutRows = sliceVisibleWindow(this.timedOutRows, this.timedOutVisibleCount);
+  }
+
+  /** Purity chip value for a node, or -1 when no snapshot exists. */
+  private purityFor(nodeName: string): number {
+    return purityScoreOf(this.purityByName, nodeName);
+  }
+
+  private clearPendingActiveTimer(): void {
+    if (this.pendingActiveTimer !== -1) {
+      clearTimeout(this.pendingActiveTimer);
+      this.pendingActiveTimer = -1;
+    }
+  }
+
+  /**
+   * Host echo confirmed the optimistic pick → drop the local copy (the real
+   * `activeNodeName` now paints the same row). A mismatch is left to the 2s
+   * safety timer so a slow publish never flickers the selection off.
+   */
+  private reconcilePendingActive(): void {
+    if (this.pendingActiveName.length === 0) {
+      return;
+    }
+    if (!isNodeMatchingActive(this.pendingActiveName, this.activeNodeName)) {
+      return;
+    }
+    this.clearPendingActiveTimer();
+    this.pendingActiveName = '';
+  }
+
+  /**
+   * Split the active node label into its exact-match keys ONCE per active-name
+   * change. `isRowActive` is consulted up to 6× per row, so re-deriving the
+   * composite `|` variants per call was pure waste.
+   *
+   * P2-17: a node LABEL may itself contain ` | `, so the cached key set
+   * includes the FULL `role | airport | <fullLabel>` remainder and every
+   * ` | `-boundary suffix — never a bare single-segment split — otherwise a
+   * row named `🇯🇵AWS-JP10 | ISP-Recommended` (two segments) never matches.
+   */
+  private refreshActiveSegments(): void {
+    if (this.activeSegmentsSource === this.activeNodeName) {
+      return;
+    }
+    this.activeSegmentsSource = this.activeNodeName;
+    this.activeSegments = activeNodeMatchKeys(this.activeNodeName);
+  }
+
+  /**
+   * Drop the region memo when the pool snapshot changes shape (or the cap is
+   * hit). Keys are deterministic, so this is bounded-memory hygiene only — a
+   * stale entry can never change a count.
+   */
+  private refreshRegionMemoForPool(): void {
+    const size: number = this.nodes.length;
+    const lead: string = size === 0
+      ? '' : this.nodes[0].name + ':' + this.nodes[size - 1].name;
+    if (size !== this.regionMemoPoolSize || lead !== this.regionMemoLeadKey
+      || this.regionMemo.size >= NODE_REGION_MEMO_CAP) {
+      this.regionMemo.clear();
+      this.regionMemoPoolSize = size;
+      this.regionMemoLeadKey = lead;
+    }
+  }
+
+  /**
+   * Row tap: paint the optimistic selection FIRST (tap frame), arm the safety
+   * revert, then ask the host to switch.
+   */
+  private selectNode(nodeName: string): void {
+    const trimmed: string = nodeName.trim();
+    if (!this.isRowActive(trimmed)) {
+      this.pendingActiveName = trimmed;
+      this.clearPendingActiveTimer();
+      this.pendingActiveTimer = setTimeout((): void => {
+        this.pendingActiveTimer = -1;
+        this.pendingActiveName = '';
+      }, OPTIMISTIC_ACTIVE_TIMEOUT_MS);
+    }
+    this.onSelectNode(nodeName);
+  }
+
+  /**
+   * True when this row is the live exit (plain or chained composite name) or
+   * an optimistic pick awaiting the host echo. Uses the pre-split segment
+   * cache instead of re-splitting `activeNodeName` on every call.
+   */
+  private isRowActive(nodeName: string): boolean {
+    const node: string = nodeName.trim();
+    if (node.length === 0) {
+      return false;
+    }
+    // Between a prop publish and the coalesced rebuild, fall back to the live
+    // matcher so the selection never lags one frame behind the host echo.
+    if (this.activeSegmentsSource !== this.activeNodeName) {
+      return isNodeMatchingActive(nodeName, this.activeNodeName)
+        || (this.pendingActiveName.length > 0 && node === this.pendingActiveName);
+    }
+    if (nodeMatchesActiveKeys(node, this.activeSegments)) {
+      return true;
+    }
+    return this.pendingActiveName.length > 0 && node === this.pendingActiveName;
+  }
+
+  /** True when the chained-pool badges are meaningful for this snapshot. */
+  private showPoolBadges(): boolean {
+    return this.isChainedMode && this.chainedEligibleNames.length > 0;
+  }
+
+  /** True when the node belongs to the live chained exit pool. */
+  private isChainedEligible(nodeName: string): boolean {
+    return this.chainedEligibleNames.indexOf(nodeName) >= 0;
+  }
+
+  /**
+   * Row-key pool bit: `-` when badges are hidden, `e` (链式池) / `o` (池外)
+   * otherwise. Keeping it in the key repaints badge state after every pool
+   * rebuild without folding in the global country / availability filters.
+   */
+  private poolMarkFor(nodeName: string): string {
+    if (!this.showPoolBadges()) {
+      return '-';
+    }
+    return this.isChainedEligible(nodeName) ? 'e' : 'o';
+  }
+
+  /**
+   * Leading region badge for a row. Raw subscription nodes carry an EMPTY
+   * `regionCode`, so `日本高速1` / `台湾家宽4-Netflix` used to fall back to a
+   * generic 🌍. The badge now derives the region from the node name (flag
+   * emoji, or a compact `TW` pill where the CN ROM font has no glyph).
+   */
+  private regionBadgeFor(node: ProxyNode): NodeRegionBadge {
+    // Effective code: raw subscription rows often carry '' before parsing /
+    // merge enrichment, and a mis-bucketed row must never fall back to 🌍.
+    return nodeRegionBadge(effectiveRegionCode(node), node.name);
+  }
+
+  @Builder
+  regionPill(bucket: CountryBucket) {
+    Text(bucket.label + ' ' + bucket.count.toString())
+      .fontSize(12)
+      .fontWeight(this.countryKey === bucket.key ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.countryKey === bucket.key ? '#FFFFFF'
+        : ProxyUiColors.chipRestText(this.darkMode))
+      .backgroundColor(this.countryKey === bucket.key
+        ? ProxyUiColors.chipSelected(this.darkMode) : ProxyUiColors.chipRest(this.darkMode))
+      .borderRadius(8)
+      .height(30)
+      .padding({ left: 12, right: 12 })
+      .maxLines(1)
+      .textAlign(TextAlign.Center)
+      // 30vp visual, 36vp vertical touch band (the strip below is 36vp).
+      .responseRegion({ x: 0, y: 0, width: '100%', height: 36 })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+      .accessibilityText('地区筛选 ' + bucket.label
+        + (this.countryKey === bucket.key ? '，已选中' : '，未选中'))
+      .onClick(() => {
+        if (bucket.key === this.countryKey) {
+          return;
+        }
+        animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+            this.countryKey = bucket.key;
+          });
+      })
+  }
+
+  /**
+   * Compact node card (~50vp). Height is driven by padding + minHeight only:
+   * a `.height('100%')` anywhere inside would resolve against the unbounded
+   * parent Scroll viewport and inflate every row to full-screen height.
+   */
+  @Builder
+  nodeRow(node: ProxyNode, badge: NodeRegionBadge) {
+    Row({ space: 8 }) {
+      // Left/centre: region badge + name + sub-tags + right-side chips.
+      // This whole area is the "select node" target. It is a SEPARATE sibling
+      // of the 测 button, so tapping 测 can never bubble into onSelectNode.
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Row({ space: 6 }) {
+            // A node name that already carries its flag (e.g. `🇯🇵AWS日本09`)
+            // must not get a second, separate flag badge in front of it.
+            if (nodeBadgePrefix(node.name).length > 0) {
+              Text(nodeBadgePrefix(node.name))
+                .fontSize(13)
+            } else if (badge.text.length > 0) {
+              // Known region: flag emoji. TW always renders as a compact pill
+              // because the CN ROM font paints the raw 🇹🇼 pair as a blank.
+              if (badge.pill) {
+                Text(badge.text)
+                  .fontSize(FONT_CAPTION)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+                  .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+                  .borderRadius(5)
+                  .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                  .maxLines(1)
+              } else {
+                Text(badge.text)
+                  .fontSize(13)
+                  .maxLines(1)
+              }
+            }
+            Text(stripInvisibleTwFlag(node.name))
+              .fontSize(14)
+              // The active node reads bolder; its green frame carries the
+              // selection so no checkmark glyph eats horizontal space.
+              .fontWeight(this.isRowActive(node.name) ? FontWeight.Bold : FontWeight.Medium)
+              // The active row always reads primary; pool-ineligible rows are
+              // gently dimmed while a chained pool is live, so the 60 usable
+              // nodes read at a glance.
+              .fontColor(!this.isRowActive(node.name)
+                && this.showPoolBadges() && !this.isChainedEligible(node.name)
+                ? ProxyUiColors.textTertiary(this.darkMode)
+                : ProxyUiColors.text(this.darkMode))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .width('100%')
+
+          Row({ space: 6 }) {
+            if (this.showPoolBadges()) {
+              Text(this.isChainedEligible(node.name) ? '链式池' : '池外')
+                .fontSize(FONT_CAPTION)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.isChainedEligible(node.name)
+                  ? ProxyUiColors.success(this.darkMode)
+                  : ProxyUiColors.textTertiary(this.darkMode))
+                .backgroundColor(this.isChainedEligible(node.name)
+                  ? ProxyUiColors.successSoft(this.darkMode)
+                  : ProxyUiColors.chipRest(this.darkMode))
+                .borderRadius(5)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                .maxLines(1)
+                .accessibilityText(this.isChainedEligible(node.name)
+                  ? '属于当前链式节点池' : '不在当前链式节点池')
+            }
+            Text(nodeSubTagText(node.type, node.multiplier === undefined ? 0 : node.multiplier,
+              node.ispTag === undefined ? '' : node.ispTag, node.isNativeTag))
+              .fontSize(11)
+              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        // Right: purity chip + subtle latency dot. The active row is marked
+        // by the green frame around the whole card (no checkmark glyph).
+        Row({ space: 6 }) {
+          if (this.purityFor(node.name) >= 0) {
+            // Honest label: this is the composite score, not a purity figure.
+            Text('评分 ' + this.purityFor(node.name).toString())
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.purityFor(node.name) >= 70
+                ? ProxyUiColors.success(this.darkMode) : ProxyUiColors.warn(this.darkMode))
+              .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+              .borderRadius(8)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          }
+
+          Row({ space: 4 }) {
+            Circle()
+              .width(6)
+              .height(6)
+              .fill(latencyDotColor(node.delayMs, this.darkMode))
+            Text(formatDelayText(node.delayMs))
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(node.delayMs > 0 ? ProxyUiColors.textSecondary(this.darkMode)
+                : (node.delayMs === 0 ? ProxyUiColors.danger(this.darkMode)
+                  : ProxyUiColors.textTertiary(this.darkMode)))
+              .maxLines(1)
+          }
+          .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+          .borderRadius(8)
+          .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+          .alignItems(VerticalAlign.Center)
+        }
+        .alignItems(VerticalAlign.Center)
+      }
+      .layoutWeight(1)
+      .alignItems(VerticalAlign.Center)
+      // Press feedback lands on touch-down; the green frame follows on the
+      // same tap frame via the @State active-node rebuild.
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+      .onClick(() => this.selectNode(node.name))
+      .accessibilityText('节点 ' + node.name + '，延迟 ' + formatDelayText(node.delayMs)
+        + (this.isRowActive(node.name) ? '，当前出口，点按查看' : '，点按选择'))
+
+      // Right-most: dedicated speed-test button. Always visible — including on
+      // the active node — so the user can re-probe the current exit.
+      Button(this.pingingNodeName === node.name ? '…' : '测')
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(ProxyUiColors.primary(this.darkMode))
+        .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+        .borderRadius(8)
+        .width(40)
+        .height(30)
+        .padding({ left: 0, right: 0 })
+        .constraintSize({ minWidth: 40 })
+        // Keep the row compact while the tap target reaches 44vp.
+        .responseRegion({ x: -2, y: -7, width: 44, height: 44 })
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+        .enabled(this.pingingNodeName !== node.name)
+        .stateEffect(true)
+        .onClick(() => this.onPingNode(node.name))
+        .accessibilityText('测速节点 ' + node.name
+          + (this.pingingNodeName === node.name ? '，测速中' : ''))
+    }
+    .width('100%')
+    .constraintSize({ minHeight: 50 })
+    .padding({ left: 10, right: 8, top: 8, bottom: 8 })
+    .alignItems(VerticalAlign.Center)
+    .borderRadius(10)
+    // Active selection is a crisp green frame + soft green tint ONLY — the
+    // old checkmark glyph was redundant and stole horizontal space.
+    .backgroundColor(this.isRowActive(node.name)
+      ? ProxyUiColors.successSoft(this.darkMode) : ProxyUiColors.field(this.darkMode))
+    .border({
+      width: this.isRowActive(node.name) ? 1.5 : 0.5,
+      color: this.isRowActive(node.name)
+        ? ProxyUiColors.success(this.darkMode) : ProxyUiColors.divider(this.darkMode)
+    })
+  }
+
+  build() {
+    Column({ space: 8 }) {
+      // Compact title row: section title + availability switch on ONE line.
+      // ProxyTabView renders no separate title, so this is the only one.
+      Row({ space: 8 }) {
+        Row({ space: 6 }) {
+          Text('节点列表')
+            .fontSize(13)
+            .fontWeight(600)
+            .fontColor(ProxyUiColors.text(this.darkMode))
+            .maxLines(1)
+          Text('按延迟排序')
+            .fontSize(FONT_CAPTION)
+            .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+            .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+            .borderRadius(6)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .maxLines(1)
+        }
+        .layoutWeight(1)
+        .alignItems(VerticalAlign.Center)
+        Text('仅看可用')
+          .fontSize(12)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          // Generous tap target: the whole label toggles, not just the switch.
+          .padding({ top: 6, bottom: 6, left: 4, right: 2 })
+          // Label-only control: guarantee the 36vp minimum touch band.
+          .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+          .onClick(() => {
+            animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+              curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                this.availableOnly = !this.availableOnly;
+              });
+          })
+          .accessibilityText('仅看可用' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
+        Toggle({ type: ToggleType.Switch, isOn: this.availableOnly })
+          // Native Switch is 36x20vp; extend to the 36vp touch band.
+          .responseRegion({ x: 0, y: -8, width: 36, height: 36 })
+          .accessibilityText('仅看可用开关' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
+          .onChange((on: boolean) => {
+            // Echo guard: a snapshot re-render may deliver the same value back.
+            if (on !== this.availableOnly) {
+              animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                  this.availableOnly = on;
+                });
+            }
+          })
+      }
+      .width('100%')
+      // minHeight (not a fixed height) so the native Switch is never clipped.
+      .constraintSize({ minHeight: 38 })
+      .alignItems(VerticalAlign.Center)
+
+      // Search box (WinUI: name/id/slot containment). The text echoes
+      // immediately; filtering follows the debounce via debouncedSearch.
+      Row({ space: 6 }) {
+        TextInput({ placeholder: '搜索节点名 / 地区 / 协议...', text: this.searchText })
+          .fontSize(13)
+          .height(34)
+          .layoutWeight(1)
+          .backgroundColor(ProxyUiColors.field(this.darkMode))
+          .fontColor(ProxyUiColors.text(this.darkMode))
+          .borderRadius(9)
+          .accessibilityText('搜索节点')
+          .onChange((value: string) => {
+            this.searchText = value;
+            this.scheduleSearchDebounce(value);
+          })
+        if (this.searchText.length > 0) {
+          Button('✕')
+            .fontSize(12)
+            .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+            .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+            .borderRadius(9)
+            .width(34)
+            .height(34)
+            .padding(0)
+            // 34vp visual, 36vp minimum touch target.
+            .responseRegion({ x: -1, y: -1, width: 36, height: 36 })
+            .stateEffect(true)
+            .onClick(() => {
+              // Clear instantly — no debounce delay for an explicit reset.
+              this.clearSearchDebounce();
+              this.searchText = '';
+              this.debouncedSearch = '';
+            })
+            .accessibilityText('清空搜索')
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      // Country filter: ONE horizontal row — pills scroll sideways, never wrap.
+      // Selection-aware keys repaint the affected chips on tap.
+      Scroll() {
+        Row({ space: 6 }) {
+          ForEach(this.bucketRows, (bucket: CountryBucket) => {
+            this.regionPill(bucket)
+          }, (bucket: CountryBucket) =>
+            bucket.key + '_' + bucket.count.toString()
+              + (this.countryKey === bucket.key ? '_on' : '_off'))
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.Spring)
+      // Pin the pre-API-12 crisp 0.6 fling profile for this one-row chip
+      // strip (API 26 defaults to 0.75).
+      .friction(0.6)
+      .align(Alignment.Start)
+      // 36vp strip = the pills' minimum touch band, zero layout shift.
+      .height(36)
+      .width('100%')
+
+      // Alive rows are latency-first; timed-out rows live in the drawer below.
+      // A plain paginated Column — NOT a second scroll container, because
+      // ProxyTabView already owns the tab's single vertical scroll.
+      if (this.resultCount === 0 && this.timedOutRows.length === 0) {
+        Text('暂无节点')
+          .fontSize(13)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          .width('100%')
+          .padding(20)
+          .textAlign(TextAlign.Center)
+      } else {
+        Column({ space: 6 }) {
+          if (this.resultCount === 0 && this.timedOutRows.length > 0) {
+            Text('暂无可用节点')
+              .fontSize(13)
+              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+              .width('100%')
+              .padding({ top: 14, bottom: 6 })
+              .textAlign(TextAlign.Center)
+          }
+
+          ForEach(this.visibleRows, (node: ProxyNode) => {
+            this.nodeRow(node, this.regionBadgeFor(node))
+          }, (node: ProxyNode) => buildNodeRowKey(node.name, node.delayMs, node.alive,
+            this.isRowActive(node.name), this.pingingNodeName === node.name,
+            // Purity chip value participates in the key so a fresh purity
+            // snapshot repaints the row immediately.
+            this.purityFor(node.name), this.poolMarkFor(node.name)))
+
+          if (this.visibleCount < this.resultCount) {
+            Button('展开更多节点 (' + this.visibleCount.toString() + ' / '
+              + this.resultCount.toString() + ')')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ProxyUiColors.primary(this.darkMode))
+              .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+              .borderRadius(8)
+              .height(36)
+              .width('100%')
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+              .stateEffect(true)
+              .onClick(() => this.expandVisibleRows())
+              .accessibilityText('展开更多节点，已显示 ' + this.visibleCount.toString()
+                + ' 个，共 ' + this.resultCount.toString() + ' 个')
+          }
+
+          // Timed-out drawer: collapsed by default so 50 dead nodes never
+          // push the usable list off the first screen.
+          if (!this.availableOnly && this.timedOutRows.length > 0) {
+            Row({ space: 6 }) {
+              Text(this.showTimedOut
+                ? '收起超时节点 ▴'
+                : '已收起 ' + this.timedOutRows.length.toString() + ' 个超时节点 ▾')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+                .maxLines(1)
+                .layoutWeight(1)
+            }
+            .width('100%')
+            .height(36)
+            .padding({ left: 10, right: 10 })
+            .borderRadius(8)
+            .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+            .alignItems(VerticalAlign.Center)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+            .onClick(() => {
+              animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
+                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                  this.showTimedOut = !this.showTimedOut;
+                });
+            })
+            .accessibilityText(this.showTimedOut
+              ? '收起超时节点' : '展开 ' + this.timedOutRows.length.toString() + ' 个超时节点')
+
+            if (this.showTimedOut) {
+              Column({ space: 6 }) {
+                ForEach(this.visibleTimedOutRows,
+                  (node: ProxyNode) => {
+                    this.nodeRow(node, this.regionBadgeFor(node))
+                  }, (node: ProxyNode) => 't_' + buildNodeRowKey(node.name, node.delayMs,
+                    node.alive, this.isRowActive(node.name),
+                    this.pingingNodeName === node.name, this.purityFor(node.name),
+                    this.poolMarkFor(node.name)))
+
+                if (this.timedOutVisibleCount < this.timedOutRows.length) {
+                  Button('展开更多超时节点 (' + this.timedOutVisibleCount.toString() + ' / '
+                    + this.timedOutRows.length.toString() + ')')
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+                    .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+                    .borderRadius(8)
+                    .height(36)
+                    .width('100%')
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .stateEffect(true)
+                    .onClick(() => this.expandTimedOutRows())
+                    .accessibilityText('展开更多超时节点，已显示 '
+                      + this.timedOutVisibleCount.toString() + ' 个，共 '
+                      + this.timedOutRows.length.toString() + ' 个')
+                }
+              }
+              .width('100%')
+              .transition(TransitionEffect.OPACITY.animation({
+                duration: DRAWER_ANIM_MS,
+                curve: curves.responsiveSpringMotion(0.3, 0.9),
+                expectedFrameRateRange: FRAME_RATE_120HZ
+              }))
+            }
+          }
+        }
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+}
+
+/**
+ * Leading flag badge for a node row. Returns '' when the node name already
+ * contains the flag itself (e.g. `🇯🇵AWS日本09`), so the row never renders
+ * the same flag twice.
+ */
+export function nodeBadgePrefix(nodeName: string): string {
+  const badge: string = regionBadgeText(nodeName);
+  if (badge.length === 0 || nodeName.indexOf(badge) >= 0) {
+    return '';
+  }
+  return badge;
+}
+
+/**
+ * Subtle latency dot: `<150ms` green, `<350ms` amber, `>=350ms` orange,
+ * timeout (0) red, never-measured (<0) neutral gray.
+ */
+function latencyDotColor(delayMs: number, dark: boolean): string {
+  if (delayMs < 0) {
+    return ProxyUiColors.neutralDot(dark);
+  }
+  if (delayMs === 0) {
+    return ProxyUiColors.danger(dark);
+  }
+  if (delayMs < 150) {
+    return ProxyUiColors.success(dark);
+  }
+  if (delayMs < 350) {
+    return ProxyUiColors.warn(dark);
+  }
+  return dark ? '#FB923C' : '#EA580C';
+}
