@@ -34,6 +34,7 @@
 
 import { http } from '@kit.NetworkKit';
 import { MihomoCore } from './MihomoCore';
+import { PROXY_LOCAL_HOST, DEFAULT_MIXED_PORT } from './ProxyConstants';
 
 interface ProviderPayload { name: string; body: string; }
 interface ProviderRequest { name: string; url: string; }
@@ -59,6 +60,20 @@ export interface ParsedGroup {
 export interface ParsedRule {
   /** 原始规则文本，如 "DOMAIN-SUFFIX,openai.com,PROXY" */
   raw: string;
+}
+
+/**
+ * 订阅流量与到期信息（来自响应头 subscription-userinfo）。
+ *
+ * 机场普遍用这个头告诉客户端"已用多少 / 总量多少 / 什么时候到期"：
+ *   subscription-userinfo: upload=123; download=456; total=789; expire=1700000000
+ * 单位统一为字节；expire 是 Unix 秒。缺失的字段按 0 处理。
+ */
+export interface SubscriptionUserInfo {
+  uploadBytes: number;
+  downloadBytes: number;
+  totalBytes: number;
+  expireEpochSec: number;
 }
 
 export interface SubscriptionResult {
@@ -297,9 +312,22 @@ export class SubscriptionLoader {
    * 由 fetchAndParse 在主订阅请求完成后固定到本字段。
    */
   static lastUpdateIntervalHours: number = 0;
+  /**
+   * 主订阅响应头 subscription-userinfo 解析出的流量/到期信息。
+   * null 表示订阅未提供该头。与 lastUpdateIntervalHours 一样，只认主订阅的头。
+   */
+  static lastUserInfo: SubscriptionUserInfo | null = null;
   private static lastResponseIntervalHours: number = 0;
+  private static lastResponseUserInfo: SubscriptionUserInfo | null = null;
 
-  static async fetchAndParse(url: string): Promise<SubscriptionResult> {
+  /**
+   * 拉取并解析订阅。
+   *
+   * @param url 订阅链接
+   * @param usingProxy 直连失败时是否经本地内核（127.0.0.1:mixed-port）重试一次。
+   *   只有内核正在运行时才有意义；内核没起来时重试会快速失败，最终仍报原始错误。
+   */
+  static async fetchAndParse(url: string, usingProxy: boolean = false): Promise<SubscriptionResult> {
     const empty: SubscriptionResult = { ok: false, nodes: [], groups: [], rules: [], ruleProviders: [] };
     if (url.trim().length === 0) {
       empty.error = '订阅链接为空';
@@ -307,10 +335,12 @@ export class SubscriptionLoader {
     }
     let body: string = '';
     SubscriptionLoader.lastUpdateIntervalHours = 0;
+    SubscriptionLoader.lastUserInfo = null;
     try {
-      body = await SubscriptionLoader.httpGet(url);
-      // 只认主订阅的响应头；providers 下载发生在后面，不会覆盖这个值。
+      body = await SubscriptionLoader.httpGet(url, usingProxy);
+      // 只认主订阅的响应头；providers 下载发生在后面，不会覆盖这两个值。
       SubscriptionLoader.lastUpdateIntervalHours = SubscriptionLoader.lastResponseIntervalHours;
+      SubscriptionLoader.lastUserInfo = SubscriptionLoader.lastResponseUserInfo;
     } catch (err) {
       const msg = err instanceof Error ? err.message : JSON.stringify(err);
       empty.error = '拉取订阅失败: ' + msg;
@@ -328,7 +358,10 @@ export class SubscriptionLoader {
       if (!normalized.ok) { empty.error = normalized.error ?? '订阅格式无效'; return empty; }
       for (let i = 0; i < normalized.providers.length; i++) {
         const provider: ProviderRequest = normalized.providers[i];
-        input.providers.push({ name: provider.name, body: await SubscriptionLoader.httpGet(provider.url) });
+        input.providers.push({
+          name: provider.name,
+          body: await SubscriptionLoader.httpGet(provider.url, usingProxy)
+        });
       }
       if (input.providers.length > 0) {
         normalized = JSON.parse(MihomoCore.normalizeSubscription(JSON.stringify(input)));
@@ -342,38 +375,81 @@ export class SubscriptionLoader {
       return empty;
     }
 
-    const nodes: ParsedNode[] = SubscriptionLoader.parseProxies(yamlText);
+    return SubscriptionLoader.parseContent(yamlText);
+  }
+
+  /**
+   * 解析一段已经拿到的 Clash/Mihomo YAML（不联网）。
+   *
+   * 抽出来是为了让本地导入（粘贴 YAML / 选择本地文件）与网络拉取共用同一条解析路径，
+   * 避免两套逻辑对同一份文本给出不同结果。
+   */
+  static parseContent(yaml: string): SubscriptionResult {
+    const empty: SubscriptionResult = { ok: false, nodes: [], groups: [], rules: [], ruleProviders: [] };
+    if (yaml.trim().length === 0) {
+      empty.error = '订阅内容为空';
+      return empty;
+    }
+    const nodes: ParsedNode[] = SubscriptionLoader.parseProxies(yaml);
     if (nodes.length === 0) {
       empty.error = '订阅里没有解析到任何节点';
       return empty;
     }
-    const groups: ParsedGroup[] = SubscriptionLoader.parseGroups(yamlText);
-    const rules: ParsedRule[] = SubscriptionLoader.parseRules(yamlText);
-    const ruleProviders: string[] = SubscriptionLoader.parseRuleProviders(yamlText);
+    const groups: ParsedGroup[] = SubscriptionLoader.parseGroups(yaml);
+    const rules: ParsedRule[] = SubscriptionLoader.parseRules(yaml);
+    const ruleProviders: string[] = SubscriptionLoader.parseRuleProviders(yaml);
     // 记录原文，供落盘缓存
-    SubscriptionLoader.lastRawYaml = yamlText;
-    return { ok: true, nodes: nodes, groups: groups, rules: rules,
-      ruleProviders: ruleProviders };
+    SubscriptionLoader.lastRawYaml = yaml;
+    return { ok: true, nodes: nodes, groups: groups, rules: rules, ruleProviders: ruleProviders };
   }
 
-  private static async httpGet(url: string): Promise<string> {
+  /**
+   * 下载订阅文本。
+   *
+   * usingProxy=true 时先直连，失败后经本地内核重试：订阅域名被墙、但代理已经连上
+   * 的时候（例如自动更新），这是唯一能成功拉取的路径。
+   */
+  private static async httpGet(url: string, usingProxy: boolean = false): Promise<string> {
+    try {
+      return await SubscriptionLoader.requestText(url, false);
+    } catch (err) {
+      if (!usingProxy) {
+        // ArkTS 限制只能 throw Error 类型：把任意异常统一包装后再抛。
+        throw new Error(err instanceof Error ? err.message : JSON.stringify(err));
+      }
+      console.info('SubscriptionLoader: 直连订阅失败，尝试经本地代理重试');
+      return await SubscriptionLoader.requestText(url, true);
+    }
+  }
+
+  /** 发一次 GET 并取回文本；viaProxy 决定是否显式走本地 mixed 端口。 */
+  private static async requestText(url: string, viaProxy: boolean): Promise<string> {
     const req = http.createHttp();
     try {
+      const localProxy: http.HttpProxy = {
+        host: PROXY_LOCAL_HOST,
+        port: DEFAULT_MIXED_PORT,
+        exclusionList: ['127.0.0.1', 'localhost']
+      };
       const resp = await req.request(url, {
         method: http.RequestMethod.GET,
         header: {
           'User-Agent': 'clash-verge/v2.0.0',
           'Accept': 'text/yaml,application/yaml,*/*'
         },
-        connectTimeout: 15000,
+        connectTimeout: viaProxy ? 10000 : 15000,
         readTimeout: 20000,
-        expectDataType: http.HttpDataType.STRING
+        expectDataType: http.HttpDataType.STRING,
+        // 直连时显式关闭代理：系统里配置的其它代理不应该影响订阅拉取。
+        usingProxy: viaProxy ? localProxy : false
       });
       if (resp.responseCode !== 200) {
         throw new Error('HTTP ' + resp.responseCode);
       }
       SubscriptionLoader.lastResponseIntervalHours =
         SubscriptionLoader.intervalFromHeaders(resp.header);
+      SubscriptionLoader.lastResponseUserInfo =
+        SubscriptionLoader.userInfoFromHeaders(resp.header);
       return typeof resp.result === 'string' ? resp.result : String(resp.result);
     } finally {
       req.destroy();
@@ -400,6 +476,71 @@ export class SubscriptionLoader {
       // 头信息结构异常时按未声明处理，不影响订阅本身
     }
     return 0;
+  }
+
+  /**
+   * 从响应头取 subscription-userinfo。
+   *
+   * 头名大小写不固定，统一转小写比较；头缺失或格式非法返回 null
+   * （调用方据此判断"订阅没有提供流量信息"，而不是显示一堆 0）。
+   */
+  private static userInfoFromHeaders(header: Object): SubscriptionUserInfo | null {
+    try {
+      const map: Record<string, string> = header as Record<string, string>;
+      const keys: string[] = Object.keys(map);
+      for (let i = 0; i < keys.length; i++) {
+        if (keys[i].toLowerCase() === 'subscription-userinfo') {
+          return SubscriptionLoader.parseUserInfo(String(map[keys[i]]));
+        }
+      }
+    } catch (err) {
+      // 头信息结构异常时按未提供处理
+    }
+    return null;
+  }
+
+  /**
+   * 解析 subscription-userinfo 的值。
+   *
+   * 格式：`upload=123; download=456; total=789; expire=1700000000`
+   * 字段顺序不固定、可能有空格、可能缺少部分字段；无法识别的字段直接忽略。
+   * 至少识别出一个字段才返回对象，否则返回 null。
+   */
+  static parseUserInfo(raw: string): SubscriptionUserInfo | null {
+    const info: SubscriptionUserInfo = {
+      uploadBytes: 0, downloadBytes: 0, totalBytes: 0, expireEpochSec: 0
+    };
+    let recognized: boolean = false;
+    const parts: string[] = raw.split(';');
+    for (let i = 0; i < parts.length; i++) {
+      const pair: string = parts[i].trim();
+      if (pair.length === 0) {
+        continue;
+      }
+      const eq: number = pair.indexOf('=');
+      if (eq <= 0) {
+        continue;
+      }
+      const key: string = pair.substring(0, eq).trim().toLowerCase();
+      const value: number = Number(pair.substring(eq + 1).trim());
+      if (isNaN(value) || value < 0) {
+        continue;
+      }
+      if (key === 'upload') {
+        info.uploadBytes = value;
+        recognized = true;
+      } else if (key === 'download') {
+        info.downloadBytes = value;
+        recognized = true;
+      } else if (key === 'total') {
+        info.totalBytes = value;
+        recognized = true;
+      } else if (key === 'expire') {
+        info.expireEpochSec = value;
+        recognized = true;
+      }
+    }
+    return recognized ? info : null;
   }
 
   static parseProxies(yaml: string): ParsedNode[] {

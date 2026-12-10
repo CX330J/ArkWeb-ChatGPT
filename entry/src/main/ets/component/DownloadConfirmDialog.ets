@@ -2,27 +2,32 @@ import { emitter } from '@kit.BasicServicesKit'
 import { DownloadState, EventIdConstants } from '../contants/EventIdConstants'
 import { WebDownloadFileHelper } from '../delegate/WebDownloadFileImpl'
 import { EmitterCallback, EmitterUtil } from '../utiles/EmitterUtil'
-
-// 添加阴影配置
-const shadowOptions: ShadowOptions = {
-  radius: 16,
-  color: $r('app.color.shadow'),
-  offsetX: 0,
-  offsetY: 4
-};
+import {
+  getThemePalette,
+  ThemePalette,
+  RADIUS_CARD,
+  RADIUS_INPUT,
+  RADIUS_PILL,
+  SPACE_MD,
+  SPACE_SM,
+  SPACE_XL
+} from './DesignTokens'
 
 /**
- * 卡片高度（vp）：确认态与下载中态共用同一个高度。
- * 原实现两个分支分别写死 140 / 148，点"保存"的瞬间弹窗会向上跳 8vp，
- * 是一个能直接看出来的布局抖动。统一成一个常量后切换状态只换内容、不动尺寸。
- * 取 148（较大的一侧），保证两种内容都能完整容纳。
+ * 卡片宽度：固定 86%，最大 360vp。确认态与下载中态共用同一内容高度
+ * （头部 44 + 中段 24 + 按钮 42 + 间距），点“下载”的瞬间卡片不会跳动。
  */
-const DIALOG_CARD_HEIGHT: number = 148;
+const DIALOG_CARD_WIDTH: string = '86%';
+const DIALOG_CARD_MAX_WIDTH: number = 360;
+/** 中段固定高度（vp）：进度条与安全提示共用，避免状态切换时布局抖动。 */
+const DIALOG_MIDDLE_HEIGHT: number = 24;
 
 /**
- * 下载确认 / 进度弹窗
+ * 下载确认 / 进度弹窗（HarmonyOS 7 沉浸光感版）
  *
- * ========== 本轮修复汇总 ==========
+ * 视觉：玻璃卡片 + 1px 发丝边框 + 文件徽标 + 药丸按钮，深浅色都跟随
+ * DesignTokens。业务逻辑与事件注销顺序保持原实现不变：
+ *
  * [BUG-1] 列表注销永远是"另一个匿名函数" → 监听永远注销不掉，弹窗每开关一次就多留一个
  *         旧监听，旧监听还持有已销毁组件的 this → 越用越卡 + 进度串台。
  *         修法：aboutToAppear 里把 on() 的返回值保存成成员，aboutToDisappear 原样 off。
@@ -38,6 +43,8 @@ const DIALOG_CARD_HEIGHT: number = 148;
 export struct DownloadConfirmDialog {
   @State isDownloading: boolean = false
   @State downloadProgress: number = 0
+  /** 深浅色由 EntryAbility 发布到 AppStorage；弹窗无需宿主额外传参。 */
+  @StorageProp('sys.isDark') sysIsDark: boolean = false
   dialogController: CustomDialogController
 
   // 必须是成员：注销时引用必须与注册时是同一个函数对象
@@ -86,6 +93,18 @@ export struct DownloadConfirmDialog {
     this.downloadProgress = 0
   }
 
+  private palette(): ThemePalette {
+    return getThemePalette(this.sysIsDark)
+  }
+
+  /**
+   * 文件名占位：下载委托当前只把建议文件名用于落盘，没有暴露给 UI 的接口；
+   * 这里不越权改动 delegate，用中性的“网页文件”作为展示名。
+   */
+  private fileName(): string {
+    return '网页文件'
+  }
+
   /**
    * 统一的取消流程
    * 原问题：先 close() 再 cancelDownload()，组件已走完 aboutToDisappear，
@@ -98,107 +117,146 @@ export struct DownloadConfirmDialog {
     this.dialogController.close()
   }
 
+  private confirmDownload(): void {
+    // 防连点：已经进入下载态就直接忽略
+    if (this.isDownloading) {
+      return
+    }
+    const started: boolean = WebDownloadFileHelper.startDownload()
+    if (started) {
+      this.isDownloading = true
+    } else {
+      // 原问题：startDownload 内部 throw 被吞掉，UI 停在"确认态"且无提示 → 点了没反应。
+      // 现在：回滚状态 + 关闭弹窗 + 明确告知，用户能感知到发生了什么。
+      this.isDownloading = false
+      this.dialogController.close()
+    }
+  }
+
+  @Builder
+  private fileBadge() {
+    Stack() {
+      SymbolGlyph($r('sys.symbol.square_and_arrow_down'))
+        .fontSize(20)
+        .fontColor([this.palette().accent])
+    }
+    .width(44)
+    .height(44)
+    .backgroundColor(this.palette().accentSoft)
+    .borderRadius(RADIUS_INPUT)
+  }
+
+  @Builder
+  private primaryButton(label: string, action: () => void, a11y: string) {
+    Button(label, { type: ButtonType.Capsule, stateEffect: true })
+      .layoutWeight(1)
+      .height(42)
+      .fontSize(14)
+      .fontWeight(FontWeight.Medium)
+      .fontColor('#FFFFFF')
+      .backgroundColor(this.palette().accent)
+      .borderRadius(RADIUS_PILL)
+      .onClick(action)
+      .accessibilityText(a11y)
+  }
+
+  @Builder
+  private secondaryButton(label: string, action: () => void, a11y: string) {
+    Button(label, { type: ButtonType.Capsule, stateEffect: true })
+      .layoutWeight(1)
+      .height(42)
+      .fontSize(14)
+      .fontColor(this.palette().textSecondary)
+      .backgroundColor(this.palette().inputBg)
+      .borderRadius(RADIUS_PILL)
+      .onClick(action)
+      .accessibilityText(a11y)
+  }
+
   build() {
     Column() {
-      if (this.isDownloading) {
-        Column() {
-          Text('下载中...')
-            .fontSize(16)
-            .lineHeight(20)
-            .fontColor($r('app.color.progress_text'))
-            .margin({ top: 24, bottom: 16 })
-          Progress({ value: this.downloadProgress, type: ProgressType.Linear })
-            .width('90%')
-            .height(20)
-          Button("取消")
-            .onClick(() => {
-              this.handleCancel()
-            })
-            .width(148)
-            .height(40)
-            .backgroundColor($r('app.color.button_cancel_bg'))
-            .fontSize(16)
-            .fontColor($r('app.color.button_cancel_text'))
-            .stateEffect(true)
-            .hoverEffect(HoverEffect.Scale)
-            .borderRadius(20)
-        }
-        .width('80%')
-        .height(DIALOG_CARD_HEIGHT)
-        .borderRadius(24)
-        .justifyContent(FlexAlign.Center)
-        .alignItems(HorizontalAlign.Center)
-        .backgroundColor($r('app.color.dialog_bg'))
-        .shadow(shadowOptions)
-      } else {
-        Column() {
-          Text('是否保存该文件？')
-            .fontSize(16)
-            .lineHeight(20)
-            .fontColor($r('app.color.dialog_text'))
-          Text('安全访问:本应用使用系统保存控件')
-            .fontSize(12)
-            .lineHeight(16)
-            .fontColor($r('app.color.button_cancel_text'))
-            .margin({ top: 8, bottom: 8, left: 35, right: 35 })
-            .textAlign(TextAlign.Center)
-          Row({ space: 8 }) {
-            Button("取消")
-              .onClick(() => {
-                // 原问题：先 close() 再 cancelDownload()，顺序反了
-                this.handleCancel()
-              })
-              .width('40%')
-              .height(40)
-              .backgroundColor($r('app.color.button_cancel_bg'))
-              .fontSize(16)
-              .fontColor($r('app.color.button_cancel_text'))
-              .stateEffect(true)
-              .hoverEffect(HoverEffect.Scale)
-              .borderRadius(20)
-              .zIndex(0)
+      Column({ space: SPACE_MD }) {
+        // ---------- 文件徽标 + 文件名 ----------
+        Row({ space: SPACE_MD }) {
+          this.fileBadge()
+          Column({ space: 2 }) {
+            Text(this.fileName())
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.palette().textPrimary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(this.isDownloading ? '正在保存到本地' : '准备保存到本地')
+              .fontSize(11)
+              .fontColor(this.palette().textMuted)
+              .maxLines(1)
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
 
-            Line()
-              .width(1)
-              .height(24)
-              .backgroundColor($r('app.color.divider'))
-              .zIndex(1)
-
-            Button("保存")
-              .width('40%')
-              .height(40)
-              .backgroundColor($r('app.color.button_download_bg'))
+          if (this.isDownloading) {
+            Text(Math.round(this.downloadProgress).toString() + '%')
               .fontSize(16)
-              .fontColor($r('app.color.button_download_text'))
-              .stateEffect(true)
-              .hoverEffect(HoverEffect.Scale)
-              .borderRadius(20)
-              .zIndex(0)
-              .onClick(() => {
-                // 防连点：已经进入下载态就直接忽略
-                if (this.isDownloading) {
-                  return
-                }
-                const started: boolean = WebDownloadFileHelper.startDownload()
-                if (started) {
-                  this.isDownloading = true
-                } else {
-                  // 原问题：startDownload 内部 throw 被吞掉，UI 停在"确认态"且无提示 → 点了没反应。
-                  // 现在：回滚状态 + 关闭弹窗 + 明确告知，用户能感知到发生了什么。
-                  this.isDownloading = false
-                  this.dialogController.close()
-                }
-              })
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.palette().accent)
+              .fontFeature('"tnum" 1')
+              .maxLines(1)
           }
         }
-        .width('80%')
-        .height(DIALOG_CARD_HEIGHT)
-        .borderRadius(24)
+        .width('100%')
+
+        // ---------- 固定中段：进度条 / 安全提示 ----------
+        Column() {
+          if (this.isDownloading) {
+            Progress({ value: this.downloadProgress, total: 100, type: ProgressType.Linear })
+              .width('100%')
+              .height(6)
+              .color(this.palette().accent)
+              .backgroundColor(this.palette().inputBg)
+              .style({ strokeWidth: 6 })
+              .borderRadius(RADIUS_PILL)
+          } else {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.lock'))
+                .fontSize(11)
+                .fontColor([this.palette().textMuted])
+              Text('安全访问 · 本应用使用系统保存控件')
+                .fontSize(11)
+                .fontColor(this.palette().textMuted)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .width('100%')
+            .justifyContent(FlexAlign.Start)
+          }
+        }
+        .width('100%')
+        .height(DIALOG_MIDDLE_HEIGHT)
         .justifyContent(FlexAlign.Center)
-        .alignItems(HorizontalAlign.Center)
-        .backgroundColor($r('app.color.dialog_bg'))
-        .shadow(shadowOptions)
+
+        // ---------- 药丸按钮 ----------
+        Row({ space: SPACE_SM }) {
+          if (this.isDownloading) {
+            this.secondaryButton('取消', () => this.handleCancel(), '取消下载')
+          } else {
+            this.secondaryButton('取消', () => this.handleCancel(), '取消下载')
+            this.primaryButton('下载', () => this.confirmDownload(), '下载文件')
+          }
+        }
+        .width('100%')
       }
+      .width(DIALOG_CARD_WIDTH)
+      .constraintSize({ maxWidth: DIALOG_CARD_MAX_WIDTH })
+      .padding(SPACE_XL)
+      .backgroundColor(this.palette().glassCardBg)
+      .borderRadius(RADIUS_CARD)
+      .border({ width: 1, color: this.palette().glassBorder })
+      .shadow({
+        radius: 24,
+        color: this.sysIsDark ? '#80000000' : '#260F172A',
+        offsetX: 0,
+        offsetY: 10
+      })
     }
     .width('100%')
     .height('100%')

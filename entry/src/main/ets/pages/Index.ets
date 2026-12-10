@@ -22,7 +22,7 @@ import { ProxySettingsStore, ProxySettings, defaultProxySettings } from '../miho
 import { Subscriptions } from '../mihomo/Subscriptions';
 import { SubscriptionUpdater } from '../mihomo/SubscriptionUpdater';
 import { CHAT_INPUT_FOCUS_JS, TOUCH_RESPONSE_CSS, HOVER_FIX_JS, PULL_REFRESH_JS } from '../component/WebInteractionScripts';
-import { MEASURED_RENDER_JS, SCROLL_PERF_JS, SIDEBAR_SCROLL_CSS } from '../component/WebPerformanceScripts';
+import { PASSIVE_ROOT_LISTENERS_JS, MEASURED_RENDER_JS, SCROLL_PERF_JS, SIDEBAR_SCROLL_CSS } from '../component/WebPerformanceScripts';
 // 写 mihomo 配置文件用。**必须是普通 import，不能用 lazy**：
 // lazy 导入在 aboutToAppear 阶段可能尚未求值，调用会静默失败（实测踩过）。
 // 与文件后面 `import lazy { fileIo as fs }` 是两个不同的本地名，不冲突。
@@ -193,11 +193,16 @@ const SIDEBAR_TOUCH_CSS: string =
 const SIDEBAR_TOUCH_JS: string = buildStyleInjectJs('ohos-sidebar-touch', SIDEBAR_TOUCH_CSS);
 
 const DOC_START_SCRIPTS: Array<ScriptItem> = [
+  // 0) 根节点被动监听补丁：必须是第一个 —— 网页框架一行脚本都还没执行，
+  //    之后注册到 window/document/documentElement/body 上的
+  //    touchstart/touchmove/wheel/scroll 才会默认走 passive 路径。
+  //    只动根节点、只动省略 options 的注册，元素级监听与网页 preventDefault 不受影响。
+  { script: PASSIVE_ROOT_LISTENERS_JS, scriptRules: SCRIPT_RULES },
   { script: CHAT_INPUT_FOCUS_JS, scriptRules: SCRIPT_RULES },
-  // 0) 触摸媒体查询修正：必须在网页任何脚本之前执行，才能改掉它对 hover/指针能力的判断。
-  //    放第一位是因为它只包裹 matchMedia 一个函数，不碰 DOM，开销可忽略。
+  // 1) 触摸媒体查询修正：必须在网页任何脚本之前执行，才能改掉它对 hover/指针能力的判断。
+  //    只包裹 matchMedia 一个函数，不碰 DOM，开销可忽略。
   { script: HOVER_FIX_JS, scriptRules: SCRIPT_RULES },
-  // 1) 主题深浅色上报（仅 matchMedia + 有限次重试，不碰 DOM）
+  // 2) 主题深浅色上报（仅 matchMedia + 有限次重试，不碰 DOM）
   { script: THEME_JS, scriptRules: SCRIPT_RULES }
 ];
 
@@ -215,13 +220,14 @@ const DOC_END_SCRIPTS: Array<ScriptItem> = [
   { script: buildStyleInjectJs('ohos-sidebar-scroll', SIDEBAR_SCROLL_CSS), scriptRules: SCRIPT_RULES },
   // 2.65) 长距离下拉刷新：只读触摸坐标，不拦截事件，不影响现有手势屏蔽
   { script: PULL_REFRESH_JS, scriptRules: SCRIPT_RULES },
-  // 2.7) 滚动期减负：scroll 监听降级 passive + 滚动中暂停无限动画
+  // 2.7) 滚动期减负：元素级 scroll 监听降级 passive + 滚动中暂停重型动画/毛玻璃过渡
   { script: SCROLL_PERF_JS, scriptRules: SCRIPT_RULES },
+  // 2.8) 长页面渲染减负：content-visibility 跳过屏幕外内容；
+  //      MutationObserver 扫描在滚动中暂停、非滚动期按 <4ms/帧 分摊，
+  //      并覆盖通用大页面块（article/pre/table 等，仅页面足够大时启用）
   { script: MEASURED_RENDER_JS, scriptRules: SCRIPT_RULES },
 ];
 
-// UA 选择：手机/可穿戴/窄竖屏 → 移动端 UA；其余（平板、2in1 宽窗）→ PC UA。
-//
 // BFCache（前进/后退缓存）配置：
 // size = 可缓存的页面实例数。默认 1、最大 50 —— 取 3 覆盖"最常返回的那一两跳"，
 //        再多会让整个页面树（DOM/JS 堆）留很多份，是实打实的内存。
@@ -240,10 +246,22 @@ const AUTH_ORIGIN: string = 'https://auth.openai.com';
 // 主站 origin：回到前台时预连接用（与 AbilityStage 冷启动预连接的目标保持一致）。
 const HOME_ORIGIN: string = 'https://chatgpt.com';
 
-// 同步实现：冷启动路径上不再依赖 window.getLastWindow 的异步回调。
-// 设备类型缓存：'' 表示尚未取值（首次取值后不再重复读系统属性）。
-// 必须声明在 resolveUserAgent 之前：虽然函数声明会提升、运行期不会真的出错，
-// 但"读一个定义在后面的变量"极易再次写回上一版那种"忘了走缓存函数"的缺陷，顺序摆正更安全。
+// UA 选择：按设备类型 + 逻辑宽度（vp）决定，不再拿物理像素和 600 比较。
+//
+// 【原实现的缺陷】resolveUserAgent(widthPx, landscape) 用 widthPx < 600 判断小屏。
+// 物理像素在高 DPI 手机上动辄 1200+（1260×2720 很常见），这个条件永远为 false；
+// 一旦 deviceType 读不到（旧代码缓存函数没被调用），手机就会拿到桌面 UA，
+// 加载 DOM/JS 都重得多的桌面版页面 —— 这是"打开慢、滑动卡"的直接来源之一。
+// 现在：
+//   · 手机/穿戴：无论分辨率与横竖屏，一律移动版（折叠屏展开也按手机处理）；
+//   · 平板/2in1：只有窗口逻辑宽度 >= 600vp 才用桌面版，分屏/悬浮窗等窄窗口仍用移动版；
+//   · 其它设备：以 vp 宽度为准。
+// 这样"手机和折叠态永远拿到轻量移动布局"，只有真正宽的桌面窗口才走 PC 版。
+const DESKTOP_MIN_WIDTH_VP: number = 600;
+// px2vp 失败时的兜底密度：1260px -> 420vp（手机），2560px -> 853vp（平板/2in1），
+// 方向与真值一致，不会把手机误判成桌面。
+const FALLBACK_DENSITY: number = 3;
+
 let cachedDeviceType: string = '';
 
 function getDeviceTypeCached(): string {
@@ -257,18 +275,16 @@ function getDeviceTypeCached(): string {
   return cachedDeviceType;
 }
 
-function resolveUserAgent(widthPx: number, landscape: boolean): string {
+function resolveUserAgent(widthVp: number): string {
   // deviceInfo.deviceType 是系统属性读取，放在冷启动路径上每次问一次不划算：模块级缓存一次即可。
-  // 【曾有缺陷】这里原先直接读 cachedDeviceType，而它是空串初值、只有 getDeviceTypeCached() 才会填充，
-  // 但 getDeviceTypeCached() 从来没有被任何地方调用 —— 结果 deviceType 恒为 ''，
-  // 手机上的 "deviceType === 'phone'" 判断永远是 false，只能靠 isSmallScreen(宽度<600px) 兜底。
-  // 对 600px 以上的手机 / 折叠屏展开态，就会误判成 PC UA → 加载桌面版页面：
-  // DOM 与 JS 工作量都远大于移动版，是最直接的"打开慢、滑动卡"来源之一。
-  // 现在改为走缓存函数，确保首次真的读到 system 值。
+  // 必须走缓存函数：直接读 cachedDeviceType 会拿到空串初值（它只有本函数才会填充）。
   const deviceType: string = getDeviceTypeCached();
-  const isSmallScreen: boolean = !landscape && widthPx > 0 && widthPx < 600;
-  return (forceMobileUA || deviceType === 'phone' || deviceType === 'wearable' || isSmallScreen)
-    ? mobileUserAgent : pcUserAgent;
+  if (forceMobileUA || deviceType === 'phone' || deviceType === 'wearable') {
+    return mobileUserAgent;
+  }
+  // 平板/2in1 以及其它设备：窗口逻辑宽度达到桌面门槛才用 PC UA。
+  // 分屏、悬浮窗、折叠态等窄窗口继续用移动版，避免加载重得多的桌面页面。
+  return widthVp >= DESKTOP_MIN_WIDTH_VP ? pcUserAgent : mobileUserAgent;
 }
 
 // ====== URL scheme 前缀表：onLoadIntercept 每次导航都会调用，用最短匹配表替代一长串 indexOf 链 ======
@@ -733,13 +749,34 @@ struct WebComponent {
     }
   }
 
+  /**
+   * 窗口宽度（px）换算成 vp。
+   *
+   * UA 判定用 vp 而不是 px：1260px 的手机在 3.0 密度下只有 420vp，
+   * 直接拿 1260 和 600 比较会把它当成桌面设备。
+   * px2vp 在极早期理论上可能失败，兜底按 3.0 密度粗算 ——
+   * 数量级与真值一致，不会把手机误判成桌面。
+   */
+  private windowWidthVp(widthPx: number): number {
+    if (widthPx <= 0) {
+      return 0;
+    }
+    try {
+      return this.uiContext.px2vp(widthPx);
+    } catch (err) {
+      return widthPx / FALLBACK_DENSITY;
+    }
+  }
+
   // 首次导航：UA 必须在 loadUrl 之前设置（官方文档：先 setCustomUserAgent，再通过 loadUrl 加载页面），
   // 否则整页会被加载两遍 —— 基线 hilog 中 chatgpt.com 的加载正好出现了两次。
   // 窗口宽高由 EntryAbility 写入 AppStorage（px），这里同步读取，冷启动路径上不再有异步 getWindow。
   private applyUaAndLoad(): void {
-    let widthPx: number = AppStorage.get<number>('win.widthPx') ?? 0;
-    let heightPx: number = AppStorage.get<number>('win.heightPx') ?? 0;
-    let ua: string = resolveUserAgent(widthPx, widthPx > heightPx);
+    const widthPx: number = AppStorage.get<number>('win.widthPx') ?? 0;
+    // UA 判定必须换算成 vp：物理像素在高 DPI 手机上远大于 600，
+    // 直接比较会把手机误判成桌面（详见 resolveUserAgent 上方注释）。
+    const widthVp: number = this.windowWidthVp(widthPx);
+    const ua: string = resolveUserAgent(widthVp);
     try {
       this.controller.setCustomUserAgent(ua);
       this.perfMark('uaSet', ua.indexOf('Mobile') >= 0 ? 'mobile' : 'pc');
@@ -836,6 +873,38 @@ struct WebComponent {
     }
   }
 
+  /**
+   * 渲染进程退出后的重载入口：代理仍在运行时先复核再重载。
+   *
+   * 渲染进程退出会连带重建 ArkWeb 的网络栈，应用级代理设置可能丢失；
+   * 若只重载不复查，页面会在"代理已失效"的网络栈上加载，表现为错误页/白屏。
+   * ProxyManager.recover(ctx, true) 内部先探测本地内核：
+   *   · 内核活着 -> 幂等重下发应用级代理设置（代价一次 IPC）；
+   *   · 内核死了 -> 重建内核后再下发。
+   * 复核失败也照常重载：宁可先给用户一个可交互的错误页，也不要把页面永远挂在白屏。
+   * 不阻塞主线程：recover 是异步的，探测本身是 127.0.0.1 的短请求。
+   */
+  private reloadAfterRenderExitChecked(): void {
+    if (ProxyManager.getState() !== ProxyState.RUNNING) {
+      this.reloadAfterRenderExit();
+      return;
+    }
+    this.perfMark('renderProxyRecheck');
+    ProxyManager.recover(this.context, true).then((recovered: OpResult) => {
+      if (this.pageDisposed) {
+        return;
+      }
+      if (!recovered.ok) {
+        this.perfMark('renderProxyRecheckFail', recovered.error ?? '');
+      }
+      this.reloadAfterRenderExit();
+    }).catch(() => {
+      if (!this.pageDisposed) {
+        this.reloadAfterRenderExit();
+      }
+    });
+  }
+
   // 文件选择被取消/异常时的收尾：回填空列表让网页的 <input type=file> 结束等待态。
   // 不回填的话网页会一直以为"用户还在选文件"，后续点击上传没有任何反应。
   private notifyFileSelectorAbort(event: OnShowFileSelectorEvent): void {
@@ -892,12 +961,19 @@ struct WebComponent {
       httpInstance = http.createHttp();
       // 显式要 ArrayBuffer：不设 expectDataType 时默认按 Content-Type 解析，
       // 图片可能被当成 string 返回，createImageSource 会直接抛错（保存图片失败的隐蔽根因）
-      const response = await httpInstance.request(url, {
+      const requestOptions: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         connectTimeout: 60000,
         readTimeout: 60000,
         expectDataType: http.HttpDataType.ARRAY_BUFFER
-      });
+      };
+      // 代理运行时让原生下载也走本地内核：ArkWeb 的 ProxyController 只覆盖 Web 组件，
+      // http.createHttp 需要显式传 usingProxy，否则图片会直连（被墙时保存必然失败）。
+      const proxyOption: http.HttpProxy | undefined = ProxyManager.getHttpProxyOption();
+      if (proxyOption !== undefined) {
+        requestOptions.usingProxy = proxyOption;
+      }
+      const response = await httpInstance.request(url, requestOptions);
 
       if (response.responseCode !== http.ResponseCode.OK) {
         console.error('HTTP请求失败，状态码: ' + response.responseCode);
@@ -1454,6 +1530,14 @@ struct WebComponent {
       // 这时做健康探测只会得到"探测失败"，而探测失败又触发选路，选路同样失败，永远恢复不了。
       // 所以先 recover（内核不通就重建），再做链路探测。
       if (ProxyManager.getState() === ProxyState.RUNNING) {
+        // 短时间切后台再回来（everHidden 且未达重新下发的阈值）：内核与网络栈通常都还在，
+        // recover 只会探测。但 ArkWeb 的代理覆盖在个别机型上会随渲染进程重建而丢失，
+        // 这里用更轻的 ensureWebProxyApplied（不重建内核、不抢 busy）补一次下发。
+        // 冷启动的第一次 onPageShow（everHidden=false）必须跳过：那时 MyAbilityStage 刚下发过，
+        // 再下发一次会重置 ArkWeb 网络栈、打断首屏导航。
+        if (this.everHidden && !reapplied) {
+          ProxyManager.ensureWebProxyApplied().catch(() => {});
+        }
         ProxyManager.recover(this.context, reapplied).then((recovered: OpResult) => {
           if (this.pageDisposed) {
             return;
@@ -1947,6 +2031,21 @@ struct WebComponent {
             })
             .backgroundColor(this.webBg)
             .darkMode(WebDarkMode.Auto)
+            // ==================== 渲染/滚动平滑（按本工程 SDK 核对） ====================
+            // 三个属性均已在 D:\DevEco Studio\sdk\...\component\web.d.ts 中确认
+            // 对 targetSdkVersion 6.1.0(23) 可用：
+            //   · optimizeParserBudget(@since 15)：按已解析 token 数分段解析，
+            //     FCP 前更早进入渲染，长文档首屏更早出现；
+            //   · bypassVsyncCondition(@since 20)：scrollBy 从偏移 0 滚动时绕过 vsync 调度，
+            //     减少"刚开始滚动"的第一帧等待；
+            //   · enableFollowSystemFontWeight(@since 18)：字重跟随系统，
+            //     避免网页自行合成粗体带来的额外绘制。
+            // 【未启用】enableMediaNetworkProxy / enableFullscreenVideoOverlay /
+            // keyboardAppearance 在 SDK 中是 @since 26.0.0，本工程兼容 API 23，
+            // 真机（API 23）上不可用，加了只会是无效调用。
+            .optimizeParserBudget(true)
+            .bypassVsyncCondition(WebBypassVsyncCondition.SCROLLBY_FROM_ZERO_OFFSET)
+            .enableFollowSystemFontWeight(true)
             .domStorageAccess(true)
             .onlineImageAccess(true)
             .imageAccess(true)
@@ -2085,7 +2184,8 @@ struct WebComponent {
               // 可见性变化回调里不能保证 controller 已绑定：未绑定就 loadUrl 会抛 17100001
               if (isVisible && this.needReloadWhenVisible && this.webAttached) {
                 this.needReloadWhenVisible = false;
-                this.reloadAfterRenderExit();
+                // 与 onRenderExited 走同一入口：重载前复核代理（网络栈可能已随渲染进程重建）
+                this.reloadAfterRenderExitChecked();
               }
             })
             .onRenderExited((event) => {
@@ -2118,7 +2218,9 @@ struct WebComponent {
                   this.needReloadWhenVisible = true;
                   return;
                 }
-                this.reloadAfterRenderExit();
+                // 重载前复核代理：渲染进程退出常伴随网络栈重建，
+                // 应用级代理设置可能已丢失（代理仍在 RUNNING 时尤其要确认）。
+                this.reloadAfterRenderExitChecked();
               } catch (err) {
                 console.error('onRenderExited异常:', JSON.stringify(err));
               }

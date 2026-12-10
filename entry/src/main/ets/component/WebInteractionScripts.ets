@@ -20,7 +20,13 @@ export const CHAT_INPUT_FOCUS_JS: string = '(function(){'
   + 'document.addEventListener("focusin",function(e){var field=editable(e.target);if(field&&!allowed(field))field.blur();},true);'
   + '})();';
 
-/** 手机点击去掉双击缩放等待；保留文本选择、原生滚动和手动输入。 */
+/**
+ * 手机点击去掉双击缩放等待；保留文本选择、原生滚动和手动输入。
+ *
+ * 全部是静态 CSS：只在样式解析时参与一次规则匹配，滚动期间不产生任何
+ * 布局读取、样式写入或事件监听，对帧率零开销。
+ * touch-action:manipulation 只关掉双击缩放等待，不改变滚动方向与惯性。
+ */
 export const TOUCH_RESPONSE_CSS: string =
   'button,a,[role="button"]{touch-action:manipulation;}'
   + '@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto;}}';
@@ -41,8 +47,15 @@ export const TOUCH_RESPONSE_CSS: string =
  * 下拉过程中的视觉反馈是一个固定在顶部中央的圆环：外圈是固定的轨道，内圈是环形进度，
  * 随下拉距离从 0 长到 100%，到 100% 时圆环变绿并显示"松开刷新"的提示。
  * 它是独立于网页 DOM 的一个 fixed 元素，不插入网页列表、不引起 React 重新渲染、不参与布局；
- * 位移用 transform（合成层），进度用 stroke-dashoffset（只重绘不重排），
- * 都是滚动中代价最低的写法。
+ * 位移用 transform（合成层），进度用 stroke-dashoffset（只重绘不重排）。
+ *
+ * 【滚动期零成本（本轮重点）】
+ *   · touchstart 只记两个坐标，不查 DOM、不读 computedStyle；
+ *   · touchmove 先做 O(1) 判定：!tracking / 回拉(dy<=0) / 已离开顶部(scrollTop>0)
+ *     都在任何 DOM/SVG 写入之前返回；
+ *   · 真正需要画的时候，transform 与 stroke-dashoffset 通过 requestAnimationFrame
+ *     合并成"每帧最多一次"写入，快速下滑/回滑不会同步触发布局抖动；
+ *   · 从未触发过下拉时，圆环 DOM 根本不会被创建（paint(0) 直接返回）。
  *
  * 与 ArkTS 侧手势屏蔽的关系：
  *   onGestureRecognizerJudgeBegin 拦的是 PAN/DRAG/LONG_PRESS 手势识别器（原生侧），
@@ -52,11 +65,15 @@ export const PULL_REFRESH_JS: string = '(function(){'
   + 'if(window.__ohosPullRefresh)return;window.__ohosPullRefresh=1;'
   + 'var THRESHOLD=180,MAX_DY=420,GAP=1200;'
   + 'var startY=0,startX=0,tracking=false,armed=false,dy=0,lastFire=0;'
-  + 'var bar=null,arc=null;'
+  + 'var bar=null,arc=null,shown=false,pendingRatio=0,rafId=0,rafIsTimeout=false,box=null;'
+  // 从触摸点向上找最近的纵向滚动容器。
+  // 先比较 scrollHeight/clientHeight（便宜、不读样式），只有确实溢出的祖先才读
+  // getComputedStyle 确认 overflowY —— 大多数祖先在这里被直接跳过。
   + 'function scroller(el){'
   + 'while(el&&el!==document.body&&el!==document.documentElement){'
+  + 'if(el.scrollHeight>el.clientHeight+1){'
   + 'var s=getComputedStyle(el);'
-  + 'if(/(auto|scroll|overlay)/.test(s.overflowY)&&el.scrollHeight>el.clientHeight+1)return el;'
+  + 'if(/(auto|scroll|overlay)/.test(s.overflowY))return el;}'
   + 'el=el.parentElement;}'
   + 'return document.scrollingElement||document.documentElement;}'
   + 'function atTop(el){'
@@ -72,9 +89,11 @@ export const PULL_REFRESH_JS: string = '(function(){'
   + 'bar=document.createElement("div");bar.id="ohos-pull-refresh";'
   // 用 SVG 画环：两个 circle 共享圆心，轨道固定、进度圈的 dasharray/dashoffset 控制长度。
   // 初始 translateY(-56px) 收在屏幕上方，下拉时才滑下来。
+  // transition 只写在创建时，后续每帧不再重复写 opacity 的过渡声明。
   + 'bar.style.cssText="position:fixed;left:50%;top:0;width:44px;height:44px;margin-left:-22px;'
   + 'z-index:2147483647;pointer-events:none;opacity:0;'
-  + 'transform:translateY(-44px);will-change:transform,opacity;";'
+  + 'transform:translateY(-44px);will-change:transform,opacity;'
+  + 'transition:opacity .1s linear;";'
   + 'bar.innerHTML='
   + '"<svg viewBox=\\\"0 0 44 44\\\" width=\\\"44\\\" height=\\\"44\\\" style=\\\"display:block;overflow:visible\\\">"'
   + '+"<circle cx=\\\"22\\\" cy=\\\"22\\\" r=\\\"18\\\" fill=\\\"none\\\" stroke=\\\"rgba(128,128,128,.28)\\\" stroke-width=\\\"3\\\"/>"'
@@ -87,14 +106,15 @@ export const PULL_REFRESH_JS: string = '(function(){'
   + '(document.body||document.documentElement).appendChild(bar);'
   + 'arc=bar.querySelector("#ohos-pull-arc");'
   + 'return bar;}'
-  + 'function paint(p){'
-  + 'var b=ensureBar(),shown=p>0;'
+  // 真正的绘制。只在 rAF 回调或手势结束（paintNow）时调用。
+  // 从未显示过、且本次也是隐藏时直接返回：零 DOM 创建、零样式写入。
+  + 'function applyPaint(p){'
+  + 'if(!bar&&p<=0)return;'
+  + 'var b=ensureBar(),visible=p>0;'
   + 'var ratio=Math.min(1,p);'
+  + 'if(visible!==shown){b.style.opacity=visible?"1":"0";shown=visible;}'
+  + 'if(!visible)return;'
   // 透明背景 + 浅色卡片：无论网页是深色还是浅色都能看清，不需要读网页主题。
-  + 'b.style.opacity=shown?"1":"0";'
-  // 淡入用 transition：从 0 到 0.02 的第一帧不会"啪"地闪一下。
-  + 'b.style.transition="opacity .1s linear";'
-  // 透明背景 + 圆环本体：无论网页深色浅色都能看清，不需要读网页主题。
   // 外层的 rotate 只是装饰性的转动，实际进度由内圈 dashoffset 表达。
   // 【可见性】起点必须让圆环在"刚开始下拉"时就露出来：
   //   原先写成 -56 + ratio*72，要 ratio≈0.78（下拉 140px）才进入屏幕，
@@ -106,6 +126,24 @@ export const PULL_REFRESH_JS: string = '(function(){'
   + 'arc.setAttribute("stroke-dashoffset",(CIRC*(1-ratio)).toFixed(1));'
   // 到 100% 换成更亮的绿色，提示"可以松手了"。
   + 'arc.setAttribute("stroke",ratio>=1?"#0ac97f":"#10a37f");}}'
+  // 取消已排队的帧，避免手势结束后还多画一帧旧进度。
+  + 'function cancelPaint(){'
+  + 'if(!rafId)return;'
+  + 'if(rafIsTimeout){clearTimeout(rafId);}'
+  + 'else if(window.cancelAnimationFrame){window.cancelAnimationFrame(rafId);}'
+  + 'rafId=0;}'
+  // 每帧最多一次写入：touchmove 可能一帧内触发多次，这里只保留最新进度。
+  + 'function paint(p){'
+  + 'if(!bar&&p<=0)return;'
+  + 'pendingRatio=p;'
+  + 'if(rafId)return;'
+  + 'if(window.requestAnimationFrame){'
+  + 'rafIsTimeout=false;'
+  + 'rafId=window.requestAnimationFrame(function(){rafId=0;applyPaint(pendingRatio);});}'
+  + 'else{'
+  + 'rafIsTimeout=true;'
+  + 'rafId=setTimeout(function(){rafId=0;applyPaint(pendingRatio);},16);}}'
+  + 'function paintNow(p){cancelPaint();pendingRatio=p;applyPaint(p);}'
   // 注意：字符串里绝对不能写 // 注释 —— 生成出来的 JS 是一整行，
   // 行注释会把后面所有代码都注释掉，表现为 "Unexpected end of input"。
   // 【坐标字段】Touch 对象只有 clientX/clientY，没有 x/y。
@@ -114,76 +152,69 @@ export const PULL_REFRESH_JS: string = '(function(){'
   // 统一走 pos() 归一化，touch 与 pointer 两条分支共用同一套坐标。
   + 'function pos(e){var t=e.touches&&e.touches.length?e.touches[0]:e;'
   + 'return {y:(t.clientY!==undefined?t.clientY:t.pageY),x:(t.clientX!==undefined?t.clientX:t.pageX)};}'
-  + 'function onStart(e){'
-  + 'if(!e.touches||e.touches.length!==1)return;'
-  + 'var p=pos(e);'
-  + 'var tgt=e.target;'
-  + 'if(tgt&&tgt.closest&&tgt.closest("input,textarea,[contenteditable]:not([contenteditable=false])")){tracking=false;return;}'
-  + 'var box=scroller(tgt);'
-  + 'if(!atTop(box)){tracking=false;return;}'
-  + 'tracking=true;armed=true;dy=0;startY=p.y;startX=p.x;}'
-  + 'function onMove(e){'
-  + 'if(!tracking||!e.touches||e.touches.length!==1)return;'
-  + 'var p=pos(e);'
-  + 'var d=p.y-startY,dx=Math.abs(p.x-startX);'
-  + 'if(d<=0){dy=0;paint(0);return;}'
+  + 'function isEditable(tgt){'
+  + 'return !!(tgt&&tgt.closest&&tgt.closest("input,textarea,[contenteditable]:not([contenteditable=false])"));}'
+  // 按下只记录坐标：滚动容器延迟到"确实在下拉"时再解析，
+  // 普通点击/轻触不付任何 DOM 查询与 getComputedStyle 成本。
+  + 'function beginAt(e,p){'
+  + 'if(isEditable(e.target)){tracking=false;return;}'
+  + 'tracking=true;armed=true;dy=0;startY=p.y;startX=p.x;box=null;}'
+  + 'function moveTo(e,p){'
+  // O(1) 早退：没有在跟踪（普通滚动/点击）直接返回，不碰 DOM。
+  + 'if(!tracking)return;'
+  + 'var d=p.y-startY;'
+  // O(1) 早退：向上滑或回拉到起点以上。只有圆环已经显示时才需要一次隐藏。
+  + 'if(d<=0){if(dy!==0){dy=0;paint(0);}return;}'
   + 'if(d<12)return;'
+  + 'var dx=Math.abs(p.x-startX);'
   // 横向为主 -> 用户在左右滑（例如消息横向滚动/侧栏手势），退出本次判定。
-  + 'if(dx>d*1.5){tracking=false;paint(0);return;}'
+  + 'if(dx>d*1.5){tracking=false;armed=false;dy=0;paint(0);return;}'
+  // 首次有效下拉才解析滚动容器；离开顶部（scrollTop>0）立即退出，
+  // 同样发生在任何 DOM/SVG 写入之前。
+  + 'if(!box)box=scroller(e.target);'
+  + 'if(!atTop(box)){tracking=false;armed=false;dy=0;paint(0);return;}'
   + 'dy=Math.min(d,MAX_DY);paint(Math.max(0.02,dy/THRESHOLD));}'
-  + 'function onEnd(){'
-  + 'if(!tracking){paint(0);return;}'
+  + 'function finish(){'
+  + 'if(!tracking){paintNow(0);return;}'
   + 'tracking=false;'
   + 'var fire=armed&&dy>=THRESHOLD&&Date.now()-lastFire>GAP;'
-  + 'armed=false;dy=0;paint(0);'
+  + 'armed=false;dy=0;box=null;paintNow(0);'
   + 'if(!fire)return;'
   + 'lastFire=Date.now();'
   + 'try{var b=window.ohosBridge;'
   + 'if(b&&b.onPullRefresh){b.onPullRefresh();}}catch(e){}}'
+  + 'function cancel(){tracking=false;armed=false;dy=0;box=null;paintNow(0);}'
   // 【必须用 touch，不能用 pointer】
   // 真机实测：页面一开始向下滚动，浏览器就把它当作滚动手势接管，
   // pointer 事件立刻收到 pointercancel，此后 pointermove 全部消失 ——
   // 只收到过一次 move（dy≈39），阈值永远凑不满。
   // touchmove 不同：它属于"已经开始的滚动"，在滚动过程中会持续派发，
   // 所以这里以 touch 为主；pointer 仅作为没有 touch 事件的环境（如 2in1 触控板）的兜底。
-  // pos() 已在上面统一声明，这里直接复用，避免同一作用域重复定义。
-  + 'function startAt(e,p){'
-  + 'var tgt=e.target;'
-  + 'if(tgt&&tgt.closest&&tgt.closest("input,textarea,[contenteditable]:not([contenteditable=false])")){tracking=false;return;}'
-  + 'var box=scroller(tgt);if(!atTop(box)){tracking=false;return;}'
-  + 'tracking=true;armed=true;dy=0;startY=p.y;startX=p.x;}'
-  + 'function moveTo(p){'
-  + 'if(!tracking)return;'
-  + 'var d=p.y-startY,dx=Math.abs(p.x-startX);'
-  + 'if(d<=0){dy=0;paint(0);return;}'
-  + 'if(d<12)return;'
-  + 'if(dx>d*1.5){tracking=false;paint(0);return;}'
-  + 'dy=Math.min(d,MAX_DY);paint(Math.max(0.02,dy/THRESHOLD));}'
-  + 'function finish(){'
-  + 'if(!tracking){paint(0);return;}'
-  + 'tracking=false;'
-  + 'var fire=armed&&dy>=THRESHOLD&&Date.now()-lastFire>GAP;'
-  + 'armed=false;dy=0;paint(0);'
-  + 'if(!fire)return;'
-  + 'lastFire=Date.now();'
-  + 'try{var b=window.ohosBridge;if(b&&b.onPullRefresh){b.onPullRefresh();}}catch(e){}}'
-  // touch 为主（滚动过程中持续派发）；没有 touch 事件的环境再用 pointer 兜底。
   + 'var hasTouch="ontouchstart" in window;'
   + 'if(hasTouch||!("PointerEvent" in window)){'
-  + 'document.addEventListener("touchstart",onStart,{capture:true,passive:true});'
-  + 'document.addEventListener("touchmove",onMove,{capture:true,passive:true});'
-  + 'document.addEventListener("touchend",onEnd,{capture:true,passive:true});'
-  + 'document.addEventListener("touchcancel",function(){tracking=false;armed=false;dy=0;paint(0);},'
-  + '{capture:true,passive:true});}'
+  + 'document.addEventListener("touchstart",function(e){'
+  + 'if(!e.touches||e.touches.length!==1){cancel();return;}'
+  + 'beginAt(e,pos(e));},{capture:true,passive:true});'
+  + 'document.addEventListener("touchmove",function(e){'
+  + 'if(!e.touches||e.touches.length!==1)return;'
+  + 'moveTo(e,pos(e));},{capture:true,passive:true});'
+  + 'document.addEventListener("touchend",finish,{capture:true,passive:true});'
+  + 'document.addEventListener("touchcancel",cancel,{capture:true,passive:true});}'
   + 'if(!hasTouch&&window.PointerEvent){'
-  + 'document.addEventListener("pointerdown",function(e){startAt(e,pos(e));},{capture:true,passive:true});'
-  + 'document.addEventListener("pointermove",function(e){moveTo(pos(e));},{capture:true,passive:true});'
+  + 'document.addEventListener("pointerdown",function(e){beginAt(e,pos(e));},'
+  + '{capture:true,passive:true});'
+  + 'document.addEventListener("pointermove",function(e){moveTo(e,pos(e));},'
+  + '{capture:true,passive:true});'
   + 'document.addEventListener("pointerup",finish,{capture:true,passive:true});'
-  + 'document.addEventListener("pointercancel",function(){tracking=false;armed=false;dy=0;paint(0);},'
-  + '{capture:true,passive:true});}'
+  + 'document.addEventListener("pointercancel",cancel,{capture:true,passive:true});}'
   + '})();';
 
-/** 触摸设备的 hover/none 两个查询必须互斥；复用原生 MediaQueryList 的变化事件。 */
+/**
+ * 触摸设备的 hover/none 两个查询必须互斥；复用原生 MediaQueryList 的变化事件。
+ *
+ * 开销说明：这里只包裹 window.matchMedia 一个函数，不注册任何滚动/触摸监听；
+ * 页面不调用 matchMedia 时连函数体都不会执行，滚动期间零布局/绘制开销。
+ */
 export const HOVER_FIX_JS: string = '(function(){'
   + 'if(window.__ohosHv)return;window.__ohosHv=1;'
   + 'var mm=window.matchMedia;if(!mm||!mm.call(window,"(pointer: coarse)").matches)return;'

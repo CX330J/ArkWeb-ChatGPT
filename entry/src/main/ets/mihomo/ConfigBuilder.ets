@@ -29,6 +29,14 @@
 
 import { ParsedNode, ParsedGroup, ParsedRule } from './SubscriptionLoader';
 import { GroupSelection, strategyName, withAppStrategies, isAiGroup, preferredAiGroup } from './ProxyStrategies';
+import { ProxyMode } from './ProxySettings';
+import { DEFAULT_MIXED_PORT } from './ProxyConstants';
+
+/**
+ * 端口常量原本定义在本文件。现在移到 ProxyConstants（订阅拉取重试也要用），
+ * 这里保留同名导出，避免 ProxyManager 等既有 import 失效。
+ */
+export { DEFAULT_MIXED_PORT };
 
 export interface ConfigBuildInput {
   nodes: ParsedNode[];
@@ -45,9 +53,9 @@ export interface ConfigBuildInput {
   mixedPort: number;
   controllerSecret: string;
   groupSelections: GroupSelection[];
+  /** 运行模式；缺省按 rule 生成，保持既有调用方行为不变 */
+  mode?: ProxyMode;
 }
-
-export const DEFAULT_MIXED_PORT: number = 7890;
 
 /** 输出一个已 normalize 的块，统一前缀（块内相对缩进不变）。 */
 function emit(block: string[], prefix: string): string[] {
@@ -151,7 +159,9 @@ export function buildMihomoConfig(input: ConfigBuildInput): string {
   L.push('mixed-port: ' + input.mixedPort);
   L.push('allow-lan: false');
   L.push('bind-address: 127.0.0.1');
-  L.push('mode: rule');
+  // 运行模式由用户设置决定：rule=按规则分流，global=全局走代理，direct=全部直连。
+  // 缺省 rule，保持老调用方（未传 mode）的既有行为。
+  L.push('mode: ' + (input.mode ?? 'rule'));
   // 日志级别提到 info：排查"代理起来了但页面打不开"时，
   // 需要看到内核实际选中的节点、拨号结果、握手失败原因。
   // 日常使用可以改回 warning 减少日志量。

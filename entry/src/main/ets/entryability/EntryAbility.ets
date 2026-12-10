@@ -146,10 +146,22 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onForeground');
+    // 回前台兜底释放长时任务。
+    // 申请由 Index.onPageHide 负责（只有页面能读到 keepAliveInBackground 设置与代理状态）；
+    // 释放则必须无条件：页面若在后台被销毁/重建，onPageShow 可能不会执行，
+    // 通知栏会留下一条永久的"正在运行"任务，持续耗电。
+    // BackgroundKeeper.release 内部串行化且幂等，与 Index.onPageShow 的调用不冲突。
+    BackgroundKeeper.release(this.context).catch((err: Object) => {
+      hilog.warn(DOMAIN, TAG, 'release background task failed: %{public}s', JSON.stringify(err));
+    });
   }
 
   onBackground(): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onBackground');
+    // 这里不申请后台保活：是否保活取决于用户的"后台保持连接"设置和代理状态，
+    // 这两个上下文只在 Index 页面里（见 Index.onPageHide）。
+    // 窗口监听也保持不动：回到前台时系统会重新上报 avoidArea/size，
+    // 提前注销反而会让回前台首帧拿不到最新安全区。
   }
 
   // 解析 want 中的深链 URL，仅接受允许域名列表内的 https 链接

@@ -20,7 +20,9 @@ import { common } from '@kit.AbilityKit';
 import { ParsedNode, ParsedGroup } from './SubscriptionLoader';
 import { ProxyManager, PingResult, ProxyState, ProxySnapshot, OpResult } from './ProxyManager';
 import { Subscriptions, SubscriptionData } from './Subscriptions';
-import { PROXY_TEST_CONCURRENCY } from './ProxyConstants';
+import { PROXY_TEST_URL, PROXY_TEST_CONCURRENCY } from './ProxyConstants';
+import { ProxySettingsStore, ProxySettings } from './ProxySettings';
+import { withAppStrategies } from './ProxyStrategies';
 import { ProxyRegion, RegionInfo, RegionTier } from './ProxyRegion';
 
 /** 自动选路结果。 */
@@ -50,10 +52,27 @@ export interface AutoSelectOptions {
   maxDurationMs?: number;
 }
 
+/** 单条测速缓存。格式与设置面板使用的一致，便于双向复用。 */
+export interface LatencyCacheEntry {
+  name: string;
+  delay: number;
+}
+
+/** 一份测速缓存：时间戳 + 全部节点延迟。 */
+export interface LatencyCacheFile {
+  at: number;
+  entries: LatencyCacheEntry[];
+}
+
 /** 健康探测结果。 */
 export interface HealthResult {
   ok: boolean;
   latencyMs: number;
+  /**
+   * true 表示本轮没有真正探测（代理忙 / 出口是直连或无法解析）。
+   * 这类结果不推进失败计数，调用方也不应把它当作"链路故障"的证据。
+   */
+  skipped?: boolean;
   error?: string;
 }
 
@@ -137,7 +156,22 @@ export class AutoSelect {
 
     const budget: number = opts !== undefined && opts.maxDurationMs !== undefined
       ? opts.maxDurationMs : DEFAULT_MAX_DURATION_MS;
-    const probes: Map<string, number> = await AutoSelect.probeAll(ordered, budget);
+    // 测速目标由设置决定：默认 gstatic 204，用户可换成 ChatGPT favicon 等。
+    // 读设置失败时退回默认值 —— 选路本身不应该因为偏好读取失败而中止。
+    let testUrl: string = PROXY_TEST_URL;
+    try {
+      await ProxySettingsStore.init(ctx);
+      const settings: ProxySettings = await ProxySettingsStore.load();
+      if (settings.testUrl.length > 0) {
+        testUrl = settings.testUrl;
+      }
+    } catch (settingsError) {
+      console.warn('AutoSelect: 读取测速地址失败，使用默认值');
+    }
+    const probes: Map<string, number> = await AutoSelect.probeAll(ordered, budget, testUrl);
+    // 把本轮结果写回设置：面板下次打开可先展示上次延迟，不必立刻全量重测。
+    // 按订阅 id 分键，切换订阅不会串数据；写失败只影响展示，不影响本轮选路。
+    AutoSelect.persistLatency(probes);
     const currentLatency: number = current.length > 0 ? (probes.get(current) ?? -1) : -1;
     const usable: ParsedNode[] = ordered.filter((n: ParsedNode) => {
       const d: number | undefined = probes.get(n.name);
@@ -211,7 +245,8 @@ export class AutoSelect {
    * 带总时长预算：到点就不再领新节点，已经在测的那几个让它测完（内核侧的 delay 请求
    * 不会因为这里放弃而被取消）。这样"节点很多"时依然能在可控时间内给出结论。
    */
-  private static async probeAll(nodes: ParsedNode[], maxDurationMs: number): Promise<Map<string, number>> {
+  private static async probeAll(nodes: ParsedNode[], maxDurationMs: number,
+    testUrl: string): Promise<Map<string, number>> {
     const result: Map<string, number> = new Map<string, number>();
     const deadline: number = Date.now() + maxDurationMs;
     let cursor: number = 0;
@@ -225,7 +260,7 @@ export class AutoSelect {
           return;
         }
         const node: ParsedNode = nodes[index];
-        const ping: PingResult = await ProxyManager.pingNode(node);
+        const ping: PingResult = await ProxyManager.pingNode(node, testUrl);
         if (ping.ok && ping.latencyMs > 0) {
           result.set(node.name, ping.latencyMs);
         }
@@ -238,6 +273,25 @@ export class AutoSelect {
     }
     await Promise.all(workers);
     return result;
+  }
+
+  /**
+   * 把本轮测速结果写入设置（按当前订阅 id 分键）。
+   *
+   * 只在有成功结果时写：全部失败的一轮写进去只会覆盖掉上次的有效缓存，
+   * 让面板下次打开显示一片"不可用"。
+   */
+  private static persistLatency(probes: Map<string, number>): void {
+    if (probes.size === 0) {
+      return;
+    }
+    const entries: LatencyCacheEntry[] = [];
+    probes.forEach((delay: number, name: string) => {
+      entries.push({ name: name, delay: delay });
+    });
+    const cache: LatencyCacheFile = { at: Date.now(), entries: entries };
+    const subId: string = Subscriptions.getActiveId();
+    ProxySettingsStore.saveLatencyCache(subId, JSON.stringify(cache)).catch(() => {});
   }
 
   /** 把出口切到指定节点；withinGroup 用于同时更新子组的选择。 */
@@ -260,7 +314,11 @@ export class AutoSelect {
    */
   static async currentExit(): Promise<string> {
     const nodes: ParsedNode[] = Subscriptions.getActiveNodes();
-    const groups: ParsedGroup[] = Subscriptions.getActiveGroups();
+    // 必须包含应用侧生成的策略组（「应用 · 出口」「应用 · 智能线路」等）：
+    // 出口组的名字来自 withAppStrategies，不在订阅原始分组里。只用原始分组的话，
+    // 走到出口组就停了，返回的是组名而不是真实叶子节点 —— 健康探测会永远
+    // "无法解析当前出口"，容差比较也拿不到当前延迟。
+    const groups: ParsedGroup[] = withAppStrategies(nodes, Subscriptions.getActiveGroups());
     let name: string = ProxyManager.getRouteName();
     if (name.length === 0) {
       name = Subscriptions.getActiveNode();
@@ -368,7 +426,10 @@ export class ProxyHealth {
       return { ok: false, latencyMs: -1, error: '代理未运行' };
     }
     if (ProxyManager.isBusy()) {
-      return { ok: ProxyHealth.lastOk, latencyMs: -1 };
+      // 正在切换内核/测速：控制面被占用，这一轮根本没有探测。
+      // 旧实现直接返回 lastOk，等于把上一次的结论冒充成本轮结果；
+      // 现在明确标记 skipped，不推进失败计数，也不制造"刚探测过"的假象。
+      return { ok: true, latencyMs: -1, skipped: true, error: '代理正忙，跳过本轮探测' };
     }
     let nodes: ParsedNode[] = Subscriptions.getActiveNodes();
     if (nodes.length === 0 && ctx !== undefined) {
@@ -376,11 +437,21 @@ export class ProxyHealth {
       if (data !== null) { nodes = data.nodes; }
     }
     const exit: string = await AutoSelect.currentExit();
+    const exitUpper: string = exit.trim().toUpperCase();
+    if (exitUpper === 'DIRECT' || exitUpper === 'REJECT' || exitUpper === 'REJECT-DROP' ||
+      exitUpper === 'PASS') {
+      // 出口是直连/拦截：代理链路不参与转发，"代理健康"无从谈起。
+      // 按健康处理并清零失败计数 —— 否则规则模式下命中直连规则会被误判为链路故障，
+      // 触发一次毫无意义的自动换路。
+      const direct: HealthResult = ProxyHealth.record(true, -1);
+      direct.skipped = true;
+      return direct;
+    }
     const node: ParsedNode | undefined = nodes.find((n: ParsedNode) => n.name === exit);
     if (node === undefined) {
-      // 解析不出出口（订阅未加载、出口是 DIRECT 等）不代表链路故障：
-      // 返回"中性"结果，不推进失败计数，避免误触发换路。
-      return { ok: ProxyHealth.lastOk, latencyMs: -1, error: '无法解析当前出口' };
+      // 解析不出出口（订阅尚未加载、出口名不属于当前节点表）不代表链路故障。
+      // 标记 skipped 并保持计数不变；不再把 lastOk 当成"本轮结果"。
+      return { ok: true, latencyMs: -1, skipped: true, error: '无法解析当前出口' };
     }
     const r: PingResult = await ProxyManager.pingNode(node);
     return ProxyHealth.record(r.ok, r.ok ? r.latencyMs : -1, r.error);

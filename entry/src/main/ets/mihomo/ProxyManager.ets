@@ -8,12 +8,19 @@ import { ParsedNode } from './SubscriptionLoader';
 import { buildMihomoConfig, ConfigBuildInput, DEFAULT_MIXED_PORT } from './ConfigBuilder';
 import { Subscriptions, SubscriptionData } from './Subscriptions';
 import { strategyName, withAppStrategies } from './ProxyStrategies';
-import { PROXY_TEST_URL, PROXY_TEST_TIMEOUT_MS } from './ProxyConstants';
+import { PROXY_TEST_URL, PROXY_TEST_TIMEOUT_MS, PROXY_LOCAL_HOST } from './ProxyConstants';
 import { AutoSelect, AutoSelectResult } from './AutoSelect';
-import { ProxySettingsStore, ProxySettings } from './ProxySettings';
+import { ProxySettingsStore, ProxySettings, ProxyMode } from './ProxySettings';
 
 export enum ProxyState { IDLE = 0, STARTING = 1, RUNNING = 2, STOPPING = 3, ERROR = 4 }
-export interface OpResult { ok: boolean; error?: string; nodeCount?: number; version?: string; }
+export interface OpResult {
+  ok: boolean;
+  error?: string;
+  /** 非致命提示：操作成功但有需要让用户知道的情况（例如订阅刷新失败、已回退本地缓存） */
+  warning?: string;
+  nodeCount?: number;
+  version?: string;
+}
 export interface PingResult { ok: boolean; latencyMs: number; error?: string; }
 export interface ProxySnapshot { now?: string; type?: string; all?: string[]; }
 /** 内核累计流量与活动连接数（用于面板展示）。 */
@@ -22,6 +29,18 @@ export interface TrafficStats {
   downloadTotal: number;
   activeConnections: number;
 }
+/** 诊断快照：一次性汇总排查"为什么不通"所需的状态。 */
+export interface ProxyDiagnostics {
+  state: ProxyState;
+  mode: ProxyMode;
+  routeName: string;
+  currentExit: string;
+  coreVersion: string;
+  uploadTotal: number;
+  downloadTotal: number;
+  activeConnections: number;
+  lastError: string;
+}
 interface ConnectionsBody {
   downloadTotal: number;
   uploadTotal: number;
@@ -29,6 +48,8 @@ interface ConnectionsBody {
 }
 interface DelayResponse { delay: number; }
 interface SelectionBody { name: string; }
+interface ModeBody { mode: ProxyMode; }
+interface VersionResponse { version: string; meta?: boolean; }
 interface ControlResult { ok: boolean; body: string; error?: string; }
 export type ProxyListener = (state: ProxyState, routeChanged: boolean) => void;
 
@@ -51,12 +72,69 @@ export class ProxyManager {
    * 会让人以为"我点了没用"。界面在冷却期内跳过自动换路。
    */
   private static lastManualSelectAt: number = 0;
+  /**
+   * 内存里的模式副本。
+   *
+   * ProxySettingsStore.cached() 在首次读盘前是 null，而 getProxyMode() 是同步接口；
+   * 用这个字段兜底，保证"刚设置完但还没来得及读盘"的窗口里也返回正确值。
+   */
+  private static currentMode: ProxyMode = 'rule';
 
   static getState(): ProxyState { return ProxyManager.state; }
   static getLastManualSelectAt(): number { return ProxyManager.lastManualSelectAt; }
   static getLastError(): string { return ProxyManager.lastError; }
   static getPort(): number { return DEFAULT_MIXED_PORT; }
   static isBusy(): boolean { return ProxyManager.busy; }
+
+  /** 当前运行模式（同步）：优先读设置快照，未初始化时用内存副本。 */
+  static getProxyMode(): ProxyMode {
+    const cached: ProxySettings | null = ProxySettingsStore.cached();
+    return cached !== null ? cached.proxyMode : ProxyManager.currentMode;
+  }
+
+  /**
+   * 切换运行模式。
+   *
+   * 1) 先落盘：即使用户切换后立刻退出应用，下次启动也按新模式生成配置；
+   * 2) 内核在运行时用 PATCH /configs 热切换，不需要重启内核、不会断流；
+   * 3) 通知监听者刷新界面（模式变了但连接状态没变，routeChanged=false）。
+   */
+  static async setProxyMode(ctx: common.UIAbilityContext, mode: ProxyMode): Promise<OpResult> {
+    ProxyManager.currentMode = mode;
+    try {
+      await ProxySettingsStore.init(ctx);
+      const settings: ProxySettings = await ProxySettingsStore.load();
+      settings.proxyMode = mode;
+      const saved: boolean = await ProxySettingsStore.save(settings);
+      if (!saved) {
+        return { ok: false, error: '代理模式保存失败' };
+      }
+    } catch (err) {
+      return { ok: false, error: '代理模式保存失败：' + ProxyManager.errText(err) };
+    }
+    if (ProxyManager.state !== ProxyState.RUNNING) {
+      return { ok: true };
+    }
+    if (ProxyManager.busy) {
+      // 内核正在重建/切换，此时 PATCH 会打到半启动的控制器上。
+      // 模式已经落盘，下次 startCore 生成配置时自然生效。
+      return { ok: true, warning: '代理正在切换，模式将在下次连接时生效' };
+    }
+    const body: ModeBody = { mode: mode };
+    let result: ControlResult = await ProxyManager.control('/configs',
+      http.RequestMethod.PATCH, JSON.stringify(body));
+    if (!result.ok) {
+      // PATCH 是 mihomo 的标准接口；部分旧系统版本的 http 栈不支持该方法，
+      // mihomo 同时接受 PUT /configs，作为兼容回退再试一次。
+      result = await ProxyManager.control('/configs', http.RequestMethod.PUT, JSON.stringify(body));
+    }
+    if (!result.ok) {
+      return { ok: false, error: result.error ?? '切换代理模式失败' };
+    }
+    // 模式变化不影响出口链路，routeChanged 保持 false，避免网页被无谓刷新。
+    ProxyManager.publish(ProxyState.RUNNING, false);
+    return { ok: true };
+  }
   /**
    * 当前配置里"应用出口"策略组的名字。
    *
@@ -139,11 +217,22 @@ export class ProxyManager {
     const active = Subscriptions.getActive();
     if (active === null) { return ProxyManager.fail('请先添加订阅'); }
     let data: SubscriptionData | null = null;
+    /** 非致命提示：订阅刷新失败回退到本地缓存时带给调用方，不再静默丢弃。 */
+    let warning: string = '';
     if (forceFetch) {
-      const fetched = await Subscriptions.fetch(ctx, active.id, true);
+      const fetched = await Subscriptions.fetch(ctx, active.id, true,
+        ProxyManager.state === ProxyState.RUNNING);
       if (fetched.ok) {
         data = { nodes: fetched.nodes, groups: fetched.groups, rules: fetched.rules,
           ruleProviders: fetched.ruleProviders };
+        if (fetched.error !== undefined && fetched.error.length > 0) {
+          warning = fetched.error;
+          // 不打印 warning 原文：其中可能包含订阅域名等敏感信息。
+          // 具体原因通过 OpResult.warning 交给调用方展示。
+          console.warn('MihomoProxy: 订阅刷新失败，已回退本地缓存');
+        }
+      } else {
+        warning = fetched.error !== undefined ? fetched.error : '';
       }
     } else { data = await Subscriptions.getActiveDataForStart(ctx, allowNetwork); }
     if (data === null || data.nodes.length === 0) {
@@ -154,11 +243,22 @@ export class ProxyManager {
     }
     const load = MihomoCore.load(ctx.bundleCodeDir, ctx.filesDir);
     if (!load.ok) { return ProxyManager.fail('内核加载失败：' + (load.error ?? '未知错误')); }
+    // 读取用户选择的运行模式；读设置失败时按默认 rule 继续，不能让代理起不来。
+    let mode: ProxyMode = ProxyManager.currentMode;
+    try {
+      await ProxySettingsStore.init(ctx);
+      const settings: ProxySettings = await ProxySettingsStore.load();
+      mode = settings.proxyMode;
+    } catch (settingsError) {
+      console.warn('MihomoProxy: 读取代理模式失败，使用 rule');
+    }
+    ProxyManager.currentMode = mode;
     const input: ConfigBuildInput = {
       nodes: data.nodes, groups: data.groups, rules: data.rules, ruleProviders: data.ruleProviders,
       rulesDir: ctx.filesDir + '/rules', selectedNode: Subscriptions.getActiveNode(),
       selectedGroup: Subscriptions.getActiveGroup(), mixedPort: DEFAULT_MIXED_PORT,
-      controllerSecret: ProxyManager.secret, groupSelections: Subscriptions.getGroupSelections()
+      controllerSecret: ProxyManager.secret, groupSelections: Subscriptions.getGroupSelections(),
+      mode: mode
     };
     const rulesDir: string = ctx.filesDir + '/rules';
     if (!fileIo.accessSync(rulesDir)) { fileIo.mkdirSync(rulesDir); }
@@ -201,7 +301,8 @@ export class ProxyManager {
     if (autoSelect) {
       ProxyManager.pendingAutoSelect = true;
     }
-    return { ok: true, nodeCount: data.nodes.length, version: load.version };
+    return { ok: true, nodeCount: data.nodes.length, version: load.version,
+      warning: warning.length > 0 ? warning : undefined };
   }
 
   /**
@@ -498,8 +599,95 @@ export class ProxyManager {
     }
   }
 
-  /** 经节点协议、TLS 和目标 HTTP 请求测试延迟，使用 mihomo URLTest。 */
-  static async pingNode(node: ParsedNode): Promise<PingResult> {
+  /**
+   * 汇总一份诊断快照，用于"代理显示已连接但网页打不开"这类问题的排查。
+   *
+   * 全部字段都是尽力而为：内核未运行时返回状态/模式/错误信息，
+   * 其余保持空值或 0，不抛异常。调用方（设置页/日志）不需要 try/catch。
+   */
+  static async getDiagnosticsSnapshot(): Promise<ProxyDiagnostics> {
+    const snapshot: ProxyDiagnostics = {
+      state: ProxyManager.state,
+      mode: ProxyManager.getProxyMode(),
+      routeName: ProxyManager.routeName,
+      currentExit: '',
+      coreVersion: '',
+      uploadTotal: 0,
+      downloadTotal: 0,
+      activeConnections: 0,
+      lastError: ProxyManager.lastError
+    };
+    if (ProxyManager.state !== ProxyState.RUNNING) {
+      return snapshot;
+    }
+    const version: ControlResult = await ProxyManager.control('/version',
+      http.RequestMethod.GET, '', true);
+    if (version.ok) {
+      try {
+        const parsed: VersionResponse = JSON.parse(version.body) as VersionResponse;
+        if (parsed.version !== undefined) {
+          snapshot.coreVersion = parsed.version;
+        }
+      } catch (err) {
+        // 版本响应格式异常时留空，不影响其它诊断字段
+      }
+    }
+    try {
+      snapshot.currentExit = await AutoSelect.currentExit();
+    } catch (err) {
+      // 出口解析失败时留空：诊断快照本身不能因此整体失败。
+    }
+    const stats: TrafficStats | null = await ProxyManager.traffic();
+    if (stats !== null) {
+      snapshot.uploadTotal = stats.uploadTotal;
+      snapshot.downloadTotal = stats.downloadTotal;
+      snapshot.activeConnections = stats.activeConnections;
+    }
+    return snapshot;
+  }
+
+  /**
+   * 供 `http` / 下载等原生请求显式走本地内核的代理配置。
+   *
+   * ArkWeb 的 ProxyController 只覆盖 Web 组件；应用内其它网络请求（订阅更新、
+   * 图片/文件下载）需要显式传这个对象。内核未运行时返回 undefined，调用方按直连处理。
+   */
+  static getHttpProxyOption(): http.HttpProxy | undefined {
+    if (ProxyManager.state !== ProxyState.RUNNING) {
+      return undefined;
+    }
+    const proxy: http.HttpProxy = {
+      host: PROXY_LOCAL_HOST,
+      port: DEFAULT_MIXED_PORT,
+      exclusionList: ['127.0.0.1', 'localhost']
+    };
+    return proxy;
+  }
+
+  /**
+   * 解析测速目标：显式参数 > 用户设置 > 默认值。
+   *
+   * 面板单点测速、健康探测都不传 URL，但都应该尊重用户在设置里选的测速地址；
+   * 这里统一收口，避免每个调用点各读一遍设置。
+   */
+  private static resolveTestUrl(explicit: string): string {
+    if (explicit.length > 0) {
+      return explicit;
+    }
+    const settings: ProxySettings | null = ProxySettingsStore.cached();
+    if (settings !== null && settings.testUrl.length > 0) {
+      return settings.testUrl;
+    }
+    return PROXY_TEST_URL;
+  }
+
+  /**
+   * 经节点协议、TLS 和目标 HTTP 请求测试延迟，使用 mihomo URLTest。
+   *
+   * @param testUrl 测速目标；空串表示用默认 PROXY_TEST_URL。
+   *   设置页允许用户换成 ChatGPT favicon 等更有针对性的目标。
+   */
+  static async pingNode(node: ParsedNode, testUrl: string = ''): Promise<PingResult> {
     // 启用流程内部也会调用测速，此时 busy 仍为 true（直到 enable 返回）。
     // 直接拒绝会让"启动时自动选路"永远测不到任何节点，所以这里等一小段时间
     // 让出给正在进行的切换，而不是立刻失败。
@@ -510,8 +698,9 @@ export class ProxyManager {
     if (!waited) {
       return { ok: false, latencyMs: -1, error: '代理正忙，跳过本轮测速' };
     }
+    const target: string = ProxyManager.resolveTestUrl(testUrl);
     const result = await ProxyManager.control('/proxies/' + encodeURIComponent(node.name) +
-      '/delay?timeout=' + PROXY_TEST_TIMEOUT_MS.toString() + '&url=' + encodeURIComponent(PROXY_TEST_URL));
+      '/delay?timeout=' + PROXY_TEST_TIMEOUT_MS.toString() + '&url=' + encodeURIComponent(target));
     if (!result.ok) { return { ok: false, latencyMs: -1, error: result.error }; }
     try {
       const parsed: DelayResponse = JSON.parse(result.body);
@@ -564,12 +753,38 @@ export class ProxyManager {
       const timer: number = setTimeout(() => reject(new Error('应用代理设置超时')), 8000);
       try {
         const cfg = new webview.ProxyConfig();
+        // clearImplicitRules 会连同 localhost/127.0.0.1 的隐式直连一起清掉。
+        // 内核控制器就在 127.0.0.1:9090，若不显式加回 bypass，
+        // 内核自己的控制请求也会被送进代理，形成回环。
         cfg.clearImplicitRules();
+        cfg.insertBypassRule('127.0.0.1');
+        cfg.insertBypassRule('localhost');
+        cfg.insertBypassRule('::1');
         cfg.insertProxyRule('http://127.0.0.1:' + DEFAULT_MIXED_PORT);
         cfg.insertProxyRule('socks://127.0.0.1:' + DEFAULT_MIXED_PORT);
         webview.ProxyController.applyProxyOverride(cfg, () => { clearTimeout(timer); resolve(); });
       } catch (err) { clearTimeout(timer); reject(new Error(ProxyManager.errText(err))); }
     });
+  }
+
+  /**
+   * 快速重新下发应用级代理设置（不重建内核）。
+   *
+   * 使用场景：渲染进程被系统回收后重建、回前台、网络切换后 —— 这些情况下
+   * 内核通常还活着，只是 ArkWeb 的代理覆盖丢了。recover() 会先探测内核，
+   * 探测通过后同样会调用这里；本方法给"确定内核没问题"的路径一个更短的入口。
+   *
+   * 内核未运行或正在切换时直接返回：此时下发代理只会指向一个不可用的端口。
+   */
+  static async ensureWebProxyApplied(): Promise<void> {
+    if (ProxyManager.state !== ProxyState.RUNNING || ProxyManager.busy) {
+      return;
+    }
+    try {
+      await ProxyManager.applyWebProxy();
+    } catch (err) {
+      console.warn('MihomoProxy: 重新应用代理设置失败 ' + ProxyManager.errText(err));
+    }
   }
 
   private static removeWebProxy(): Promise<void> {
@@ -590,3 +805,12 @@ export class ProxyManager {
     return err instanceof Error ? err.message : JSON.stringify(err);
   }
 }
+
+/**
+ * 把"内核是否运行"注入订阅层。
+ *
+ * 订阅拉取失败时需要知道能否经本地代理重试，但 Subscriptions 不能 import
+ * ProxyManager（ProxyManager 依赖 Subscriptions，会形成循环）。这里在模块加载时
+ * 注入一个只读查询，既解耦又保证判断的是实时状态。
+ */
+Subscriptions.proxyRunning = (): boolean => ProxyManager.getState() === ProxyState.RUNNING;

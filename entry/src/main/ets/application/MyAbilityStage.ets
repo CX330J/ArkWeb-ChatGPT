@@ -23,6 +23,16 @@ export default class MyAbilityStage extends AbilityStage {
   onCreate(): void {
     let startMs: number = Date.now();
     try {
+      // 选择系统最新常青内核（@since 23，本工程 target 6.1.0(23) 可用）。
+      // 必须早于 initializeWebEngine；设备不支持该版本时设置自动失效，
+      // 回落到系统默认内核，不影响功能。
+      // 新内核在解析、布局与滚动合成上的优化是整页级别的，
+      // 比任何单点 JS 补丁都更根本。
+      try {
+        webview.WebviewController.setActiveWebEngineVersion(webview.ArkWebEngineVersion.ARKWEB_EVERGREEN);
+      } catch (engineErr) {
+        hilog.warn(DOMAIN, TAG, 'setActiveWebEngineVersion failed: %{public}s', JSON.stringify(engineErr));
+      }
       let features: webview.BackForwardCacheSupportedFeatures = new webview.BackForwardCacheSupportedFeatures();
       features.nativeEmbed = true;
       features.mediaTakeOver = true;

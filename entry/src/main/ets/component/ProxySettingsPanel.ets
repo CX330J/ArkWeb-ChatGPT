@@ -1,11 +1,36 @@
 import { common } from '@kit.AbilityKit';
-import { ProxyManager, ProxyState, ProxySnapshot, OpResult, PingResult, TrafficStats } from '../mihomo/ProxyManager';
+import {
+  ProxyManager,
+  ProxyState,
+  ProxySnapshot,
+  ProxyDiagnostics,
+  OpResult,
+  PingResult,
+  TrafficStats
+} from '../mihomo/ProxyManager';
 import { Subscriptions, Subscription, SubscriptionData } from '../mihomo/Subscriptions';
 import { ParsedNode, ParsedGroup } from '../mihomo/SubscriptionLoader';
 import { withAppStrategies, groupNodes, GroupSelection } from '../mihomo/ProxyStrategies';
-import { PROXY_TEST_CONCURRENCY } from '../mihomo/ProxyConstants';
+import { PROXY_TEST_CONCURRENCY, PROXY_TEST_PRESETS, ProxyTestPreset } from '../mihomo/ProxyConstants';
 import { AutoSelect, AutoSelectResult } from '../mihomo/AutoSelect';
-import { ProxySettingsStore, ProxySettings } from '../mihomo/ProxySettings';
+import { ProxySettingsStore, ProxySettings, ProxyMode } from '../mihomo/ProxySettings';
+import {
+  getThemePalette,
+  ThemePalette,
+  RADIUS_CARD,
+  RADIUS_BUTTON,
+  RADIUS_INPUT,
+  RADIUS_CHIP,
+  RADIUS_PILL,
+  SPACE_XS,
+  SPACE_SM,
+  SPACE_MD,
+  SPACE_LG,
+  SPACE_XL,
+  springMotion,
+  latencyTone,
+  latencySoftTone
+} from './DesignTokens';
 
 /** 缓存的测速结果最多展示 10 分钟：再旧就不可信了（节点延迟变化很快）。 */
 const LATENCY_CACHE_TTL_MS: number = 10 * 60 * 1000;
@@ -20,6 +45,19 @@ interface LatencyCacheFile {
   entries: LatencyEntry[];
 }
 
+/**
+ * 代理设置面板（HarmonyOS 7 沉浸光感版）。
+ *
+ * 视觉结构：
+ *   · 顶部状态色氛围光（RUNNING 翠绿 / ERROR 珊瑚 / 其余静默灰）
+ *   · 玻璃标题栏：代理控制 + 实时状态徽标 + 圆形关闭按钮
+ *   · Hero 状态卡：出口节点 + 电源药丸 + 上传/下载/连接数遥测
+ *   · 药丸分段页签：节点与策略 / 订阅与智能
+ *   · 节点列表：搜索、排序/测速胶囊、延迟色标、批量测速进度
+ *
+ * 业务逻辑（ProxyManager 订阅、订阅读写、测速、自动选路）与原实现完全一致，
+ * 对外 @Prop / 回调接口保持不变，Index.ets 无需改动。
+ */
 @Component
 export struct ProxySettingsPanel {
   @Prop isDark: boolean = false;
@@ -42,6 +80,8 @@ export struct ProxySettingsPanel {
   @State private pingMap: Map<string, number> = new Map();
   @State private pinging: Set<string> = new Set();
   @State private tab: number = 0;
+  /** 顶层药丸页签：0=节点与策略，1=订阅与智能。 */
+  @State private section: number = 0;
   @State private visibleCount: number = 24;
   @State private query: string = '';
   @State private sortByDelay: boolean = false;
@@ -52,6 +92,22 @@ export struct ProxySettingsPanel {
   @State private batchLabel: string = '';
   @State private completed: number = 0;
   @State private total: number = 0;
+  // 运行模式（rule / global / direct）：Hero 卡下方的三段药丸切换
+  @State private proxyMode: ProxyMode = ProxyManager.getProxyMode();
+  @State private modeSwitching: boolean = false;
+  // 测速地址：订阅与智能页签里的预设胶囊行
+  @State private testUrl: string = '';
+  // 运行诊断卡片
+  @State private diagExpanded: boolean = false;
+  @State private diag: ProxyDiagnostics | null = null;
+  @State private diagLoading: boolean = false;
+  // 订阅内联重命名
+  @State private renamingId: string = '';
+  @State private renameDraft: string = '';
+  // 导入本地 YAML
+  @State private importOpen: boolean = false;
+  @State private importName: string = '';
+  @State private importYaml: string = '';
   // 智能选路
   @State private autoSelectOnStart: boolean = true;
   @State private autoSwitchOnDegrade: boolean = true;
@@ -64,13 +120,18 @@ export struct ProxySettingsPanel {
   @State private showSmart: boolean = true;
   /** 策略组卡片首屏渲染数量：26 个组一次性布局会明显拖慢面板首帧。 */
   @State private visibleGroups: number = 10;
-  /** bootstrap 读到的测速缓存原文，等节点列表就绪后再解析（见 applyLatencyCache）。 */
+  /**
+   * bootstrap 读到的测速缓存原文，等节点列表就绪后再解析（见 applyLatencyCache）。
+   * 按订阅 id 分键读取：不同订阅的节点集合不同，共用一个缓存会让切订阅后显示别人的延迟。
+   */
   private cachedLatency: string = '';
   private ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
   private disposed: boolean = false;
   private generation: number = 0;
   private batchGeneration: number = 0;
   private timer: number = 0;
+  /** 页签切换时把列表滚回顶部，避免停在上一页的滚动位置。 */
+  private scroller: Scroller = new Scroller();
   private readonly listener = (state: ProxyState): void => {
     if (this.disposed) { return; }
     this.state = state;
@@ -79,15 +140,66 @@ export struct ProxySettingsPanel {
     if (state !== ProxyState.RUNNING) { this.cancelBatch(); }
   };
 
-  private pageBg(): string { return this.isDark ? '#101615' : '#F1F5F3'; }
-  private cardBg(): string { return this.isDark ? '#1B2421' : '#FFFFFF'; }
-  private inputBg(): string { return this.isDark ? '#27332E' : '#EAF0EC'; }
-  private primary(): string { return this.isDark ? '#F1F7F3' : '#182D24'; }
-  private secondary(): string { return this.isDark ? '#A5B7AD' : '#61776A'; }
-  private accent(): string { return this.isDark ? '#62D9AB' : '#087F5B'; }
-  private errorColor(): string { return this.isDark ? '#FF9D91' : '#BE3B31'; }
+  // ---------- 主题 ----------
+  private palette(): ThemePalette { return getThemePalette(this.isDark); }
+  private pageBg(): string { return this.palette().canvasBg; }
+  private cardBg(): string { return this.palette().glassCardBg; }
+  private inputBg(): string { return this.palette().inputBg; }
+  private primary(): string { return this.palette().textPrimary; }
+  private secondary(): string { return this.palette().textSecondary; }
+  private muted(): string { return this.palette().textMuted; }
+  private accent(): string { return this.palette().accent; }
+  private errorColor(): string { return this.palette().danger; }
+  private hairline(): string { return this.palette().glassBorder; }
+  private dangerSoft(): string { return this.isDark ? '#2EF43F5E' : '#1AE11D48'; }
+  private warningSoft(): string { return this.isDark ? '#26F59E0B' : '#1AD97706'; }
+
   private working(): boolean {
     return this.busy || this.loading || this.state === ProxyState.STARTING || this.state === ProxyState.STOPPING;
+  }
+
+  private stateColor(): string {
+    if (this.state === ProxyState.RUNNING) { return this.accent(); }
+    if (this.state === ProxyState.STARTING || this.state === ProxyState.STOPPING) { return this.palette().warning; }
+    if (this.state === ProxyState.ERROR) { return this.errorColor(); }
+    return this.palette().idle;
+  }
+
+  private stateBadgeLabel(): string {
+    if (this.state === ProxyState.RUNNING) { return '运行中'; }
+    if (this.state === ProxyState.STARTING || this.state === ProxyState.STOPPING) { return '连接中'; }
+    if (this.state === ProxyState.ERROR) { return '异常'; }
+    return '未开启';
+  }
+
+  private stateBadgeBg(): string {
+    if (this.state === ProxyState.RUNNING) { return this.palette().accentSoft; }
+    if (this.state === ProxyState.STARTING || this.state === ProxyState.STOPPING) { return this.warningSoft(); }
+    if (this.state === ProxyState.ERROR) { return this.dangerSoft(); }
+    return this.inputBg();
+  }
+
+  private powerLabel(): string {
+    if (this.state === ProxyState.STOPPING) { return '关闭代理'; }
+    return this.state === ProxyState.RUNNING ? '关闭代理' : '开启代理';
+  }
+
+  /** 顶部氛围光的径向渐变停止点：随运行状态换色。 */
+  private glowStops(): Array<[ResourceColor, number]> {
+    let tone: string = this.palette().idle;
+    let alpha: number = 0.08;
+    if (this.state === ProxyState.RUNNING) {
+      tone = this.accent();
+      alpha = 0.20;
+    } else if (this.state === ProxyState.STARTING || this.state === ProxyState.STOPPING) {
+      tone = this.palette().warning;
+      alpha = 0.14;
+    } else if (this.state === ProxyState.ERROR) {
+      tone = this.errorColor();
+      alpha = 0.16;
+    }
+    const stops: Array<[ResourceColor, number]> = [[tone, alpha], [tone, 0]];
+    return stops;
   }
 
   aboutToAppear(): void {
@@ -99,6 +211,7 @@ export struct ProxySettingsPanel {
     // 定时刷新是"尽力而为"：失败不该冒泡成未处理的 Promise 拒绝。
     this.timer = setInterval(() => { this.refreshCurrent().catch(() => {}); }, 5000);
   }
+
   aboutToDisappear(): void {
     this.disposed = true;
     this.generation++;
@@ -106,14 +219,16 @@ export struct ProxySettingsPanel {
     ProxyManager.unsubscribe(this.listener);
     clearInterval(this.timer);
   }
-  /** 一行"标题 + 开关"的通用设置项。副标题说明会挤占空间，已按用户要求全部去掉。 */
+
+  /** 一行"标题 + 开关"的通用设置项。 */
   @Builder
   private settingRow(title: string, value: boolean, onChange: (on: boolean) => void) {
-    Row({ space: 10 }) {
-      Text(title).fontSize(13).fontColor(this.primary()).layoutWeight(1)
+    Row({ space: SPACE_MD }) {
+      Text(title).fontSize(12).fontColor(this.primary()).layoutWeight(1)
       Toggle({ type: ToggleType.Switch, isOn: value })
-        .selectedColor('#087F5B').enabled(!this.working())
+        .selectedColor(this.accent()).enabled(!this.working())
         .onChange((on: boolean) => onChange(on))
+        .accessibilityText(title)
     }.width('100%')
   }
 
@@ -126,7 +241,7 @@ export struct ProxySettingsPanel {
    */
   @Builder
   private smartHeader() {
-    Row({ space: 8 }) {
+    Row({ space: SPACE_SM }) {
       Text('智能选路').fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.primary()).layoutWeight(1)
       Text(this.showSmart ? '收起' : '展开').fontSize(11).fontColor(this.secondary())
     }.width('100%').padding({ top: 2, bottom: 2 })
@@ -134,26 +249,49 @@ export struct ProxySettingsPanel {
       this.showSmart = !this.showSmart;
       this.saveSetting('smartPanelExpanded', this.showSmart);
     })
+    .accessibilityText(this.showSmart ? '收起智能选路' : '展开智能选路')
   }
 
   @Builder
   private intervalButton(label: string, ms: number) {
-    Button(label, { type: ButtonType.Normal })
-      .height(32).fontSize(11)
-      .fontColor(this.healthIntervalMs === ms ? '#FFFFFF' : this.secondary())
-      .backgroundColor(this.healthIntervalMs === ms ? '#087F5B' : this.inputBg())
-      .borderRadius(8).layoutWeight(1)
+    Button(label, { type: ButtonType.Normal, stateEffect: true })
+      .height(30).fontSize(10)
+      .fontColor(this.healthIntervalMs === ms ? Color.White : this.secondary())
+      .backgroundColor(this.healthIntervalMs === ms ? this.accent() : this.palette().elevatedBg)
+      .borderRadius(RADIUS_CHIP).layoutWeight(1)
       .enabled(!this.working())
       .onClick(() => {
         this.healthIntervalMs = ms;
         this.saveSetting('healthCheckIntervalMs', ms);
       })
+      .accessibilityText(label + (this.healthIntervalMs === ms ? '，已选中' : ''))
   }
 
   private get healthLabel(): string {
     if (this.healthIntervalMs <= 0) { return '已关闭'; }
     if (this.healthIntervalMs < 60000) { return (this.healthIntervalMs / 1000).toString() + ' 秒'; }
     return (this.healthIntervalMs / 60000).toString() + ' 分钟';
+  }
+
+  /** 当前测速地址对应的预设名；不是预设时显示主机名。 */
+  private testUrlLabel(): string {
+    for (let i = 0; i < PROXY_TEST_PRESETS.length; i++) {
+      if (PROXY_TEST_PRESETS[i].url === this.testUrl) { return PROXY_TEST_PRESETS[i].label; }
+    }
+    return this.testUrl.length > 0 ? this.testUrl : '默认';
+  }
+
+  @Builder
+  private testUrlChip(preset: ProxyTestPreset) {
+    Button(preset.label, { type: ButtonType.Normal, stateEffect: true })
+      .height(30).fontSize(10)
+      .fontColor(this.testUrl === preset.url ? Color.White : this.secondary())
+      .backgroundColor(this.testUrl === preset.url ? this.accent() : this.palette().elevatedBg)
+      .border({ width: 1, color: this.testUrl === preset.url ? this.accent() : this.hairline() })
+      .borderRadius(RADIUS_CHIP).layoutWeight(1)
+      .enabled(!this.working())
+      .onClick(() => this.chooseTestUrl(preset.url))
+      .accessibilityText(preset.label + (this.testUrl === preset.url ? '，已选中' : ''))
   }
 
   /**
@@ -175,6 +313,7 @@ export struct ProxySettingsPanel {
       else if (key === 'keepAliveInBackground') { s.keepAliveInBackground = value as boolean; }
       else if (key === 'healthCheckIntervalMs') { s.healthCheckIntervalMs = value as number; }
       else if (key === 'smartPanelExpanded') { s.smartPanelExpanded = value as boolean; }
+      else if (key === 'testUrl') { s.testUrl = value as string; }
       else if (key === 'latencyCache') { s.latencyCache = value as string; }
       const saved: boolean = await ProxySettingsStore.save(s);
       if (!saved && !this.disposed) {
@@ -234,7 +373,9 @@ export struct ProxySettingsPanel {
       this.keepAliveInBackground = settings.keepAliveInBackground;
       this.healthIntervalMs = settings.healthCheckIntervalMs;
       this.showSmart = settings.smartPanelExpanded;
-      this.cachedLatency = settings.latencyCache;
+      this.testUrl = settings.testUrl;
+      // 模式以 ProxyManager 的内存副本为准：它可能是刚切换、尚未落盘的最新值。
+      this.proxyMode = ProxyManager.getProxyMode();
       await this.loadLocal();
       if (this.disposed) { return; }
       this.showSubscriptions = this.subs.length === 0;
@@ -249,9 +390,12 @@ export struct ProxySettingsPanel {
   private refreshMeta(): void {
     // 独立对象让 ArkUI 感知订阅元信息的更新。
     this.subs = Subscriptions.list().map((s: Subscription): Subscription => {
-      return { id: s.id, name: s.name, url: s.url, lastFetchAt: s.lastFetchAt,
+      const copy: Subscription = { id: s.id, name: s.name, url: s.url, lastFetchAt: s.lastFetchAt,
         nodeCount: s.nodeCount, groupCount: s.groupCount,
         updateIntervalHours: s.updateIntervalHours };
+      // userInfo 是可选的流量/到期信息：存在才带过去，否则订阅卡片显示不出配额。
+      if (s.userInfo !== undefined) { copy.userInfo = s.userInfo; }
+      return copy;
     });
     this.activeId = Subscriptions.getActiveId();
     this.selectedGroup = Subscriptions.getActiveGroup();
@@ -265,6 +409,10 @@ export struct ProxySettingsPanel {
     this.groupNow = new Map();
     this.expanded = new Set();
     this.refreshMeta();
+    // 订阅可能刚被切换：测速缓存按订阅 id 分键，切完必须重读，否则会把上一个订阅的
+    // 节点延迟套到新订阅上（同名节点碰巧存在时更隐蔽）。
+    this.cachedLatency = await ProxySettingsStore.loadLatencyCache(Subscriptions.getActiveId());
+    if (this.disposed) { return; }
     const data: SubscriptionData | null = await Subscriptions.getActiveData(this.ctx);
     // 读订阅可能涉及磁盘解析，面板关掉后不该继续写 @State。
     if (this.disposed) { return; }
@@ -314,7 +462,8 @@ export struct ProxySettingsPanel {
     if (entries.length === 0) { return; }
     const file: LatencyCacheFile = { at: Date.now(), entries: entries };
     this.cachedLatency = JSON.stringify(file);
-    this.saveSetting('latencyCache', this.cachedLatency);
+    // 按订阅 id 分键写入（同时同步旧全局键，见 ProxySettingsStore.saveLatencyCache）。
+    ProxySettingsStore.saveLatencyCache(Subscriptions.getActiveId(), this.cachedLatency).catch(() => {});
   }
 
   private async refreshCurrent(): Promise<void> {
@@ -504,12 +653,13 @@ export struct ProxySettingsPanel {
   private latencyText(name: string): string {
     if (this.pinging.has(name)) { return '测试中'; }
     const delay: number | undefined = this.pingMap.get(name);
-    return delay === undefined ? '测速' : delay < 0 ? '不可用' : delay.toString() + ' ms';
+    return delay === undefined ? '测速' : delay < 0 ? '超时' : delay.toString() + ' ms';
   }
   private latencyColor(name: string): string {
-    const delay: number | undefined = this.pingMap.get(name);
-    return delay === undefined ? this.secondary() : delay < 0 ? this.errorColor() :
-      delay < 300 ? this.accent() : this.isDark ? '#EBC780' : '#956115';
+    return latencyTone(this.pingMap.get(name), this.palette());
+  }
+  private latencyBg(name: string): string {
+    return latencySoftTone(this.pingMap.get(name), this.isDark);
   }
   private stateLabel(): string {
     if (this.state === ProxyState.STARTING) { return '正在连接'; }
@@ -548,6 +698,14 @@ export struct ProxySettingsPanel {
       const sub: Subscription | null = await Subscriptions.add(url);
       if (this.disposed) { return; }
       if (sub === null) { this.errorText = '订阅添加失败'; return; }
+      // 相同链接不重复新增：Subscriptions.add 返回已有订阅并带 duplicate 标记。
+      // 直接切到它并提示，而不是再下载一遍、悄悄多出一条重复项。
+      if (sub.duplicate === true) {
+        this.newUrl = '';
+        this.refreshMeta();
+        this.statusText = '该订阅已存在：' + sub.name;
+        return;
+      }
       const result = await Subscriptions.fetch(this.ctx, sub.id, false);
       if (this.disposed) { return; }
       if (!result.ok) { this.errorText = result.error ?? '下载失败，请重试更新'; this.refreshMeta(); return; }
@@ -610,244 +768,1148 @@ export struct ProxySettingsPanel {
     } finally { if (!this.disposed) { this.busy = false; } }
   }
 
+  /**
+   * 切换运行模式（规则 / 全局 / 直连）。
+   *
+   * 先乐观更新药丸，再落盘并热切换内核；失败回滚到切换前的值。
+   * 内核未运行时 setProxyMode 只落盘，下次启动生成配置时生效（界面无需重启内核）。
+   */
+  private async switchMode(mode: ProxyMode): Promise<void> {
+    if (this.modeSwitching || mode === this.proxyMode) { return; }
+    const previous: ProxyMode = this.proxyMode;
+    this.proxyMode = mode;
+    this.modeSwitching = true;
+    this.errorText = '';
+    try {
+      const result: OpResult = await ProxyManager.setProxyMode(this.ctx, mode);
+      if (this.disposed) { return; }
+      if (!result.ok) {
+        this.proxyMode = previous;
+        this.errorText = result.error ?? '切换代理模式失败';
+        return;
+      }
+      this.proxyMode = ProxyManager.getProxyMode();
+      if (result.warning !== undefined && result.warning.length > 0) {
+        this.statusText = result.warning;
+      } else {
+        this.statusText = '运行模式已切换为' + this.modeLabel(mode);
+      }
+    } catch (err) {
+      if (!this.disposed) {
+        this.proxyMode = previous;
+        this.errorText = '切换代理模式失败';
+      }
+    } finally {
+      if (!this.disposed) { this.modeSwitching = false; }
+    }
+  }
+
+  private modeLabel(mode: ProxyMode): string {
+    if (mode === 'global') { return '全局'; }
+    if (mode === 'direct') { return '直连'; }
+    return '规则';
+  }
+
+  /** 选择测速地址：落盘到 ProxySettings.testUrl，后续单点/批量测速自动使用。 */
+  private chooseTestUrl(url: string): void {
+    if (url === this.testUrl) { return; }
+    this.testUrl = url;
+    this.saveSetting('testUrl', url);
+    this.statusText = '测速地址已更新';
+  }
+
+  /** 展开/收起运行诊断；展开时拉一次最新快照。 */
+  private toggleDiagnostics(): void {
+    this.diagExpanded = !this.diagExpanded;
+    if (this.diagExpanded) { this.refreshDiagnostics(); }
+  }
+
+  private async refreshDiagnostics(): Promise<void> {
+    if (this.diagLoading) { return; }
+    this.diagLoading = true;
+    try {
+      const snapshot: ProxyDiagnostics = await ProxyManager.getDiagnosticsSnapshot();
+      if (!this.disposed) { this.diag = snapshot; }
+    } catch (err) {
+      // 诊断快照内部已兜底，这里只防极端异常；不打断面板。
+    } finally {
+      if (!this.disposed) { this.diagLoading = false; }
+    }
+  }
+
+  private beginRename(s: Subscription): void {
+    this.renamingId = s.id;
+    this.renameDraft = s.name;
+    this.errorText = '';
+  }
+
+  private cancelRename(): void {
+    this.renamingId = '';
+    this.renameDraft = '';
+  }
+
+  private async commitRename(): Promise<void> {
+    const id: string = this.renamingId;
+    const name: string = this.renameDraft.trim();
+    if (id.length === 0) { return; }
+    if (name.length === 0) { this.errorText = '订阅名称不能为空'; return; }
+    const ok: boolean = await Subscriptions.rename(this.ctx, id, name);
+    if (this.disposed) { return; }
+    if (!ok) { this.errorText = '重命名失败'; return; }
+    this.cancelRename();
+    this.refreshMeta();
+    this.statusText = '订阅已重命名';
+  }
+
+  private openImport(): void {
+    this.importOpen = true;
+    this.errorText = '';
+  }
+
+  private closeImport(): void {
+    this.importOpen = false;
+    this.importName = '';
+    this.importYaml = '';
+  }
+
+  /** 导入粘贴的 Clash / Mihomo YAML：与网络订阅共用同一套解析与启用流程。 */
+  private async submitImport(): Promise<void> {
+    if (this.working()) { return; }
+    const text: string = this.importYaml.trim();
+    if (text.length === 0) { this.errorText = '请粘贴 Clash / Mihomo YAML 内容'; return; }
+    this.busy = true;
+    this.errorText = '';
+    try {
+      const sub: Subscription | null = await Subscriptions.importYaml(this.ctx, this.importName.trim(), text);
+      if (this.disposed) { return; }
+      if (sub === null) { this.errorText = 'YAML 解析失败：请确认包含 proxies 段'; return; }
+      await Subscriptions.setActive(sub.id);
+      if (this.disposed) { return; }
+      this.closeImport();
+      await this.syncRuntime();
+      if (this.disposed) { return; }
+      this.statusText = '已导入本地订阅';
+    } finally {
+      if (!this.disposed) { this.busy = false; }
+    }
+  }
+
+  /** 订阅流量：已用 / 总量（GB）。没有 userInfo 或总量为 0 时返回空串。 */
+  private subUsageText(s: Subscription): string {
+    const info = s.userInfo;
+    if (info === undefined || info.totalBytes <= 0) { return ''; }
+    const used: number = info.uploadBytes + info.downloadBytes;
+    return this.gbText(used) + ' / ' + this.gbText(info.totalBytes) + ' GB';
+  }
+
+  private gbText(bytes: number): string {
+    const gb: number = bytes / 1073741824;
+    return gb >= 10 ? gb.toFixed(0) : gb.toFixed(1);
+  }
+
+  /** 订阅到期日；未声明到期时间时返回空串。 */
+  private subExpiryText(s: Subscription): string {
+    const info = s.userInfo;
+    if (info === undefined || info.expireEpochSec <= 0) { return ''; }
+    const d: Date = new Date(info.expireEpochSec * 1000);
+    const month: string = (d.getMonth() + 1).toString().padStart(2, '0');
+    const day: string = d.getDate().toString().padStart(2, '0');
+    return '到期 ' + d.getFullYear().toString() + '/' + month + '/' + day;
+  }
+
+  // ==================== UI ====================
+
+  /** 顶部标题栏：标题 + 实时状态徽标 + 圆形玻璃关闭按钮。 */
+  @Builder
+  private headerBar() {
+    Row({ space: SPACE_SM }) {
+      Column({ space: 2 }) {
+        Text('代理控制').fontSize(22).fontWeight(FontWeight.Bold).fontColor(this.primary())
+        Text(this.activeName()).fontSize(10).fontColor(this.muted()).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Row({ space: 5 }) {
+        Circle().width(6).height(6).fill(this.stateColor())
+        Text(this.stateBadgeLabel()).fontSize(11).fontWeight(FontWeight.Medium).fontColor(this.stateColor())
+      }
+      .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+      .backgroundColor(this.stateBadgeBg())
+      .borderRadius(RADIUS_PILL)
+      .accessibilityText('代理状态 ' + this.stateBadgeLabel())
+
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        SymbolGlyph($r('sys.symbol.xmark'))
+          .fontSize(15)
+          .fontColor([this.secondary()])
+      }
+      .width(34)
+      .height(34)
+      .backgroundColor(this.palette().inputBg)
+      .border({ width: 1, color: this.hairline() })
+      .onClick(() => this.onClose())
+      .accessibilityText('关闭代理设置')
+    }
+    .width('100%')
+    .padding({ left: SPACE_XL, right: SPACE_XL, top: SPACE_SM, bottom: SPACE_MD })
+  }
+
+  /** 电源药丸：运行中为实心翠绿，未运行为浅翠绿；启停期间显示加载圈。 */
+  @Builder
+  private powerPill() {
+    Button({ type: ButtonType.Capsule, stateEffect: true }) {
+      Row({ space: 6 }) {
+        if (this.state === ProxyState.STARTING || this.state === ProxyState.STOPPING) {
+          LoadingProgress()
+            .width(14)
+            .height(14)
+            .color(this.accent())
+        }
+        Text(this.powerLabel())
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.state === ProxyState.RUNNING ? Color.White : this.accent())
+          .maxLines(1)
+      }
+    }
+    .height(34)
+    .padding({ left: 14, right: 14 })
+    .backgroundColor(this.state === ProxyState.RUNNING ? this.accent() : this.palette().accentSoft)
+    .borderRadius(RADIUS_PILL)
+    .enabled(!this.working() && this.nodes.length > 0)
+    .opacity(this.working() || this.nodes.length === 0 ? 0.6 : 1)
+    .onClick(() => this.toggle(this.state !== ProxyState.RUNNING))
+    .accessibilityText(this.powerLabel())
+  }
+
+  @Builder
+  private telemetryCell(label: string, value: string) {
+    Column({ space: 3 }) {
+      Text(label).fontSize(10).fontColor(this.muted())
+      Text(value)
+        .fontSize(14)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.primary())
+        .fontFeature('"tnum" 1')
+        .maxLines(1)
+    }
+    .layoutWeight(1)
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  /** Hero 状态卡：状态点 + 当前出口 + 电源药丸 + 三列遥测。 */
+  @Builder
+  private heroCard() {
+    Column({ space: SPACE_MD }) {
+      Row({ space: SPACE_MD }) {
+        Stack() {
+          if (this.state === ProxyState.RUNNING) {
+            Circle().width(18).height(18).fill(this.stateColor()).opacity(0.18)
+          }
+          Circle().width(9).height(9).fill(this.stateColor())
+        }
+        .width(20)
+        .height(20)
+
+        Column({ space: 2 }) {
+          Text(this.stateLabel()).fontSize(10).fontColor(this.stateColor())
+          Text(this.current.length > 0 ? this.current : '未选择节点')
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.primary())
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        this.powerPill()
+      }
+      .width('100%')
+
+      if (this.state === ProxyState.RUNNING && this.traffic !== null) {
+        Divider().color(this.hairline()).strokeWidth(1)
+        Row({ space: SPACE_SM }) {
+          this.telemetryCell('上传', this.bytesText(this.traffic.uploadTotal))
+          this.telemetryCell('下载', this.bytesText(this.traffic.downloadTotal))
+          this.telemetryCell('连接数', this.traffic.activeConnections.toString())
+        }
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .padding(SPACE_LG)
+    .backgroundColor(this.cardBg())
+    .borderRadius(RADIUS_CARD)
+    .border({ width: 1, color: this.hairline() })
+    .shadow({
+      radius: 18,
+      color: this.isDark ? '#4D000000' : '#120F172A',
+      offsetX: 0,
+      offsetY: 6
+    })
+  }
+
+  @Builder
+  private modePill(mode: ProxyMode, label: string) {
+    Button(label, { type: ButtonType.Normal, stateEffect: true })
+      .layoutWeight(1)
+      .height(32)
+      .fontSize(12)
+      .fontWeight(this.proxyMode === mode ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.proxyMode === mode ? Color.White : this.secondary())
+      .backgroundColor(this.proxyMode === mode ? this.accent() : Color.Transparent)
+      .borderRadius(RADIUS_PILL)
+      .enabled(!this.working() && !this.modeSwitching)
+      .onClick(() => this.switchMode(mode))
+      .accessibilityText('运行模式 ' + label + (this.proxyMode === mode ? '，已选中' : ''))
+  }
+
+  /**
+   * 运行模式三段药丸（规则 / 全局 / 直连）。
+   *
+   * 放在 Hero 卡正下方而不是塞进卡内：Hero 卡已在 RUNNING 时展示三列遥测，
+   * 再挤一排按钮会让 320vp 的窄屏换行。独立一条也让「切换模式」这个高频动作更易点中。
+   */
+  @Builder
+  private modeSwitcher() {
+    Row({ space: SPACE_XS }) {
+      this.modePill('rule', '规则')
+      this.modePill('global', '全局')
+      this.modePill('direct', '直连')
+    }
+    .width('100%')
+    .padding(4)
+    .backgroundColor(this.inputBg())
+    .borderRadius(RADIUS_PILL)
+    .opacity(this.working() || this.modeSwitching ? 0.6 : 1)
+  }
+
+  @Builder
+  private segmentTab(label: string, index: number) {
+    Button(label, { type: ButtonType.Normal, stateEffect: false })
+      .layoutWeight(1)
+      .height(36)
+      .fontSize(13)
+      .fontWeight(this.section === index ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.section === index ? this.primary() : this.secondary())
+      .backgroundColor(this.section === index ? this.palette().elevatedBg : Color.Transparent)
+      .borderRadius(RADIUS_PILL)
+      .onClick(() => {
+        if (this.section === index) { return; }
+        this.getUIContext().animateTo({ curve: springMotion() }, () => {
+          this.section = index;
+        });
+        this.scroller.scrollEdge(Edge.Top);
+      })
+      .accessibilityText(label + (this.section === index ? '，已选中' : ''))
+  }
+
+  /** 顶层两段式药丸页签。 */
+  @Builder
+  private segmentedBar() {
+    Row({ space: SPACE_XS }) {
+      this.segmentTab('节点与策略', 0)
+      this.segmentTab('订阅与智能', 1)
+    }
+    .width('100%')
+    .padding(4)
+    .backgroundColor(this.inputBg())
+    .borderRadius(RADIUS_PILL)
+  }
+
+  @Builder
+  private errorBanner() {
+    Row({ space: SPACE_SM }) {
+      SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
+        .fontSize(14)
+        .fontColor([this.errorColor()])
+      Text(this.errorText)
+        .fontSize(12)
+        .fontColor(this.errorColor())
+        .layoutWeight(1)
+        .maxLines(3)
+    }
+    .width('100%')
+    .padding(SPACE_MD)
+    .backgroundColor(this.dangerSoft())
+    .borderRadius(RADIUS_INPUT)
+  }
+
+  @Builder
+  private listTab(label: string, index: number, count: number) {
+    Button(label + ' ' + count.toString(), { type: ButtonType.Normal, stateEffect: false })
+      .layoutWeight(1)
+      .height(32)
+      .fontSize(12)
+      .fontWeight(this.tab === index ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.tab === index ? this.accent() : this.secondary())
+      .backgroundColor(this.tab === index ? this.palette().elevatedBg : Color.Transparent)
+      .borderRadius(RADIUS_PILL)
+      .onClick(() => {
+        if (this.tab === index) { return; }
+        this.getUIContext().animateTo({ curve: springMotion() }, () => {
+          this.visibleCount = 24;
+          this.visibleGroups = 10;
+          this.tab = index;
+        });
+      })
+      .accessibilityText(label + '，' + count.toString() + ' 项' + (this.tab === index ? '，已选中' : ''))
+  }
+
+  @Builder
+  private searchBar() {
+    Row({ space: SPACE_SM }) {
+      SymbolGlyph($r('sys.symbol.magnifyingglass'))
+        .fontSize(15)
+        .fontColor([this.muted()])
+      TextInput({ text: this.query, placeholder: '搜索分组或节点' })
+        .layoutWeight(1)
+        .height(38)
+        .fontSize(13)
+        .fontColor(this.primary())
+        .placeholderColor(this.muted())
+        .backgroundColor(Color.Transparent)
+        .borderRadius(0)
+        .padding({ left: 0, right: 0 })
+        .onChange((value: string) => {
+          this.query = value;
+          this.visibleCount = 24;
+          this.visibleGroups = 10;
+        })
+    }
+    .width('100%')
+    .height(44)
+    .padding({ left: SPACE_MD, right: SPACE_MD })
+    .backgroundColor(this.inputBg())
+    .borderRadius(RADIUS_INPUT)
+    .border({ width: 1, color: this.hairline() })
+  }
+
+  @Builder
+  private capsuleChip(label: string, active: boolean, enabled: boolean, onTap: () => void, a11y: string) {
+    Button(label, { type: ButtonType.Capsule, stateEffect: true })
+      .height(32)
+      .fontSize(11)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(active ? this.accent() : this.secondary())
+      .backgroundColor(active ? this.palette().accentSoft : this.palette().elevatedBg)
+      .border({ width: 1, color: active ? this.accent() : this.hairline() })
+      .padding({ left: 12, right: 12 })
+      .enabled(enabled)
+      .opacity(enabled ? 1 : 0.5)
+      .onClick(onTap)
+      .accessibilityText(a11y)
+  }
+
+  @Builder
+  private batchProgress() {
+    Column({ space: SPACE_SM }) {
+      Row() {
+        Text(this.batchLabel).fontSize(11).fontColor(this.accent()).layoutWeight(1)
+        Text(this.completed.toString() + ' / ' + this.total.toString())
+          .fontSize(11)
+          .fontColor(this.secondary())
+          .fontFeature('"tnum" 1')
+      }
+      .width('100%')
+      Progress({ value: this.completed, total: Math.max(1, this.total), type: ProgressType.Linear })
+        .width('100%')
+        .height(4)
+        .color(this.accent())
+        .backgroundColor(this.inputBg())
+        .style({ strokeWidth: 4 })
+        .borderRadius(RADIUS_PILL)
+    }
+    .width('100%')
+    .padding(SPACE_MD)
+    .backgroundColor(this.cardBg())
+    .borderRadius(RADIUS_INPUT)
+    .border({ width: 1, color: this.hairline() })
+  }
+
+  @Builder
+  private moreButton(label: string, action: () => void) {
+    Button(label, { type: ButtonType.Normal, stateEffect: true })
+      .width('100%')
+      .height(40)
+      .fontSize(12)
+      .fontColor(this.accent())
+      .backgroundColor(this.palette().accentSoft)
+      .borderRadius(RADIUS_BUTTON)
+      .onClick(action)
+      .accessibilityText(label)
+  }
+
+  @Builder
+  private emptyHint(text: string) {
+    Text(text)
+      .fontSize(12)
+      .fontColor(this.muted())
+      .width('100%')
+      .textAlign(TextAlign.Center)
+      .padding(SPACE_XL)
+  }
+
+  /** 延迟药丸：<150 绿 / <350 琥珀 / >=350 珊瑚 / 超时珊瑚。 */
   @Builder
   delayButton(name: string) {
-    Button(this.latencyText(name), { type: ButtonType.Normal })
-      .fontSize(12).fontColor(this.latencyColor(name)).backgroundColor(this.inputBg())
-      .borderRadius(10).height(36).constraintSize({ minWidth: 70 })
+    Button(this.latencyText(name), { type: ButtonType.Capsule, stateEffect: true })
+      .fontSize(10)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(this.latencyColor(name))
+      .backgroundColor(this.latencyBg(name))
+      .borderRadius(RADIUS_PILL)
+      .height(26)
+      .constraintSize({ minWidth: 56 })
+      .padding({ left: 10, right: 10 })
       .enabled(this.state === ProxyState.RUNNING && !this.working() && !this.pinging.has(name))
+      .opacity(this.state === ProxyState.RUNNING && !this.working() ? 1 : 0.55)
       .onClick(() => this.testName(name))
+      .accessibilityText(name + '，延迟 ' + this.latencyText(name) + '，点击测速')
   }
+
   @Builder
   groupCard(group: ParsedGroup) {
-    Column({ space: 10 }) {
-      Row({ space: 8 }) {
-        Column({ space: 4 }) {
-          Text((this.expanded.has(group.name) ? '▾  ' : '▸  ') + group.name)
-            .fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.primary()).maxLines(2)
+    Column({ space: SPACE_MD }) {
+      Row({ space: SPACE_SM }) {
+        Column({ space: 3 }) {
+          Text(group.name)
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.selectedGroup === group.name ? this.accent() : this.primary())
+            .maxLines(2)
           Text(this.typeLabel(group.type, group.name) + ' · ' + group.proxies.length.toString() + ' 项')
-            .fontSize(12).fontColor(this.secondary())
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1).onClick(() => this.toggleExpanded(group))
-        Button(this.selectedGroup === group.name ? '使用中' : '使用', { type: ButtonType.Normal })
-          .height(36).fontSize(12).fontColor(this.selectedGroup === group.name ? Color.White : this.accent())
-          .backgroundColor(this.selectedGroup === group.name ? '#087F5B' : this.inputBg()).borderRadius(10)
+            .fontSize(10)
+            .fontColor(this.muted())
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+        .onClick(() => this.toggleExpanded(group))
+        .accessibilityText('展开或收起策略组 ' + group.name)
+
+        Button(this.selectedGroup === group.name ? '使用中' : '使用',
+          { type: ButtonType.Capsule, stateEffect: true })
+          .height(30)
+          .fontSize(11)
+          .fontColor(this.selectedGroup === group.name ? Color.White : this.accent())
+          .backgroundColor(this.selectedGroup === group.name ? this.accent() : this.palette().accentSoft)
+          .borderRadius(RADIUS_PILL)
           .enabled(!this.working() && this.selectedGroup !== group.name)
           .onClick(() => this.choose(group.name))
-      }.width('100%')
+          .accessibilityText('使用策略组 ' + group.name)
+      }
+      .width('100%')
+
       if (this.expanded.has(group.name)) {
-        Row() {
+        Divider().color(this.hairline()).strokeWidth(1)
+        Row({ space: SPACE_SM }) {
           Text('当前：' + (this.groupNow.get(group.name) ?? (group.proxies[0] ?? '等待选择')))
-            .fontSize(12).fontColor(this.accent()).layoutWeight(1).maxLines(2)
-          Button('整组测速', { type: ButtonType.Normal }).fontSize(12).height(36)
-            .backgroundColor(this.inputBg()).fontColor(this.primary()).borderRadius(10)
+            .fontSize(11)
+            .fontColor(this.accent())
+            .layoutWeight(1)
+            .maxLines(2)
+          Button('整组测速', { type: ButtonType.Capsule, stateEffect: true })
+            .height(30)
+            .fontSize(11)
+            .fontColor(this.secondary())
+            .backgroundColor(this.inputBg())
+            .borderRadius(RADIUS_PILL)
             .enabled(!this.working() && this.state === ProxyState.RUNNING && this.batchLabel.length === 0)
             .onClick(() => this.testGroup(group))
-        }.width('100%')
-        ForEach(this.members(group), (name: string) => {
-          Row({ space: 8 }) {
-            Text((this.groupNow.get(group.name) === name ? '●  ' : '') + name)
-              .fontSize(13).fontColor(this.groupNow.get(group.name) === name ? this.accent() : this.primary())
-              .layoutWeight(1).maxLines(2).padding({ top: 10, bottom: 10 })
-              .onClick(() => {
-                if (group.type === 'select') { this.choose(group.name, name, group.name); }
-              })
-            if (this.nodeFor(name) !== undefined) { this.delayButton(name) }
-            else {
-              Text(this.groups.some((g: ParsedGroup) => g.name === name) ? '子策略' : name)
-                .fontSize(11).fontColor(this.secondary())
+            .accessibilityText('整组测速 ' + group.name)
+        }
+        .width('100%')
+
+        Column({ space: 2 }) {
+          ForEach(this.members(group), (name: string) => {
+            Row({ space: SPACE_SM }) {
+              Column()
+                .width(3)
+                .height(18)
+                .backgroundColor(this.groupNow.get(group.name) === name ? this.accent() : Color.Transparent)
+                .borderRadius(2)
+              Text(name)
+                .fontSize(12)
+                .fontWeight(this.groupNow.get(group.name) === name ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.groupNow.get(group.name) === name ? this.accent() : this.primary())
+                .layoutWeight(1)
+                .maxLines(2)
+                .onClick(() => {
+                  if (group.type === 'select') { this.choose(group.name, name, group.name); }
+                })
+                .accessibilityText('选择节点 ' + name)
+              if (this.nodeFor(name) !== undefined) {
+                this.delayButton(name)
+              } else {
+                Text(this.groups.some((g: ParsedGroup) => g.name === name) ? '子策略' : name)
+                  .fontSize(10)
+                  .fontColor(this.muted())
+              }
             }
-          }.width('100%')
-        }, (name: string) => name)
+            .width('100%')
+            .padding({ left: SPACE_SM, right: SPACE_SM, top: 6, bottom: 6 })
+            .backgroundColor(this.groupNow.get(group.name) === name ?
+              this.palette().accentSoft : Color.Transparent)
+            .borderRadius(RADIUS_CHIP)
+          }, (name: string) => name)
+        }
+        .width('100%')
       }
-    }.width('100%').alignItems(HorizontalAlign.Start).padding(16).backgroundColor(this.cardBg())
-    .borderRadius(18).border({ width: this.selectedGroup === group.name ? 1.5 : 0, color: this.accent() })
+    }
+    .width('100%')
+    .padding(SPACE_MD)
+    .backgroundColor(this.cardBg())
+    .borderRadius(RADIUS_CARD)
+    .border({
+      width: 1,
+      color: this.selectedGroup === group.name ? this.accent() : this.hairline()
+    })
+  }
+
+  @Builder
+  private nodeCard(node: ParsedNode) {
+    Row({ space: SPACE_SM }) {
+      Column()
+        .width(3)
+        .height(26)
+        .backgroundColor(this.selectedNode === node.name ? this.accent() : Color.Transparent)
+        .borderRadius(2)
+      Column({ space: 2 }) {
+        Text(node.name)
+          .fontSize(13)
+          .fontWeight(this.selectedNode === node.name ? FontWeight.Medium : FontWeight.Normal)
+          .fontColor(this.selectedNode === node.name ? this.accent() : this.primary())
+          .maxLines(2)
+        Text(node.type.toUpperCase()).fontSize(9).fontColor(this.muted())
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+      .onClick(() => this.choose('', node.name))
+      .accessibilityText('选择节点 ' + node.name)
+
+      this.delayButton(node.name)
+    }
+    .width('100%')
+    .padding({ left: SPACE_MD, right: SPACE_MD, top: SPACE_SM, bottom: SPACE_SM })
+    .backgroundColor(this.selectedNode === node.name ? this.palette().accentSoft : this.cardBg())
+    .borderRadius(RADIUS_INPUT)
+    .border({
+      width: 1,
+      color: this.selectedNode === node.name ? this.accent() : this.hairline()
+    })
+  }
+
+  /** 节点与策略页签：搜索 + 排序/测速 + 分组/节点列表。 */
+  @Builder
+  private nodesSection() {
+    Column({ space: SPACE_MD }) {
+      if (this.nodes.length === 0) {
+        this.emptyHint(this.loading ? '正在读取本地订阅…' : '前往「订阅与智能」添加订阅后即可选择节点')
+      } else {
+        Row({ space: SPACE_XS }) {
+          this.listTab('策略分组', 0, this.groups.length)
+          this.listTab('全部节点', 1, this.nodes.length)
+        }
+        .width('100%')
+        .padding(3)
+        .backgroundColor(this.inputBg())
+        .borderRadius(RADIUS_PILL)
+
+        this.searchBar()
+
+        Row({ space: SPACE_SM }) {
+          this.capsuleChip(this.sortByDelay ? '按延迟排序 ✓' : '按延迟排序', this.sortByDelay, true,
+            () => { this.sortByDelay = !this.sortByDelay; }, '按延迟排序')
+          Blank()
+          this.capsuleChip(this.batchLabel.length > 0 ? '取消测速' : '一键测速',
+            this.batchLabel.length > 0,
+            !this.working() && this.state === ProxyState.RUNNING,
+            () => {
+              if (this.batchLabel.length > 0) {
+                this.cancelBatch();
+              } else {
+                this.testNodes(this.filteredNodes(), '全部测速');
+              }
+            },
+            this.batchLabel.length > 0 ? '取消测速' : '一键测速')
+        }
+        .width('100%')
+
+        if (this.batchLabel.length > 0) {
+          this.batchProgress()
+        }
+
+        if (this.tab === 0) {
+          // 分批渲染：26 个分组卡片（每张还有嵌套行）一次性布局，首帧会明显卡顿。
+          // 先出 10 个，剩下的用户滑到底再补 —— 和“全部节点”页签的处理方式一致。
+          ForEach(this.filteredGroups().slice(0, this.visibleGroups),
+            (group: ParsedGroup) => { this.groupCard(group) }, (g: ParsedGroup) => g.name)
+          if (this.filteredGroups().length > this.visibleGroups) {
+            this.moreButton('显示更多分组', () => { this.visibleGroups += 10; })
+          }
+          if (this.filteredGroups().length === 0) {
+            this.emptyHint('没有匹配的分组')
+          }
+        } else {
+          ForEach(this.filteredNodes().slice(0, this.visibleCount),
+            (node: ParsedNode) => { this.nodeCard(node) }, (node: ParsedNode) => node.name)
+          if (this.filteredNodes().length > this.visibleCount) {
+            this.moreButton('显示更多', () => { this.visibleCount += 24; })
+          }
+          if (this.filteredNodes().length === 0) {
+            this.emptyHint('没有匹配的节点')
+          }
+        }
+      }
+    }
+    .width('100%')
+  }
+
+  /** 订阅项：名称/元信息一行，操作按钮独立一行并用 8vp 间距隔开，避免互相贴住。 */
+  @Builder
+  private subscriptionRow(s: Subscription) {
+    Column({ space: SPACE_SM }) {
+      if (this.renamingId === s.id) {
+        // 内联重命名：输入框 + 保存/取消，不弹出额外弹窗，保持列表上下文。
+        Row({ space: SPACE_SM }) {
+          TextInput({ text: this.renameDraft, placeholder: '订阅名称' })
+            .layoutWeight(1)
+            .height(34)
+            .fontSize(12)
+            .fontColor(this.primary())
+            .placeholderColor(this.muted())
+            .backgroundColor(this.palette().elevatedBg)
+            .borderRadius(RADIUS_INPUT)
+            .border({ width: 1, color: this.accent() })
+            .onChange((value: string) => { this.renameDraft = value; })
+            .onSubmit(() => this.commitRename())
+          Button('保存', { type: ButtonType.Capsule, stateEffect: true })
+            .height(30)
+            .fontSize(10)
+            .fontColor(Color.White)
+            .backgroundColor(this.accent())
+            .borderRadius(RADIUS_PILL)
+            .enabled(this.renameDraft.trim().length > 0)
+            .onClick(() => this.commitRename())
+            .accessibilityText('保存订阅名称')
+          Button('取消', { type: ButtonType.Capsule, stateEffect: true })
+            .height(30)
+            .fontSize(10)
+            .fontColor(this.secondary())
+            .backgroundColor(this.palette().elevatedBg)
+            .borderRadius(RADIUS_PILL)
+            .onClick(() => this.cancelRename())
+            .accessibilityText('取消重命名')
+        }
+        .width('100%')
+      } else {
+        Row({ space: SPACE_SM }) {
+          Circle().width(6).height(6).fill(s.id === this.activeId ? this.accent() : this.palette().idle)
+          Text(s.name)
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(s.id === this.activeId ? this.accent() : this.primary())
+            .layoutWeight(1)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (s.id === this.activeId) {
+            Text('使用中')
+              .fontSize(9)
+              .fontColor(this.accent())
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .backgroundColor(this.palette().accentSoft)
+              .borderRadius(RADIUS_PILL)
+          }
+          // 重命名入口：进入内联重命名
+          Button('重命名', { type: ButtonType.Capsule, stateEffect: true })
+            .height(26)
+            .fontSize(10)
+            .fontColor(this.secondary())
+            .backgroundColor(this.palette().elevatedBg)
+            .borderRadius(RADIUS_PILL)
+            .padding({ left: 10, right: 10 })
+            .enabled(!this.working())
+            .onClick(() => this.beginRename(s))
+            .accessibilityText('重命名订阅 ' + s.name)
+        }
+        .width('100%')
+      }
+
+      Text(s.nodeCount.toString() + ' 节点 · ' + s.groupCount.toString() + ' 分组 · ' + this.updatedAt(s))
+        .fontSize(10)
+        .fontColor(this.muted())
+        .width('100%')
+
+      if (this.subUsageText(s).length > 0 || this.subExpiryText(s).length > 0) {
+        Row({ space: SPACE_SM }) {
+          if (this.subUsageText(s).length > 0) {
+            Text('流量 ' + this.subUsageText(s))
+              .fontSize(10)
+              .fontColor(this.secondary())
+              .maxLines(1)
+              .layoutWeight(1)
+          }
+          if (this.subExpiryText(s).length > 0) {
+            Text(this.subExpiryText(s))
+              .fontSize(10)
+              .fontColor(this.secondary())
+              .maxLines(1)
+          }
+        }
+        .width('100%')
+      }
+
+      Row({ space: 8 }) {
+        Button(s.id === this.activeId ? '使用中' : '使用', { type: ButtonType.Capsule, stateEffect: true })
+          .layoutWeight(1)
+          .height(30)
+          .fontSize(10)
+          .fontColor(s.id === this.activeId ? this.muted() : this.accent())
+          .backgroundColor(this.palette().elevatedBg)
+          .borderRadius(RADIUS_PILL)
+          .enabled(!this.working() && s.id !== this.activeId)
+          .onClick(() => this.switchSubscription(s.id))
+          .accessibilityText('切换到订阅 ' + s.name)
+        Button('更新', { type: ButtonType.Capsule, stateEffect: true })
+          .layoutWeight(1)
+          .height(30)
+          .fontSize(10)
+          .fontColor(this.secondary())
+          .backgroundColor(this.palette().elevatedBg)
+          .borderRadius(RADIUS_PILL)
+          .enabled(!this.working())
+          .onClick(() => this.refreshSubscription(s.id))
+          .accessibilityText('更新订阅 ' + s.name)
+        Button('删除', { type: ButtonType.Capsule, stateEffect: true })
+          .layoutWeight(1)
+          .height(30)
+          .fontSize(10)
+          .fontColor(this.errorColor())
+          .backgroundColor(this.dangerSoft())
+          .borderRadius(RADIUS_PILL)
+          .enabled(!this.working())
+          .onClick(() => this.confirmRemove(s))
+          .accessibilityText('删除订阅 ' + s.name)
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(SPACE_MD)
+    .backgroundColor(this.inputBg())
+    .borderRadius(RADIUS_INPUT)
+    .border({ width: 1, color: this.hairline() })
+  }
+
+  /** 订阅与智能页签：订阅管理 + 智能选路。 */
+  @Builder
+  private subscriptionsSection() {
+    Column({ space: SPACE_MD }) {
+      Row({ space: SPACE_SM }) {
+        Column({ space: 2 }) {
+          Text('订阅管理').fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.primary())
+          Text(this.activeName()).fontSize(10).fontColor(this.muted()).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+        Button(this.showSubscriptions ? '收起' : '管理', { type: ButtonType.Capsule, stateEffect: true })
+          .height(30)
+          .fontSize(11)
+          .fontColor(this.secondary())
+          .backgroundColor(this.inputBg())
+          .borderRadius(RADIUS_PILL)
+          .onClick(() => { this.showSubscriptions = !this.showSubscriptions; })
+          .accessibilityText(this.showSubscriptions ? '收起订阅管理' : '展开订阅管理')
+      }
+      .width('100%')
+
+      if (this.showSubscriptions) {
+        if (this.subs.length === 0) {
+          this.emptyHint('还没有订阅，粘贴链接添加一个')
+        }
+        ForEach(this.subs, (s: Subscription) => {
+          this.subscriptionRow(s)
+        }, (s: Subscription) => s.id)
+
+        TextInput({ text: this.newUrl, placeholder: '粘贴订阅链接' })
+          .width('100%')
+          .fontSize(12)
+          .height(42)
+          .fontColor(this.primary())
+          .placeholderColor(this.muted())
+          .backgroundColor(this.inputBg())
+          .borderRadius(RADIUS_INPUT)
+          .border({ width: 1, color: this.hairline() })
+          .onChange((value: string) => { this.newUrl = value; })
+
+        Button(this.busy ? '正在处理…' : '添加并下载', { type: ButtonType.Capsule, stateEffect: true })
+          .width('100%')
+          .height(40)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Color.White)
+          .backgroundColor(this.accent())
+          .borderRadius(RADIUS_PILL)
+          .enabled(!this.working())
+          .opacity(this.working() ? 0.6 : 1)
+          .onClick(() => this.addSubscription())
+          .accessibilityText('添加并下载订阅')
+
+        if (this.importOpen) {
+          this.importPanel()
+        } else {
+          this.moreButton('导入 YAML 文件内容', () => this.openImport())
+        }
+      }
+    }
+    .width('100%')
+    .padding(SPACE_LG)
+    .backgroundColor(this.cardBg())
+    .borderRadius(RADIUS_CARD)
+    .border({ width: 1, color: this.hairline() })
+  }
+
+  /** 导入 YAML：名称 + 多行内容 + 取消/导入。内联展开，不额外弹出全屏模态。 */
+  @Builder
+  private importPanel() {
+    Column({ space: SPACE_SM }) {
+      Row({ space: SPACE_SM }) {
+        Text('导入 YAML').fontSize(12).fontWeight(FontWeight.Medium).fontColor(this.primary()).layoutWeight(1)
+        Button('取消', { type: ButtonType.Capsule, stateEffect: true })
+          .height(28)
+          .fontSize(10)
+          .fontColor(this.secondary())
+          .backgroundColor(this.palette().elevatedBg)
+          .borderRadius(RADIUS_PILL)
+          .onClick(() => this.closeImport())
+          .accessibilityText('取消导入 YAML')
+      }
+      .width('100%')
+
+      TextInput({ text: this.importName, placeholder: '订阅名称（可留空）' })
+        .width('100%')
+        .height(38)
+        .fontSize(12)
+        .fontColor(this.primary())
+        .placeholderColor(this.muted())
+        .backgroundColor(this.palette().elevatedBg)
+        .borderRadius(RADIUS_INPUT)
+        .border({ width: 1, color: this.hairline() })
+        .onChange((value: string) => { this.importName = value; })
+
+      TextArea({ text: this.importYaml, placeholder: '粘贴 Clash / Mihomo YAML 内容（需包含 proxies 段）' })
+        .width('100%')
+        .height(140)
+        .fontSize(11)
+        .fontColor(this.primary())
+        .placeholderColor(this.muted())
+        .backgroundColor(this.palette().elevatedBg)
+        .borderRadius(RADIUS_INPUT)
+        .border({ width: 1, color: this.hairline() })
+        .onChange((value: string) => { this.importYaml = value; })
+
+      Button(this.busy ? '正在导入…' : '导入并启用', { type: ButtonType.Capsule, stateEffect: true })
+        .width('100%')
+        .height(38)
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Color.White)
+        .backgroundColor(this.accent())
+        .borderRadius(RADIUS_PILL)
+        .enabled(!this.working() && this.importYaml.trim().length > 0)
+        .opacity(!this.working() && this.importYaml.trim().length > 0 ? 1 : 0.6)
+        .onClick(() => this.submitImport())
+        .accessibilityText('导入 YAML 并启用')
+    }
+    .width('100%')
+    .padding(SPACE_MD)
+    .backgroundColor(this.inputBg())
+    .borderRadius(RADIUS_INPUT)
+    .border({ width: 1, color: this.hairline() })
+  }
+
+  /** 诊断字段：标签 + 值（值过长时换行）。 */
+  @Builder
+  private diagRow(label: string, value: string) {
+    Row({ space: SPACE_SM }) {
+      Text(label).fontSize(11).fontColor(this.muted()).width(72)
+      Text(value.length > 0 ? value : '—')
+        .fontSize(11)
+        .fontColor(this.primary())
+        .layoutWeight(1)
+        .maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .fontFeature('"tnum" 1')
+    }
+    .width('100%')
+  }
+
+  /**
+   * 运行诊断卡片（可折叠）。
+   *
+   * 汇总 coreVersion / mode / routeName / currentExit / activeConnections / lastError，
+   * 用于排查"显示已连接但网页打不开"。展开时才拉一次快照，收起后不占资源。
+   */
+  @Builder
+  private diagnosticsSection() {
+    Column({ space: SPACE_MD }) {
+      Row({ space: SPACE_SM }) {
+        Text('运行诊断').fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.primary()).layoutWeight(1)
+        Text(this.diagExpanded ? '收起' : '展开').fontSize(11).fontColor(this.secondary())
+      }
+      .width('100%')
+      .onClick(() => this.toggleDiagnostics())
+      .accessibilityText(this.diagExpanded ? '收起运行诊断' : '展开运行诊断')
+
+      if (this.diagExpanded) {
+        if (this.diagLoading && this.diag === null) {
+          Text('正在收集诊断信息…').fontSize(11).fontColor(this.muted()).width('100%')
+        } else if (this.diag !== null) {
+          this.diagRow('内核版本', this.diag.coreVersion)
+          this.diagRow('运行模式', this.modeLabel(this.diag.mode))
+          this.diagRow('出口策略组', this.diag.routeName)
+          this.diagRow('当前出口', this.diag.currentExit)
+          this.diagRow('活动连接', this.diag.activeConnections.toString())
+          this.diagRow('最近错误', this.diag.lastError)
+          Button(this.diagLoading ? '刷新中…' : '刷新诊断', { type: ButtonType.Capsule, stateEffect: true })
+            .width('100%')
+            .height(34)
+            .fontSize(11)
+            .fontColor(this.accent())
+            .backgroundColor(this.palette().accentSoft)
+            .borderRadius(RADIUS_PILL)
+            .enabled(!this.diagLoading)
+            .onClick(() => this.refreshDiagnostics())
+            .accessibilityText('刷新运行诊断')
+        }
+      }
+    }
+    .width('100%')
+    .padding(SPACE_LG)
+    .backgroundColor(this.cardBg())
+    .borderRadius(RADIUS_CARD)
+    .border({ width: 1, color: this.hairline() })
+  }
+
+  @Builder
+  private smartSection() {
+    Column({ space: SPACE_MD }) {
+      this.smartHeader()
+      if (this.showSmart) {
+        this.settingRow('启动自动选路', this.autoSelectOnStart,
+          (on: boolean) => { this.autoSelectOnStart = on; this.saveSetting('autoSelectOnStart', on); })
+        this.settingRow('链路劣化自动切换', this.autoSwitchOnDegrade,
+          (on: boolean) => { this.autoSwitchOnDegrade = on; this.saveSetting('autoSwitchOnDegrade', on); })
+        this.settingRow('换节点后刷新网页', this.refreshAfterSwitch,
+          (on: boolean) => { this.refreshAfterSwitch = on; this.saveSetting('refreshAfterSwitch', on); })
+        this.settingRow('后台保持连接', this.keepAliveInBackground,
+          (on: boolean) => { this.keepAliveInBackground = on; this.saveSetting('keepAliveInBackground', on); })
+        Row({ space: SPACE_SM }) {
+          Text('健康探测间隔').fontSize(12).fontColor(this.primary()).layoutWeight(1)
+          Text(this.healthLabel).fontSize(11).fontColor(this.secondary())
+        }
+        .width('100%')
+        Row({ space: 6 }) {
+          this.intervalButton('30 秒', 30000)
+          this.intervalButton('1 分钟', 60000)
+          this.intervalButton('5 分钟', 300000)
+          this.intervalButton('关闭', 0)
+        }
+        .width('100%')
+
+        // 测速地址预设：影响单点测速 / 一键测速 / 启动选路的目标站点。
+        Row({ space: SPACE_SM }) {
+          Text('测速地址').fontSize(12).fontColor(this.primary()).layoutWeight(1)
+          Text(this.testUrlLabel()).fontSize(11).fontColor(this.secondary()).maxLines(1)
+        }
+        .width('100%')
+        Row({ space: 6 }) {
+          ForEach(PROXY_TEST_PRESETS, (preset: ProxyTestPreset) => {
+            this.testUrlChip(preset)
+          }, (preset: ProxyTestPreset) => preset.url)
+        }
+        .width('100%')
+
+        Button(this.autoTesting ? '正在测速…' : '立即测速并选最优',
+          { type: ButtonType.Capsule, stateEffect: true })
+          .width('100%')
+          .height(40)
+          .fontSize(12)
+          .fontColor(this.accent())
+          .backgroundColor(this.palette().accentSoft)
+          .borderRadius(RADIUS_PILL)
+          .enabled(!this.working() && !this.autoTesting && this.state === ProxyState.RUNNING)
+          .opacity(!this.working() && !this.autoTesting && this.state === ProxyState.RUNNING ? 1 : 0.55)
+          .onClick(() => this.runAutoTest())
+          .accessibilityText('立即测速并选择最优节点')
+        if (this.autoResult.length > 0) {
+          Text(this.autoResult).fontSize(11).fontColor(this.secondary()).width('100%').maxLines(3)
+        }
+      }
+    }
+    .width('100%')
+    .padding(SPACE_LG)
+    .backgroundColor(this.cardBg())
+    .borderRadius(RADIUS_CARD)
+    .border({ width: 1, color: this.hairline() })
   }
 
   build() {
-    Column() {
-      Row() {
-        Column({ space: 3 }) {
-          Text('连接与代理').fontSize(23).fontWeight(FontWeight.Bold).fontColor(this.primary())
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        Button('✕', { type: ButtonType.Circle }).width(40).height(40)
-          .fontColor(this.secondary()).backgroundColor(this.inputBg()).onClick(() => this.onClose())
-      }.width('100%').padding({ left: 20, right: 20, top: 8, bottom: 16 })
-      Scroll() {
-        Column({ space: 14 }) {
-          Column({ space: 14 }) {
-            Row({ space: 10 }) {
-              Circle().width(10).height(10).fill(this.state === ProxyState.RUNNING ? this.accent() : this.secondary())
-              Text(this.stateLabel()).fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.primary()).layoutWeight(1)
-              Toggle({ type: ToggleType.Switch, isOn: this.state === ProxyState.RUNNING })
-                .selectedColor('#087F5B').enabled(!this.working() && this.nodes.length > 0)
-                .onChange((on: boolean) => this.toggle(on))
-            }.width('100%')
-            Text(this.state === ProxyState.RUNNING ? '当前出口  ' + (this.current || this.selectedNode || this.selectedGroup) :
-              (this.selectedNode || this.selectedGroup || '未选择出口'))
-              .fontSize(13).fontColor(this.secondary()).maxLines(2).width('100%')
-            // 流量统计：内核累计值 + 当前活动连接数。只在运行时显示，
-            // 未运行时旧数据没有意义（内核每次启动都从 0 开始计）。
-            if (this.state === ProxyState.RUNNING && this.traffic !== null) {
-              Text('↑ ' + this.bytesText(this.traffic.uploadTotal) + '   ↓ ' +
-                this.bytesText(this.traffic.downloadTotal) + '   ·   ' +
-                this.traffic.activeConnections.toString() + ' 个连接')
-                .fontSize(12).fontColor(this.secondary()).width('100%').maxLines(1)
-            }
-          }.width('100%').padding(18).backgroundColor(this.cardBg()).borderRadius(20)
+    // TopStart：320vp 的氛围光必须贴顶，Stack 默认 Center 会把它挪到屏幕中间。
+    Stack({ alignContent: Alignment.TopStart }) {
+      // 底层画布
+      Column().width('100%').height('100%').backgroundColor(this.pageBg())
+      // 顶部氛围光：随状态换色，不拦截触摸
+      Column()
+        .width('100%')
+        .height(320)
+        .radialGradient({
+          center: ['50%', 0],
+          radius: 360,
+          colors: this.glowStops()
+        })
+        .hitTestBehavior(HitTestMode.None)
 
-          if (this.errorText.length > 0) {
-            Text(this.errorText).fontSize(13).fontColor(this.errorColor()).width('100%')
-              .padding(14).backgroundColor(this.cardBg()).borderRadius(12)
-          }
-          if (this.statusText.length > 0) { Text(this.statusText).fontSize(12).fontColor(this.accent()).width('100%') }
-
-          // ---------- 智能选路 ----------
-          // 可收起：这一段是四个开关 + 一排间隔按钮，展开时占掉近一屏，
-          // 用户要往下翻策略组时得滑很久，收起后一个标题行就能让出空间。
-          Column({ space: 12 }) {
-            this.smartHeader()
-            if (this.showSmart) {
-              this.settingRow('启动自动选路', this.autoSelectOnStart,
-                (on: boolean) => { this.autoSelectOnStart = on; this.saveSetting('autoSelectOnStart', on); })
-              this.settingRow('链路劣化自动切换', this.autoSwitchOnDegrade,
-                (on: boolean) => { this.autoSwitchOnDegrade = on; this.saveSetting('autoSwitchOnDegrade', on); })
-              this.settingRow('换节点后刷新网页', this.refreshAfterSwitch,
-                (on: boolean) => { this.refreshAfterSwitch = on; this.saveSetting('refreshAfterSwitch', on); })
-              this.settingRow('后台保持连接', this.keepAliveInBackground,
-                (on: boolean) => { this.keepAliveInBackground = on; this.saveSetting('keepAliveInBackground', on); })
-              Row({ space: 8 }) {
-                Text('健康探测间隔').fontSize(13).fontColor(this.primary()).layoutWeight(1)
-                Text(this.healthLabel).fontSize(12).fontColor(this.secondary())
-              }.width('100%')
-              Row({ space: 6 }) {
-                this.intervalButton('30 秒', 30000)
-                this.intervalButton('1 分钟', 60000)
-                this.intervalButton('5 分钟', 300000)
-                this.intervalButton('关闭', 0)
-              }.width('100%')
-              Button(this.autoTesting ? '正在测速…' : '立即测速并选最优', { type: ButtonType.Normal })
-                .width('100%').height(42).fontSize(13)
-                .fontColor(this.accent()).backgroundColor(this.inputBg()).borderRadius(12)
-                .enabled(!this.working() && !this.autoTesting && this.state === ProxyState.RUNNING)
-                .onClick(() => this.runAutoTest())
-              if (this.autoResult.length > 0) {
-                Text(this.autoResult).fontSize(12).fontColor(this.secondary()).width('100%').maxLines(3)
-              }
+      Column() {
+        this.headerBar()
+        Scroll(this.scroller) {
+          Column({ space: SPACE_MD }) {
+            this.heroCard()
+            this.modeSwitcher()
+            if (this.errorText.length > 0) {
+              this.errorBanner()
             }
-          }.width('100%').padding(16).backgroundColor(this.cardBg()).borderRadius(18)
-
-          Column({ space: 12 }) {
-            Row() {
-              Column({ space: 4 }) {
-                Text('订阅管理').fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.primary())
-                Text(this.activeName()).fontSize(12).fontColor(this.secondary()).maxLines(1)
-              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-              Button(this.showSubscriptions ? '收起' : '管理', { type: ButtonType.Normal })
-                .fontSize(12).height(36).backgroundColor(this.inputBg()).fontColor(this.primary()).borderRadius(10)
-                .onClick(() => { this.showSubscriptions = !this.showSubscriptions; })
-            }.width('100%')
-            if (this.showSubscriptions) {
-              ForEach(this.subs, (s: Subscription) => {
-                Column({ space: 6 }) {
-                  Row() {
-                    Text((s.id === this.activeId ? '●  ' : '') + s.name).fontSize(14)
-                      .fontColor(s.id === this.activeId ? this.accent() : this.primary()).layoutWeight(1).maxLines(1)
-                      .onClick(() => this.switchSubscription(s.id))
-                    Button(s.id === this.activeId ? '使用中' : '使用', { type: ButtonType.Normal })
-                      .fontSize(12).height(36).fontColor(this.accent()).backgroundColor(this.inputBg()).borderRadius(10)
-                      .stateEffect(false).enabled(!this.working() && s.id !== this.activeId)
-                      .onClick(() => this.switchSubscription(s.id))
-                    Button('更新', { type: ButtonType.Normal }).fontSize(12).height(36)
-                      .backgroundColor(this.inputBg()).fontColor(this.primary()).borderRadius(10).enabled(!this.working())
-                      .onClick(() => this.refreshSubscription(s.id))
-                    Button('删除', { type: ButtonType.Normal }).fontSize(12).height(36)
-                      .backgroundColor(Color.Transparent).fontColor(this.errorColor()).enabled(!this.working())
-                      .onClick(() => this.confirmRemove(s))
-                  }.width('100%')
-                  Text(s.nodeCount.toString() + ' 节点 · ' + s.groupCount.toString() + ' 分组 · ' + this.updatedAt(s))
-                    .fontSize(11).fontColor(this.secondary()).width('100%')
-                }.width('100%')
-              }, (s: Subscription) => s.id)
-              TextInput({ text: this.newUrl, placeholder: '粘贴订阅链接' }).fontSize(13)
-                .height(44).backgroundColor(this.inputBg()).fontColor(this.primary()).borderRadius(12)
-                .onChange((value: string) => { this.newUrl = value; })
-              Button(this.busy ? '正在处理…' : '添加并下载').width('100%').height(42).fontSize(13)
-                .backgroundColor('#087F5B').fontColor(Color.White).enabled(!this.working())
-                .onClick(() => this.addSubscription())
+            if (this.statusText.length > 0) {
+              Text(this.statusText)
+                .fontSize(11)
+                .fontColor(this.accent())
+                .width('100%')
+                .padding({ left: 4 })
             }
-          }.width('100%').padding(16).backgroundColor(this.cardBg()).borderRadius(18)
-
-          if (this.nodes.length > 0) {
-            Row({ space: 6 }) {
-              this.tabButton('策略分组', 0, this.groups.length)
-              this.tabButton('全部节点', 1, this.nodes.length)
-            }.width('100%').padding(4).backgroundColor(this.inputBg()).borderRadius(14)
-            TextInput({ text: this.query, placeholder: '搜索分组或节点' }).fontSize(13).height(42)
-              .backgroundColor(this.cardBg()).fontColor(this.primary()).borderRadius(12)
-                .onChange((value: string) => { this.query = value; this.visibleCount = 24; this.visibleGroups = 10; })
-            Row({ space: 8 }) {
-              Button(this.sortByDelay ? '延迟排序 ↑' : '订阅顺序', { type: ButtonType.Normal })
-                .height(36).fontSize(12).fontColor(this.primary()).backgroundColor(this.cardBg()).borderRadius(10)
-                .onClick(() => { this.sortByDelay = !this.sortByDelay; })
-              Blank()
-              Button(this.batchLabel.length > 0 ? '取消测速' : '全部测速', { type: ButtonType.Normal })
-                .height(36).fontSize(12).fontColor(this.accent()).backgroundColor(this.cardBg()).borderRadius(10)
-                .enabled(!this.working() && this.state === ProxyState.RUNNING)
-                .onClick(() => {
-                  if (this.batchLabel.length > 0) { this.cancelBatch(); }
-                  else { this.testNodes(this.filteredNodes(), '全部测速'); }
-                })
-            }.width('100%')
-            if (this.batchLabel.length > 0) {
-              Text(this.batchLabel + '  ' + this.completed.toString() + ' / ' + this.total.toString())
-                .fontSize(12).fontColor(this.accent()).width('100%')
-              Progress({ value: this.completed, total: Math.max(1, this.total), type: ProgressType.Linear }).color(this.accent()).width('100%')
-            }
-            if (this.tab === 0) {
-              // 分批渲染：26 个分组卡片（每张还有嵌套行）一次性布局，首帧会明显卡顿。
-              // 先出 10 个，剩下的用户滑到底再补 —— 和“全部节点”页签的处理方式一致。
-              ForEach(this.filteredGroups().slice(0, this.visibleGroups),
-                (group: ParsedGroup) => { this.groupCard(group) }, (g: ParsedGroup) => g.name)
-              if (this.filteredGroups().length > this.visibleGroups) {
-                Button('显示更多分组', { type: ButtonType.Normal }).height(40).fontSize(13)
-                  .backgroundColor(this.cardBg()).fontColor(this.accent()).stateEffect(false)
-                  .onClick(() => { this.visibleGroups += 10; })
-              }
-              if (this.filteredGroups().length === 0) { Text('没有匹配的分组').fontColor(this.secondary()).padding(20) }
+            this.segmentedBar()
+            if (this.section === 0) {
+              this.nodesSection()
             } else {
-              ForEach(this.filteredNodes().slice(0, this.visibleCount), (node: ParsedNode) => {
-                Row({ space: 10 }) {
-                  Column({ space: 5 }) {
-                    Text((this.selectedNode === node.name ? '●  ' : '') + node.name).fontSize(14)
-                      .fontColor(this.selectedNode === node.name ? this.accent() : this.primary()).maxLines(2)
-                    Text(node.type.toUpperCase()).fontSize(10).fontColor(this.secondary())
-                  }.alignItems(HorizontalAlign.Start).layoutWeight(1).onClick(() => this.choose('', node.name))
-                  this.delayButton(node.name)
-                }.width('100%').padding(16).backgroundColor(this.cardBg()).borderRadius(16)
-              }, (node: ParsedNode) => node.name)
-              if (this.filteredNodes().length > this.visibleCount) {
-                Button('显示更多', { type: ButtonType.Normal }).height(40).fontSize(13)
-                  .backgroundColor(this.cardBg()).fontColor(this.accent()).stateEffect(false)
-                  .onClick(() => { this.visibleCount += 24; })
-              }
-              if (this.filteredNodes().length === 0) { Text('没有匹配的节点').fontColor(this.secondary()).padding(20) }
+              this.subscriptionsSection()
+              this.smartSection()
+              this.diagnosticsSection()
             }
-          } else {
-            Text(this.loading ? '正在读取本地订阅…' : '添加订阅后即可选择策略与节点')
-              .fontSize(14).fontColor(this.secondary()).padding(24)
+            Blank().height(28)
           }
-          Blank().height(28)
-        }.width('100%').padding({ left: 16, right: 16 })
-      }.layoutWeight(1).scrollBar(BarState.Off)
-    }.width('100%').height('100%').backgroundColor(this.pageBg())
-  }
-  @Builder
-  tabButton(label: string, index: number, count: number) {
-    Button(label + ' ' + count.toString(), { type: ButtonType.Normal }).layoutWeight(1).height(38).fontSize(13)
-      .stateEffect(false)
-      .fontWeight(this.tab === index ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(this.tab === index ? this.accent() : this.secondary())
-      .backgroundColor(this.tab === index ? this.cardBg() : Color.Transparent).borderRadius(11)
-      .onClick(() => { if (this.tab !== index) { this.visibleCount = 24; this.visibleGroups = 10; this.tab = index; } })
+          .width('100%')
+          .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_SM })
+        }
+        .layoutWeight(1)
+        .scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.Spring)
+      }
+      .width('100%')
+      .height('100%')
+    }
+    .width('100%')
+    .height('100%')
   }
 }
