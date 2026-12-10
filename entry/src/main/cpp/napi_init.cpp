@@ -56,6 +56,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include "web_egress_gate.h"
 
 #include "napi/native_api.h"
 #include <hilog/log.h>
@@ -672,6 +673,41 @@ napi_value NormalizeSubscription(napi_env env, napi_callback_info info) {
     return MakeString(env, result);
 }
 
+napi_value WebEgressPort(napi_env env, napi_callback_info info) {
+    (void)info;
+    napi_value result = nullptr;
+    napi_create_int32(env, muse::EnsureWebEgressGate(), &result);
+    return result;
+}
+
+napi_value WebEgressBlock(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    bool handoff = false;
+    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    if (argc == 1) {
+        napi_get_value_bool(env, arg, &handoff);
+    }
+    muse::BlockWebEgressGate(handoff);
+    napi_value result = nullptr;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
+napi_value WebEgressRoute(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
+    int32_t port = -1;
+    int32_t networkId = 0;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    const bool valid = argc == 2 && napi_get_value_int32(env, args[0], &port) == napi_ok &&
+        napi_get_value_int32(env, args[1], &networkId) == napi_ok;
+    const bool opened = muse::OpenWebEgressGate(valid ? port : -1, networkId);
+    napi_value result = nullptr;
+    napi_get_boolean(env, opened, &result);
+    return result;
+}
+
 }  // namespace
 
 EXTERN_C_START
@@ -683,6 +719,9 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"coreStop", nullptr, CoreStop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"coreStatus", nullptr, CoreStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"normalizeSubscription", nullptr, NormalizeSubscription, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"webEgressPort", nullptr, WebEgressPort, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"webEgressBlock", nullptr, WebEgressBlock, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"webEgressRoute", nullptr, WebEgressRoute, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

@@ -7,12 +7,14 @@ include_directories(${NATIVERENDER_ROOT_PATH}
                     ${NATIVERENDER_ROOT_PATH}/include)
 
 # ArkTS imports this bridge as libmihomo.so.
-add_library(mihomo SHARED napi_init.cpp)
+add_library(mihomo SHARED napi_init.cpp web_egress_gate.cpp)
+target_compile_definitions(mihomo PRIVATE MUSE_OHOS_NETWORK_BINDING=1)
 
 # Link against the OHOS runtime libraries.
 target_link_libraries(mihomo PUBLIC
     libace_napi.z.so
     libhilog_ndk.z.so
+    libnet_connection.so
 )
 
 # ---------------------------------------------------------------------------
