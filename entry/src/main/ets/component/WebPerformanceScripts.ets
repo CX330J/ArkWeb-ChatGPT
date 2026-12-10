@@ -144,10 +144,20 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 【最后 3 条消息永不跳过（P1-9）】
   // 流式追加只发生在最新消息里；跳过它会让 content-visibility 和 token append
   // 抢同一帧布局。最新 3 条强制 visible，彻底消除这条竞态。
-  + 'style.textContent='
-  + '"nav [role=listitem],aside [role=listitem],[role=navigation] [role=listitem],'
-  + '[aria-roledescription=sortable],[data-sidebar-cycle-item],[data-pinned-content-tab-drop-key]{'
-  + 'content-visibility:auto;contain-intrinsic-block-size:auto 40px;}'
+  //
+  // 【侧栏行不再套 content-visibility（已回退）】
+  // 旧规则给 nav/aside 下的 listitem 统一加 content-visibility:auto + 40px 占位。
+  // 真机 + CDP 实测证明它会吃掉侧栏图标：ChatGPT 的文件夹/置顶图标是
+  // <svg><use href="/cdn/.../icons-xxx.svg#codex-icon-folder-light-16">，
+  // 引用的是**外部 sprite**。content-visibility:auto 让元素进入"跳过渲染"状态，
+  // 外部 <use> 的图标在首次绘制时不会被解析/绘制，于是项目行只剩文字、没有图标；
+  // 一旦用户滚动或触摸触发了重绘，图标又全部出现 —— 正是"项目下前几行图标缺失、
+  // 刷出来有误"的表现。A/B 实测：仅移除这条规则，图标立刻全部正常。
+  //
+  // 收益本来就不大：侧栏每行固定 ~37px、总条数有限，跳过的绘制面积远小于
+  // 长会话的消息区；而风险（图标丢失 + 40px 估高与实际 37px 不符导致滚动条抖动）
+  // 明显更大。消息区的减负仍然保留（见下一条 ready 规则），那才是真正的大头。
+  + 'style.textContent="'
   + '[data-ohos-render-skip=ready]:not(:focus-within){'
   + 'content-visibility:auto;contain-intrinsic-block-size:auto var(--ohos-block-size,600px);}'
   + 'main article:nth-last-child(-n+3),main [data-message-id]:nth-last-child(-n+3){'

@@ -1164,14 +1164,21 @@ struct WebComponent {
   }
 
   // 图片菜单构建器 - 直接包含 SaveButton
+  //
+  // 【为什么要改】旧实现是"100×45 的 Column + backgroundColor(Color.Black)"，
+  // 再叠一个被强制成 #000000 底色的 SaveButton：整块就是一块纯黑方块浮在网页上，
+  // 既不是系统菜单样式，深色主题下也完全看不出边界。用户看到的"右下角黑色区域"
+  // 就是它（长按图片时出现在手指附近）。
+  // 现在：容器改用 Muse 外壳的卡片底色 + 细边框（跟随深浅色），
+  // SaveButton 用主题前景色 + 透明底，整块不再是黑色。
   @Builder
   ImageMenuBuilder() {
     Column() {
       // 使用系统安全控件 SaveButton，点击直接保存
       SaveButton()
         .fontSize(14)
-        .fontColor('#FFFFFF')           // 深色字体
-        .backgroundColor('#000000')     // 浅灰背景
+        .fontColor(this.sysIsDark ? '#FFFFFF' : '#0D0D0D')
+        .backgroundColor(Color.Transparent)
         .width(100)
         .height(45)
         .onClick(async (event: ClickEvent, result: SaveButtonOnClickResult) => {
@@ -1189,7 +1196,9 @@ struct WebComponent {
         })
     }
     .width(100)
-    .backgroundColor(Color.Black)
+    // 与 Muse 外壳一致的卡片底 + 细边框，替掉原来的纯黑方块。
+    .backgroundColor(this.palette().bgCard)
+    .border({ width: 1, color: this.palette().border })
     .borderRadius(8)
     .shadow({
       radius: 10,
