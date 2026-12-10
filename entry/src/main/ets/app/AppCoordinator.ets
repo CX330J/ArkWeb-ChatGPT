@@ -53,7 +53,8 @@ import {
 } from '../contracts/UpdateContracts';
 import {
   fetchLatestGitHubRelease,
-  shouldAutoCheckUpdate
+  shouldAutoCheckUpdate,
+  UPDATE_CHECK_COOLDOWN_MS
 } from '../core/update/GitHubUpdateChecker';
 import {
   LastExitRequirement,
@@ -107,6 +108,7 @@ import {
 import { DownloadTaskUiState, WebLoadState } from '../contracts/WebContracts';
 import { ProfileRepository } from '../profiles/ProfileRepository';
 import { SessionIsolator } from '../profiles/SessionIsolator';
+import { WebEgressGate } from '../proxy/core/WebEgressGate';
 import {
   computePoolSignature,
   computeProxyGateView,
@@ -136,11 +138,16 @@ import {
   proxyTransitionFailed
 } from './ProxyLifecycleQueue';
 import {
+  AUTO_SCREEN_TARGET_ALIVE,
   buildNodeLookupIndexes,
+  DIRECT_PREWARM_BATCH_GAP_MS,
+  DIRECT_PREWARM_MAX_ROUNDS,
   MIN_ALIVE_AUTO_SCREEN_THRESHOLD,
   NodeLookupIndexes,
   ProxyManagerImpl,
-  resolveFrontNodeForCandidate
+  resolveFrontNodeForCandidate,
+  shouldAutoPrewarmDirectStandby,
+  shouldContinueDirectPrewarm
 } from '../proxy/core/ProxyManager';
 import { appLogger, redactSensitiveText } from '../core/logging/SafeLogger';
 import {
@@ -350,10 +357,27 @@ const DEFAULT_APP_VERSION: string = '1.0.0';
 
 /**
  * Delay before the one silent GitHub update check after bootstrap (ms).
- * Long enough that it never competes with the first paint, the HUKS restore
- * or the startup proxy acquisition.
+ * ~3 s: late enough that it never competes with the first paint, the HUKS
+ * restore or the startup proxy acquisition; the check itself is a quiet
+ * background request (zero toast unless a newer release is found).
  */
-const UPDATE_SILENT_CHECK_DELAY_MS: number = 5000;
+const UPDATE_SILENT_CHECK_DELAY_MS: number = 3000;
+
+/**
+ * Delay before the automatic DIRECT (直连) standby pre-warm after a cold
+ * start (ms). Late enough that the first paint, the HUKS restore and a
+ * startup proxy acquisition win the race; early enough that the node list
+ * lights up while the user is still on the first screen.
+ */
+const DIRECT_PREWARM_STARTUP_DELAY_MS: number = 2000;
+
+/**
+ * Delay before re-arming the automatic DIRECT pre-warm after the runtime
+ * transitions into IDLE (the user turned the proxy off). Short settle window
+ * so a rapid ON -> OFF toggle never starts a probe kernel for a runtime that
+ * is about to leave IDLE again.
+ */
+const DIRECT_PREWARM_TRANSITION_DELAY_MS: number = 800;
 
 /** One immutable UI snapshot pushed to the Index shell. */
 export interface AppUiSnapshot {
@@ -804,6 +828,9 @@ function copyProxySnapshot(source: ProxySnapshot): ProxySnapshot {
     lastError: source.lastError,
     verifiedExitReady: source.verifiedExitReady === true,
     gateReason: source.gateReason !== undefined ? source.gateReason : '',
+    networkTransitionPending: source.networkTransitionPending === true,
+    approvedDirectNetworkId: source.approvedDirectNetworkId !== undefined
+      ? source.approvedDirectNetworkId : 0,
     // Iter 40B: carry the monotonic pipelined route-switch tick through every
     // copy so the web host's @Watch sees an advancing value (undefined → 0).
     pipelinedSwitchTick: source.pipelinedSwitchTick !== undefined
@@ -1222,6 +1249,16 @@ export class AppCoordinator {
   /** One-shot silent update-check timer (-1 = disarmed). */
   private updateCheckTimerId: number = -1;
 
+  /** One-shot automatic DIRECT standby pre-warm timer (-1 = disarmed). */
+  private directPrewarmTimerId: number = -1;
+  /**
+   * Generation guard for the DIRECT pre-warm: every cancel / re-arm bumps it
+   * so an in-flight paced loop exits at its next await boundary.
+   */
+  private directPrewarmGeneration: number = 0;
+  /** True while the paced DIRECT pre-warm loop owns the probe kernel. */
+  private directPrewarmRunning: boolean = false;
+
   private snapshot: AppUiSnapshot = buildDefaultAppUiSnapshot();
   private listeners: Array<(snap: AppUiSnapshot) => void> = [];
 
@@ -1463,9 +1500,15 @@ export class AppCoordinator {
       this.initGate.complete();
       this.refreshGateView();
       this.publish();
-      // Non-blocking silent update check (cooldown-gated, 5 s after boot) so
-      // the first paint and the startup proxy acquisition are never delayed.
+      // Non-blocking silent update check (once-per-day cooldown, ~3 s after
+      // boot) so the first paint and the startup proxy acquisition are never
+      // delayed. Manual taps bypass the cooldown (checkForAppUpdate(true)).
       this.scheduleSilentUpdateCheck();
+      // Iter 54: automatic DIRECT (直连) standby pre-warm. ~2 s after
+      // bootstrap, if the runtime is (and stays) IDLE with fewer than 12
+      // confirmed-alive nodes, gently probe in the background until the
+      // 12-alive target is met — ArkWeb is never pointed at the probe kernel.
+      this.scheduleDirectPrewarm(DIRECT_PREWARM_STARTUP_DELAY_MS);
       // Boot the required proxy/chain now: the network watcher's initial
       // refreshNow() evaluates + applies automation (verified exit), while a
       // manual saved setting boots enable() directly. Either way the gate only
@@ -1780,6 +1823,15 @@ export class AppCoordinator {
       mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
     this.autoSelecting = this.proxyManager.isAutoSelecting();
     this.refreshProxyData();
+    // Iter 54: keep the automatic DIRECT pre-warm aligned with the runtime.
+    // Leaving IDLE (enable / mode transition / stop) invalidates any pending
+    // or in-flight pre-warm IMMEDIATELY; entering IDLE re-arms it once the
+    // runtime has settled (short delay, latest state re-read at fire time).
+    if (snap.state !== ProxyRuntimeState.IDLE) {
+      this.cancelDirectPrewarm();
+    } else if (previousState !== ProxyRuntimeState.IDLE) {
+      this.scheduleDirectPrewarm(DIRECT_PREWARM_TRANSITION_DELAY_MS);
+    }
     this.syncProxyRequirementFromRuntime();
     this.refreshGateView();
     this.syncBackgroundKeeper(snap.state);
@@ -2066,13 +2118,15 @@ export class AppCoordinator {
   }
 
   /**
-   * Arm the one-shot silent check. Fully non-blocking: the timer fires 5 s
-   * after bootstrap, only while the persisted 6-hour cooldown allows it, and
-   * a disposed coordinator is a no-op.
+   * Arm the one-shot silent check. Fully non-blocking: the timer fires ~3 s
+   * after bootstrap, only while the persisted 24-hour (once-per-day) cooldown
+   * allows it, and a disposed coordinator is a no-op. A manual 检查更新 tap
+   * goes through `checkForAppUpdate(true)` and bypasses this cooldown.
    */
   private scheduleSilentUpdateCheck(): void {
     this.clearUpdateCheckTimer();
-    if (!shouldAutoCheckUpdate(this.updateLastCheckedAt, Date.now())) {
+    if (!shouldAutoCheckUpdate(this.updateLastCheckedAt, Date.now(),
+      UPDATE_CHECK_COOLDOWN_MS)) {
       return;
     }
     this.updateCheckTimerId = setTimeout((): void => {
@@ -2230,6 +2284,18 @@ export class AppCoordinator {
   private refreshGateView(): void {
     const view: ProxyGateView = computeProxyGateView(this.initialized, this.proxyRequired,
       this.proxySnapshot, this.targetMode);
+    if (view.ready) {
+      if (!WebEgressGate.open(this.proxyRequired, this.proxySnapshot.mixedPort,
+        this.proxySnapshot.approvedDirectNetworkId !== undefined
+          ? this.proxySnapshot.approvedDirectNetworkId : 0)) {
+        view.ready = false;
+        view.statusText = '网络保护入口尚未就绪';
+        view.errorText = '已保持阻断，请重试连接';
+      }
+    } else if (this.proxySnapshot.networkTransitionPending !== true ||
+      this.proxySnapshot.state === ProxyRuntimeState.ERROR || !WebEgressGate.isWaitingForRoute()) {
+      WebEgressGate.block();
+    }
     this.proxyGateReady = view.ready;
     this.proxyGateStatusText = view.statusText;
     // P2-APP-9: the runtime error may embed a subscription URL / secret token;
@@ -3452,6 +3518,9 @@ export class AppCoordinator {
     // fail-closed requirement stays armed until disable() has actually driven
     // the runtime to IDLE (P1-12).
     if (enable) {
+      // Iter 54: a real proxy boot preempts the DIRECT standby pre-warm at
+      // once — never let a probe batch race the live tunnel's kernel/ports.
+      this.cancelDirectPrewarm();
       this.manualDirectIntent = false;
       this.manualDirectNetworkKey = '';
       this.proxyRequired = true;
@@ -3748,6 +3817,144 @@ export class AppCoordinator {
     if (probes > 0) {
       this.refreshProxyData();
       this.publish();
+    }
+  }
+
+  /**
+   * Iter 54: pure trigger for the automatic DIRECT (直连) standby pre-warm.
+   *
+   * True only when the silent-screen toggle is ON, the runtime is genuinely
+   * IDLE (never a STARTING/STOPPING/ERROR transition), a non-empty loaded
+   * pool exists, and fewer than AUTO_SCREEN_TARGET_ALIVE (12) nodes are
+   * CONFIRMED alive. The 10-node `MIN_ALIVE_AUTO_SCREEN_THRESHOLD` stays the
+   * automatic-screening trigger; 12 is the DIRECT pre-warm's stop target
+   * (inside the requested 10–15 usable-node band).
+   */
+  private shouldStartDirectPrewarm(): boolean {
+    return shouldAutoPrewarmDirectStandby(
+      this.filterConfig.autoSilentScreen !== false,
+      this.proxySnapshot.state,
+      this.proxyManager.getLoadedNodes().length,
+      this.proxyManager.getLiveAliveNodeCount(),
+      AUTO_SCREEN_TARGET_ALIVE);
+  }
+
+  /**
+   * Arm ONE automatic DIRECT standby pre-warm. Non-blocking and idempotent:
+   * a pending timer or a running loop absorbs the request, and every live
+   * state read happens when the timer FIRES (never at arm time), so a fast
+   * enable / mode change after scheduling simply makes it a no-op.
+   */
+  private scheduleDirectPrewarm(delayMs: number): void {
+    if (this.disposed || !this.initialized || !this.pageVisible) {
+      return;
+    }
+    if (this.directPrewarmTimerId !== -1 || this.directPrewarmRunning) {
+      return;
+    }
+    if (!this.shouldStartDirectPrewarm()) {
+      return;
+    }
+    const generation: number = ++this.directPrewarmGeneration;
+    this.directPrewarmTimerId = setTimeout((): void => {
+      this.directPrewarmTimerId = -1;
+      this.runDirectStandbyPrewarm(generation).catch((err: Object): void => {
+        CoreServices.logger.warn(TAG,
+          'direct standby pre-warm failed: ' + this.errText(err));
+      });
+    }, delayMs);
+  }
+
+  /**
+   * Invalidate any pending / in-flight DIRECT pre-warm. Bumping the
+   * generation makes the paced loop exit at its next await boundary; it never
+   * touches the probe kernel itself (the manager's lifecycle entry points and
+   * the 60 s standby idle timer own that teardown).
+   */
+  private cancelDirectPrewarm(): void {
+    this.directPrewarmGeneration++;
+    if (this.directPrewarmTimerId !== -1) {
+      clearTimeout(this.directPrewarmTimerId);
+      this.directPrewarmTimerId = -1;
+    }
+  }
+
+  /**
+   * Iter 54: automatic DIRECT (直连) standby pre-warm.
+   *
+   * Boots the probe-only mihomo kernel via `ensureStandbyProbeKernelReady()`
+   * (ArkWeb is NEVER pointed at it — browsing stays 100% direct), then steps
+   * gentle ≤2-probe silent batches every ~1.5 s until
+   * AUTO_SCREEN_TARGET_ALIVE (12) nodes are confirmed alive or the bounded
+   * round budget is spent. Each batch re-projects `measuredDelays` and
+   * publishes, so NodeExplorerView lights up live. Once the last batch
+   * finishes, the 60 s standby idle timer tears the probe kernel down
+   * automatically.
+   *
+   * Cancellation: the generation guard covers dispose / enable / mode changes
+   * / backgrounding; every round re-checks the pure trigger (IDLE + toggle +
+   * loaded pool + alive target) and `pageVisible`.
+   */
+  private async runDirectStandbyPrewarm(generation: number): Promise<void> {
+    if (this.disposed || generation !== this.directPrewarmGeneration ||
+      !this.pageVisible) {
+      return;
+    }
+    if (!this.shouldStartDirectPrewarm()) {
+      return;
+    }
+    this.directPrewarmRunning = true;
+    let probed: number = 0;
+    try {
+      const ready: boolean = await this.proxyManager.ensureStandbyProbeKernelReady();
+      if (!ready || this.disposed || generation !== this.directPrewarmGeneration) {
+        return;
+      }
+      for (let round = 0; round < DIRECT_PREWARM_MAX_ROUNDS; round++) {
+        if (this.disposed || generation !== this.directPrewarmGeneration ||
+          !this.pageVisible) {
+          return;
+        }
+        if (!shouldContinueDirectPrewarm(this.proxyManager.getLiveAliveNodeCount(),
+          AUTO_SCREEN_TARGET_ALIVE, round, DIRECT_PREWARM_MAX_ROUNDS)) {
+          break;
+        }
+        if (!this.shouldStartDirectPrewarm()) {
+          break;
+        }
+        if (round > 0) {
+          // ~1.5 s between batches: the probe kernel and the live route are
+          // never hammered, and a user action has a full window to cancel.
+          await this.pauseProxyTransition(DIRECT_PREWARM_BATCH_GAP_MS);
+          if (this.disposed || generation !== this.directPrewarmGeneration ||
+            !this.pageVisible) {
+            return;
+          }
+          if (!this.shouldStartDirectPrewarm()) {
+            break;
+          }
+        }
+        const probes: number = await this.proxyManager.runDirectPrewarmBatch(
+          AUTO_SCREEN_TARGET_ALIVE);
+        probed += probes;
+        // Live refresh: the manager already mirrored every sample into
+        // `measuredDelays`; re-project and publish so the node rows repaint
+        // after EACH batch, not only when the whole pre-warm ends.
+        this.refreshProxyData();
+        this.publish();
+        if (probes === 0) {
+          // Cycle exhausted / offline / busy / policy drift: stop gently.
+          break;
+        }
+      }
+    } finally {
+      this.directPrewarmRunning = false;
+    }
+    if (probed > 0) {
+      CoreServices.logger.info(TAG, 'direct standby pre-warm: probed=' +
+        probed.toString() + ' alive=' +
+        this.proxyManager.getLiveAliveNodeCount().toString() + '/' +
+        AUTO_SCREEN_TARGET_ALIVE.toString());
     }
   }
 
@@ -4670,6 +4877,9 @@ export class AppCoordinator {
     // Optimistic projection: the toggle/save reflects the user's action in
     // the same frame; the queue serializes persistence + kernel apply behind
     // any in-flight transition and coalesces rapid repeated saves latest-wins.
+    // Iter 54: a chain/mode switch invalidates the DIRECT pre-warm at once —
+    // its standby kernel was built for the OLD topology.
+    this.cancelDirectPrewarm();
     this.chainConfig = next;
     const requestSeq: number = ++this.chainSaveRequestSeq;
     this.chainSaving = true;
@@ -6146,6 +6356,10 @@ export class AppCoordinator {
 
   onPageHide(): void {
     this.pageVisible = false;
+    // Iter 54: a backgrounded app stops the DIRECT standby pre-warm at once
+    // (no probe traffic while hidden; the 60 s standby idle timer then tears
+    // the probe-only kernel down).
+    this.cancelDirectPrewarm();
     // Background cadence: 90 s sticky heartbeat (low battery/CPU load).
     this.proxyManager.setAppForeground(false);
     // A hidden page has no visible counters: stop polling the controller.
@@ -6249,6 +6463,8 @@ export class AppCoordinator {
     this.disposed = true;
     // A silent update check must never fire after teardown.
     this.clearUpdateCheckTimer();
+    // No DIRECT standby pre-warm may outlive the coordinator either.
+    this.cancelDirectPrewarm();
     // Memory pressure must never reach a dead coordinator.
     this.clearBfCacheRelax();
     // P2-6 / Iter 16D: no idle prefetch timer may outlive the coordinator.

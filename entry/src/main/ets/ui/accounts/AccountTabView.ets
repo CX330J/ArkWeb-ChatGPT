@@ -555,12 +555,19 @@ export struct AccountTabView {
   /**
    * Fixed bottom action bar: 新建账号 (primary) / 无痕浏览 / 指纹自检.
    *
-   * All three buttons share ONE HarmonyOS 7 capsule morphology — full-pill
-   * radius, 38vp height, 12fp medium label, official `sys.symbol.*` vector
-   * icon + text inside a strictly centered `Row({ space: 5 })`. 新建账号
-   * carries the tonal accent pill (primarySoft fill + accent ink + accent
-   * hairline); the other two use the elevated card surface with a neutral
-   * hairline border.
+   * All three buttons are `ButtonType.Capsule` sharing ONE HarmonyOS 7
+   * capsule morphology — full-pill 19vp radius on a 38vp height, 12fp
+   * medium label, official `sys.symbol.*` vector icon + text inside a
+   * strictly centered `Row({ space: 5 })`. 新建账号 carries the tonal
+   * accent pill (primarySoft fill + accent ink + accent hairline); the
+   * other two use the elevated card surface with a neutral hairline
+   * border.
+   *
+   * API 26 bug guard: `.border()` WITHOUT `radius` after `.borderRadius()`
+   * silently resets the shape to sharp corners. Every pill therefore puts
+   * `radius: 19` on `.border()` itself AND re-asserts `.borderRadius(19)`
+   * after `.border()` + `.clip(true)`, so fill, hairline and press ripple
+   * all render as one smooth pill.
    *
    * The 32vp bottom padding keeps the whole bar safely ABOVE the gesture
    * home indicator ("小白条"), so no pill ever overlaps the system bar.
@@ -574,7 +581,7 @@ export struct AccountTabView {
         .color(this.palette().border)
 
       Row({ space: 8 }) {
-        Button({ type: ButtonType.Normal, stateEffect: true }) {
+        Button({ type: ButtonType.Capsule, stateEffect: true }) {
           Row({ space: 5 }) {
             SymbolGlyph($r('sys.symbol.person_badge_plus'))
               .fontSize(FONT_SECTION)
@@ -591,10 +598,14 @@ export struct AccountTabView {
         }
         .backgroundColor(this.pillAccentSurface())
         .height(38)
-        .borderRadius(RADIUS_PILL)
         .layoutWeight(1)
         .padding({ left: 0, right: 0 })
-        .border({ width: CARD_BORDER, color: this.pillAccentBorder() })
+        // API 26: a border WITHOUT radius resets borderRadius to sharp
+        // corners, so the radius must ride on `.border` itself and the
+        // final `.borderRadius` must come after `.border` + `.clip`.
+        .border({ width: CARD_BORDER, color: this.pillAccentBorder(), radius: 19 })
+        .clip(true)
+        .borderRadius(19)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           // NOT routed through dispatchAccountIntent: creating an account is
@@ -605,7 +616,7 @@ export struct AccountTabView {
         })
         .accessibilityText('新建独立美区账号')
 
-        Button({ type: ButtonType.Normal, stateEffect: true }) {
+        Button({ type: ButtonType.Capsule, stateEffect: true }) {
           Row({ space: 5 }) {
             SymbolGlyph($r('sys.symbol.eye_slash'))
               .fontSize(FONT_SECTION)
@@ -622,10 +633,13 @@ export struct AccountTabView {
         }
         .backgroundColor(this.palette().bgElevated)
         .height(38)
-        .borderRadius(RADIUS_PILL)
         .layoutWeight(1)
         .padding({ left: 0, right: 0 })
-        .border({ width: CARD_BORDER, color: this.palette().border })
+        // Same API 26 rule as 新建账号: radius on `.border` + final
+        // `.borderRadius` AFTER `.border`/`.clip`, else corners go sharp.
+        .border({ width: CARD_BORDER, color: this.palette().border, radius: 19 })
+        .clip(true)
+        .borderRadius(19)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           this.dispatchAccountIntent('__incognito__', (): void => {
@@ -634,7 +648,7 @@ export struct AccountTabView {
         })
         .accessibilityText('打开无痕会话')
 
-        Button({ type: ButtonType.Normal, stateEffect: true }) {
+        Button({ type: ButtonType.Capsule, stateEffect: true }) {
           Row({ space: 5 }) {
             SymbolGlyph($r('sys.symbol.checkmark_shield'))
               .fontSize(FONT_SECTION)
@@ -651,10 +665,13 @@ export struct AccountTabView {
         }
         .backgroundColor(this.palette().bgElevated)
         .height(38)
-        .borderRadius(RADIUS_PILL)
         .layoutWeight(1)
         .padding({ left: 0, right: 0 })
-        .border({ width: CARD_BORDER, color: this.palette().border })
+        // Same API 26 rule as 新建账号: radius on `.border` + final
+        // `.borderRadius` AFTER `.border`/`.clip`, else corners go sharp.
+        .border({ width: CARD_BORDER, color: this.palette().border, radius: 19 })
+        .clip(true)
+        .borderRadius(19)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           this.onOpenSelfTest();
