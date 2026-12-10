@@ -323,6 +323,10 @@ export interface ProxySnapshot {
   verifiedExitReady?: boolean;
   /** Human-readable reason the gate is still closed (empty when ready). */
   gateReason?: string;
+  /** Raw network change has blocked native sockets; policy/exit not settled. */
+  networkTransitionPending?: boolean;
+  /** DIRECT sockets/DNS stay bound to this approved OS network, never netId 0. */
+  approvedDirectNetworkId?: number;
   /**
    * Monotonic counter of pipelined-background-verification MID-LOAD route
    * switches (Iter 40B).
