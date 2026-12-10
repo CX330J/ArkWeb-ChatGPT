@@ -3643,9 +3643,43 @@ export class AppCoordinator {
     }
   }
 
+  /**
+   * Iter 53: DIRECT-mode standby probe admission.
+   *
+   * In DIRECT (直连) mode the runtime is IDLE with NO ArkWeb proxy override, so
+   * probing used to be refused outright and the node list stayed stuck at
+   * `暂无可用节点（尚未测速）`. Standby boots a probe-only mihomo kernel (the
+   * ArkWeb override is NEVER applied) so real latencies can be measured and
+   * the best route pre-warmed before the user switches to cellular.
+   *
+   * Returns true when the caller may proceed. `blockedMessage` is the honest
+   * reason shown for a lifecycle transition / ERROR runtime; a DIRECT standby
+   * failure gets its own explicit reason.
+   */
+  private async ensureProbeAdmission(blockedMessage: string): Promise<boolean> {
+    const state: ProxyRuntimeState = this.proxySnapshot.state;
+    if (state === ProxyRuntimeState.RUNNING) {
+      return true;
+    }
+    if (state !== ProxyRuntimeState.IDLE) {
+      this.toast(blockedMessage);
+      return false;
+    }
+    const ready: boolean = await this.proxyManager.ensureStandbyProbeKernelReady();
+    if (!ready) {
+      this.toast('暂无可测速订阅或内核启动失败');
+      return false;
+    }
+    // Only claim standby when the probe-only kernel is ACTUALLY the thing
+    // that answered (a real boot may have won the race while we awaited).
+    if (this.proxyManager.isStandbyProbeActive()) {
+      this.toast('直连待机测速中（浏览仍保持直连）…');
+    }
+    return true;
+  }
+
   async pingSingleNode(nodeName: string): Promise<void> {
-    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
-      this.toast('请先开启代理再测速');
+    if (!await this.ensureProbeAdmission('请先开启代理再测速')) {
       return;
     }
     // Iter 51: EVERY loaded node is freely probeable. ProxyManager.pingNode
@@ -3679,9 +3713,11 @@ export class AppCoordinator {
    * `立即筛查测速`). One gentle bounded pass through ProxyManager; the UI
    * refresh picks up every measured delay and the alive count.
    */
-  triggerSilentPoolScreenNow(): void {
-    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
-      this.toast('请先开启代理再筛查');
+  async triggerSilentPoolScreenNow(): Promise<void> {
+    // DIRECT mode: boot the probe-only standby kernel first, then run the
+    // gentle ≤2-concurrency screen so the node list populates without ever
+    // routing ArkWeb through the kernel.
+    if (!await this.ensureProbeAdmission('请先开启代理再筛查')) {
       return;
     }
     this.proxyManager.triggerSilentPoolScreenNow().then((probes: number): void => {
@@ -3695,13 +3731,33 @@ export class AppCoordinator {
     });
   }
 
+  /**
+   * Iter 53: after a subscription refresh in DIRECT mode, silently pre-warm a
+   * bounded probe pass so measured latencies / the best route are remembered
+   * even while browsing stays 100% direct. Best-effort: no toast storm.
+   */
+  private async kickStandbyPoolScreenQuiet(): Promise<void> {
+    if (this.proxySnapshot.state !== ProxyRuntimeState.IDLE) {
+      return;
+    }
+    const ready: boolean = await this.proxyManager.ensureStandbyProbeKernelReady();
+    if (!ready) {
+      return;
+    }
+    const probes: number = await this.proxyManager.triggerSilentPoolScreenNow();
+    if (probes > 0) {
+      this.refreshProxyData();
+      this.publish();
+    }
+  }
+
   async batchPingVisibleNodes(): Promise<void> {
     if (this.batchTesting) {
       return;
     }
-    // Failed pings against a stopped kernel are pure noise: gate first.
-    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
-      this.toast('请先开启代理再测速');
+    // Failed pings against a stopped kernel are pure noise: gate first. A
+    // DIRECT-mode standby kernel makes the pass valid without routing ArkWeb.
+    if (!await this.ensureProbeAdmission('请先开启代理再测速')) {
       return;
     }
     // DOUBLE-TAP GUARD: hold `batchTesting` BEFORE the first await. The old
@@ -4089,11 +4145,22 @@ export class AppCoordinator {
       // summary cannot prove that a cache exists for every provider).
       this.toast(formatBatchRefreshSummary(summary.succeeded, summary.total));
       this.publish();
+      if (summary.succeeded > 0) {
+        // Direct mode: pre-warm a bounded probe pass after fresh nodes arrive.
+        this.kickStandbyPoolScreenQuiet().catch((err: Object): void => {
+          CoreServices.logger.warn(TAG, 'standby pool pre-warm failed: ' + this.errText(err));
+        });
+      }
       return;
     }
     const active: SubscriptionRecord | null = subs.getActive();
     if (active !== null) {
       await this.refreshSubscription(active.id);
+      // Direct mode: let a fresh subscription's nodes light up without the
+      // user having to open the node list first.
+      this.kickStandbyPoolScreenQuiet().catch((err: Object): void => {
+        CoreServices.logger.warn(TAG, 'standby pool pre-warm failed: ' + this.errText(err));
+      });
     }
   }
 
@@ -4856,8 +4923,14 @@ export class AppCoordinator {
     }
     // P1-APP-2: every screening phase probes the live kernel. A stopped
     // runtime would fail every probe and wrongly mark the whole pool dead.
-    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
-      this.toast('请先开启代理再筛查');
+    // Iter 53: in DIRECT mode a probe-only standby kernel is booted first, so
+    // screening works while ArkWeb browsing stays 100% direct.
+    if (!await this.ensureProbeAdmission('请先开启代理再筛查')) {
+      return;
+    }
+    // A concurrent tap may have started screening while the standby kernel
+    // booted: never run two pipelines at once.
+    if (this.screeningActive) {
       return;
     }
     // Iter 51: screen the EXACT draft the user is looking at (including the

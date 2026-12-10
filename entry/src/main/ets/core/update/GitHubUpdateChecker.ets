@@ -1,18 +1,27 @@
 /**
  * GitHubUpdateChecker.ets — privacy-safe GitHub Releases update checker.
  *
- * Fetches `repos/CX330J/ArkWeb-ChatGPT/releases/latest`, normalizes the release
- * (tag/version/title/notes/published date/release page/.hap asset) and
- * compares it with the installed app version using a dependency-free semver
- * comparison. The network call routes through the local mihomo mixed port
- * when `proxyPort > 0`, otherwise it goes direct.
+ * Resolves the latest published release (tag/version/title/notes/published
+ * date/release page/.hap asset) and compares it with the installed app
+ * version using a dependency-free semver comparison. The network call routes
+ * through the local mihomo mixed port when `proxyPort > 0`, otherwise direct.
  *
- * ZERO-RATE-LIMIT FALLBACK: unauthenticated `api.github.com` allows only 60
- * requests/hour per IP, and shared proxy exit IPs exhaust that instantly
- * (HTTP 403/429). When the REST call is rate-limited, unparsable or otherwise
- * unavailable, the checker transparently falls back to the public
- * `releases.atom` feed (ZERO API quota), parsed by `parseGitHubReleasesAtom`.
- * ERROR is returned only when BOTH endpoints fail.
+ * FOUR-TIER ZERO-RATE-LIMIT CHAIN: unauthenticated `api.github.com` allows
+ * only 60 requests/hour per IP, and shared proxy exit IPs exhaust that
+ * instantly (HTTP 403/429). A direct connection from Mainland China is also
+ * unreliable. The checker therefore walks these sources in order and returns
+ * the FIRST usable answer (UP_TO_DATE or AVAILABLE), stamping `lastCheckedAt`:
+ *
+ *   1. `cdn.jsdelivr.net/gh/.../release.json`   — CDN manifest, no API quota
+ *   2. `fastly.jsdelivr.net/gh/.../release.json` — same file, second edge
+ *   3. `github.com/.../releases.atom`           — public feed, no API quota
+ *   4. `github.com/.../releases/latest` with `Accept: application/json`
+ *      — web-frontend JSON, no REST quota
+ *   5. `api.github.com/repos/.../releases/latest` — standard REST fallback
+ *
+ * ERROR is returned ONLY when every source fails. The CDN tiers read the
+ * hand-maintained `release.json` at the repo root, so a release is announced
+ * by updating that file alongside the GitHub Release.
  *
  * Every failure mode (timeout, offline, rate limit, HTTP 404 no-release-yet,
  * malformed payload) resolves to an `AppUpdateState` — this module NEVER
@@ -50,10 +59,30 @@ export const GITHUB_RELEASES_PAGE_URL: string =
  * Public Atom feed of the repository releases. Served by `github.com` (NOT
  * `api.github.com`), so it carries ZERO REST API rate-limit quota and keeps
  * working from shared proxy exit IPs that already exhausted the 60 req/h
- * unauthenticated API budget.
+ * unauthenticated API budget. Tier 3 of the update chain.
  */
 export const GITHUB_RELEASES_ATOM_URL: string =
   'https://github.com/CX330J/ArkWeb-ChatGPT/releases.atom';
+
+/**
+ * Tier 1: jsDelivr CDN copy of the repo-root `release.json` manifest. No API
+ * quota at all, and reachable from Mainland China without a proxy, so it is
+ * the primary source for DIRECT-mode users.
+ */
+export const GITHUB_MANIFEST_JSDELIVR_URL: string =
+  'https://cdn.jsdelivr.net/gh/CX330J/ArkWeb-ChatGPT@main/release.json';
+
+/** Tier 2: same `release.json`, served by the Fastly-backed jsDelivr edge. */
+export const GITHUB_MANIFEST_FASTLY_URL: string =
+  'https://fastly.jsdelivr.net/gh/CX330J/ArkWeb-ChatGPT@main/release.json';
+
+/**
+ * Tier 4: GitHub web frontend JSON. Requesting the HTML releases page with
+ * `Accept: application/json` yields `{"tag_name":"v1.0.0", ...}` and carries
+ * ZERO REST API quota (it is the web UI, not `api.github.com`).
+ */
+export const GITHUB_WEB_LATEST_URL: string =
+  'https://github.com/CX330J/ArkWeb-ChatGPT/releases/latest';
 
 /** Silent auto-check cooldown: 6 hours. */
 export const UPDATE_CHECK_COOLDOWN_MS: number = 6 * 60 * 60 * 1000;
@@ -91,6 +120,22 @@ interface GitHubReleaseJson {
   html_url?: string;
   draft?: boolean;
   assets?: Array<GitHubReleaseAssetJson | null>;
+}
+
+/**
+ * Shape of the repo-root `release.json` manifest served by the CDN tiers.
+ * Every field optional: the file is untrusted input from a remote edge.
+ */
+interface ReleaseManifestJson {
+  tagName?: string;
+  version?: string;
+  title?: string;
+  notes?: string;
+  publishedAt?: string;
+  htmlUrl?: string;
+  hapAssetName?: string;
+  hapDownloadUrl?: string;
+  hapSizeBytes?: number;
 }
 
 /** Normalized `.hap` asset selection. */
@@ -483,6 +528,144 @@ export function parseGitHubReleasePayload(rawJson: string,
   return state;
 }
 
+/**
+ * Parses the repo-root `release.json` manifest (Tiers 1–2) into an
+ * AppUpdateState.
+ *
+ * - Empty body / malformed JSON / non-object -> ERROR (never throws).
+ * - A manifest without a usable tag AND without a version -> UP_TO_DATE with
+ *   no release (fail safe: a shapeless manifest must never offer a download).
+ * - `htmlUrl` and `hapDownloadUrl` are allowlisted; anything outside
+ *   `https://github.com/` / `https://objects.githubusercontent.com/` is
+ *   dropped (release page falls back to the known-good releases page, an
+ *   unsafe asset URL is discarded entirely).
+ * - `hasUpdate = compareSemver(version, currentVersion) > 0`.
+ *
+ * Pure: `lastCheckedAt` is left at 0; the network fetcher stamps it after a
+ * successful response.
+ */
+export function parseReleaseManifestJson(rawJson: string,
+  currentVersion: string): AppUpdateState {
+  const state: AppUpdateState = buildDefaultAppUpdateState(currentVersion);
+  const text: string = rawJson.trim();
+  if (text.length === 0) {
+    state.status = UpdateCheckStatus.ERROR;
+    state.errorMessage = MSG_EMPTY_BODY;
+    return state;
+  }
+  let parsed: ReleaseManifestJson | null = null;
+  try {
+    parsed = JSON.parse(text) as ReleaseManifestJson;
+  } catch (err) {
+    state.status = UpdateCheckStatus.ERROR;
+    state.errorMessage = MSG_PARSE_FAILED;
+    return state;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    state.status = UpdateCheckStatus.ERROR;
+    state.errorMessage = MSG_PARSE_FAILED;
+    return state;
+  }
+  const versionRaw: string = normalizeVersionTag(readJsonString(parsed.version));
+  let tagName: string = readJsonString(parsed.tagName).trim();
+  if (tagName.length === 0 && versionRaw.length > 0) {
+    // Hand-maintained manifest: tolerate a missing tag by deriving it from the
+    // declared version (the canonical GitHub tag convention is `v<version>`).
+    tagName = 'v' + versionRaw;
+  }
+  if (tagName.length === 0) {
+    state.status = UpdateCheckStatus.UP_TO_DATE;
+    return state;
+  }
+  const version: string = versionRaw.length > 0
+    ? versionRaw : normalizeVersionTag(tagName);
+  const title: string = readJsonString(parsed.title).trim();
+  const htmlUrlRaw: string = readJsonString(parsed.htmlUrl).trim();
+  const publishedAt: string = readJsonString(parsed.publishedAt).trim();
+  const notes: string = readJsonString(parsed.notes);
+  const hapAssetNameRaw: string = readJsonString(parsed.hapAssetName).trim();
+  const hapDownloadUrlRaw: string = readJsonString(parsed.hapDownloadUrl).trim();
+  const hapDownloadUrl: string = isAllowedGitHubUrl(hapDownloadUrlRaw)
+    ? hapDownloadUrlRaw : '';
+  const release: AppUpdateReleaseInfo = {
+    tagName: tagName,
+    version: version,
+    title: title.length > 0 ? title : tagName,
+    notes: notes,
+    publishedAt: publishedAt,
+    htmlUrl: isAllowedGitHubUrl(htmlUrlRaw) ? htmlUrlRaw : GITHUB_RELEASES_PAGE_URL,
+    hapAssetName: hapDownloadUrl.length > 0 ? hapAssetNameRaw : '',
+    hapDownloadUrl: hapDownloadUrl,
+    hapSizeBytes: hapDownloadUrl.length > 0 ? readJsonSize(parsed.hapSizeBytes) : 0
+  };
+  state.release = release;
+  state.hasUpdate = compareSemver(version, currentVersion) > 0;
+  state.status = state.hasUpdate
+    ? UpdateCheckStatus.AVAILABLE : UpdateCheckStatus.UP_TO_DATE;
+  return state;
+}
+
+/**
+ * Parses the GitHub web-frontend JSON (Tier 4) into an AppUpdateState.
+ *
+ * `github.com/.../releases/latest` with `Accept: application/json` returns a
+ * slim payload — `{"tag_name":"v1.0.0", "update_url":"/owner/repo/..."}` — and
+ * carries ZERO REST API quota. It lists no notes, date or assets, so the
+ * canonical release page and `.hap` URLs are built from the tag using the
+ * repository's release naming convention (same as the Atom parser).
+ *
+ * - Empty body / malformed JSON / non-object -> ERROR (never throws).
+ * - Missing tag -> UP_TO_DATE with no release (fail safe).
+ */
+export function parseGitHubWebLatestJson(rawJson: string,
+  currentVersion: string): AppUpdateState {
+  const state: AppUpdateState = buildDefaultAppUpdateState(currentVersion);
+  const text: string = rawJson.trim();
+  if (text.length === 0) {
+    state.status = UpdateCheckStatus.ERROR;
+    state.errorMessage = MSG_EMPTY_BODY;
+    return state;
+  }
+  let parsed: GitHubReleaseJson | null = null;
+  try {
+    parsed = JSON.parse(text) as GitHubReleaseJson;
+  } catch (err) {
+    state.status = UpdateCheckStatus.ERROR;
+    state.errorMessage = MSG_PARSE_FAILED;
+    return state;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    state.status = UpdateCheckStatus.ERROR;
+    state.errorMessage = MSG_PARSE_FAILED;
+    return state;
+  }
+  const tagName: string = readJsonString(parsed.tag_name).trim();
+  if (tagName.length === 0) {
+    state.status = UpdateCheckStatus.UP_TO_DATE;
+    return state;
+  }
+  const version: string = normalizeVersionTag(tagName);
+  const title: string = readJsonString(parsed.name).trim();
+  const hapAssetName: string = 'ArkWeb-ChatGPT-' + tagName + '-unsigned.hap';
+  const release: AppUpdateReleaseInfo = {
+    tagName: tagName,
+    version: version,
+    title: title.length > 0 ? title : tagName,
+    notes: readJsonString(parsed.body),
+    publishedAt: readJsonString(parsed.published_at).trim(),
+    htmlUrl: 'https://github.com/' + GITHUB_UPDATE_REPO + '/releases/tag/' + tagName,
+    hapAssetName: hapAssetName,
+    hapDownloadUrl: 'https://github.com/' + GITHUB_UPDATE_REPO + '/releases/download/'
+      + tagName + '/' + hapAssetName,
+    hapSizeBytes: 0
+  };
+  state.release = release;
+  state.hasUpdate = compareSemver(version, currentVersion) > 0;
+  state.status = state.hasUpdate
+    ? UpdateCheckStatus.AVAILABLE : UpdateCheckStatus.UP_TO_DATE;
+  return state;
+}
+
 // --------------------------------------------------------------------------
 // Atom feed parsing (`releases.atom` — zero API rate-limit quota)
 // --------------------------------------------------------------------------
@@ -802,23 +985,164 @@ async function requestText(url: string, accept: string,
 }
 
 /**
+ * One entry of the four-tier update chain. `isManifest` picks the manifest
+ * parser (Tiers 1–2), otherwise the standard GitHub-release parser is used.
+ */
+interface UpdateSource {
+  url: string;
+  accept: string;
+  isManifest: boolean;
+}
+
+/** Outcome of walking the whole chain (first usable answer wins). */
+interface ChainOutcome {
+  /** Non-null when a source produced UP_TO_DATE or AVAILABLE. */
+  state: AppUpdateState | null;
+  /** True when any source was rate-limited (403/429). */
+  rateLimited: boolean;
+  /** True when at least one source answered with a transport failure. */
+  sawTransportFailure: boolean;
+  /** True when at least one source answered HTTP 200 with an unparsable body. */
+  sawUnparsableBody: boolean;
+  /** True when at least one source answered HTTP 404 (no release published). */
+  sawNotFound: boolean;
+  /** Last non-zero HTTP status seen, for the generic error message. */
+  lastStatusCode: number;
+}
+
+/**
+ * Ordered source list for the zero-rate-limit chain:
+ *  1. jsDelivr CDN manifest (CN-direct friendly)
+ *  2. Fastly jsDelivr manifest (second edge)
+ *  3. `releases.atom` public feed
+ *  4. GitHub web-frontend JSON (`Accept: application/json`)
+ *  5. Standard REST API fallback
+ */
+function buildUpdateSources(): Array<UpdateSource> {
+  const sources: Array<UpdateSource> = [];
+  const manifest: UpdateSource = {
+    url: GITHUB_MANIFEST_JSDELIVR_URL,
+    accept: 'application/json',
+    isManifest: true
+  };
+  sources.push(manifest);
+  const fastly: UpdateSource = {
+    url: GITHUB_MANIFEST_FASTLY_URL,
+    accept: 'application/json',
+    isManifest: true
+  };
+  sources.push(fastly);
+  const atom: UpdateSource = {
+    url: GITHUB_RELEASES_ATOM_URL,
+    accept: 'application/atom+xml, application/xml;q=0.9, */*;q=0.8',
+    isManifest: false
+  };
+  sources.push(atom);
+  const web: UpdateSource = {
+    url: GITHUB_WEB_LATEST_URL,
+    accept: 'application/json',
+    isManifest: false
+  };
+  sources.push(web);
+  const rest: UpdateSource = {
+    url: GITHUB_LATEST_RELEASE_API,
+    accept: 'application/vnd.github+json',
+    isManifest: false
+  };
+  sources.push(rest);
+  return sources;
+}
+
+/** Picks the parser matching one source and normalizes an ERROR result. */
+function parseSourceBody(source: UpdateSource, body: string,
+  currentVersion: string): AppUpdateState {
+  if (source.isManifest) {
+    return parseReleaseManifestJson(body, currentVersion);
+  }
+  if (source.url === GITHUB_RELEASES_ATOM_URL) {
+    return parseGitHubReleasesAtom(body, currentVersion);
+  }
+  if (source.url === GITHUB_WEB_LATEST_URL) {
+    return parseGitHubWebLatestJson(body, currentVersion);
+  }
+  return parseGitHubReleasePayload(body, currentVersion);
+}
+
+/**
+ * Walks the four-tier chain, returning the FIRST source that yields a usable
+ * state (UP_TO_DATE or AVAILABLE). `state === null` means every source failed.
+ *
+ * A 404 does NOT short-circuit: the CDN manifest may simply not be published
+ * yet while the GitHub release exists, so the chain keeps walking. A 404 is
+ * only honored as "nothing published" after every source has failed.
+ */
+async function runUpdateChain(currentVersion: string,
+  proxySetting: boolean | connection.HttpProxy, timeout: number): Promise<ChainOutcome> {
+  const outcome: ChainOutcome = {
+    state: null,
+    rateLimited: false,
+    sawTransportFailure: false,
+    sawUnparsableBody: false,
+    sawNotFound: false,
+    lastStatusCode: 0
+  };
+  const sources: Array<UpdateSource> = buildUpdateSources();
+  for (let i = 0; i < sources.length; i++) {
+    const source: UpdateSource = sources[i];
+    const result: HttpTextOutcome = await requestText(source.url, source.accept,
+      proxySetting, timeout);
+    if (!result.transportOk) {
+      outcome.sawTransportFailure = true;
+      continue;
+    }
+    const statusCode: number = result.statusCode;
+    if (statusCode === 404) {
+      // Not authoritative on its own: a CDN manifest may lag the GitHub
+      // release. Remember it and keep walking; honor it only if all fail.
+      outcome.sawNotFound = true;
+      outcome.lastStatusCode = 404;
+      continue;
+    }
+    if (statusCode !== 200) {
+      if (statusCode === 403 || statusCode === 429) {
+        outcome.rateLimited = true;
+      }
+      if (statusCode > 0) {
+        outcome.lastStatusCode = statusCode;
+      }
+      continue;
+    }
+    const state: AppUpdateState = parseSourceBody(source, result.body, currentVersion);
+    if (state.status === UpdateCheckStatus.ERROR) {
+      outcome.sawUnparsableBody = true;
+      continue;
+    }
+    state.lastCheckedAt = Date.now();
+    outcome.state = state;
+    return outcome;
+  }
+  return outcome;
+}
+
+/**
  * Fetches the latest GitHub release and resolves to the resulting state.
  *
  * Uses `127.0.0.1:<proxyPort>` (mihomo mixed port) when `proxyPort > 0`,
- * otherwise `usingProxy: false` (direct) — for BOTH endpoints.
+ * otherwise `usingProxy: false` (direct) — for EVERY tier.
  *
- * The REST API (`api.github.com`, 60 req/h unauthenticated) is tried first.
- * On HTTP 403/429 (shared proxy exit IP exhausted the quota), any other
- * non-200/404 status, a transport failure or an unparsable body, the checker
- * AUTOMATICALLY retries `releases.atom` (`github.com`, ZERO API quota). ERROR
- * is returned only when BOTH endpoints fail. Never rejects:
- *  - HTTP 404 on the API -> UP_TO_DATE (no release published yet);
- *  - 403/429 on both -> ERROR 'GitHub API 请求受限，请稍后重试';
- *  - transport failure on both -> ERROR '网络连接失败，请检查网络后重试';
- *  - malformed body on both -> ERROR from the parser.
+ * Sources are tried in order (see `buildUpdateSources`), and the FIRST one to
+ * return a usable UP_TO_DATE or AVAILABLE state wins (with `lastCheckedAt`
+ * stamped). This keeps the checker working in DIRECT mode from Mainland China
+ * (jsDelivr) and behind shared proxy exit IPs that already exhausted the
+ * 60 req/h REST quota (Atom / web JSON). ERROR is returned ONLY when every
+ * source fails. Never rejects:
+ *  - 404 on every reachable tier -> UP_TO_DATE (no release published yet);
+ *  - 403/429 on every tier -> ERROR 'GitHub API 请求受限，请稍后重试';
+ *  - transport failure on every tier -> ERROR '网络连接失败，请检查网络后重试';
+ *  - unparsable body on every tier -> ERROR from the parser.
  *
- * `lastCheckedAt` is stamped ONLY on a successful exchange (200/404), so a
- * failed check does not suppress the next silent retry for 6 hours.
+ * `lastCheckedAt` is stamped ONLY on a successful exchange, so a failed check
+ * does not suppress the next silent retry for 6 hours.
  */
 export async function fetchLatestGitHubRelease(currentVersion: string,
   proxyPort: number = 0,
@@ -834,46 +1158,29 @@ export async function fetchLatestGitHubRelease(currentVersion: string,
     proxySetting = localProxy;
   }
 
-  const api: HttpTextOutcome = await requestText(GITHUB_LATEST_RELEASE_API,
-    'application/vnd.github+json', proxySetting, timeout);
-  if (api.transportOk && api.statusCode === 200) {
-    const state: AppUpdateState = parseGitHubReleasePayload(api.body, currentVersion);
-    if (state.status !== UpdateCheckStatus.ERROR) {
-      state.lastCheckedAt = Date.now();
-      return state;
-    }
-    // Unparsable REST body: fall through to the Atom feed before failing.
-  } else if (api.transportOk && api.statusCode === 404) {
-    return buildUpToDateState(currentVersion, Date.now());
+  const outcome: ChainOutcome = await runUpdateChain(currentVersion, proxySetting, timeout);
+  if (outcome.state !== null) {
+    return outcome.state;
   }
 
-  // ZERO-rate-limit fallback (rate-limited / blocked / unparsable / down API).
-  const atom: HttpTextOutcome = await requestText(GITHUB_RELEASES_ATOM_URL,
-    'application/atom+xml, application/xml;q=0.9, */*;q=0.8', proxySetting, timeout);
-  if (atom.transportOk && atom.statusCode === 200) {
-    const state: AppUpdateState = parseGitHubReleasesAtom(atom.body, currentVersion);
-    if (state.status !== UpdateCheckStatus.ERROR) {
-      state.lastCheckedAt = Date.now();
-    }
-    return state;
-  }
-  if (atom.transportOk && atom.statusCode === 404) {
+  // Every tier failed. A 404 anywhere means "no release published yet" — the
+  // REST API / web tier are authoritative, so prefer UP_TO_DATE over an error.
+  if (outcome.sawNotFound) {
     return buildUpToDateState(currentVersion, Date.now());
   }
-
-  // Both endpoints failed: surface the most actionable error.
-  if (api.transportOk && (api.statusCode === 403 || api.statusCode === 429)) {
+  // Surface the most actionable error.
+  if (outcome.rateLimited) {
     return buildErrorState(currentVersion, MSG_RATE_LIMITED);
   }
-  if (!api.transportOk && !atom.transportOk) {
-    return buildErrorState(currentVersion, MSG_NETWORK_FAILED);
-  }
-  if (api.transportOk && api.statusCode === 200) {
-    // The REST endpoint answered 200 but its body could not be parsed, and
-    // the Atom fallback also failed.
+  if (outcome.sawUnparsableBody && outcome.lastStatusCode === 0) {
     return buildErrorState(currentVersion, MSG_PARSE_FAILED);
   }
-  const statusCode: number = atom.transportOk ? atom.statusCode : api.statusCode;
+  if (outcome.sawTransportFailure && outcome.lastStatusCode === 0) {
+    return buildErrorState(currentVersion, MSG_NETWORK_FAILED);
+  }
+  if (outcome.lastStatusCode === 0) {
+    return buildErrorState(currentVersion, MSG_NETWORK_FAILED);
+  }
   return buildErrorState(currentVersion,
-    '检查更新失败，请稍后重试（HTTP ' + statusCode.toString() + '）');
+    '检查更新失败，请稍后重试（HTTP ' + outcome.lastStatusCode.toString() + '）');
 }

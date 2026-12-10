@@ -1699,6 +1699,65 @@ const SILENT_SCREEN_REPLENISH_PROBE_MAX: number = 4;
  * every heartbeat forever; a manual `triggerSilentPoolScreenNow()` bypasses it.
  */
 export const SILENT_SCREEN_CYCLE_RESTART_MS: number = 5 * 60 * 1000;
+/**
+ * HARD cap on the ≤2-concurrency passes ONE manual screen tap (including the
+ * DIRECT-mode standby entry point) may chain together to chase the alive
+ * floor. 6 passes = at most 12 probes, so a single tap populates the list
+ * without ever becoming a probe storm.
+ */
+const SILENT_SCREEN_MANUAL_MAX_PASSES: number = 6;
+
+// --------------------------------------------------------------------------
+// DIRECT-mode standby probe kernel (iter53)
+// --------------------------------------------------------------------------
+
+/**
+ * Idle window after the LAST standby probe before the probe-only kernel is
+ * torn down. Users stay in DIRECT (直连) mode on home/dorm Wi-Fi; a standby
+ * kernel lets the node list be speed-tested / pre-warmed while browsing stays
+ * 100% direct, and this idle teardown guarantees ZERO battery/routing cost
+ * once the user stops probing.
+ */
+export const STANDBY_PROBE_IDLE_TIMEOUT_MS: number = 60000;
+
+/**
+ * Pure: may a node probe (`pingNode` / `probeDelay`) run right now?
+ *
+ * A real RUNNING kernel always probes. A standby (probe-only) kernel probes
+ * only while `standbyActive` AND the runtime is genuinely IDLE — the state
+ * deliberately stays IDLE so the UI keeps showing `直连 / 未开启` and ArkWeb
+ * is never pointed at it. Requiring IDLE is a fail-closed guard: a stale
+ * standby flag must never let a probe race a STARTING/STOPPING/ERROR
+ * transition that owns the kernel and its ports.
+ */
+export function canProbeInCurrentState(state: ProxyRuntimeState,
+  standbyActive: boolean): boolean {
+  if (state === ProxyRuntimeState.RUNNING) {
+    return true;
+  }
+  return standbyActive && state === ProxyRuntimeState.IDLE;
+}
+
+/**
+ * Pure: must the standby probe kernel be torn down after `idleMs` of silence?
+ *
+ * Teardown is ONLY ever eligible while the standby kernel is active: a real
+ * running tunnel (`standbyActive === false`) is never auto-stopped by this
+ * policy. Non-finite / negative idle samples fail closed (no teardown), and a
+ * malformed timeout falls back to the pinned 60 s window.
+ */
+export function shouldAutoStopStandbyKernel(standbyActive: boolean, idleMs: number,
+  timeoutMs: number = STANDBY_PROBE_IDLE_TIMEOUT_MS): boolean {
+  if (!standbyActive) {
+    return false;
+  }
+  if (!Number.isFinite(idleMs) || idleMs < 0) {
+    return false;
+  }
+  const limit: number = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? timeoutMs : STANDBY_PROBE_IDLE_TIMEOUT_MS;
+  return idleMs >= limit;
+}
 
 /**
  * Pure: whether the confirmed-alive count is below the auto-screen floor.
@@ -2306,6 +2365,29 @@ export class ProxyManagerImpl implements IProxyManager {
   /** Single-flight guard for one zero-disconnect probe admission reload. */
   private probeAdmissionRunning: boolean = false;
 
+  // ---- DIRECT-mode standby probe kernel (iter53) ----
+  /**
+   * True while a probe-only mihomo kernel is up WITHOUT the ArkWeb proxy
+   * override. Invariant: `this.state` stays IDLE and `verifiedExitReady`
+   * stays false, so the UI honestly shows 直连 / 未开启 and browsing is 100%
+   * direct. The kernel exists purely so real node latencies can be measured
+   * and the best route pre-warmed before the user switches to cellular.
+   */
+  private standbyProbeActive: boolean = false;
+  /** Pending idle-teardown timer id (-1 = none armed). */
+  private standbyIdleTimerId: number = -1;
+  /** Single-flight boot guard: concurrent ensure calls join ONE kernel start. */
+  private standbyProbeStartPromise: Promise<boolean> | null = null;
+  /** Cancellation generation: bumped by every teardown / lifecycle preempt. */
+  private standbyProbeGeneration: number = 0;
+  /** Target mode the standby kernel was built for (STANDARD or CHAINED). */
+  private standbyProbeMode: ProxyMode = ProxyMode.DIRECT;
+  /** Monotonic Date.now() of the LAST standby probe (drives idle teardown). */
+  private standbyLastProbeAt: number = 0;
+  /** Snapshot ports captured before standby so teardown restores them. */
+  private standbyPrevMixedPort: number = DEFAULT_MIXED_PORT;
+  private standbyPrevControllerPort: number = DEFAULT_CONTROLLER_PORT;
+
   constructor(logger: ILogger | null) {
     this.logger = logger;
   }
@@ -2392,6 +2474,11 @@ export class ProxyManagerImpl implements IProxyManager {
    * the only path that stops the kernel.
    */
   shutdown(): void {
+    // A DIRECT-mode standby PROBE kernel is disposable (it never carried
+    // ArkWeb traffic): tear it down with the shell so a page rebuild cannot
+    // leak a probe-only mihomo process. A REAL running tunnel is left intact
+    // below (stopStandbyProbeKernel() is a no-op while RUNNING).
+    this.stopStandbyProbeKernel();
     this.stopStickyHeartbeat();
     this.clearPostBootPoolReplenish();
     this.clearPostBootSilentWarmup();
@@ -2527,6 +2614,9 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.settings === null || this.subs === null) {
       return this.failBool('proxy runtime not wired (wireDependencies missing)');
     }
+    // A DIRECT-mode standby probe kernel owns the controller/mixed ports right
+    // now: tear it down BEFORE the real boot so two kernels can never collide.
+    this.stopStandbyProbeKernel();
     this.busy = true;
     this.lastError = '';
     // Invalidate any in-flight background auto-select from a previous run.
@@ -2597,6 +2687,10 @@ export class ProxyManagerImpl implements IProxyManager {
       this.logWarn('disable rejected: busy');
       return;
     }
+    // A standby PROBE kernel is disposable: stop it so a disable can never
+    // leave a probe-only mihomo process behind (a real RUNNING tunnel is left
+    // for the fail-closed teardown below).
+    this.stopStandbyProbeKernel();
     this.busy = true;
     // Stop the sticky heartbeat before tearing the kernel down.
     this.stopStickyHeartbeat();
@@ -2667,6 +2761,9 @@ export class ProxyManagerImpl implements IProxyManager {
       return false;
     }
     if (this.state !== ProxyRuntimeState.RUNNING) {
+      // No real tunnel to restart: a standby PROBE kernel must not survive a
+      // restart request either — its config is about to be rebuilt.
+      this.stopStandbyProbeKernel();
       return true;
     }
     this.busy = true;
@@ -2731,6 +2828,333 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   isPoolMaintenanceRunning(): boolean {
     return this.replenishingPool || this.timedRefreshRunning;
+  }
+
+  // --------------------------------------------------------------------------
+  // DIRECT-mode standby probe kernel (iter53)
+  // --------------------------------------------------------------------------
+
+  /** True while a probe-only standby kernel is up (ArkWeb stays direct). */
+  isStandbyProbeActive(): boolean {
+    return this.standbyProbeActive;
+  }
+
+  /**
+   * The mode probes actually target: the standby target mode while the probe
+   * kernel is up, otherwise the live runtime mode. `this.mode` itself is kept
+   * at DIRECT during standby so the UI never claims a proxy is on.
+   */
+  private effectiveProbeMode(): ProxyMode {
+    return this.standbyProbeActive ? this.standbyProbeMode : this.mode;
+  }
+
+  /** Cheap native liveness read for the standby kernel. */
+  private isKernelRunning(): boolean {
+    const status: CoreStatusResult = MihomoCore.status();
+    return status.ok && status.running === 1;
+  }
+
+  /**
+   * Ensure a probe-capable mihomo kernel is available WITHOUT ever pointing
+   * ArkWeb at it.
+   *
+   *  - RUNNING: the real kernel already owns the ports/routes → true.
+   *  - standby already up and healthy: reset the idle timer → true.
+   *  - otherwise: single-flight boot of the SAME real config (STANDARD /
+   *    CHAINED target mode) so the actual 1-hop / 2-hop candidates are
+   *    probeable, wait for `/version`, seed the live chain pool, arm the 60 s
+   *    idle teardown → true. Any failure stops the kernel cleanly → false.
+   *
+   * `applyWebProxy()` is NEVER called here: ArkWeb browsing stays 100%
+   * direct. `this.state` and `snapshot.state` stay IDLE, and
+   * `verifiedExitReady` stays false, so the UI honestly shows 直连 / 未开启.
+   */
+  async ensureStandbyProbeKernelReady(): Promise<boolean> {
+    if (this.state === ProxyRuntimeState.RUNNING) {
+      return true;
+    }
+    // A lifecycle transition (STARTING/STOPPING/ERROR) owns the kernel and
+    // its ports: never shadow it with a probe kernel.
+    if (this.state !== ProxyRuntimeState.IDLE) {
+      return false;
+    }
+    if (this.busy || this.autoSelecting || this.replenishingPool ||
+      this.timedRefreshRunning) {
+      return false;
+    }
+    if (this.standbyProbeActive) {
+      if (this.isKernelRunning()) {
+        this.noteStandbyProbeActivity();
+        return true;
+      }
+      // The kernel died under us (frozen overnight / native crash): drop the
+      // stale flags and rebuild below.
+      this.logWarn('standby probe kernel died; rebuilding for the next probe');
+      this.stopStandbyProbeKernel();
+      if (this.state !== ProxyRuntimeState.IDLE) {
+        return false;
+      }
+    }
+    const inFlight: Promise<boolean> | null = this.standbyProbeStartPromise;
+    if (inFlight !== null) {
+      return await inFlight;
+    }
+    if (this.settings === null || this.subs === null) {
+      return false;
+    }
+    const start: Promise<boolean> = this.startStandbyProbeKernelInternal();
+    this.standbyProbeStartPromise = start;
+    try {
+      return await start;
+    } finally {
+      if (this.standbyProbeStartPromise === start) {
+        this.standbyProbeStartPromise = null;
+      }
+    }
+  }
+
+  /**
+   * Boot the probe-only kernel. Owned by `ensureStandbyProbeKernelReady()`;
+   * never call directly. Restores `this.mode` and the snapshot ports on every
+   * failure path so a half-started standby kernel can never masquerade as a
+   * live proxy.
+   */
+  private async startStandbyProbeKernelInternal(): Promise<boolean> {
+    const settings: ProxySettingsStore | null = this.settings;
+    if (settings === null || this.subs === null) {
+      return false;
+    }
+    if (this.busy || this.state !== ProxyRuntimeState.IDLE) {
+      return false;
+    }
+    const generation: number = ++this.standbyProbeGeneration;
+    const prevMode: ProxyMode = this.mode;
+    const prevMixedPort: number = this.snapshot.mixedPort;
+    const prevControllerPort: number = this.snapshot.controllerPort;
+    let modeDirty: boolean = false;
+    try {
+      const load: CoreLoadResult | null = await this.ensureCoreLoadedAsync();
+      if (this.standbyStartStale(generation)) {
+        return false;
+      }
+      if (load === null || !load.ok) {
+        this.logWarn('standby probe kernel: core load failed');
+        return false;
+      }
+      // Build the SAME config a real boot would (STANDARD / CHAINED from the
+      // user's saved policy). `this.mode` is pointed at the target mode only
+      // for the build and restored immediately, so the runtime still reports
+      // DIRECT / IDLE to the UI.
+      const snap: ProxySettingsSnapshot = settings.getCached();
+      const targetMode: ProxyMode = resolveEffectiveProxyMode(snap.mode,
+        snap.chainAdvanced.enabled, false, prevMode);
+      let cfg: ActiveConfigResult | null = null;
+      this.mode = targetMode;
+      modeDirty = true;
+      try {
+        cfg = await this.buildActiveConfig(false);
+      } finally {
+        // Only restore OUR temporary mode. A lifecycle op that preempted this
+        // boot owns the runtime mode now — never clobber it back to DIRECT.
+        if (generation === this.standbyProbeGeneration) {
+          this.mode = prevMode;
+        }
+        modeDirty = false;
+      }
+      if (this.standbyStartStale(generation)) {
+        // A lifecycle op / teardown now owns the kernel and snapshot: it also
+        // owns stopping whatever it started. Never stop it from here.
+        return false;
+      }
+      if (cfg === null || !cfg.ok) {
+        const reason: string = cfg !== null && cfg.error !== undefined
+          ? cfg.error : 'unknown';
+        this.logWarn('standby probe kernel: config build failed: ' + reason);
+        return false;
+      }
+      this.standbyPrevMixedPort = prevMixedPort;
+      this.standbyPrevControllerPort = prevControllerPort;
+      this.snapshot.mixedPort = cfg.mixedPort;
+      this.snapshot.controllerPort = cfg.controllerPort;
+      this.standbyProbeMode = targetMode;
+      // P0-1 parity: `MihomoCore.start` returns 0 WITHOUT applying the config
+      // when a stale kernel is still marked running (a failed stop earlier).
+      // Stop it first so the freshly built probe config is the one that boots.
+      if (this.isKernelRunning()) {
+        this.logInfo('standby probe: stopping stale idle kernel before boot');
+        MihomoCore.stop();
+      }
+      // NEVER applyWebProxy(): the kernel listens on 127.0.0.1 but ArkWeb is
+      // deliberately left untouched, so every page request stays direct.
+      const started: CoreOpResult = await ProxyManagerImpl.startKernelBounded(cfg.configPath);
+      if (this.standbyStartStale(generation)) {
+        // Preempted by a real lifecycle: it owns the kernel/ports from here.
+        return false;
+      }
+      if (!started.ok) {
+        this.logWarn('standby probe kernel: start failed: ' +
+          (started.lastError !== undefined ? started.lastError
+            : (started.error !== undefined ? started.error : 'unknown')));
+        MihomoCore.stop();
+        this.restoreStandbyPorts();
+        return false;
+      }
+      // Bounded readiness probe (same double bound as a real boot).
+      let ready: boolean = false;
+      const deadline: number = Date.now() + READY_PROBE_CAP_MS;
+      for (let i = 0; i < READY_PROBE_MAX_TRIES; i++) {
+        if (Date.now() >= deadline) {
+          break;
+        }
+        const probe: ControlResult = await this.control('/version',
+          http.RequestMethod.GET, '', true);
+        if (this.standbyStartStale(generation)) {
+          // Preempted mid-readiness: the lifecycle op owns teardown.
+          return false;
+        }
+        if (probe.ok) {
+          ready = true;
+          break;
+        }
+        await ProxyManagerImpl.sleep(READY_PROBE_INTERVAL_MS);
+      }
+      if (!ready) {
+        this.logWarn('standby probe kernel: controller not ready');
+        MihomoCore.stop();
+        this.restoreStandbyPorts();
+        return false;
+      }
+      // CHAINED: seed the live landing-chain pool from the config we JUST
+      // wrote (all-or-nothing, strict 2-hop names) so probes target the real
+      // routes; STANDARD probes the plain loaded pool.
+      if (targetMode === ProxyMode.CHAINED) {
+        let chains: Array<string> = cfg.preseededFallbackChains.slice();
+        if (chains.length === 0) {
+          chains = filterLandingChainCandidates(
+            await this.fetchGroupMembers(GROUP_FALLBACK));
+        }
+        if (this.standbyStartStale(generation)) {
+          // Preempted while reading the chain pool: leave teardown to the
+          // lifecycle op that now owns the kernel.
+          return false;
+        }
+        this.liveChainMembers = chains.slice();
+      } else {
+        this.liveChainMembers = [];
+      }
+      this.standbyProbeActive = true;
+      this.standbyLastProbeAt = Date.now();
+      this.rearmStandbyIdleTimer();
+      this.logInfo('standby probe kernel ready (mode=' + targetMode.toString() +
+        '; ArkWeb stays direct; idle teardown=' +
+        Math.floor(STANDBY_PROBE_IDLE_TIMEOUT_MS / 1000).toString() + 's)');
+      // Publish so listeners refresh the node list even though state is IDLE.
+      this.publish(this.state);
+      return true;
+    } catch (err) {
+      this.logWarn('standby probe kernel start failed: ' + this.errText(err));
+      // Only clean up what THIS boot still owns. If a lifecycle op preempted
+      // it, that op owns the kernel, the ports and the runtime mode now.
+      if (generation === this.standbyProbeGeneration &&
+        this.state === ProxyRuntimeState.IDLE && !this.busy) {
+        if (modeDirty) {
+          this.mode = prevMode;
+        }
+        MihomoCore.stop();
+        this.standbyProbeActive = false;
+        this.restoreStandbyPorts();
+      }
+      return false;
+    }
+  }
+
+  /** True once a teardown / lifecycle op invalidated this standby boot. */
+  private standbyStartStale(generation: number): boolean {
+    return generation !== this.standbyProbeGeneration ||
+      this.state !== ProxyRuntimeState.IDLE || this.busy;
+  }
+
+  /**
+   * Tear down the DIRECT-mode standby probe kernel. Synchronous and
+   * idempotent. It NEVER touches the ArkWeb proxy override (it was never
+   * applied) and NEVER stops a REAL running tunnel.
+   *
+   * Called FIRST by every lifecycle entry point (enable / disable / restart /
+   * shutdown) so a standby kernel can never collide with a real boot or leak
+   * a running mihomo process.
+   */
+  stopStandbyProbeKernel(): void {
+    this.clearStandbyIdleTimer();
+    const hadStandby: boolean = this.standbyProbeActive ||
+      this.standbyProbeStartPromise !== null;
+    // Invalidate every in-flight standby boot (its awaits check this).
+    this.standbyProbeGeneration++;
+    this.standbyProbeStartPromise = null;
+    const wasActive: boolean = this.standbyProbeActive;
+    this.standbyProbeActive = false;
+    this.standbyProbeMode = ProxyMode.DIRECT;
+    this.standbyLastProbeAt = 0;
+    if (this.state === ProxyRuntimeState.RUNNING) {
+      // A real tunnel owns the kernel and the live chain pool: leave both.
+      return;
+    }
+    if (hadStandby) {
+      MihomoCore.stop();
+      // The probe-only config holds node credentials + the controller secret;
+      // never leave it at rest once the probe kernel is gone.
+      removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+      this.restoreStandbyPorts();
+    }
+    // Standby probes never seed a REAL chained runtime; a stale pool would
+    // misreport alive counts before the next boot rebuilds it.
+    this.liveChainMembers = [];
+    if (wasActive) {
+      this.logInfo('standby probe kernel stopped (ArkWeb remains direct)');
+    }
+  }
+
+  /** Re-publish the port values a standby kernel temporarily overrode. */
+  private restoreStandbyPorts(): void {
+    this.snapshot.mixedPort = this.standbyPrevMixedPort;
+    this.snapshot.controllerPort = this.standbyPrevControllerPort;
+  }
+
+  /** Reset the idle window on every standby probe, then re-arm teardown. */
+  private noteStandbyProbeActivity(): void {
+    if (!this.standbyProbeActive) {
+      return;
+    }
+    this.standbyLastProbeAt = Date.now();
+    this.rearmStandbyIdleTimer();
+  }
+
+  /** (Re)arm the single idle-teardown timer for the standby kernel. */
+  private rearmStandbyIdleTimer(): void {
+    this.clearStandbyIdleTimer();
+    if (!this.standbyProbeActive) {
+      return;
+    }
+    const timer: number = setTimeout((): void => {
+      this.standbyIdleTimerId = -1;
+      const idleMs: number = Date.now() - this.standbyLastProbeAt;
+      if (!shouldAutoStopStandbyKernel(this.standbyProbeActive, idleMs)) {
+        // A probe landed after this timer was armed: re-arm for the rest.
+        this.rearmStandbyIdleTimer();
+        return;
+      }
+      this.logInfo('standby probe kernel idle for ' +
+        Math.floor(idleMs / 1000).toString() + 's; tearing down (ArkWeb stays direct)');
+      this.stopStandbyProbeKernel();
+      this.publish(this.state);
+    }, STANDBY_PROBE_IDLE_TIMEOUT_MS);
+    this.standbyIdleTimerId = timer;
+  }
+
+  private clearStandbyIdleTimer(): void {
+    if (this.standbyIdleTimerId !== -1) {
+      clearTimeout(this.standbyIdleTimerId);
+      this.standbyIdleTimerId = -1;
+    }
   }
 
   /**
@@ -3502,6 +3926,14 @@ export class ProxyManagerImpl implements IProxyManager {
     if (isBuiltinProxyName(name)) {
       return -1;
     }
+    // No probe-capable kernel (and no DIRECT-mode standby kernel): report the
+    // controller-offline sentinel WITHOUT recording a fake timeout. Idle is
+    // not a node verdict.
+    if (!canProbeInCurrentState(this.state, this.standbyProbeActive)) {
+      return STICKY_PROBE_OFFLINE;
+    }
+    // Any ping keeps the standby kernel alive for another idle window.
+    this.noteStandbyProbeActivity();
     //
     // STRICT CHAIN: in chained mode a plain NodeExplorer row must be measured
     // through its REAL 2-hop `落地出口 | ...` chain, never through the plain
@@ -3511,8 +3943,8 @@ export class ProxyManagerImpl implements IProxyManager {
     let measuredName: string = name;
     let probed: boolean = false;
     let groupReadOk: boolean = true;
-    const plainInChained: boolean = this.mode === ProxyMode.CHAINED &&
-      this.state === ProxyRuntimeState.RUNNING &&
+    const plainInChained: boolean = this.effectiveProbeMode() === ProxyMode.CHAINED &&
+      canProbeInCurrentState(this.state, this.standbyProbeActive) &&
       parseStructuredName(name).role === 'plain';
     if (plainInChained) {
       const fallbackRead: GroupMembersFetchResult =
@@ -3589,6 +4021,12 @@ export class ProxyManagerImpl implements IProxyManager {
       // so it never keeps a stale sample the user did not just measure.
       // (`recordMeasuredDelay` ignores the -2 offline sentinel.)
       this.recordMeasuredDelay(name, delay);
+    }
+    // DIRECT-mode standby: notify listeners immediately (state stays IDLE) so
+    // NodeExplorerView repaints the measured latency even though no proxy is
+    // running. A RUNNING kernel already publishes through its own cadence.
+    if (this.standbyProbeActive) {
+      this.publish(this.state);
     }
     // Controller-offline is not a node verdict: hand the sentinel to the caller
     // so hop attribution can report OFFLINE and the UI never paints/persists a
@@ -3740,7 +4178,7 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   getLiveAliveNodeCount(): number {
     const measured: Map<string, number> = this.getMeasuredDelays();
-    if (this.mode === ProxyMode.CHAINED) {
+    if (this.effectiveProbeMode() === ProxyMode.CHAINED) {
       if (this.liveChainMembers.length === 0) {
         return 0;
       }
@@ -3757,7 +4195,28 @@ export class ProxyManagerImpl implements IProxyManager {
    * Returns the number of probe samples actually recorded (0 = skipped).
    */
   async triggerSilentPoolScreenNow(): Promise<number> {
-    return this.maybeRunSilentPoolScreen('manual', true);
+    // A manual tap (including the DIRECT-mode standby empty-state CTA) chains
+    // the SAME gentle ≤2-concurrency pass until the `< 10` alive floor is met
+    // or the current cycle runs out of candidates. Bounded to 6 passes so one
+    // tap can never become a probe storm; the automatic heartbeat keeps the
+    // existing one-pass-per-tick cadence.
+    let total: number = 0;
+    for (let pass = 0; pass < SILENT_SCREEN_MANUAL_MAX_PASSES; pass++) {
+      if (!canProbeInCurrentState(this.state, this.standbyProbeActive)) {
+        break;
+      }
+      if (!isSilentScreenBelowThreshold(this.getLiveAliveNodeCount(),
+        this.autoSilentScreenMinAlive)) {
+        break;
+      }
+      const probes: number = await this.maybeRunSilentPoolScreen('manual', true);
+      total += probes;
+      if (probes === 0) {
+        // Offline / single-flight / cycle exhausted / no candidates: stop.
+        break;
+      }
+    }
+    return total;
   }
 
   /**
@@ -3778,7 +4237,9 @@ export class ProxyManagerImpl implements IProxyManager {
     if (!this.autoSilentScreenEnabled && !manual) {
       return 0;
     }
-    if (this.state !== ProxyRuntimeState.RUNNING) {
+    // DIRECT-mode standby: a probe-only kernel makes the same screening pass
+    // valid while the runtime state stays IDLE (ArkWeb remains direct).
+    if (!canProbeInCurrentState(this.state, this.standbyProbeActive)) {
       return 0;
     }
     if (this.busy || this.autoSelecting || this.replenishingPool ||
@@ -3804,13 +4265,15 @@ export class ProxyManagerImpl implements IProxyManager {
     const generation: number = this.lifecycleGeneration;
     try {
       let probes: number = 0;
-      if (this.mode === ProxyMode.CHAINED) {
+      if (this.effectiveProbeMode() === ProxyMode.CHAINED) {
         probes = await this.silentScreenChainedPass(generation);
-      } else if (this.mode === ProxyMode.STANDARD) {
+      } else if (this.effectiveProbeMode() === ProxyMode.STANDARD) {
         probes = await this.silentScreenStandardPass(generation);
       }
       if (probes > 0) {
-        this.publish(ProxyRuntimeState.RUNNING);
+        // Publish the ACTUAL state: a standby pass must notify listeners
+        // (latencies repaint) without ever flipping the runtime to RUNNING.
+        this.publish(this.state);
         this.logInfo('silent pool screen (' + source + '): probed=' +
           probes.toString() + ' alive=' + this.getLiveAliveNodeCount().toString() +
           '/' + this.autoSilentScreenMinAlive.toString() + ' fg=' +
@@ -3837,7 +4300,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const read: GroupMembersFetchResult =
       await this.fetchGroupMembersDetailed(GROUP_FALLBACK);
     if (generation !== this.lifecycleGeneration ||
-      this.state !== ProxyRuntimeState.RUNNING) {
+      !canProbeInCurrentState(this.state, this.standbyProbeActive)) {
       return 0;
     }
     if (!read.ok) {
@@ -3862,7 +4325,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // otherwise the unprobed/stale members of the current pool are screened.
     const health: ChainedPoolHealth | null = await this.inspectChainedPoolHealth();
     if (generation !== this.lifecycleGeneration ||
-      this.state !== ProxyRuntimeState.RUNNING) {
+      !canProbeInCurrentState(this.state, this.standbyProbeActive)) {
       return 0;
     }
     let policyDepleted: boolean = false;
@@ -3871,7 +4334,7 @@ export class ProxyManagerImpl implements IProxyManager {
         ? this.settings.getCached().chainAdvanced.fallbackPoolSize : 0;
       const poolTarget: number = configuredTarget > 0
         ? configuredTarget : DEFAULT_CANDIDATE_POOL_SIZE;
-      policyDepleted = shouldReplenishChainedPool(this.mode, poolTarget,
+      policyDepleted = shouldReplenishChainedPool(this.effectiveProbeMode(), poolTarget,
         members.length, health.aliveCount, health.deadCount, health.unusedSpareCount);
     }
     let wantTopUp: boolean = false;
@@ -3886,7 +4349,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (wantTopUp && health !== null) {
       const replenish: PoolReplenishResult = await this.replenishDepletedChainedPool();
       if (generation !== this.lifecycleGeneration ||
-        this.state !== ProxyRuntimeState.RUNNING) {
+        !canProbeInCurrentState(this.state, this.standbyProbeActive)) {
         return 0;
       }
       if (replenish.replenished && replenish.newlyAddedChains.length > 0) {
@@ -3956,7 +4419,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const outcomes: Array<NodeProbeOutcome> =
       await probeConcurrently(candidates, probeFn, concurrency);
     if (generation !== this.lifecycleGeneration ||
-      this.state !== ProxyRuntimeState.RUNNING) {
+      !canProbeInCurrentState(this.state, this.standbyProbeActive)) {
       return 0;
     }
     let recorded: number = 0;
@@ -4063,7 +4526,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * pool, so a manual "全部测速" probes the same routes the runtime selected.
    */
   async getProbeTargets(): Promise<Array<string>> {
-    if (this.mode === ProxyMode.CHAINED) {
+    // DIRECT-mode standby builds the same real config, so the target mode
+    // (not the idle DIRECT snapshot) decides the probe set.
+    if (this.effectiveProbeMode() === ProxyMode.CHAINED) {
       const chains: Array<string> =
         filterLandingChainCandidates(await this.fetchGroupMembers(GROUP_FALLBACK));
       if (chains.length > 0) {
@@ -4084,7 +4549,8 @@ export class ProxyManagerImpl implements IProxyManager {
    * known (fail closed — never invent rows).
    */
   getLiveChainedPlainNames(): Array<string> {
-    if (this.mode !== ProxyMode.CHAINED || this.liveChainMembers.length === 0) {
+    if (this.effectiveProbeMode() !== ProxyMode.CHAINED ||
+      this.liveChainMembers.length === 0) {
       return [];
     }
     const indexes: NodeLookupIndexes = buildNodeLookupIndexes(this.getLoadedNodes());
@@ -4616,6 +5082,12 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   async notifyPoolChanged(): Promise<void> {
     if (this.state !== ProxyRuntimeState.RUNNING) {
+      // A standby PROBE kernel embeds the OLD pool. Drop it so the next probe
+      // trigger rebuilds from the fresh subscriptions instead of measuring
+      // rows that no longer exist.
+      if (this.standbyProbeActive) {
+        this.stopStandbyProbeKernel();
+      }
       return;
     }
     if (shouldDeferPoolChangedNotification(this.busy, this.autoSelecting,
@@ -4681,9 +5153,13 @@ export class ProxyManagerImpl implements IProxyManager {
     if (isBuiltinProxyName(nodeName)) {
       return -1;
     }
-    if (this.state !== ProxyRuntimeState.RUNNING) {
+    // A real RUNNING kernel always probes; a DIRECT-mode standby kernel probes
+    // too while `standbyProbeActive` (the runtime state deliberately stays
+    // IDLE). Every probe resets the standby idle teardown window.
+    if (!canProbeInCurrentState(this.state, this.standbyProbeActive)) {
       return -1;
     }
+    this.noteStandbyProbeActivity();
     const probeUrl: string = url !== undefined && url.length > 0
       ? url : PRIMARY_PROBE_URL;
     const timeout: number = timeoutMs !== undefined && timeoutMs > 0

@@ -5,7 +5,7 @@
  * Collapsed: ONE ~40vp horizontal row — `网络切换` title, a live pill
  * (`Wi-Fi → 链式` / `蜂窝 → 链式` / `已关闭`), the guarded master toggle and a
  * `规则 ▾` chevron. No second header row, no wasted vertical margin.
- * Expanded: base transport rules (cellular / default Wi-Fi / offline), each
+ * Expanded: base transport rules (cellular / Wi-Fi / offline), each
  * with a compact single-row 4-option segmented bar (保持 / 直连 / 标准 / 链式);
  * Wi-Fi rules with one-tap "+ 添加当前 Wi-Fi" (exact match → 关闭代理), a
  * compact custom-rule form and a 1-line rule list; bottom manual-override
@@ -607,7 +607,7 @@ export struct NetworkAutomationCard {
             .strokeWidth(0.5)
 
           Row({ space: 8 }) {
-            Text('默认 Wi-Fi')
+            Text('Wi-Fi')
               .fontSize(12)
               .fontWeight(FontWeight.Medium)
               .fontColor(ProxyUiColors.textSecondary(this.darkMode))

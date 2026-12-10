@@ -4,7 +4,7 @@
  * Top-to-bottom order matches what the user expects: the ultra-slim
  * isolation status strip, the live switch-progress banner, the inline rename
  * bar and the compact account card list all scroll at the top; the fixed
- * compact action bar (＋ 新建账号 / 无痕浏览 / 指纹自检) stays pinned at the
+ * compact action bar (新建账号 / 无痕浏览 / 指纹自检) stays pinned at the
  * bottom within thumb reach. This tab is injected into ControlHubSheet
  * through its accountsTabBuilder slot, so it never leaks into the hub's
  * compile surface.
@@ -31,12 +31,13 @@ import {
   FONT_BODY_SM,
   FONT_CAPTION,
   FONT_CONTROL,
+  FONT_SECTION,
   WEIGHT_MEDIUM,
   WEIGHT_SEMI,
   WEIGHT_BOLD,
   getPalette
 } from '../theme/DesignTokens';
-import { AccountCard, activePillBackground } from './AccountCard';
+import { AccountCard } from './AccountCard';
 
 /** Inline list-item insertion/removal window (120 Hz interpolated). */
 const LIST_ITEM_ANIM_MS: number = 160;
@@ -338,6 +339,25 @@ export struct AccountTabView {
     return this.isDark ? '#93C5FD' : this.palette().accent;
   }
 
+  /**
+   * Tonal accent surface behind the primary 新建账号 pill. Matches the hub's
+   * update-accent wash so the two accent surfaces read as one system, and
+   * stays soft enough that the accent ink below clears AA in both modes.
+   */
+  private pillAccentSurface(): string {
+    return this.isDark ? '#1B2A44' : '#EAF1FF';
+  }
+
+  /** Accent ink/icon color: >= 4.5:1 on `pillAccentSurface()` in both modes. */
+  private pillAccentInk(): string {
+    return this.isDark ? '#93C5FD' : this.palette().accent;
+  }
+
+  /** Subtle accent hairline that defines the tonal pill edge. */
+  private pillAccentBorder(): string {
+    return this.isDark ? '#2C4570' : '#C9DCFF';
+  }
+
   private isSwitchInProgress(): boolean {
     return isSwitchStageActive(this.switchProgress.stage);
   }
@@ -533,16 +553,17 @@ export struct AccountTabView {
   }
 
   /**
-   * Fixed bottom action bar: ＋ 新建账号 (primary) / 无痕浏览 / 指纹自检.
+   * Fixed bottom action bar: 新建账号 (primary) / 无痕浏览 / 指纹自检.
    *
-   * All three buttons share ONE morphology — 40vp height, 10vp radius,
-   * 12fp medium label, icon + text in a centered `Row({ space: 4 })` — inside
-   * a single balanced 3-column equal-width row. 新建账号 carries the primary
-   * accent tint; the other two use the same subtle elevated surface with a
+   * All three buttons share ONE HarmonyOS 7 capsule morphology — full-pill
+   * radius, 38vp height, 12fp medium label, official `sys.symbol.*` vector
+   * icon + text inside a strictly centered `Row({ space: 5 })`. 新建账号
+   * carries the tonal accent pill (primarySoft fill + accent ink + accent
+   * hairline); the other two use the elevated card surface with a neutral
    * hairline border.
    *
    * The 32vp bottom padding keeps the whole bar safely ABOVE the gesture
-   * home indicator ("小白条"), so no button ever overlaps the system pill.
+   * home indicator ("小白条"), so no pill ever overlaps the system bar.
    */
   @Builder
   private bottomActionBar() {
@@ -554,30 +575,26 @@ export struct AccountTabView {
 
       Row({ space: 8 }) {
         Button({ type: ButtonType.Normal, stateEffect: true }) {
-          Row({ space: 4 }) {
-            Text('＋')
-              // Icon glyph rides the same 12fp control tier as the label.
-              .fontSize(FONT_CONTROL)
-              .fontWeight(WEIGHT_MEDIUM)
-              .fontColor('#FFFFFF')
-              .maxLines(1)
+          Row({ space: 5 }) {
+            SymbolGlyph($r('sys.symbol.person_badge_plus'))
+              .fontSize(FONT_SECTION)
+              .fontColor([this.pillAccentInk()])
             Text('新建账号')
               .fontSize(FONT_CONTROL)
               .fontWeight(WEIGHT_MEDIUM)
-              .fontColor('#FFFFFF')
+              .fontColor(this.pillAccentInk())
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .alignItems(VerticalAlign.Center)
           .justifyContent(FlexAlign.Center)
         }
-        // White on the dark-mode accent `#3B82F6` is only ~3.7:1; the
-        // AA-safe `#2563EB` step keeps the label >= 4.5:1 in both modes.
-        .backgroundColor(activePillBackground(this.isDark))
-        .height(40)
-        .borderRadius(10)
+        .backgroundColor(this.pillAccentSurface())
+        .height(38)
+        .borderRadius(RADIUS_PILL)
         .layoutWeight(1)
         .padding({ left: 0, right: 0 })
+        .border({ width: CARD_BORDER, color: this.pillAccentBorder() })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           // NOT routed through dispatchAccountIntent: creating an account is
@@ -589,13 +606,10 @@ export struct AccountTabView {
         .accessibilityText('新建独立美区账号')
 
         Button({ type: ButtonType.Normal, stateEffect: true }) {
-          Row({ space: 4 }) {
-            Text('◎')
-              // Icon glyph rides the same 12fp control tier as the label.
-              .fontSize(FONT_CONTROL)
-              .fontWeight(WEIGHT_MEDIUM)
-              .fontColor(this.palette().textPrimary)
-              .maxLines(1)
+          Row({ space: 5 }) {
+            SymbolGlyph($r('sys.symbol.eye_slash'))
+              .fontSize(FONT_SECTION)
+              .fontColor([this.palette().textPrimary])
             Text('无痕浏览')
               .fontSize(FONT_CONTROL)
               .fontWeight(WEIGHT_MEDIUM)
@@ -607,8 +621,8 @@ export struct AccountTabView {
           .justifyContent(FlexAlign.Center)
         }
         .backgroundColor(this.palette().bgElevated)
-        .height(40)
-        .borderRadius(10)
+        .height(38)
+        .borderRadius(RADIUS_PILL)
         .layoutWeight(1)
         .padding({ left: 0, right: 0 })
         .border({ width: CARD_BORDER, color: this.palette().border })
@@ -621,13 +635,10 @@ export struct AccountTabView {
         .accessibilityText('打开无痕会话')
 
         Button({ type: ButtonType.Normal, stateEffect: true }) {
-          Row({ space: 4 }) {
-            Text('✓')
-              // Icon glyph rides the same 12fp control tier as the label.
-              .fontSize(FONT_CONTROL)
-              .fontWeight(WEIGHT_MEDIUM)
-              .fontColor(this.palette().textPrimary)
-              .maxLines(1)
+          Row({ space: 5 }) {
+            SymbolGlyph($r('sys.symbol.checkmark_shield'))
+              .fontSize(FONT_SECTION)
+              .fontColor([this.palette().textPrimary])
             Text('指纹自检')
               .fontSize(FONT_CONTROL)
               .fontWeight(WEIGHT_MEDIUM)
@@ -639,8 +650,8 @@ export struct AccountTabView {
           .justifyContent(FlexAlign.Center)
         }
         .backgroundColor(this.palette().bgElevated)
-        .height(40)
-        .borderRadius(10)
+        .height(38)
+        .borderRadius(RADIUS_PILL)
         .layoutWeight(1)
         .padding({ left: 0, right: 0 })
         .border({ width: CARD_BORDER, color: this.palette().border })

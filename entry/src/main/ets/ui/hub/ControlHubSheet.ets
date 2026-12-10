@@ -164,11 +164,33 @@ export function computeSegmentThumbOffsetPercent(index: number, count: number): 
   return (clamped * 100 / count).toFixed(2) + '%';
 }
 
+/**
+ * Header action glyphs. A numeric enum keeps the `@Builder`/`@Prop` surface
+ * primitive and lets ONE resolver map each action to its official
+ * `sys.symbol.*` vector resource.
+ */
+enum HubGlyph {
+  HOME = 0,
+  RELOAD = 1,
+  CLOSE = 2
+}
+
+/** Official HarmonyOS symbol resource for one header action. */
+function hubGlyphSymbol(glyph: HubGlyph): Resource {
+  if (glyph === HubGlyph.HOME) {
+    return $r('sys.symbol.house');
+  }
+  if (glyph === HubGlyph.RELOAD) {
+    return $r('sys.symbol.arrow_clockwise');
+  }
+  return $r('sys.symbol.xmark');
+}
+
 /** Small square icon button used in the hub header (30vp visual, 44vp target). */
 @Component
 struct HubIconButton {
   @Prop label: string = '';
-  @Prop iconText: string = '';
+  @Prop glyph: HubGlyph = HubGlyph.CLOSE;
   @Prop glyphSize: number = FONT_ICON;
   @Prop isDark: boolean = false;
   onTapped: () => void = (): void => {
@@ -179,28 +201,31 @@ struct HubIconButton {
   }
 
   build() {
-    Text(this.iconText)
-      .fontSize(this.glyphSize)
-      .fontWeight(WEIGHT_SEMI)
-      .fontColor(this.palette().textPrimary)
-      .textAlign(TextAlign.Center)
-      .width(HUB_HEADER_BUTTON_VISUAL_VP)
-      .height(HUB_HEADER_BUTTON_VISUAL_VP)
-      .borderRadius(10)
-      .backgroundColor(this.palette().bgElevated)
-      // 30vp visual, 44vp vertical band, 38vp wide (4vp bleed each side) so
-      // adjacent header buttons never overlap horizontally.
-      .responseRegion({
-        x: HUB_HEADER_BUTTON_HIT_X_VP,
-        y: -7,
-        width: HUB_HEADER_BUTTON_HIT_WIDTH_VP,
-        height: HUB_HEADER_BUTTON_HIT_HEIGHT_VP
-      })
-      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-      .onClick(() => {
-        this.onTapped();
-      })
-      .accessibilityText(this.label)
+    // Stack + Center is the optical-centering guarantee: a SymbolGlyph sized
+    // by fontSize alone sits dead center in the 30x30 button on every device
+    // density, so ↻ / ✕ never drift a pixel up or sideways.
+    Stack({ alignContent: Alignment.Center }) {
+      SymbolGlyph(hubGlyphSymbol(this.glyph))
+        .fontSize(this.glyphSize)
+        .fontColor([this.palette().textPrimary])
+    }
+    .width(HUB_HEADER_BUTTON_VISUAL_VP)
+    .height(HUB_HEADER_BUTTON_VISUAL_VP)
+    .borderRadius(10)
+    .backgroundColor(this.palette().bgElevated)
+    // 30vp visual, 44vp vertical band, 38vp wide (4vp bleed each side) so
+    // adjacent header buttons never overlap horizontally.
+    .responseRegion({
+      x: HUB_HEADER_BUTTON_HIT_X_VP,
+      y: -7,
+      width: HUB_HEADER_BUTTON_HIT_WIDTH_VP,
+      height: HUB_HEADER_BUTTON_HIT_HEIGHT_VP
+    })
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+    .onClick(() => {
+      this.onTapped();
+    })
+    .accessibilityText(this.label)
   }
 }
 
@@ -687,38 +712,38 @@ export struct ControlHubSheet {
   }
 
   @Builder
-  private navButton(labelText: string, iconText: string, cmd: WebNavCommand) {
-    Text(iconText)
-      // Header glyph tier (icon, not body text).
-      .fontSize(FONT_ICON)
-      .fontWeight(WEIGHT_MEDIUM)
-      .fontColor(this.navEnabled(cmd) ? this.palette().textPrimary : this.palette().textMuted)
-      .textAlign(TextAlign.Center)
-      .width(HUB_HEADER_BUTTON_VISUAL_VP)
-      .height(HUB_HEADER_BUTTON_VISUAL_VP)
-      .borderRadius(10)
-      .backgroundColor(this.palette().bgElevated)
-      .opacity(this.navEnabled(cmd) ? 1 : 0.45)
-      // Same non-overlapping region as HubIconButton: 44vp tall, 38vp wide.
-      .responseRegion({
-        x: HUB_HEADER_BUTTON_HIT_X_VP,
-        y: -7,
-        width: HUB_HEADER_BUTTON_HIT_WIDTH_VP,
-        height: HUB_HEADER_BUTTON_HIT_HEIGHT_VP
-      })
-      // Touch-down feedback lands on the tap frame, before any nav work.
-      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-      .onClick(() => {
-        if (this.navEnabled(cmd)) {
-          this.onNavCommand(cmd);
-          // D7: 回主页 must also dismiss the Control Hub so the user lands
-          // directly on chatgpt.com instead of staring at the still-open sheet.
-          if (cmd === WebNavCommand.HOME) {
-            this.onClose();
-          }
+  private navButton(labelText: string, glyph: HubGlyph, cmd: WebNavCommand) {
+    Stack({ alignContent: Alignment.Center }) {
+      SymbolGlyph(hubGlyphSymbol(glyph))
+        // Header glyph tier (icon, not body text).
+        .fontSize(FONT_ICON)
+        .fontColor([this.navEnabled(cmd) ? this.palette().textPrimary : this.palette().textMuted])
+    }
+    .width(HUB_HEADER_BUTTON_VISUAL_VP)
+    .height(HUB_HEADER_BUTTON_VISUAL_VP)
+    .borderRadius(10)
+    .backgroundColor(this.palette().bgElevated)
+    .opacity(this.navEnabled(cmd) ? 1 : 0.45)
+    // Same non-overlapping region as HubIconButton: 44vp tall, 38vp wide.
+    .responseRegion({
+      x: HUB_HEADER_BUTTON_HIT_X_VP,
+      y: -7,
+      width: HUB_HEADER_BUTTON_HIT_WIDTH_VP,
+      height: HUB_HEADER_BUTTON_HIT_HEIGHT_VP
+    })
+    // Touch-down feedback lands on the tap frame, before any nav work.
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+    .onClick(() => {
+      if (this.navEnabled(cmd)) {
+        this.onNavCommand(cmd);
+        // D7: 回主页 must also dismiss the Control Hub so the user lands
+        // directly on chatgpt.com instead of staring at the still-open sheet.
+        if (cmd === WebNavCommand.HOME) {
+          this.onClose();
         }
-      })
-      .accessibilityText(labelText)
+      }
+    })
+    .accessibilityText(labelText)
   }
 
   /**
@@ -928,12 +953,12 @@ export struct ControlHubSheet {
         // appears while a non-home page (e.g. fp_selftest.html) is loaded.
         Row({ space: HUB_HEADER_BUTTON_GAP_VP }) {
           if (shouldShowHomeShortcut(this.webLoadState.currentUrl)) {
-            this.navButton('回主页', '⌂', WebNavCommand.HOME)
+            this.navButton('回主页', HubGlyph.HOME, WebNavCommand.HOME)
           }
-          this.navButton('刷新当前网页', '↻', WebNavCommand.RELOAD)
+          this.navButton('刷新当前网页', HubGlyph.RELOAD, WebNavCommand.RELOAD)
           HubIconButton({
             label: '关闭控制中枢',
-            iconText: '✕',
+            glyph: HubGlyph.CLOSE,
             glyphSize: FONT_ICON,
             isDark: this.isDark,
             onTapped: (): void => {

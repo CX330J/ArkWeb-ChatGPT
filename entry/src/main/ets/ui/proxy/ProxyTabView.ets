@@ -45,6 +45,7 @@ import {
   FONT_CONTROL,
   FONT_SECTION,
   FONT_TITLE,
+  WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
 import { DEFAULT_LANDING_NAME } from '../../proxy/chain/ChainModel';
@@ -625,68 +626,99 @@ export struct ProxyTabView {
 
       // Actions: three equal-width buttons, zero clipping on narrow phones
       Row({ space: 8 }) {
-        Button(this.snapshot.state === ProxyRuntimeState.RUNNING ? '关闭代理' : '开启代理')
-          // Primary CTA tier (14fp semibold).
-          .fontSize(FONT_SECTION)
-          .fontWeight(WEIGHT_SEMI)
-          .fontColor('#FFFFFF')
-          .backgroundColor(this.snapshot.state === ProxyRuntimeState.RUNNING
-            ? ProxyUiColors.danger(this.darkMode)
-            : ProxyUiColors.chipSelected(this.darkMode))
-          .borderRadius(8)
-          .height(34)
-          .layoutWeight(1)
-          // Zero horizontal padding: the three labels must never clip on a
-          // 320-360vp phone.
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .enabled(this.snapshot.state !== ProxyRuntimeState.STARTING
-            && this.snapshot.state !== ProxyRuntimeState.STOPPING)
-          // 34vp visual, 36vp minimum touch band; press feedback on touch-down.
-          .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          .accessibilityText(this.snapshot.state === ProxyRuntimeState.RUNNING
-            ? '关闭代理' : '开启代理')
-          .onClick(() => this.onToggleProxy())
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          Row({ space: 4 }) {
+            SymbolGlyph($r('sys.symbol.power'))
+              .fontSize(FONT_CONTROL)
+              .fontColor(['#FFFFFF'])
+            Text(this.snapshot.state === ProxyRuntimeState.RUNNING ? '关闭代理' : '开启代理')
+              // Control CTA tier (12fp) — balanced single-line at 320-360vp.
+              .fontSize(FONT_CONTROL)
+              .fontWeight(WEIGHT_SEMI)
+              .fontColor('#FFFFFF')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(VerticalAlign.Center)
+          .justifyContent(FlexAlign.Center)
+        }
+        .backgroundColor(this.snapshot.state === ProxyRuntimeState.RUNNING
+          ? ProxyUiColors.danger(this.darkMode)
+          : ProxyUiColors.chipSelected(this.darkMode))
+        .borderRadius(8)
+        .height(34)
+        .layoutWeight(1)
+        // Zero horizontal padding: the three labels must never clip on a
+        // 320-360vp phone.
+        .padding({ left: 0, right: 0 })
+        .enabled(this.snapshot.state !== ProxyRuntimeState.STARTING
+          && this.snapshot.state !== ProxyRuntimeState.STOPPING)
+        // 34vp visual, 36vp minimum touch band; press feedback on touch-down.
+        .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .accessibilityText(this.snapshot.state === ProxyRuntimeState.RUNNING
+          ? '关闭代理' : '开启代理')
+        .onClick(() => this.onToggleProxy())
 
-        Button(this.autoSelecting ? '选优中' : '自动选优')
-          // Secondary CTA tier (12fp control).
-          .fontSize(FONT_CONTROL)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.primary(this.darkMode))
-          .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-          .borderRadius(8)
-          .height(34)
-          .layoutWeight(1)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          // Never run two selection passes at once.
-          .enabled(!this.autoSelecting && !this.batchTesting)
-          .stateEffect(true)
-          .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          .accessibilityText(this.autoSelecting ? '正在自动选优' : '自动选优')
-          .onClick(() => this.onSmartSelect())
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          Row({ space: 4 }) {
+            SymbolGlyph($r('sys.symbol.wand_and_stars'))
+              .fontSize(FONT_CONTROL)
+              .fontColor([ProxyUiColors.primary(this.darkMode)])
+            Text(this.autoSelecting ? '选优中' : '自动选优')
+              // Control CTA tier (12fp).
+              .fontSize(FONT_CONTROL)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(ProxyUiColors.primary(this.darkMode))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(VerticalAlign.Center)
+          .justifyContent(FlexAlign.Center)
+        }
+        .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+        .borderRadius(8)
+        .height(34)
+        .layoutWeight(1)
+        .padding({ left: 0, right: 0 })
+        // Never run two selection passes at once.
+        .enabled(!this.autoSelecting && !this.batchTesting)
+        .stateEffect(true)
+        .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .accessibilityText(this.autoSelecting ? '正在自动选优' : '自动选优')
+        .onClick(() => this.onSmartSelect())
 
-        Button(this.batchTesting ? '测速中' : '测速')
-          // Secondary CTA tier (12fp control).
-          .fontSize(FONT_CONTROL)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.primary(this.darkMode))
-          .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-          .borderRadius(8)
-          .height(34)
-          .layoutWeight(1)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .enabled(!this.batchTesting && !this.autoSelecting)
-          .stateEffect(true)
-          .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          .accessibilityText(this.batchTesting ? '正在测速' : '测速')
-          .onClick(() => this.onBatchTest())
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          Row({ space: 4 }) {
+            SymbolGlyph($r('sys.symbol.stopwatch'))
+              .fontSize(FONT_CONTROL)
+              .fontColor([ProxyUiColors.primary(this.darkMode)])
+            Text(this.batchTesting ? '测速中' : '测速')
+              // Control CTA tier (12fp).
+              .fontSize(FONT_CONTROL)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(ProxyUiColors.primary(this.darkMode))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(VerticalAlign.Center)
+          .justifyContent(FlexAlign.Center)
+        }
+        .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+        .borderRadius(8)
+        .height(34)
+        .layoutWeight(1)
+        .padding({ left: 0, right: 0 })
+        .enabled(!this.batchTesting && !this.autoSelecting)
+        .stateEffect(true)
+        .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .accessibilityText(this.batchTesting ? '正在测速' : '测速')
+        .onClick(() => this.onBatchTest())
       }
       .width('100%')
+      .alignItems(VerticalAlign.Center)
 
       if (this.batchTesting || this.autoSelecting) {
         Row({ space: 8 }) {
