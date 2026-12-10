@@ -25,7 +25,7 @@ import { fingerprintSheetTitle } from '../ui/accounts/FingerprintDetailSheet';
 import { setProxyUiDark } from '../ui/proxy/ProxyUiModels';
 import { Palette, getPalette } from '../ui/theme/DesignTokens';
 import { CHAT_INPUT_FOCUS_JS, HOVER_FIX_JS, PULL_REFRESH_JS } from '../component/WebInteractionScripts';
-import { PASSIVE_ROOT_LISTENERS_JS, MEASURED_RENDER_JS, SCROLL_PERF_JS, SIDEBAR_SCROLL_CSS } from '../component/WebPerformanceScripts';
+import { PASSIVE_ROOT_LISTENERS_JS, MEASURED_RENDER_JS, SCROLL_PERF_JS, SIDEBAR_SCROLL_CSS, HAS_INVALIDATION_GUARD_JS } from '../component/WebPerformanceScripts';
 import { SVG_EVENODD_FIX_JS } from '../component/WebRenderingFixes';
 // 120Hz 交互窗口：onTouch 采样驱动的 displaySync 泵（零 onScroll IPC）。
 // 该模块只依赖 displaySync 与 UIContext 两个类型，直接 import 不会拉长冷启动。
@@ -73,6 +73,9 @@ const titleBlankHeight = 0;  //空白标题栏的高度，如果你的网页最�
 // 'https://auth.openai.com' 已经落在 'https://*.openai.com' 的模糊匹配范围内，属冗余但无害；
 // 保留是为了"登录域必须生效"这条语义在代码里一眼可见（规则一旦写错，整条 scriptRules 会失效）。
 const SCRIPT_RULES: Array<string> = ['https://chatgpt.com', 'https://*.chatgpt.com', 'https://*.openai.com', 'https://auth.openai.com'];
+// 只给"性能补丁"用的站点规则：登录域（auth.openai.com / *.openai.com）
+// 一律不跑页面级样式手术，保证登录链路零接触。
+const CHATGPT_PERF_RULES: Array<string> = ['https://chatgpt.com', 'https://*.chatgpt.com'];
 
 // ===== 流畅度基准页（Stage 3 验收用）=====
 // 启动参数 benchMode=1 时，Index 改为加载本地基准页并对它执行同一套生产注入脚本，
@@ -242,7 +245,13 @@ const DOC_END_SCRIPTS: Array<ScriptItem> = [
   { script: buildStyleInjectJs('ohos-sidebar-scroll', SIDEBAR_SCROLL_CSS), scriptRules: SCRIPT_RULES },
   // 2.65) 长距离下拉刷新：只读触摸坐标，不拦截事件，不影响现有手势屏蔽
   { script: PULL_REFRESH_JS, scriptRules: SCRIPT_RULES },
-  // 2.7) 滚动期减负：元素级 scroll 监听降级 passive + 滚动中暂停重型动画/毛玻璃过渡
+  // 2.68) 大页面 :has() 失效风暴防护：删除"大容器 + :has()"规则，
+  //       避免滚动状态属性变化触发 6 万元素的全量样式重算。
+  //       必须早于会话内容挂载（documentEnd 时 SPA 还没渲染会话，文档很小）。
+  { script: HAS_INVALIDATION_GUARD_JS, scriptRules: CHATGPT_PERF_RULES },
+  // 2.7) 滚动期减负：元素级 scroll 监听降级 passive
+  //      （原"滚动中暂停动画/毛玻璃"的 data-ohos-scrolling 已移除：
+  //       整文档后代选择器在长会话上每次切换要重算 62,710 个元素，单次 3.8~4.9s）
   { script: SCROLL_PERF_JS, scriptRules: SCRIPT_RULES },
   // 2.8) 长页面渲染减负：content-visibility 跳过屏幕外内容；
   //      MutationObserver 扫描在滚动中暂停、非滚动期按 <4ms/帧 分摊，
@@ -949,6 +958,13 @@ struct WebComponent {
   // 此时预取 SSO 登录域，用户点"用 Google 登录"时该页面能直接从缓存打开。
   // 只预取一个 URL：官方限制 500ms 内重复预取只认第一次，且这里不需要多个。
   private prefetchNextPage(): void {
+    // 会话页已经是登录态，预取 SSO 域没有收益；反而会和长会话自己的
+    // 资源加载抢网络/渲染进程（本页 6 万节点，加载期本来就很重）。
+    // 只在落地页保留预取：那里才是"用户可能马上点登录"的场景。
+    const u: string = this.currentUrl;
+    if (u.indexOf('/c/') >= 0 || u.indexOf('/g/') >= 0) {
+      return;
+    }
     const nextUrl: string = AUTH_ORIGIN;
     try {
       this.controller.prefetchPage(nextUrl);

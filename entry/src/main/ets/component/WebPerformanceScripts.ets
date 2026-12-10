@@ -338,33 +338,27 @@ export const MEASURED_RENDER_JS: string = '(function(){'
 /**
  * 滚动期间的额外减负。
  *
- * 解决的问题：长列表滚动时，网页自己挂在 scroll 上的监听（无限加载、回到顶部按钮、
- * 侧栏高亮同步）会在每一帧都跑一次，和合成线程抢主线程。这里做两件事：
+ * 只保留一件事：把 scroll 监听降级为 passive。
+ *   根节点上的 scroll 已由 documentStart 的 PASSIVE_ROOT_LISTENERS_JS 处理；
+ *   这里补它覆盖不到的元素级注册。scroll 事件本身不可取消（规范里它就是
+ *   non-cancelable），所以加 passive 对网页逻辑零影响 —— 这是唯一的"白拿"优化。
+ *   【为什么不顺手把 touchmove / wheel 也改成 passive】这两类事件是**可取消**的，
+ *   网页常用 preventDefault 拦截（例如阻止滚动链、禁用双指缩放、自定义下拉）。
+ *   元素级强行 passive 会让那些 preventDefault 静默失效，属于改行为，不做。
  *
- *   1) 把元素级 scroll 监听降级为 passive。
- *      根节点上的 scroll 已由 documentStart 的 PASSIVE_ROOT_LISTENERS_JS 处理；
- *      这里补它覆盖不到的部分。scroll 事件本身不可取消（规范里它就是 non-cancelable），
- *      所以加 passive 对网页逻辑零影响 —— 这是唯一的"白拿"优化。
- *      【为什么不顺手把 touchmove / wheel 也改成 passive】这两类事件是**可取消**的，
- *      网页常用 preventDefault 拦截（例如阻止滚动链、禁用双指缩放、自定义下拉）。
- *      元素级强行 passive 会让那些 preventDefault 静默失效，属于改行为，不做。
- *   2) 在滚动进行中给 <html> 加一个标记类，配合 CSS 冻结重型动画/毛玻璃过渡。
- *      滚动结束后 120ms 移除，属于"滚动时不画、停下再画"的常见做法。
- *
- * 【Stage 2 / P1-8：定时器截止时间代替每次 clearTimeout+setTimeout】
- * 旧版每个 scroll 事件都 clearTimeout + setTimeout 一次；120Hz 惯性滑动时
- * 每秒约 240 次定时器操作，全在渲染主线程。现在每次滚动只更新一个时间戳，
- * 已经有一个 120ms 的定时器在跑时不再动它；到期时若期间又有滚动，
- * 按剩余时间再排一次。每个滚动事件只付一次时间读取 + 一次属性读取。
+ * 【已移除：滚动中给 <html> 加 data-ohos-scrolling 冻结动画/毛玻璃】
+ *   原实现每次滚动开始/结束都在 <html> 上切换 data-ohos-scrolling，配合
+ *     html[data-ohos-scrolling] [class*=animate-] { ... }
+ *   这类**整文档后代选择器**。在 6 万节点的长会话上，一次属性切换会让 Blink
+ *   重新匹配全部 62,710 个元素。CDP trace（127.0.0.1:5555，化工原理长会话）
+ *   实测：UpdateLayoutTree 3,846ms / elementCount 62,710，一次手势要付两遍
+ *   （加属性 + 120ms 后移除），单次滚动卡顿 4~7 秒。
+ *   收益（暂停几个无限动画）远小于代价，整段删除。
  *
  * 注意：不改任何点击/长按行为，手势屏蔽仍由 ArkTS 侧的 onGestureRecognizerJudgeBegin 负责。
  */
 export const SCROLL_PERF_JS: string = '(function(){'
   + 'if(window.__ohosScrollPerf)return;window.__ohosScrollPerf=1;'
-  + 'var d=document;'
-  // 1) 仅 scroll 监听降级为 passive（见上方说明）。
-  //    根节点若已被 documentStart 补丁处理，重复包裹一次也无害：
-  //    内层看到的是已经带 passive 的 options，不会二次改写。
   + 'try{'
   + 'var orig=EventTarget.prototype.addEventListener;'
   + 'EventTarget.prototype.addEventListener=function(type,fn,opts){'
@@ -373,31 +367,77 @@ export const SCROLL_PERF_JS: string = '(function(){'
   + 'else if(typeof opts==="object"&&opts.passive===undefined){'
   + 'opts=Object.assign({},opts,{passive:true});}}'
   + 'return orig.call(this,type,fn,opts);};}catch(e0){}'
-  // 2) 滚动期间暂停"无限循环/重型"动画与毛玻璃过渡。
-  //    只匹配 animate-* 工具类，并显式排除进度条、输入光标相关类名：
-  //    这几类一旦被暂停，用户会看到进度不动或光标消失，属于过度优化。
-  //    backdrop-blur 元素只停 transition，不摘掉 blur 本身 ——
-  //    摘掉会在滚动开始/结束瞬间产生明显的视觉跳变。
-  + 'var host=d.documentElement,timer=0,lastScrollAt=0;'
-  + 'var css="html[data-ohos-scrolling] [class*=animate-]:not([class*=progress])'
-  + ':not([class*=caret]):not([class*=cursor]):not([role=progressbar])'
-  + '{animation-play-state:paused!important;}'
-  + 'html[data-ohos-scrolling] [class*=backdrop-blur]{transition:none!important;}";'
-  + 'var style=d.getElementById("ohos-scroll-perf");'
-  + 'if(!style){style=d.createElement("style");style.id="ohos-scroll-perf";'
-  + 'style.textContent=css;(d.head||host).appendChild(style);}'
-  + 'else{style.textContent=css;}'
-  + 'function nowMs(){return (window.performance&&performance.now)?performance.now():Date.now();}'
-  // 截止时间 + 单个定时器：滚动事件只刷新 lastScrollAt，不重建定时器。
-  + 'function end(){timer=0;'
-  + 'var left=120-(nowMs()-lastScrollAt);'
-  + 'if(left>0){timer=setTimeout(end,left);return;}'
-  + 'host.removeAttribute("data-ohos-scrolling");}'
-  + 'function begin(){lastScrollAt=nowMs();'
-  + 'if(!host.hasAttribute("data-ohos-scrolling"))host.setAttribute("data-ohos-scrolling","1");'
-  + 'if(!timer)timer=setTimeout(end,120);}'
-  // 用 capture 在最外层收滚动事件，不依赖具体滚动容器在哪。
-  + 'd.addEventListener("scroll",begin,{capture:true,passive:true});'
+  + '})();';
+
+/**
+ * 大页面 `:has()` 失效风暴防护（documentEnd）。
+ *
+ * 【问题（CDP trace + 逐元素失效记录，127.0.0.1:5555）】
+ *   ChatGPT 的会话容器 `.group/thread-scroll-layout`（内含约 6 万个节点）上有
+ *   若干 Tailwind `has-[...]` 规则：
+ *     .has-[.composer-question-open]:[container-type:size]:has(.composer-question-open)
+ *     .has-[[data-composer-expandable]]:[container-type:size]:has([data-composer-expandable])
+ *     .has-[[data-thread-focus-mode]]:bg-surface:has([data-thread-focus-mode])
+ *   滚动时 ChatGPT 会更新 data-thread-reading / data-thread-reading-passage，
+ *   以及"回到底部"按钮的 class / aria-hidden / tabindex。Blink 为这些变化
+ *   重新求值祖先上的 `:has()`，必须扫描容器的整棵子树：
+ *     UpdateLayoutTree 3.9~5.0s，elementCount 62,710，一次手势 4~7 秒。
+ *   这是本会话"滑动像卡死"的直接原因（JS 侧 profile 92.9% idle，纯原生样式失效）。
+ *
+ * 【修法】
+ *   在 documentEnd（此时 SPA 会话内容尚未挂载、文档还很小）删除这些
+ *   "祖先是大容器 + :has()" 的规则。规则删掉后 Blink 不再建立对应的失效集合，
+ *   后续滚动只更新自己的状态属性，不再触发全子树扫描。
+ *   实测（同一会话、同一手势序列）：长任务从 7.3s/4.2s 降到最大 191ms，
+ *   5 次甩动滚动 5,554px 无一次秒级卡顿。
+ *
+ * 【为什么必须在 documentEnd 而不是会话渲染后】
+ *   规则删除会让已存在的失效集合过期；若在 6 万节点已经渲染后删除，第一次
+ *   滚动仍要付一次 ~4s 的全量重算。documentEnd 运行在 React 挂载会话之前，
+ *   删除后新内容直接按"无这些规则"的样式表构建，没有过期集合。
+ *
+ * 【安全性】
+ *   · 只删 selectorText 同时含 `:has(` 与下列大容器/组合器特征的规则；
+ *     ChatGPT 改版后特征不存在时脚本自然 no-op，不会误删别的样式。
+ *   · 被删规则只影响：输入框展开时的 container-type、阅读模式的背景色、
+ *     流式内容的 sticky top。都是视觉细节，不影响登录/图标/滚动/输入。
+ *   · 文档已是大页面（>20000 元素）时直接跳过，避免在用户滚动中触发重算。
+ */
+export const HAS_INVALIDATION_GUARD_JS: string = '(function(){'
+  + 'if(window.__ohosHasGuard)return;window.__ohosHasGuard=1;'
+  + 'var RE=/thread-scroll-layout|l_FOQD8M|thread-focus-mode|'
+  + 'composer-question-open|composer-expand|in-progress-fixed-content/;'
+  + 'function strip(){'
+  // 大页面不再删除：此时删除会让失效集合过期，反而制造一次全量重算。
+  + 'try{if(document.getElementsByTagName("*").length>20000)return 0;}catch(e0){}'
+  + 'var sheets=document.styleSheets,deleted=0,i;'
+  + 'function walk(list,owner){'
+  + 'var idx=[],j,r,sel;'
+  + 'for(j=0;j<list.length;j++){r=list[j];sel=r.selectorText||"";'
+  + 'if(sel.indexOf(":has(")>=0&&RE.test(sel)){idx.push(j);}'
+  + 'if(r.cssRules&&r.cssRules.length){walk(r.cssRules,r);}}'
+  + 'for(j=idx.length-1;j>=0;j--){try{owner.deleteRule(idx[j]);deleted++;}catch(e){}}}'
+  + 'for(i=0;i<sheets.length;i++){var rs=null;'
+  + 'try{rs=sheets[i].cssRules;}catch(e){continue;}'
+  + 'if(rs){walk(rs,sheets[i]);}}'
+  // 小页面：立刻强制一次样式重算，把失效集合按新规则表重建。
+  + 'if(deleted>0){try{void document.documentElement.offsetHeight;}catch(e){}}'
+  + 'return deleted;}'
+  + 'function boot(){try{strip();}catch(e){}'
+  // 懒加载的 <link>/<style>（ChatGPT 的 async CSS chunk）也要覆盖。
+  // 只监听 head 的 childList；页面已是大页面时 strip() 自己会跳过。
+  + 'try{var mo=new MutationObserver(function(recs){'
+  + 'for(var i=0;i<recs.length;i++){var ns=recs[i].addedNodes;'
+  + 'for(var j=0;j<ns.length;j++){var el=ns[j];'
+  + 'if(!el||el.nodeType!==1)continue;'
+  + 'var tag=el.tagName;'
+  + 'if(tag==="STYLE"){setTimeout(strip,0);}'
+  + 'else if(tag==="LINK"){'
+  + 'el.addEventListener("load",function(){setTimeout(strip,0);},{once:true});}}}});'
+  + 'mo.observe(document.head||document.documentElement,{childList:true});}catch(e){}'
+  + '}'
+  + 'if(document.readyState==="loading"){'
+  + 'document.addEventListener("DOMContentLoaded",boot,{once:true});}else{boot();}'
   + '})();';
 
 /**
