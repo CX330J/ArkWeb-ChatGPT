@@ -55,11 +55,11 @@ import {
 const TAG: string = 'ProxySettings';
 
 /** Keys used in the preferences store. */
-const KEY_PROXY_MODE: string = 'chatgpt.proxy.mode';
-const KEY_PROXY_ENABLED: string = 'chatgpt.proxy.enabled';
-const KEY_CHAIN_ADVANCED: string = 'chatgpt.proxy.chain_advanced';
-const KEY_NETWORK_AUTOMATION: string = 'chatgpt.proxy.network_automation';
-const KEY_GROUP_SELECTIONS: string = 'chatgpt.proxy.group_selections';
+export const KEY_PROXY_MODE: string = 'chatgpt.proxy.mode';
+export const KEY_PROXY_ENABLED: string = 'chatgpt.proxy.enabled';
+export const KEY_CHAIN_ADVANCED: string = 'chatgpt.proxy.chain_advanced';
+export const KEY_NETWORK_AUTOMATION: string = 'chatgpt.proxy.network_automation';
+export const KEY_GROUP_SELECTIONS: string = 'chatgpt.proxy.group_selections';
 /**
  * P2-18: one-shot PLAIN pool node the user tapped while the proxy was IDLE.
  * The next `buildActiveConfig()` restores it into the manager's
@@ -67,14 +67,14 @@ const KEY_GROUP_SELECTIONS: string = 'chatgpt.proxy.group_selections';
  * 2-hop landing chain (STANDARD re-probes the plain row directly) — a plain
  * 1-hop node is NEVER persisted as a chained group member.
  */
-const KEY_PENDING_PREFERRED_NODE: string = 'chatgpt.proxy.pending_preferred_node';
-const KEY_REFRESH_AFTER_SWITCH: string = 'chatgpt.proxy.refresh_after_switch';
-const KEY_AUTO_SELECT_ON_START: string = 'chatgpt.proxy.auto_select_on_start';
-const KEY_MIXED_PORT: string = 'chatgpt.proxy.mixed_port';
-const KEY_CONTROLLER_PORT: string = 'chatgpt.proxy.controller_port';
-const KEY_AUTO_PROBE_INTERVAL_SEC: string = 'chatgpt.proxy.auto_probe_interval_sec';
-const KEY_AUTO_SWITCH_COOLDOWN_SEC: string = 'chatgpt.proxy.auto_switch_cooldown_sec';
-const KEY_AUTO_SWITCH_ENABLED: string = 'chatgpt.proxy.auto_switch_enabled';
+export const KEY_PENDING_PREFERRED_NODE: string = 'chatgpt.proxy.pending_preferred_node';
+export const KEY_REFRESH_AFTER_SWITCH: string = 'chatgpt.proxy.refresh_after_switch';
+export const KEY_AUTO_SELECT_ON_START: string = 'chatgpt.proxy.auto_select_on_start';
+export const KEY_MIXED_PORT: string = 'chatgpt.proxy.mixed_port';
+export const KEY_CONTROLLER_PORT: string = 'chatgpt.proxy.controller_port';
+export const KEY_AUTO_PROBE_INTERVAL_SEC: string = 'chatgpt.proxy.auto_probe_interval_sec';
+export const KEY_AUTO_SWITCH_COOLDOWN_SEC: string = 'chatgpt.proxy.auto_switch_cooldown_sec';
+export const KEY_AUTO_SWITCH_ENABLED: string = 'chatgpt.proxy.auto_switch_enabled';
 
 /** User-adjustable auto-probe / auto-switch schedule. */
 export interface AutoScheduleSnapshot {

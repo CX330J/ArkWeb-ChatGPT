@@ -1,5 +1,7 @@
+import { ScreeningPhase, ProxyRuntimeState as CapsuleProxyState } from '../contracts/ProxyContracts';
 //这个框架是github框架的上载版本
 
+import { CAPSULE_SETTINGS_OPEN_KEY } from '../ui/hub/CapsuleBackupPanel';
 import { webview } from '@kit.ArkWeb';
 import { BusinessError, pasteboard, deviceInfo, emitter } from '@kit.BasicServicesKit';
 import { window, promptAction } from '@kit.ArkUI';
@@ -1895,11 +1897,21 @@ struct WebComponent {
     })
   }
 
+  private dismissCapsuleSettings(): boolean {
+    if (!this.hubVisible || this.hubTab !== HubTab.ACCOUNTS ||
+      AppStorage.get<boolean>(CAPSULE_SETTINGS_OPEN_KEY) !== true) {
+      return false;
+    }
+    AppStorage.setOrCreate(CAPSULE_SETTINGS_OPEN_KEY, false);
+    return true;
+  }
+
   onBackPress() {
     // 最上层模态优先关闭（与 ArkWeb-Muse 参考实现一致）：
     // 指纹详情 > 订阅管理 > Control Hub > OAuth 半模态 > 网页后退。
     if (this.fpVisible) { this.fpVisible = false; return true; }
     if (this.subVisible) { this.subVisible = false; return true; }
+    if (this.dismissCapsuleSettings()) { return true; }
     if (this.hubVisible) { this.hubVisible = false; return true; }
     if (this.oauthVisible) {
       if (this.popupController !== undefined && this.popupController.accessBackward()) {
@@ -3039,6 +3051,13 @@ struct WebComponent {
           isIncognito: this.ui.activeProfile.isIncognito,
           proxyState: this.ui.proxySnapshot.state,
           proxyMode: this.ui.proxySnapshot.mode,
+          operationText: this.ui.autoSelecting ? '正在选优' :
+            this.ui.batchTesting ? '正在测速' :
+            (this.ui.screeningProgress.phase === ScreeningPhase.NETWORK ||
+              this.ui.screeningProgress.phase === ScreeningPhase.SCREEN ||
+              this.ui.screeningProgress.phase === ScreeningPhase.PLANNING ||
+              this.ui.screeningProgress.phase === ScreeningPhase.VERIFY) ? '正在筛查' :
+            this.ui.proxySnapshot.state === CapsuleProxyState.STARTING ? '正在连接' : '',
           // Crisp 8vp accent dot whenever a non-dismissed release is waiting.
           hasAppUpdate: shouldShowUpdateBadge(this.ui.updateState),
           isDark: this.sysIsDark,
@@ -3069,6 +3088,11 @@ struct WebComponent {
       Stack() {}
         .width(1).height(1).opacity(0)
         .bindSheet($$this.hubVisible, this.hubModalBuilder, {
+          onWillDismiss: (action: DismissSheetAction): void => {
+            if (action.reason !== DismissReason.PRESS_BACK || !this.dismissCapsuleSettings()) {
+              action.dismiss();
+            }
+          },
           detents: [SheetSize.MEDIUM, SheetSize.LARGE],
           preferType: SheetType.BOTTOM,
           scrollSizeMode: ScrollSizeMode.CONTINUOUS,
@@ -3112,13 +3136,25 @@ struct WebComponent {
           onDisappear: (): void => { this.subVisible = false; }
         })
 
+      if (!this.ui.proxyGateReady && this.ui.proxyGateError.length > 0 && !this.benchMode) {
+        Column({ space: 16 }) {
+          Text('网络连接需要处理').fontSize(20).fontWeight(FontWeight.Medium)
+            .fontColor(this.palette().textPrimary)
+          Text(this.ui.proxyGateError).fontSize(14).fontColor(this.palette().textSecondary)
+            .textAlign(TextAlign.Center)
+          Button('重试').onClick((): void => { this.coordinator.retryProxyGate(); })
+          Button('代理设置').onClick((): void => { this.hubTab = HubTab.PROXY; this.hubVisible = true; })
+          Button('切回直连').onClick((): void => { this.coordinator.toggleProxy(false); })
+        }
+        .padding(24).width('88%').backgroundColor(this.palette().bgCard).borderRadius(20)
+      }
+
       // ===== 网络切换（handoff）文档保留提示 =====
       // 门禁关闭、文档被原地保留、且原生入口正在等待新路由时：只在左上角叠一个
       // 不拦截触摸的小胶囊，绝不遮住被保留的会话页面。
       // 必须是根 Stack 的直接子节点 + position（脱离文档流）：放进 Web 所在的 Column
       // 会占掉 layoutWeight(1) 的高度，Web 视口一变，被保留的页面就会重排。
-      // 本页没有全屏门禁遮罩（加载不等门禁，零阻塞），所以其余 !proxyGateReady
-      // 的情况不需要任何遮罩。
+      // 等待路由时保留文档；明确错误由恢复卡片处理。
       if (!this.ui.proxyGateReady && !this.benchMode && this.retainedNetworkDocument &&
         WebEgressGate.isWaitingForRoute() && this.ui.proxyGateError.length === 0) {
         Text('正在切换网络…')

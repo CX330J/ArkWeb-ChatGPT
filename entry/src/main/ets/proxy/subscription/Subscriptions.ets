@@ -46,9 +46,9 @@ import {
 
 const TAG: string = 'Subscriptions';
 
-const KEY_REGISTRY: string = 'chatgpt.subs.registry';
-const KEY_ACTIVE_ID: string = 'chatgpt.subs.active_id';
-const SUB_DIR: string = 'subscriptions';
+export const KEY_REGISTRY: string = 'chatgpt.subs.registry';
+export const KEY_ACTIVE_ID: string = 'chatgpt.subs.active_id';
+export const SUB_DIR: string = 'subscriptions';
 
 /** Registry JSON model (IPreferencesStore holds strings). */
 interface RegistryEntry {

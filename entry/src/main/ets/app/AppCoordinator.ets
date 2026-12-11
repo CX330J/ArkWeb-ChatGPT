@@ -12,6 +12,7 @@
  * bare promptAction — toasts go through UIContext.getPromptAction().
  */
 
+import { applyPendingCapsuleRestore } from '../core/backup/CapsuleBackupService';
 import { AbilityConstant, bundleManager, common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { emitter } from '@kit.BasicServicesKit';
@@ -31,6 +32,7 @@ import {
   resolvePendingNotificationUrl,
   sanitizeNotificationTargetUrl
 } from '../core/notifications/NotificationModels';
+import { migrateLegacySubscriptions } from '../core/storage/LegacySubscriptions';
 import { BackgroundKeeper } from '../proxy/core/BackgroundKeeper';
 import {
   COOKIE_JAR_EPOCH,
@@ -1403,6 +1405,8 @@ export class AppCoordinator {
     try {
       const initStartMs: number = Date.now();
       await CoreServices.init(context);
+      await applyPendingCapsuleRestore(context);
+      await migrateLegacySubscriptions(context, CoreServices.vault);
       const coreDoneMs: number = Date.now();
       const logger: ILogger = CoreServices.logger;
       const prefs: IPreferencesStore = CoreServices.prefs;
@@ -1972,6 +1976,12 @@ export class AppCoordinator {
       // On the same network / automation off / a generic default action, the
       // mode the user last exited in wins (no random STANDARD <-> CHAINED
       // flipping on every launch).
+      if (decision.matched && decision.action === NetworkAutoAction.DISABLE_PROXY &&
+        !settings.chainAdvanced.enabled && this.subscriptions.length === 0) {
+        this.proxyRequired = false;
+        this.targetMode = ProxyMode.DIRECT;
+        return;
+      }
       const automationOverridesLastExit: boolean = shouldAutomationOverrideLastExit(
         this.lastExitMode, true, decision.matched, this.lastExitNetworkKey,
         this.networkEnv.networkKey);
@@ -3585,7 +3595,9 @@ export class AppCoordinator {
       const runtimeMode: ProxyMode = this.proxyManager.getSnapshot().mode;
       const effectiveMode: ProxyMode = runtimeMode === ProxyMode.DIRECT
         ? this.targetMode : runtimeMode;
-      await this.persistLastProxyMode(serializeLastProxyMode(effectiveMode));
+      if (outcome.ok) {
+        await this.persistLastProxyMode(serializeLastProxyMode(effectiveMode));
+      }
       this.refreshProxyData();
       this.syncProxyRequirementFromRuntime();
       this.refreshGateView();
@@ -6592,6 +6604,7 @@ export class AppCoordinator {
       gateReady: this.proxyGateReady,
       gateStatusText: this.proxyGateStatusText,
       gateError: this.proxyGateError,
+      screeningPhase: this.screeningProgress.phase,
       proxyRequired: this.proxyRequired,
       autoSelecting: this.autoSelecting,
       batchTesting: this.batchTesting,
@@ -6610,6 +6623,7 @@ export class AppCoordinator {
       gateReady: snap.proxyGateReady,
       gateStatusText: snap.proxyGateStatusText,
       gateError: snap.proxyGateError,
+      screeningPhase: snap.screeningProgress.phase,
       proxyRequired: snap.proxyRequired,
       autoSelecting: snap.autoSelecting,
       batchTesting: snap.batchTesting,

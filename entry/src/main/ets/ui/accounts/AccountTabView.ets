@@ -4,7 +4,7 @@
  * Top-to-bottom order matches what the user expects: the ultra-slim
  * isolation status strip, the live switch-progress banner, the inline rename
  * bar and the compact account card list all scroll at the top; the fixed
- * compact action bar (新建账号 / 无痕浏览 / 指纹自检) stays pinned at the
+ * compact action bar (新建账号 / 无痕浏览 / 通用设置) stays pinned at the
  * bottom within thumb reach. This tab is injected into ControlHubSheet
  * through its accountsTabBuilder slot, so it never leaks into the hub's
  * compile surface.
@@ -37,6 +37,7 @@ import {
   WEIGHT_BOLD,
   getPalette
 } from '../theme/DesignTokens';
+import { CAPSULE_SETTINGS_OPEN_KEY, CapsuleBackupPanel, capsuleSettingsTransition } from '../hub/CapsuleBackupPanel';
 import { AccountCard } from './AccountCard';
 
 /** Inline list-item insertion/removal window (120 Hz interpolated). */
@@ -111,6 +112,7 @@ export struct AccountTabView {
   @Prop profiles: Array<MuseAccountProfile> = [];
   /** Currently active profile id. */
   @Prop activeProfileId: string = '';
+  @StorageLink(CAPSULE_SETTINGS_OPEN_KEY) private generalSettingsOpen: boolean = false;
   /** Live isolation audit snapshot. */
   @Prop auditState: IsolationAuditState = defaultAuditState();
   /** Live profile-switch progress (visible during switching stages). */
@@ -175,6 +177,7 @@ export struct AccountTabView {
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.generalSettingsOpen = false;
     this.scrollBooster.dispose();
     this.clearCreateGuardTimer();
     // A disposed view must never dispatch a stashed intent.
@@ -553,7 +556,7 @@ export struct AccountTabView {
   }
 
   /**
-   * Fixed bottom action bar: 新建账号 (primary) / 无痕浏览 / 指纹自检.
+   * Fixed bottom action bar: 新建账号 (primary) / 无痕浏览 / 通用设置.
    *
    * All three buttons are `ButtonType.Capsule` sharing ONE HarmonyOS 7
    * capsule morphology — full-pill 19vp radius on a 38vp height, 12fp
@@ -650,10 +653,10 @@ export struct AccountTabView {
 
         Button({ type: ButtonType.Capsule, stateEffect: true }) {
           Row({ space: 5 }) {
-            SymbolGlyph($r('sys.symbol.checkmark_shield'))
+            SymbolGlyph($r('sys.symbol.gearshape'))
               .fontSize(FONT_SECTION)
               .fontColor([this.palette().textPrimary])
-            Text('指纹自检')
+            Text('通用设置')
               .fontSize(FONT_CONTROL)
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(this.palette().textPrimary)
@@ -674,9 +677,9 @@ export struct AccountTabView {
         .borderRadius(19)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
-          this.onOpenSelfTest();
+          this.generalSettingsOpen = true;
         })
-        .accessibilityText('打开指纹自检页')
+        .accessibilityText('打开通用设置')
       }
       .width('100%')
       // Vertical centering keeps every icon/label pair on one optical line.
@@ -755,7 +758,8 @@ export struct AccountTabView {
     .alignItems(HorizontalAlign.Start)
   }
 
-  build() {
+  @Builder
+  private accountList() {
     Column() {
       List({ space: 8, scroller: this.listScroller }) {
         // --- Slim isolation status strip (carries the 自检 entry) ---
@@ -852,6 +856,28 @@ export struct AccountTabView {
     }
     .width('100%')
     .height('100%')
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Column() {
+        this.accountList()
+      }
+      .width('100%')
+      .height('100%')
+      .accessibilityLevel(this.generalSettingsOpen ? 'no-hide-descendants' : 'auto')
+      .hitTestBehavior(this.generalSettingsOpen ? HitTestMode.None : HitTestMode.Default)
+      if (this.generalSettingsOpen) {
+        CapsuleBackupPanel({
+          isDark: this.isDark,
+          onBack: (): void => { this.generalSettingsOpen = false; }
+        })
+        .transition(capsuleSettingsTransition())
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .clip(true)
   }
 }
 

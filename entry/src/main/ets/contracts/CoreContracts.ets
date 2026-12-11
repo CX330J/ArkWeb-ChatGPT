@@ -51,6 +51,8 @@ export interface IPreferencesStore {
   init(context: Object): Promise<void>;
   getString(key: string, fallback: string): string;
   putString(key: string, value: string): Promise<void>;
+  /** Await persistence and report write/flush failures when supported. */
+  putStringDurable?(key: string, value: string): Promise<void>;
   getNumber(key: string, fallback: number): number;
   putNumber(key: string, value: number): Promise<void>;
   getBoolean(key: string, fallback: boolean): boolean;

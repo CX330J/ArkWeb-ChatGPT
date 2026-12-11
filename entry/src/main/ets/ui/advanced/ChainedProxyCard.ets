@@ -4,12 +4,8 @@
  * Radical simplification for normal users — four-step hierarchy:
  *   1. `链式出口` master switch + the plain-language dual-mode contract
  *      (ON = strict 2-hop, OFF = standard Clash subscription mode).
- *   2. `落地代理` card: a compact one-line summary (protocol badge ·
- *      server:port · encryption tag) that expands the editor only when the
- *      user taps `修改`. A saved landing starts collapsed; an empty landing
- *      starts expanded — and the editor stays reachable even while 链式出口
- *      is OFF so first-time users can enter `host:port:user:pass` and save
- *      BEFORE enabling the chain.
+ *   2. '落地代理' opens when the chain is enabled or being set up.
+ *      A successful save returns the editor to its one-line summary.
  *   3. `中转方式` (auto pool vs one pinned node), the `链路检测` attribution
  *      pill and equal-width save/probe buttons.
  *   4. The default-collapsed `高级设置` drawer (容灾池大小 60 / 连续故障阈值 /
@@ -273,7 +269,7 @@ export function quickDraftToEditor(draft: QuickLandingDraft): LandingEditorDraft
 @Component
 export struct ChainedProxyCard {
   // ---- data ---------------------------------------------------------------
-  @Prop chainEnabled: boolean = false;
+  @Prop @Watch('onChainEnabledChanged') chainEnabled: boolean = false;
   @Prop @Watch('onConfigPropChanged') config: ChainAdvancedConfig = defaultChainConfig();
   @Prop @Watch('onAttributionPropChanged') attribution: HopAttributionResult = defaultAttribution();
   @Prop transitCandidates: Array<ProxyNode> = [];
@@ -330,15 +326,8 @@ export struct ChainedProxyCard {
   // ---- collapsed expert drawer -------------------------------------------
   @State private advancedExpanded: boolean = false;
 
-  /**
-   * Landing editor visibility. A saved landing starts collapsed into the
-   * one-line summary row; an empty landing starts expanded so first-time
-   * setup is effortless. Auto-collapses again after a clean save.
-   */
   @State private landingExpanded: boolean = false;
-
-  /** True once the user tapped 修改/收起 (never auto-collapse afterwards). */
-  private landingUserToggled: boolean = false;
+  @State private preparingChain: boolean = false;
 
   /**
    * True once the user touched any landing field. From then on an async
@@ -368,7 +357,7 @@ export struct ChainedProxyCard {
 
   aboutToAppear(): void {
     this.syncFromConfig(this.config);
-    this.landingExpanded = this.config.landing.server.length === 0;
+    this.landingExpanded = this.chainEnabled && !this.hasLandingEndpoint();
     this.wasSaving = this.saving;
   }
 
@@ -396,12 +385,39 @@ export struct ChainedProxyCard {
     }
     if (this.editServer.length === 0 && this.config.landing.server.length > 0) {
       this.syncFromConfig(this.config);
-      // A persisted landing can arrive after mount (async settings load):
-      // adopt the collapsed default unless the user explicitly opened the form.
-      if (!this.landingUserToggled) {
-        this.landingExpanded = false;
-      }
     }
+  }
+
+  private hasLandingEndpoint(): boolean {
+    const landing: LandingExitConfig = this.config.landing;
+    return landing.server.trim().length > 0 && landing.port > 0 && landing.port <= 65535;
+  }
+
+  onChainEnabledChanged(): void {
+    this.preparingChain = false;
+    if (!this.chainEnabled) {
+      this.landingExpanded = false;
+    } else if (!this.saveRequested) {
+      this.landingExpanded = true;
+    }
+  }
+
+  private toggleChain(on: boolean): void {
+    if (on === (this.chainEnabled || this.preparingChain)) {
+      return;
+    }
+    if (!on) {
+      this.landingExpanded = false;
+      if (this.preparingChain) {
+        this.preparingChain = false;
+        return;
+      }
+    } else if (!this.hasLandingEndpoint()) {
+      this.preparingChain = true;
+      this.landingExpanded = true;
+      return;
+    }
+    this.onChainToggle(on);
   }
 
   /** A fresh attribution snapshot landed → the probe is no longer pending. */
@@ -442,7 +458,6 @@ export struct ChainedProxyCard {
         this.landingUserEdited = false;
         this.syncFromConfig(this.config);
         this.landingExpanded = false;
-        this.landingUserToggled = false;
       }
     });
   }
@@ -550,6 +565,13 @@ export struct ChainedProxyCard {
       // No focused field — nothing to flush.
     }
     const next: ChainAdvancedConfig = this.emitConfig();
+    if (this.preparingChain) {
+      if (next.landing.server.trim().length === 0 || next.landing.port <= 0 || next.landing.port > 65535) {
+        return;
+      }
+      // The runtime only enables the chain once there is a usable endpoint.
+      next.enabled = true;
+    }
     this.saveRequested = true;
     this.onSave(next);
   }
@@ -609,7 +631,6 @@ export struct ChainedProxyCard {
   }
 
   private toggleLandingEditor(): void {
-    this.landingUserToggled = true;
     // Visual flip on the tap frame inside the 120 Hz animator.
     animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
@@ -914,11 +935,8 @@ export struct ChainedProxyCard {
         this.landingForm()
       }
 
-      // First-time setup path: the chain is still OFF, so card 2 (and its
-      // 保存配置 button) is hidden — offer a save right here so the user can
-      // persist host:port:user:pass BEFORE enabling the chain.
-      if (!this.chainEnabled) {
-        Button(this.saving ? '保存中…' : '保存落地配置')
+      if (this.preparingChain) {
+        Button(this.saving ? '保存中…' : '保存并启用链式出口')
           // Secondary full-width button tier (13fp body-sm).
           .fontSize(FONT_BODY_SM)
           .fontWeight(FontWeight.Medium)
@@ -929,9 +947,9 @@ export struct ChainedProxyCard {
           .height(40)
           .width('100%')
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .enabled(!this.saving)
+          .enabled(!this.saving && this.editServer.trim().length > 0)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          .accessibilityText(this.saving ? '正在保存落地代理配置' : '保存落地代理配置')
+          .accessibilityText(this.saving ? '正在保存落地代理配置' : '保存并启用链式出口')
           .onClick(() => this.saveNow())
       }
     }
@@ -1196,21 +1214,14 @@ export struct ChainedProxyCard {
             .fontColor(ProxyUiColors.text(this.darkMode))
             .layoutWeight(1)
 
-          Toggle({ type: ToggleType.Switch, isOn: this.chainEnabled })
+          Toggle({ type: ToggleType.Switch, isOn: this.chainEnabled || this.preparingChain })
             .enabled(!this.saving)
             // Native Switch is 36x20vp; extend to the 36vp touch band.
             .responseRegion({ x: 0, y: -8, width: 36, height: 36 })
             .accessibilityText('链式出口总开关'
-              + (this.chainEnabled ? '，当前开启' : '，当前关闭')
+              + (this.preparingChain ? '，等待配置' : (this.chainEnabled ? '，当前开启' : '，当前关闭'))
               + (this.saving ? '，配置保存中' : ''))
-            .onChange((on: boolean) => {
-              // Ignore programmatic echoes; a duplicate toggle would restart
-              // the whole chain a second time.
-              if (on === this.chainEnabled) {
-                return;
-              }
-              this.onChainToggle(on);
-            })
+            .onChange((on: boolean) => { this.toggleChain(on); })
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -1237,18 +1248,18 @@ export struct ChainedProxyCard {
       .alignItems(HorizontalAlign.Start)
       .accessibilityText('链式出口设置卡片')
 
-      // Card 2 — landing exit. Auto-collapsed to one summary row when saved;
-      // first-time setup starts expanded and stays reachable while OFF.
-      Column() {
-        this.landingSection()
+      if (this.chainEnabled || this.preparingChain) {
+        Column() {
+          this.landingSection()
+        }
+        .width('100%')
+        .padding(14)
+        .borderRadius(CARD_RADIUS)
+        .backgroundColor(ProxyUiColors.card(this.darkMode))
+        .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+        .alignItems(HorizontalAlign.Start)
+        .accessibilityText('落地代理设置卡片')
       }
-      .width('100%')
-      .padding(14)
-      .borderRadius(CARD_RADIUS)
-      .backgroundColor(ProxyUiColors.card(this.darkMode))
-      .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
-      .alignItems(HorizontalAlign.Start)
-      .accessibilityText('落地代理设置卡片')
 
       if (this.lastError.length > 0) {
         ErrorBanner({ message: this.lastError })

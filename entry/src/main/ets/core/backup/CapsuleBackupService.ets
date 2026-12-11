@@ -1,0 +1,337 @@
+import { common, bundleManager, Want } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
+import { util } from '@kit.ArkTS';
+import lazy { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { fileIo } from '@kit.CoreFileKit';
+import lazy { picker } from '@kit.CoreFileKit';
+import { CoreServices } from '../CoreServices';
+import { HUKS_PAYLOAD_PREFIX } from '../security/HuksVault';
+import { PREFS_FILE_NAME } from '../storage/PreferencesStore';
+import { ChainAdvancedConfig } from '../../contracts/ProxyContracts';
+import { KEY_ACTIVE_ID, KEY_REGISTRY, SUB_DIR, redactUrlSecrets } from '../../proxy/subscription/Subscriptions';
+import {
+  CAPSULE_FIELDS, CAPSULE_FORMAT, CAPSULE_VERSION, LEGACY_PLAINTEXT_CAPSULE_VERSION, ENCRYPTED_CAPSULE_VERSION,
+  CAPSULE_EXTENSION,
+  CHAIN_SETTING, MAX_CAPSULE_BYTES,
+  CapsuleValue, CapsuleSetting, CapsuleEnvelope, CapsuleSnapshot, CapsuleSubscription, CapsuleSubscriptionCopy,
+  isCapsuleSubscriptionId, invalidCapsule, readCapsuleSnapshot
+} from './CapsuleBackupCodec';
+
+const PENDING_RESTORE: string = '/arkweb-capsule-restore-v1.json';
+const KDF_ROUNDS: number = 600000;
+const TAG_BYTES: number = 16;
+const SALT_BYTES: number = 16;
+const IV_BYTES: number = 12;
+export interface CapsuleImportFile {
+  snapshot: CapsuleSnapshot | null;
+  encryptedArchive: string;
+}
+
+function encode(value: string): Uint8Array {
+  return new util.TextEncoder().encodeInto(value);
+}
+
+function decode(bytes: Uint8Array): string {
+  return util.TextDecoder.create('utf-8', { fatal: true, ignoreBOM: true }).decodeToString(bytes);
+}
+
+function getStore(context: common.Context): preferences.Preferences {
+  const options: preferences.Options = { name: PREFS_FILE_NAME };
+  return preferences.getPreferencesSync(context, options);
+}
+
+async function readText(path: string): Promise<string> {
+  const file: fileIo.File = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
+  try {
+    const stats: fileIo.Stat = await fileIo.stat(file.fd);
+    if (stats.size < 1 || stats.size > MAX_CAPSULE_BYTES) {
+      throw new Error('备份或订阅文件为空，或超过 64 MB');
+    }
+    const buffer: ArrayBuffer = new ArrayBuffer(stats.size);
+    const chunkSize: number = Math.min(stats.size, 256 * 1024);
+    const chunk: ArrayBuffer = new ArrayBuffer(chunkSize);
+    const target: Uint8Array = new Uint8Array(buffer);
+    let offset: number = 0;
+    while (offset < stats.size) {
+      const length: number = await fileIo.read(file.fd, chunk, { length: Math.min(chunkSize, stats.size - offset) });
+      if (length <= 0) {
+        throw new Error('文件读取未完成，请重新选择');
+      }
+      target.set(new Uint8Array(chunk, 0, length), offset);
+      offset += length;
+    }
+    return decode(target);
+  } finally {
+    await fileIo.close(file);
+  }
+}
+
+async function writeText(path: string, value: string, sync: boolean): Promise<void> {
+  const bytes: Uint8Array = encode(value);
+  if (bytes.byteLength > MAX_CAPSULE_BYTES) {
+    throw new Error('备份超过 64 MB');
+  }
+  const mode: number = fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC | (sync ? fileIo.OpenMode.CREATE : 0);
+  const file: fileIo.File = await fileIo.open(path, mode);
+  try {
+    let offset: number = 0;
+    while (offset < bytes.byteLength) {
+      const remaining: Uint8Array = bytes.slice(offset, offset + 256 * 1024);
+      const written: number = await fileIo.write(file.fd, remaining.buffer, { length: remaining.byteLength });
+      if (written <= 0) {
+        throw new Error('文件写入未完成');
+      }
+      offset += written;
+    }
+    if (sync) {
+      await fileIo.fsync(file.fd);
+    }
+  } finally {
+    await fileIo.close(file);
+  }
+}
+
+async function writeAtomic(path: string, value: string): Promise<void> {
+  const temporary: string = path + '.tmp';
+  await writeText(temporary, value, true);
+  await fileIo.rename(temporary, path);
+}
+
+async function deriveKey(password: string, salt: Uint8Array): Promise<cryptoFramework.SymKey> {
+  const bytes: Uint8Array = encode(password);
+  const params: cryptoFramework.PBKDF2Spec = {
+    algName: 'PBKDF2', password: bytes, salt: salt, iterations: KDF_ROUNDS, keySize: 32
+  };
+  try {
+    const key: cryptoFramework.DataBlob = await cryptoFramework.createKdf('PBKDF2|SHA256').generateSecret(params);
+    try {
+      return await cryptoFramework.createSymKeyGenerator('AES256').convertKey(key);
+    } finally {
+      key.data.fill(0);
+    }
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+function gcmParams(iv: Uint8Array, tag: Uint8Array): cryptoFramework.GcmParamsSpec {
+  return {
+    algName: 'GcmParamsSpec', iv: { data: iv },
+    aad: { data: encode(CAPSULE_FORMAT + '/' + ENCRYPTED_CAPSULE_VERSION) }, authTag: { data: tag }
+  };
+}
+
+export async function decryptCapsuleSnapshot(raw: string, password: string): Promise<CapsuleSnapshot> {
+  const envelope: CapsuleEnvelope = JSON.parse(raw);
+  if (!envelope || envelope.format !== CAPSULE_FORMAT || envelope.version !== ENCRYPTED_CAPSULE_VERSION ||
+    typeof envelope.salt !== 'string' || typeof envelope.iv !== 'string' || typeof envelope.contents !== 'string' ||
+    raw.length > MAX_CAPSULE_BYTES) {
+    throw invalidCapsule();
+  }
+  const base64: util.Base64Helper = new util.Base64Helper();
+  const salt: Uint8Array = base64.decodeSync(envelope.salt);
+  const iv: Uint8Array = base64.decodeSync(envelope.iv);
+  const contents: Uint8Array = base64.decodeSync(envelope.contents);
+  if (salt.byteLength !== SALT_BYTES || iv.byteLength !== IV_BYTES || contents.byteLength <= TAG_BYTES) {
+    throw invalidCapsule();
+  }
+  const split: number = contents.byteLength - TAG_BYTES;
+  const key: cryptoFramework.SymKey = await deriveKey(password, salt);
+  const cipher: cryptoFramework.Cipher = cryptoFramework.createCipher('AES256|GCM|NoPadding');
+  let clear: cryptoFramework.DataBlob;
+  try {
+    await cipher.init(cryptoFramework.CryptoMode.DECRYPT_MODE, key, gcmParams(iv, contents.slice(split)));
+    clear = await cipher.doFinal({ data: contents.slice(0, split) });
+  } catch (err) {
+    throw new Error('备份密码不正确或文件已损坏');
+  }
+  try {
+    const snapshot: CapsuleSnapshot = JSON.parse(decode(clear.data));
+    return readCapsuleSnapshot(snapshot, true);
+  } finally {
+    clear.data.fill(0);
+  }
+}
+
+async function transferLandingCredentials(setting: CapsuleSetting, restore: boolean): Promise<void> {
+  if (typeof setting.value !== 'string' || !setting.value.length) {
+    return;
+  }
+  const chain: ChainAdvancedConfig = JSON.parse(setting.value);
+  if (!chain || typeof chain !== 'object' || !chain.landing ||
+    typeof chain.landing.passwordEncrypted !== 'string' || typeof chain.landing.uuidOrSecretEncrypted !== 'string') {
+    throw invalidCapsule();
+  }
+  chain.landing.passwordEncrypted = await transferSecret(chain.landing.passwordEncrypted, restore);
+  chain.landing.uuidOrSecretEncrypted = await transferSecret(chain.landing.uuidOrSecretEncrypted, restore);
+  setting.value = JSON.stringify(chain);
+}
+
+async function transferSecret(secret: string, restore: boolean): Promise<string> {
+  if (!secret) {
+    return '';
+  }
+  if (restore) {
+    return CoreServices.vault.encryptString(secret);
+  }
+  return secret.startsWith(HUKS_PAYLOAD_PREFIX) ? CoreServices.vault.decryptString(secret) : secret;
+}
+
+async function capture(context: common.Context): Promise<CapsuleSnapshot> {
+  if (!CoreServices.isInitialized) {
+    throw new Error('控制中枢正在加载，请稍后重试');
+  }
+  const prefs: preferences.Preferences = getStore(context);
+  const settings: Array<CapsuleSetting> = [];
+  for (const field of CAPSULE_FIELDS) {
+    let value: CapsuleValue = null;
+    if (prefs.hasSync(field.key)) {
+      const saved: preferences.ValueType = prefs.getSync(field.key, '');
+      if (typeof saved === 'string' || typeof saved === 'number' || typeof saved === 'boolean') {
+        value = saved;
+      } else {
+        throw invalidCapsule();
+      }
+    }
+    settings.push({ id: field.id, value: value });
+  }
+  const registryJson: preferences.ValueType = prefs.getSync(KEY_REGISTRY, '[]');
+  const active: preferences.ValueType = prefs.getSync(KEY_ACTIVE_ID, '');
+  if (typeof registryJson !== 'string' || typeof active !== 'string') {
+    throw invalidCapsule();
+  }
+  const registry: Array<CapsuleSubscription> = JSON.parse(registryJson);
+  if (!Array.isArray(registry)) {
+    throw invalidCapsule();
+  }
+  // The preference snapshot is collected before any yielding decryption or file IO.
+  const copied: Array<CapsuleSubscriptionCopy> = [];
+  for (const record of registry) {
+    if (!record || !isCapsuleSubscriptionId(record.id)) {
+      throw invalidCapsule();
+    }
+    const source: string = record.urlEncrypted || '';
+    if (source.length > 0) {
+      record.url = await CoreServices.vault.decryptString(source);
+    }
+    record.urlEncrypted = '';
+    const file: string = context.filesDir + '/' + SUB_DIR + '/' + record.id + '.yaml';
+    const yaml: string | null = await fileIo.access(file) ? await readText(file) : null;
+    if (yaml === null && !/^https?:\/\//i.test(record.url)) {
+      throw new Error('有本地导入的订阅缺少原始配置，请检查后重试');
+    }
+    copied.push({ record: record, yaml: yaml });
+  }
+  const chain: CapsuleSetting | undefined = settings.find((item: CapsuleSetting): boolean => item.id === CHAIN_SETTING);
+  if (chain) {
+    await transferLandingCredentials(chain, false);
+  }
+  return { settings: settings, subscriptions: copied, activeSubscription: active };
+}
+
+export async function exportCapsule(context: common.Context): Promise<boolean> {
+  const snapshot: CapsuleSnapshot = readCapsuleSnapshot(await capture(context), false);
+  const exportFile: CapsuleEnvelope = { format: CAPSULE_FORMAT, version: CAPSULE_VERSION, snapshot: snapshot };
+  const options: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
+  options.newFileNames = ['ArkWeb-代理-' + new Date().toISOString().slice(0, 10) + CAPSULE_EXTENSION];
+  const files: Array<string> = await new picker.DocumentViewPicker(context).save(options);
+  if (files.length === 0) {
+    return false;
+  }
+  await writeText(files[0], JSON.stringify(exportFile), false);
+  return true;
+}
+
+export async function openCapsule(context: common.Context): Promise<CapsuleImportFile | null> {
+  const options: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
+  options.maxSelectNumber = 1;
+  options.fileSuffixFilters = ['ArkWeb 备份|' + CAPSULE_EXTENSION];
+  const files: Array<string> = await new picker.DocumentViewPicker(context).select(options);
+  if (files.length === 0) {
+    return null;
+  }
+  const archive: string = await readText(files[0]);
+  const envelope: CapsuleEnvelope = JSON.parse(archive);
+  if (!envelope || envelope.format !== CAPSULE_FORMAT) {
+    throw invalidCapsule();
+  }
+  if (envelope.version === ENCRYPTED_CAPSULE_VERSION && typeof envelope.salt === 'string' &&
+    typeof envelope.iv === 'string' && typeof envelope.contents === 'string') {
+    return { snapshot: null, encryptedArchive: archive };
+  }
+  if (envelope.version !== CAPSULE_VERSION && envelope.version !== LEGACY_PLAINTEXT_CAPSULE_VERSION) {
+    throw invalidCapsule();
+  }
+  const snapshot: CapsuleSnapshot =
+    readCapsuleSnapshot(envelope.snapshot, envelope.version === LEGACY_PLAINTEXT_CAPSULE_VERSION);
+  return { snapshot: snapshot, encryptedArchive: '' };
+}
+
+export async function scheduleCapsuleRestore(context: common.Context, snapshot: CapsuleSnapshot): Promise<boolean> {
+  // Convert all transferable secrets to the receiving app's vault before committing.
+  const prepared: CapsuleSnapshot = JSON.parse(JSON.stringify(readCapsuleSnapshot(snapshot, false)));
+  const chain: CapsuleSetting | undefined =
+    prepared.settings.find((item: CapsuleSetting): boolean => item.id === CHAIN_SETTING);
+  if (chain) {
+    await transferLandingCredentials(chain, true);
+  }
+  for (const copy of prepared.subscriptions) {
+    const record: CapsuleSubscription = copy.record;
+    record.urlEncrypted = /^https?:\/\//i.test(record.url) ? await CoreServices.vault.encryptString(record.url) : '';
+    if (record.urlEncrypted.length > 0) {
+      record.url = redactUrlSecrets(record.url);
+    }
+  }
+  await writeAtomic(context.filesDir + PENDING_RESTORE, JSON.stringify(prepared));
+  try {
+    const bundle = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+    const want: Want = { bundleName: bundle.name, abilityName: 'EntryAbility' };
+    context.getApplicationContext().restartApp(want);
+    return true;
+  } catch (err) {
+    CoreServices.logger.warn('CapsuleBackup', 'restart deferred until next launch');
+    return false;
+  }
+}
+
+export async function applyPendingCapsuleRestore(context: common.Context): Promise<void> {
+  const journal: string = context.filesDir + PENDING_RESTORE;
+  if (!await fileIo.access(journal)) {
+    return;
+  }
+  const archived: CapsuleSnapshot = JSON.parse(await readText(journal));
+  const snapshot: CapsuleSnapshot = readCapsuleSnapshot(archived, true);
+  const dir: string = context.filesDir + '/' + SUB_DIR;
+  if (snapshot.subscriptions.length > 0 && !await fileIo.access(dir)) {
+    await fileIo.mkdir(dir);
+  }
+  const registry: Array<CapsuleSubscription> = [];
+  for (const copy of snapshot.subscriptions) {
+    const base: string = dir + '/' + copy.record.id;
+    const yaml: string = base + '.yaml';
+    const parsed: string = base + '.parsed.json';
+    if (copy.yaml !== null) {
+      await writeAtomic(yaml, copy.yaml);
+    } else if (await fileIo.access(yaml)) {
+      await fileIo.unlink(yaml);
+    }
+    if (await fileIo.access(parsed)) {
+      await fileIo.unlink(parsed);
+    }
+    registry.push(copy.record);
+  }
+  const prefs: preferences.Preferences = getStore(context);
+  for (const field of CAPSULE_FIELDS) {
+    const setting: CapsuleSetting | undefined =
+      snapshot.settings.find((item: CapsuleSetting): boolean => item.id === field.id);
+    if (setting && setting.value !== null) {
+      prefs.putSync(field.key, setting.value);
+    } else {
+      prefs.deleteSync(field.key);
+    }
+  }
+  prefs.putSync(KEY_REGISTRY, JSON.stringify(registry));
+  prefs.putSync(KEY_ACTIVE_ID, snapshot.activeSubscription);
+  await prefs.flush();
+  await fileIo.unlink(journal);
+}

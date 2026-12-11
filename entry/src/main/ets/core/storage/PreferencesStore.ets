@@ -49,6 +49,19 @@ export class PreferencesStore implements IPreferencesStore {
     return this.store !== null;
   }
 
+  /** Durable writes report initialization, write and flush failures. */
+  async putStringDurable(key: string, value: string): Promise<void> {
+    const store: preferences.Preferences | null = this.store;
+    if (store === null) { throw new Error('存储尚未就绪，已中止操作，请重试'); }
+    try {
+      store.putSync(key, value);
+      await store.flush();
+    } catch (err) {
+      appLogger.error(TAG, 'durable string write failed; key=' + key);
+      throw new Error('关键状态保存失败，已中止操作，请重试');
+    }
+  }
+
   getString(key: string, fallback: string): string {
     const store: preferences.Preferences | null = this.store;
     if (store === null) {

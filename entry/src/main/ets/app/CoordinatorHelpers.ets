@@ -604,6 +604,7 @@ export interface ProxyUiPublishSignals {
   gateError: string;
   /** Native callers (context menu image save) read this fail-closed flag. */
   proxyRequired: boolean;
+  screeningPhase?: string;
   autoSelecting: boolean;
   batchTesting: boolean;
   pingingNodeName: string;
@@ -621,6 +622,7 @@ export function shouldPublishWhileHubHidden(previous: ProxyUiPublishSignals,
     || previous.gateStatusText !== next.gateStatusText
     || previous.gateError !== next.gateError
     || previous.proxyRequired !== next.proxyRequired
+    || previous.screeningPhase !== next.screeningPhase
     || previous.autoSelecting !== next.autoSelecting
     || previous.batchTesting !== next.batchTesting
     || previous.pingingNodeName !== next.pingingNodeName;

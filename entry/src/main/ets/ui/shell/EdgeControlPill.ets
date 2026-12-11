@@ -474,6 +474,8 @@ export struct EdgeControlPill {
   @Prop activeProfileAccent: string = '#0A59F7';
   /** Live proxy runtime state. */
   @Prop proxyState: ProxyRuntimeState = ProxyRuntimeState.IDLE;
+  /** Current proxy operation, provided by the native coordinator. */
+  @Prop operationText: string = '';
   /** Live proxy routing mode. */
   @Prop proxyMode: ProxyMode = ProxyMode.DIRECT;
   /** True for the ephemeral incognito session (localized `无痕` label). */
@@ -640,7 +642,7 @@ export struct EdgeControlPill {
 
   /** Current mode subtitle (content-fitted width source). */
   private currentModeSubtitle(): string {
-    return pillModeSubtitle(this.proxyMode);
+    return this.operationText.length > 0 ? this.operationText : pillModeSubtitle(this.proxyMode);
   }
 
   /** Content-fitted detail slot content width for the live label + mode (vp). */
