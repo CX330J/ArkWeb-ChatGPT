@@ -2564,10 +2564,11 @@ export class ProxyManagerImpl implements IProxyManager {
    * the adaptive sticky heartbeat timer, the process-wide network watcher
    * callback and the snapshot listener list.
    *
-   * The live mihomo kernel and the ArkWeb proxy override are deliberately
-   * left untouched — a normal UI page rebuild (hot reload / a second Index
-   * instance) must not kill a healthy tunnel. Explicit `disable()` remains
-   * the only path that stops the kernel.
+   * The coordinator calls this during the owning UIAbility's final
+   * `onDestroy()`. Close the transport barrier before stopping mihomo so no
+   * late WebView request can reach a half-torn-down listener. The proxy
+   * override remains installed because it is process-global and is reused by
+   * the next coordinator if the ability is recreated in the same process.
    */
   shutdown(): void {
     this.poolTasksStopped = true;
@@ -2582,6 +2583,11 @@ export class ProxyManagerImpl implements IProxyManager {
     this.clearPostBootSilentWarmup();
     this.stopNetworkWatcher();
     this.listeners.splice(0, this.listeners.length);
+    // Final ability teardown must release the live tunnel as well. Previously
+    // shutdown only stopped background bookkeeping, leaving the kernel and
+    // loopback route alive after the last window had gone away.
+    WebEgressGate.block();
+    MihomoCore.stop();
     // P0-2: the shell/page is being torn down; the on-disk config (controller
     // secret + node credentials) must not survive in the app sandbox.
     removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
