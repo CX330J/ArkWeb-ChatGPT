@@ -756,6 +756,10 @@ struct WebComponent {
     this.benchConsoleModifier = new BenchConsoleModifier(next);
     const target: string = next ? BENCH_PAGE_URL : url;
     this.currentUrl = target;
+    if (!this.initialNavigationStarted) {
+      this.tryStartInitialNavigation();
+      return;
+    }
     if (this.webAttached && !this.pageDisposed) {
       // Same one-frame defer as the profile remount: the bench script list /
       // onConsole modifier must be applied before the document starts.
@@ -846,6 +850,10 @@ struct WebComponent {
   private onProxyGateOpened(): void {
     const homeRequested: boolean = this.pendingHandoffHome;
     this.pendingHandoffHome = false;
+    if (!this.initialNavigationStarted) {
+      this.tryStartInitialNavigation();
+      return;
+    }
     if (this.benchMode) {
       // benchMode 只加载本地 rawfile 页，与门禁无关：保持既有直通行为。
       return;
@@ -1168,6 +1176,10 @@ struct WebComponent {
       return;
     }
     this.currentUrl = target;
+    if (!this.initialNavigationStarted) {
+      this.tryStartInitialNavigation();
+      return;
+    }
     // Defer one frame: the new documentStart script list (fingerprint +
     // localStorage restore) is applied to the <Web> during the rebuild that
     // follows this state change. Loading synchronously here could start the
@@ -1385,6 +1397,20 @@ struct WebComponent {
   // 首次导航：UA 必须在 loadUrl 之前设置（官方文档：先 setCustomUserAgent，再通过 loadUrl 加载页面），
   // 否则整页会被加载两遍 —— 基线 hilog 中 chatgpt.com 的加载正好出现了两次。
   // 窗口宽高由 EntryAbility 写入 AppStorage（px），这里同步读取，冷启动路径上不再有异步 getWindow。
+  private tryStartInitialNavigation(): void {
+    if (this.pageDisposed || !this.webAttached || this.initialNavigationStarted) {
+      return;
+    }
+    // applyProxyOverride is asynchronous. A request sent before its callback
+    // can hit the closed ingress and fail after the UI already reports ready.
+    // Join controller attachment and the authoritative gate without a timer.
+    if (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen())) {
+      return;
+    }
+    this.initialNavigationStarted = true;
+    this.applyUaAndLoad();
+  }
+
   private applyUaAndLoad(): void {
     const widthPx: number = AppStorage.get<number>('win.widthPx') ?? 0;
     // UA 判定必须换算成 vp：物理像素在高 DPI 手机上远大于 600，
@@ -1534,7 +1560,11 @@ struct WebComponent {
       return;
     }
     this.currentUrl = this.coldStartUrl;
-    // controller 尚未绑定：只记录目标 URL，首次加载统一由 onControllerAttached 发起
+    // 首次加载统一等待 controller 与门禁，期间只更新深链目标。
+    if (!this.initialNavigationStarted) {
+      this.tryStartInitialNavigation();
+      return;
+    }
     if (!this.webAttached) {
       return;
     }
@@ -2552,13 +2582,9 @@ struct WebComponent {
 
               // UA → loadUrl：一次到位。原先 setCustomUserAgent 后延迟 300ms refresh()
               // 会让 chatgpt.com 整页加载两遍（基线 hilog 已证实），是冷启动最大的浪费。
-              // Stage 3: load immediately — no proxy gate wait, so the logged-in
-              // chatgpt.com session (and the local bench page) appears with zero
-              // blocking even when no proxy is configured / on x86_64.
-              if (!this.initialNavigationStarted) {
-                this.initialNavigationStarted = true;
-                this.applyUaAndLoad();
-              }
+              // Remote navigation joins attachment with the confirmed native
+              // route; the local benchmark can start immediately.
+              this.tryStartInitialNavigation();
               // 【下载委托不在这里同步创建】之前这里紧接着调用 ensureDownloadDelegate()，
               // 它要 lazy import 求值 delegate 模块 + 一次跨进程 setDownloadDelegate IPC + 注册 4 个回调，
               // 全部发生在主线程、且刚好卡在"loadUrl 已发出、网络正在等待"的那段时间里。
@@ -2569,8 +2595,7 @@ struct WebComponent {
               if (event.url === 'about:blank') {
                 return;
               }
-              // 纯埋点（不改任何状态）放在门禁判断之前：本页首屏不等门禁，冷启动的
-              // PAGE_BEGIN / PERF pageBegin 不能因为"门禁尚未确认打开"而丢失。
+              // 纯埋点放在门禁判断之前，保留切换期间的导航时间线。
               this.perfMark('pageBegin', event.url);
               this.markStartupPhase(StartupPhase.PAGE_BEGIN);
               // 门禁未确认打开时的页面开始不算数：切换期间只有原生入口在把关，
