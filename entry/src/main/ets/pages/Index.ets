@@ -29,6 +29,7 @@ import { Palette, getPalette } from '../ui/theme/DesignTokens';
 import { CHAT_INPUT_FOCUS_JS, HOVER_FIX_JS, PULL_REFRESH_JS } from '../component/WebInteractionScripts';
 import { PASSIVE_ROOT_LISTENERS_JS, MEASURED_RENDER_JS, SCROLL_PERF_JS, SIDEBAR_SCROLL_CSS, HAS_INVALIDATION_GUARD_JS } from '../component/WebPerformanceScripts';
 import { SVG_EVENODD_FIX_JS } from '../component/WebRenderingFixes';
+import { WEB_OVERLAY_NAVIGATION_JS, DISMISS_WEB_OVERLAY_JS } from '../component/WebOverlayNavigation';
 // 120Hz 交互窗口：onTouch 采样驱动的 displaySync 泵（零 onScroll IPC）。
 // 该模块只依赖 displaySync 与 UIContext 两个类型，直接 import 不会拉长冷启动。
 import { DisplaySync120HzBooster, FRAME_BOOST_FLING_MS, isFrameBoostReleaseTouch, shouldRearmFrameBoost, TOUCH_KIND_DOWN } from '../core/performance/FrameRateHelper';
@@ -275,6 +276,8 @@ const DOC_END_SCRIPTS: Array<ScriptItem> = [
   { script: buildStyleInjectJs('ohos-sidebar-scroll', SIDEBAR_SCROLL_CSS), scriptRules: SCRIPT_RULES },
   // 2.65) 长距离下拉刷新：只读触摸坐标，不拦截事件，不影响现有手势屏蔽
   { script: PULL_REFRESH_JS, scriptRules: SCRIPT_RULES },
+  // 真网页附件菜单/移动侧栏先关闭，再允许系统返回历史或退出。
+  { script: WEB_OVERLAY_NAVIGATION_JS, scriptRules: CHATGPT_PERF_RULES },
   // 2.68) 大页面 :has() 失效风暴防护：删除"大容器 + :has()"规则，
   //       避免滚动状态属性变化触发 6 万元素的全量样式重算。
   //       必须早于会话内容挂载（documentEnd 时 SPA 还没渲染会话，文档很小）。
@@ -425,6 +428,7 @@ class OhosBridge {
    *   一个还没 attach 的实例；而且刷新要避开"页面不可见/正在加载"等状态，这些判断都在页面里。
    */
   onPullRefreshRequest: () => void = () => {};
+  onWebOverlayChanged: (open: boolean) => void = (_open: boolean): void => {};
   // 主窗口实例缓存：页面生命周期内窗口对象不会变，拿到一次就够。
   // 原实现每次深浅色切换都重新 window.getLastWindow(ctx)，而窗口属性重设本身还要 2 次 IPC，
   // 等于每次切换多付一次"查找窗口"的异步往返。缓存后只在首次真正去取。
@@ -477,6 +481,10 @@ class OhosBridge {
     } catch (err) {
       console.error('onPullRefresh异常:', JSON.stringify(err));
     }
+  }
+
+  onWebOverlayState(open: boolean): void {
+    this.onWebOverlayChanged(open);
   }
 
   // 真正下发窗口配色。单独抽出来，便于缓存命中与未命中两条路径复用同一段逻辑。
@@ -681,6 +689,8 @@ struct WebComponent {
   private lastWebMountKey: string = '';
   private initialNavigationStarted: boolean = false;
   private pageDisposed: boolean = false;
+  // 仅供同步 onBackPress 判定，不参与 ArkUI 组件状态更新。
+  private webOverlayOpen: boolean = false;
   /** 组合后的 documentStart 脚本缓存（coordinator 快照变化时才重建）。 */
   private composedStartScriptsCache: Array<ScriptItem> | null = null;
   private composedStartScriptsSource: Array<ScriptItem> | null = null;
@@ -1154,6 +1164,7 @@ struct WebComponent {
     // Tear down every overlay belonging to the OUTGOING account.
     this.oauthVisible = false;
     this.popupController = undefined;
+    this.webOverlayOpen = false;
     this.hideMenu();
     if (!this.webAttached || this.pageDisposed || this.benchMode) {
       return;
@@ -1346,7 +1357,7 @@ struct WebComponent {
   private jsProxyConfig: JavaScriptProxy = {
     object: this.jsBridge,
     name: 'ohosBridge',
-    methodList: ['onWebTheme', 'onPullRefresh'],
+    methodList: ['onWebTheme', 'onPullRefresh', 'onWebOverlayState'],
     controller: this.controller
   };
   private webBg: string = '#FFFFFF';
@@ -1936,6 +1947,23 @@ struct WebComponent {
     return true;
   }
 
+  private dismissWebOverlay(): boolean {
+    if (!this.webOverlayOpen || !this.webAttached || this.pageDisposed) {
+      return false;
+    }
+    try {
+      this.controller.runJavaScript(DISMISS_WEB_OVERLAY_JS, (err: BusinessError, result: string): void => {
+        if (err || result === 'false') {
+          this.webOverlayOpen = false;
+        }
+      });
+      return true;
+    } catch (err) {
+      this.webOverlayOpen = false;
+      return false;
+    }
+  }
+
   onBackPress() {
     // 最上层模态优先关闭（与 ArkWeb-Muse 参考实现一致）：
     // 指纹详情 > 订阅管理 > Control Hub > OAuth 半模态 > 网页后退。
@@ -1949,6 +1977,8 @@ struct WebComponent {
       } else { this.oauthVisible = false; }
       return true;
     }
+    if (this.showMenu) { this.hideMenu(); return true; }
+    if (this.dismissWebOverlay()) { return true; }
     if (this.webAttached && this.controller.accessStep(-1)) {
       this.controller.backward();
       return true
@@ -2125,6 +2155,7 @@ struct WebComponent {
 
   aboutToAppear(): void {
     this.pageDisposed = false;
+    this.webOverlayOpen = false;
     // 网络切换状态从干净状态开始（页面重建 = 新的 Web 会话）。
     this.handoffNav.clear();
     this.pendingHandoffHome = false;
@@ -2136,6 +2167,11 @@ struct WebComponent {
     // 网页长距离下拉 -> 刷新当前页。桥对象在构建期就存在，这里只注入回调，
     // 不在回调里捕获 this 之外的东西，避免页面销毁后仍被引用。
     this.jsBridge.onPullRefreshRequest = () => { this.onPullRefresh(); };
+    this.jsBridge.onWebOverlayChanged = (open: boolean): void => {
+      if (!this.pageDisposed && this.webAttached) {
+        this.webOverlayOpen = open;
+      }
+    };
     // ===== Stage 3: bind the process-shared coordinator =====
     // EntryAbility.onCreate 已经启动引导；这里只绑 UIContext、订阅快照
     // （subscribe 会立即回放最新快照，不会丢状态），再 join 同一个 init promise。
@@ -2354,6 +2390,8 @@ struct WebComponent {
 
   aboutToDisappear(): void {
     this.pageDisposed = true;
+    this.webOverlayOpen = false;
+    this.jsBridge.onWebOverlayChanged = (_open: boolean): void => {};
     // 冷启动加速：销毁后绝不能再打开预连接 socket；迟到的 Blankless commit
     // 也必须在 generation 上失效（不需要清全局缓存——销毁不是隐私边界）。
     this.clearPostGatePrewarmTimer();
@@ -2591,6 +2629,7 @@ struct WebComponent {
               // 下载功能只有用户真的点下载时才用得到，没必要占用冷启动。改为延后到 onPageEnd 之后再创建。
             })
             .onPageBegin((event) => {
+              this.webOverlayOpen = false;
               // about:blank（账号切换时由 coordinator 下发）不是会话文档：直接忽略。
               if (event.url === 'about:blank') {
                 return;
