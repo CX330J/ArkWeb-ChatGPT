@@ -180,6 +180,68 @@ const checks = async function () {
   check(window.reports.at(-1) === true && window.__ohosDismissWebOverlay() === true && edgeClicks === 1,
     'an exposed backdrop edge remains dismissible when the panel covers its center');
   await tick();
+  const composer = document.querySelector('#signed-composer');
+  const setComposer = (expanded, state) => {
+    composer.setAttribute('aria-expanded', expanded);
+    composer.setAttribute('data-state', state);
+  };
+  let composerClicks = 0;
+  composer.onclick = () => { composerClicks++; setComposer('false', 'closed'); };
+  check(window.reports.at(-1) === false && window.__ohosDismissWebOverlay() === false,
+    'closed resident composer and unrelated expanded controls never consume Back');
+  setComposer('true', 'open'); await tick();
+  check(window.reports.at(-1) === true && !composer.matches(':popover-open'),
+    'resident signed-in add-context trigger reports opening without a popover or DOM mount');
+  const attachmentUrl = location.href, attachmentHistory = window.nativeHistorySteps;
+  check(window.nativePage.onBackPress() === true && composerClicks === 1,
+    'production native Back clicks the original signed-in composer toggle');
+  await tick();
+  check(window.reports.at(-1) === false && composer.getAttribute('aria-expanded') === 'false' &&
+    window.nativeHistorySteps === attachmentHistory && location.href === attachmentUrl,
+    'signed-in attachment closes without navigating available webpage history');
+  setComposer('true', 'closed'); await tick();
+  check(window.reports.at(-1) === true, 'composer aria-expanded-only opening is observed');
+  setComposer('false', 'closed'); await tick();
+  check(window.reports.at(-1) === false, 'composer aria-expanded-only closing is observed');
+  setComposer('false', 'open'); await tick();
+  check(window.reports.at(-1) === true, 'composer data-state-only opening is observed');
+  setComposer('false', 'closed'); await tick();
+  check(window.reports.at(-1) === false, 'composer data-state-only closing is observed');
+  setComposer('true', 'open'); await tick();
+  const composerCover = document.createElement('div');
+  composerCover.style.cssText = 'position:fixed;left:20px;bottom:20px;width:48px;height:48px;z-index:50;background:white';
+  document.body.appendChild(composerCover); window.dispatchEvent(new Event('resize')); await tick();
+  check(window.reports.at(-1) === false && window.__ohosDismissWebOverlay() === false && composerClicks === 1,
+    'covered composer trigger is not treated as a dismissible overlay');
+  composerCover.remove(); window.dispatchEvent(new Event('resize')); await tick();
+  check(window.reports.at(-1) === true && window.__ohosDismissWebOverlay() === true && composerClicks === 2,
+    'exposed composer trigger wins over the hidden expanded duplicate');
+  await tick();
+  const sidebarBeforeComposer = window.sidebarClicks;
+  backdrop.classList.add('open'); setComposer('true', 'open'); await tick();
+  attachment.showPopover(); await tick();
+  check(window.__ohosDismissWebOverlay() === true && !attachment.matches(':popover-open') &&
+    composerClicks === 2 && window.sidebarClicks === sidebarBeforeComposer,
+    'HTML popover dismisses before both the signed-in composer menu and sidebar');
+  await tick();
+  check(window.nativePage.onBackPress() === true && composerClicks === 3 && backdrop.classList.contains('open') &&
+    window.sidebarClicks === sidebarBeforeComposer,
+    'signed-in composer dismisses before the underlying sidebar');
+  await tick();
+  check(window.reports.at(-1) === true && window.nativeHistorySteps === attachmentHistory,
+    'remaining sidebar keeps overlay state without webpage history navigation');
+  check(window.nativePage.onBackPress() === true && window.sidebarClicks === sidebarBeforeComposer + 1,
+    'next native Back closes the sidebar after the composer');
+  await tick();
+  check(window.reports.at(-1) === false && window.nativeHistorySteps === attachmentHistory,
+    'full attachment-sidebar dismissal restores closed state without webpage history');
+  const composerScanStart = fullScans;
+  const streamed = document.createDocumentFragment();
+  for (let i = 0; i < 2000; i++) {
+    const p = document.createElement('p'); p.textContent = 'signed-in streamed paragraph ' + i; streamed.appendChild(p);
+  }
+  document.querySelector('article').appendChild(streamed); await tick();
+  check(fullScans === composerScanStart, 'tracking resident composer adds no full-document scan during 2,000 streamed paragraphs');
   attachment.showPopover(); await tick(); attachment.remove(); await tick();
   check(window.reports.at(-1) === false, 'removing an open popover clears its state');
   const count = window.reports.length; window.eval(window.productionScript); await tick();
@@ -218,18 +280,21 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chatgpt-overlay-check-'));
 const html = path.join(root, 'check.html');
 fs.writeFileSync(html, '<!doctype html><style>#backdrop{position:fixed;inset:0;visibility:hidden}#backdrop.open{visibility:visible}</style><body>' +
   '<button id="backdrop" aria-label="关闭边栏"></button><aside hidden><button id="hidden-close" aria-label="关闭边栏"></button></aside>' +
+  '<button hidden id="signed-composer-hidden" data-composer-navigation-target="add-context" aria-expanded="true" data-state="open"></button>' +
+  '<button id="signed-composer" data-composer-navigation-target="add-context" aria-label="添加文件等内容" aria-expanded="false" data-state="closed" style="position:fixed;left:20px;bottom:20px;width:48px;height:48px;z-index:40">添加</button>' +
+  '<button aria-expanded="true" data-state="open">unrelated expanded control</button>' +
   '<div id="oai-tooltip-1" popover="manual">tooltip</div><div id="octane-mobile-composer-actions-popover" popover="auto"><nav aria-label="添加附件操作">相机 照片 文件</nav></div>' +
   '<article></article><pre id="result">PENDING</pre><script>' + setup.replace(/<\/script/gi, '<\\/script') + '</script>');
 const chrome = process.env.CHROME_EXECUTABLE || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const run = cp.spawnSync(chrome, ['--headless=new', '--disable-gpu', '--no-first-run',
   '--no-default-browser-check', '--disable-background-networking', '--run-all-compositor-stages-before-draw',
-  '--user-data-dir=' + path.join(root, 'profile'), '--virtual-time-budget=6000', '--dump-dom',
+  '--user-data-dir=' + path.join(root, 'profile'), '--virtual-time-budget=12000', '--dump-dom',
   pathToFileURL(html).href], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
 assert.equal(run.status, 0, 'browser exited successfully: ' + run.stderr.slice(-1000));
 const found = run.stdout.match(/<pre id="result">([^<]+)<\/pre>/);
 assert.ok(found, 'browser returned a result');
 const result = JSON.parse(found[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
 assert.ok(!result.error, JSON.stringify(result));
-assert.equal(result.passed.length, 28, 'all browser checks completed');
+assert.equal(result.passed.length, 44, 'all browser checks completed');
 console.log(JSON.stringify(result));
 console.log('PASS production overlay discovery, actual Popover API and incremental streaming filter');

@@ -1,5 +1,5 @@
 /**
- * ChatGPT 真网页的附件 popover 与移动侧栏先消费系统返回，避免直接退出应用。
+ * ChatGPT 真网页的附件菜单与移动侧栏先消费系统返回，避免直接退出应用。
  * 只上报浮层显隐变化；不将此标志放进 ArkUI @State，也不轮询长会话 DOM。
  */
 export const WEB_OVERLAY_NAVIGATION_JS: string = '(function(){'
@@ -7,7 +7,8 @@ export const WEB_OVERLAY_NAVIGATION_JS: string = '(function(){'
   + 'var d=document,buttons=[],last=null,frame=0,active=null;'
   // 登录态在同一按钮上切换显示/隐藏标签；移动面板还会遮住网页顶部的重复按钮。
   + 'var closeSelector=' + JSON.stringify('button[aria-label="关闭边栏"],button[aria-label="Close sidebar" i],button[aria-label="隐藏侧边栏"],button[aria-label="Hide sidebar" i]') + ';'
-  + 'var selector=closeSelector+","+' + JSON.stringify('button[aria-label="显示侧边栏"],button[aria-label="Show sidebar" i],button[aria-label="打开边栏"],button[aria-label="Open sidebar" i]') + ';'
+  + 'var composerSelector=' + JSON.stringify('button[data-composer-navigation-target="add-context"]') + ';'
+  + 'var selector=closeSelector+","+composerSelector+","+' + JSON.stringify('button[aria-label="显示侧边栏"],button[aria-label="Show sidebar" i],button[aria-label="打开边栏"],button[aria-label="Open sidebar" i]') + ';'
   + 'function visible(n){if(!n||!n.isConnected||n.closest("[hidden],[aria-hidden=true]"))return false;'
   + 'var r=n.getBoundingClientRect(),s=getComputedStyle(n);'
   + 'return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight'
@@ -19,9 +20,13 @@ export const WEB_OVERLAY_NAVIGATION_JS: string = '(function(){'
   + 'for(var i=0;i<points.length;i++){var hit=d.elementFromPoint(points[i][0],points[i][1]);'
   + 'if(hit&&(hit===n||n.contains(hit)))return true;}return false;}'
   + 'function popover(){try{var a=d.querySelectorAll(":popover-open:not([id^=oai-tooltip-]):not([role=tooltip])");return a.length?a[a.length-1]:null;}catch(e){return null;}}'
+  // 登录态附件使用普通 DOM 菜单，精确跟踪原入口的展开状态并由原站切换关闭。
+  + 'function composer(){for(var i=0;i<buttons.length;i++){var n=buttons[i];'
+  + 'if(n.matches(composerSelector)&&(n.getAttribute("aria-expanded")==="true"||n.getAttribute("data-state")==="open")'
+  + '&&visible(n)&&exposed(n))return n;}return null;}'
   + 'function sidebar(){for(var i=0;i<buttons.length;i++){var n=buttons[i];'
   + 'if(n.matches(closeSelector)&&n.getAttribute("aria-expanded")!=="false"&&visible(n)&&exposed(n))return n;}return null;}'
-  + 'function report(){frame=0;active=popover()||sidebar();var open=!!active;'
+  + 'function report(){frame=0;active=popover()||composer()||sidebar();var open=!!active;'
   + 'if(last===open)return;try{if(window.ohosBridge&&window.ohosBridge.onWebOverlayState){'
   + 'window.ohosBridge.onWebOverlayState(open);last=open;}}catch(e){}}'
   + 'function schedule(){if(!frame)frame=requestAnimationFrame(report);}'
@@ -29,7 +34,7 @@ export const WEB_OVERLAY_NAVIGATION_JS: string = '(function(){'
   + 'function watch(){attrs.disconnect();buttons=buttons.filter(function(n){return n.isConnected;});'
   + 'var seen=[];for(var i=0;i<buttons.length;i++){for(var n=buttons[i];n;n=n.parentElement){'
   + 'if(seen.indexOf(n)>=0)break;seen.push(n);'
-  + 'attrs.observe(n,{attributes:true,attributeFilter:["class","style","hidden","aria-hidden","aria-label","aria-expanded"]});}}}'
+  + 'attrs.observe(n,{attributes:true,attributeFilter:["class","style","hidden","aria-hidden","aria-label","aria-expanded","data-state"]});}}}'
   + 'function add(root){if(!root||root.nodeType!==1)return false;var found=[];'
   + 'if(root.matches(selector))found.push(root);var nested=root.querySelectorAll(selector);'
   + 'for(var i=0;i<nested.length;i++)found.push(nested[i]);var changed=false;'
@@ -50,7 +55,7 @@ export const WEB_OVERLAY_NAVIGATION_JS: string = '(function(){'
   + 'window.addEventListener("pageshow",schedule);window.addEventListener("resize",schedule);'
   + 'window.__ohosDismissWebOverlay=function(){var p=popover();'
   + 'if(p&&typeof p.hidePopover==="function"){p.hidePopover();report();return true;}'
-  + 'var b=sidebar();if(b){b.click();report();schedule();return true;}report();return false;};'
+  + 'var b=composer()||sidebar();if(b){b.click();report();schedule();return true;}report();return false;};'
   + 'if(d.readyState==="loading")d.addEventListener("DOMContentLoaded",boot,{once:true});else boot();'
   + '})();';
 
