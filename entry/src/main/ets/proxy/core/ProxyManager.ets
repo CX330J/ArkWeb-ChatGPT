@@ -2250,6 +2250,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private snapshot: ProxySnapshot = ProxyManagerImpl.emptySnapshot();
   /** Generation counter invalidating in-flight lifecycle ops after shutdown. */
   private lifecycleGeneration: number = 0;
+  /** Final Ability teardown is terminal for this manager instance. */
+  private shutDown: boolean = false;
   /** True while a probe-and-select pass is in flight (prevents overlap). */
   private autoSelecting: boolean = false;
   /** Network automation: last decision + manual override protection. */
@@ -2480,6 +2482,9 @@ export class ProxyManagerImpl implements IProxyManager {
   // --------------------------------------------------------------------------
 
   async init(context: Object, filesDir: string, bundleCodeDir: string): Promise<void> {
+    if (this.shutDown) {
+      return;
+    }
     this.poolTasksStopped = false;
     this.filesDir = filesDir;
     this.bundleCodeDir = bundleCodeDir;
@@ -2497,6 +2502,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * compile stays contract-only while remaining runtime-complete.
    */
   wireDependencies(prefs: IPreferencesStore, vault: ISecureVault, logger: ILogger | null): void {
+    if (this.shutDown) {
+      return;
+    }
     this.logger = logger;
     this.settings = new ProxySettingsStore(prefs, logger);
     // P2-18: an idle-tap preference persisted by a previous session must be
@@ -2529,7 +2537,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Start the network watcher with automation handling (Phase 2 calls this). */
   startNetworkWatcher(): void {
-    if (this.watcherStarted) {
+    if (this.shutDown || this.watcherStarted) {
       return;
     }
     this.watcherStarted = true;
@@ -2571,12 +2579,24 @@ export class ProxyManagerImpl implements IProxyManager {
    * the next coordinator if the ability is recreated in the same process.
    */
   shutdown(): void {
+    if (this.shutDown) {
+      return;
+    }
+    this.shutDown = true;
+    this.lifecycleGeneration++;
+    this.networkHandoffEpoch++;
+    this.pendingAutomationEval = false;
+    this.pendingPoolChanged = false;
+    this.networkObservationSettled = false;
+    this.snapshot.verifiedExitReady = false;
+    // Invalidate awaits before releasing any process-global resource.
+    WebEgressGate.block();
     this.poolTasksStopped = true;
     this.persistValidatedPool();
     // A DIRECT-mode standby PROBE kernel is disposable (it never carried
     // ArkWeb traffic): tear it down with the shell so a page rebuild cannot
-    // leak a probe-only mihomo process. A REAL running tunnel is left intact
-    // below (stopStandbyProbeKernel() is a no-op while RUNNING).
+    // leak a probe-only mihomo process. Standby cleanup leaves a real tunnel
+    // for the unconditional final stop below.
     this.stopStandbyProbeKernel();
     this.stopStickyHeartbeat();
     this.clearPostBootPoolReplenish();
@@ -2586,8 +2606,9 @@ export class ProxyManagerImpl implements IProxyManager {
     // Final ability teardown must release the live tunnel as well. Previously
     // shutdown only stopped background bookkeeping, leaving the kernel and
     // loopback route alive after the last window had gone away.
-    WebEgressGate.block();
     MihomoCore.stop();
+    this.state = ProxyRuntimeState.IDLE;
+    this.snapshot.state = ProxyRuntimeState.IDLE;
     // P0-2: the shell/page is being torn down; the on-disk config (controller
     // secret + node credentials) must not survive in the app sandbox.
     removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
@@ -2666,6 +2687,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * pending flags stay set until the kernel is genuinely idle.
    */
   private drainPendingLifecycleWork(): void {
+    if (this.shutDown) {
+      return;
+    }
     if (isLifecycleKernelOwned(this.busy, this.autoSelecting, this.replenishingPool,
       this.timedRefreshRunning, this.silentScreenRunning)) {
       // Still owned: keep the flags and retry from the next owner's finally.
@@ -2703,6 +2727,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * suppressed every subsequent rule evaluation until the network changed.
    */
   private async enableInternal(isManual: boolean): Promise<boolean> {
+    if (this.shutDown) {
+      return false;
+    }
     if (this.busy) {
       // P1-11: an automation ENABLE that lands while a lifecycle op owns the
       // kernel must not be lost — re-evaluate once `busy` clears.
@@ -2732,6 +2759,9 @@ export class ProxyManagerImpl implements IProxyManager {
     const generation: number = this.lifecycleGeneration;
     try {
       const snap: ProxySettingsSnapshot = await this.settings.loadAll();
+      if (this.shutDown || generation !== this.lifecycleGeneration) {
+        return false;
+      }
       // The cache is now fully loaded and every save*() keeps it in lock-step:
       // let the boot `buildActiveConfig()` skip a duplicate preference read.
       this.settingsCacheFresh = true;
@@ -2747,6 +2777,9 @@ export class ProxyManagerImpl implements IProxyManager {
         this.poolViewMode() === ProxyMode.CHAINED;
       if (chainedRuntime && this.subs !== null) {
         await this.subs.init();
+        if (this.shutDown || generation !== this.lifecycleGeneration) {
+          return false;
+        }
         if (chainedPoolStartError(this.subs.getEnabledSubscriptionIds().length).length > 0) {
           return this.failBool(CHAINED_NO_ENABLED_SUBSCRIPTIONS_ERROR);
         }
@@ -2756,8 +2789,14 @@ export class ProxyManagerImpl implements IProxyManager {
         this.recordManualOverride();
       }
       const result: EnableResult = await this.startCore(generation);
+      if (this.shutDown || generation !== this.lifecycleGeneration) {
+        return false;
+      }
       if (result.ok) {
         await this.settings.saveEnabled(true);
+        if (this.shutDown || generation !== this.lifecycleGeneration) {
+          return false;
+        }
         this.publish(ProxyRuntimeState.RUNNING, true);
         // NO second startup race here. startCore() already ran the verified
         // initial auto-select (and logged `sticky topology: …` once); kicking
@@ -2769,6 +2808,9 @@ export class ProxyManagerImpl implements IProxyManager {
       await this.settings.saveEnabled(false);
       return false;
     } catch (err) {
+      if (this.shutDown || generation !== this.lifecycleGeneration) {
+        return false;
+      }
       await this.settings.saveEnabled(false);
       this.cleanupAfterFailure();
       return this.failBool(this.errText(err));
@@ -2784,6 +2826,9 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Disable with explicit manual/automation provenance (see enableInternal). */
   private async disableInternal(isManual: boolean): Promise<void> {
+    if (this.shutDown) {
+      return;
+    }
     if (this.busy) {
       // P1-11: an automation DISABLE that lands while a lifecycle op owns the
       // kernel must not be lost — re-evaluate once `busy` clears.
@@ -2813,6 +2858,9 @@ export class ProxyManagerImpl implements IProxyManager {
       if (this.settings !== null) {
         await this.settings.saveEnabled(false);
       }
+      if (this.shutDown) {
+        return;
+      }
       if (isManual) {
         this.recordManualOverride();
       }
@@ -2839,6 +2887,9 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       // Kernel is confirmed down: now the override may be removed.
       await this.removeWebProxy();
+      if (this.shutDown) {
+        return;
+      }
       // Live UI mode only: STOPPING the proxy must NEVER overwrite the
       // user's persisted mode. The old `saveMode(DIRECT)` here made the next
       // 开启代理 boot plain 1-hop airport nodes instead of the chained exit.
@@ -2849,6 +2900,9 @@ export class ProxyManagerImpl implements IProxyManager {
       removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
       this.publish(ProxyRuntimeState.IDLE, true);
     } catch (err) {
+      if (this.shutDown) {
+        return;
+      }
       // Mid-stop exceptions can leave the kernel alive: stop again so the
       // "stopped" report is trustworthy.
       MihomoCore.stop();
@@ -2863,6 +2917,9 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   async restartIfRunning(): Promise<boolean> {
+    if (this.shutDown) {
+      return false;
+    }
     if (this.busy) {
       return false;
     }
@@ -2976,6 +3033,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * `verifiedExitReady` stays false, so the UI honestly shows 直连 / 未开启.
    */
   async ensureStandbyProbeKernelReady(): Promise<boolean> {
+    if (this.shutDown) {
+      return false;
+    }
     if (this.state === ProxyRuntimeState.RUNNING) {
       return true;
     }
@@ -3176,7 +3236,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** True once a teardown / lifecycle op invalidated this standby boot. */
   private standbyStartStale(generation: number): boolean {
-    return generation !== this.standbyProbeGeneration ||
+    return this.shutDown || generation !== this.standbyProbeGeneration ||
       this.state !== ProxyRuntimeState.IDLE || this.busy;
   }
 
@@ -5098,6 +5158,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * the in-memory and persisted mode when the required restart fails.
    */
   private async setModeInternal(mode: ProxyMode, isManual: boolean): Promise<boolean> {
+    if (this.shutDown) {
+      return false;
+    }
     if (this.mode === mode) {
       return true;
     }
@@ -5115,11 +5178,17 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.settings !== null) {
       await this.settings.saveMode(mode);
     }
+    if (this.shutDown) {
+      return false;
+    }
     // Prime the enabled-only chained pool before any restart / UI read, so
     // the first getLoadedNodes() after switching to CHAINED is already
     // filtered (never the all-provider pool).
     if (mode === ProxyMode.CHAINED && this.subs !== null) {
       await this.subs.getEnabledPooledData();
+    }
+    if (this.shutDown) {
+      return false;
     }
     // Manual mode switch on this network: protect from automation.
     if (isManual) {
@@ -5127,6 +5196,9 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     if (this.state === ProxyRuntimeState.RUNNING) {
       const restarted: boolean = await this.restartIfRunning();
+      if (this.shutDown) {
+        return false;
+      }
       if (!restarted) {
         this.mode = previous;
         if (this.settings !== null) {
@@ -5504,6 +5576,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * never wired (the caller then fails closed exactly as before).
    */
   async ensureCoreLoadedAsync(): Promise<CoreLoadResult | null> {
+    if (this.shutDown) {
+      return null;
+    }
     if (MihomoCore.isAvailable()) {
       const loaded: CoreLoadResult = { ok: true, path: '', version: '' };
       return loaded;
@@ -5589,6 +5664,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * silently downgraded to an unchained airport IP.
    */
   private async buildActiveConfig(applyModeFromSettings: boolean): Promise<ActiveConfigResult> {
+    const generation: number = this.lifecycleGeneration;
     // Numeric-only sub-phase timing (iter38b): the boot log splits `config`
     // into inputs / chain / yaml / write so the remaining duplicate reads and
     // the real ConfigBuilder cost are visible without any PII.
@@ -5624,6 +5700,9 @@ export class ProxyManagerImpl implements IProxyManager {
     } else {
       snap = await settings.loadAll();
     }
+    if (this.shutDown || generation !== this.lifecycleGeneration) {
+      return fail('config build canceled');
+    }
     // P1-UI-20: the user's chain policy (fail threshold / switch cooldown)
     // must actually reach the sticky controller on every config build.
     this.applyChainPolicy(snap.chainAdvanced);
@@ -5641,6 +5720,9 @@ export class ProxyManagerImpl implements IProxyManager {
       this.logWarn('persisted mode was ' + snap.mode.toString() +
         ' while the chained exit is enabled; healing to chained');
       await settings.saveMode(ProxyMode.CHAINED);
+      if (this.shutDown || generation !== this.lifecycleGeneration) {
+        return fail('config build canceled');
+      }
     }
     // Local-only read (never network here; explicit refresh paths own that).
     // MODE-AWARE POOL:
@@ -5667,6 +5749,9 @@ export class ProxyManagerImpl implements IProxyManager {
         return fail('no local nodes; refresh a subscription first');
       }
     }
+    if (this.shutDown || generation !== this.lifecycleGeneration) {
+      return fail('config build canceled');
+    }
     this.restoreValidatedPool(data.proxies);
     // Phase 1D chain injection (optional): resolve transit/landing YAML.
     //
@@ -5690,6 +5775,9 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     }
     timing.chainMs = Date.now() - chainStartedAt;
+    if (this.shutDown || generation !== this.lifecycleGeneration) {
+      return fail('config build canceled');
+    }
     if (this.mode === ProxyMode.CHAINED && !isUsableChainInjection(chain)) {
       // FAIL CLOSED: never downgrade an enabled chained exit to plain 1-hop
       // airport nodes (that would expose the airport IP instead of the US
@@ -5804,6 +5892,9 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private async startCore(generation: number): Promise<EnableResult> {
+    if (this.shutDown || generation !== this.lifecycleGeneration) {
+      return { ok: false, error: 'start canceled' };
+    }
     const networkEpochAtStart: number = this.networkHandoffEpoch;
     const bootStartedAt: number = Date.now();
     // Gate-open telemetry anchor for THIS boot pass (see markFastGateOpen).
@@ -5842,6 +5933,9 @@ export class ProxyManagerImpl implements IProxyManager {
     // thread and is shared with any preload already in flight, so boot never
     // blocks the ArkUI main JS thread and never double-loads the kernel.
     const load: CoreLoadResult | null = await this.ensureCoreLoadedAsync();
+    if (this.shutDown || generation !== this.lifecycleGeneration) {
+      return { ok: false, error: 'start canceled' };
+    }
     if (load === null || !load.ok) {
       const loadError: string = load !== null && load.error !== undefined
         ? load.error : 'runtime paths not wired';
@@ -7251,6 +7345,9 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private cleanupAfterFailure(): void {
+    if (this.shutDown) {
+      return;
+    }
     this.stopStickyHeartbeat();
     this.snapshot.verifiedExitReady = false;
     this.snapshot.gateReason = '';
@@ -7470,7 +7567,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Start the adaptive heartbeat (idempotent). */
   private startStickyHeartbeat(): void {
-    if (this.stickyHeartbeatActive) {
+    if (this.shutDown || this.stickyHeartbeatActive) {
       return;
     }
     this.stickyHeartbeatActive = true;
@@ -8225,6 +8322,9 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private async runNetworkEvaluation(): Promise<AutomationDecision> {
+    if (this.shutDown) {
+      throw new Error('proxy manager shut down');
+    }
     const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
     const networkId: number = NetworkWatcher.currentNetId();
     const epoch: number = this.networkHandoffEpoch;
@@ -8302,6 +8402,9 @@ export class ProxyManagerImpl implements IProxyManager {
 
   private async evaluateAndApply(env: NetworkEnvironmentSnapshot): Promise<AutomationDecision> {
     const config: NetworkAutomationConfig = await this.getAutomationConfig();
+    if (this.shutDown) {
+      throw new Error('proxy manager shut down');
+    }
     const decision: AutomationDecision =
       evaluateNetworkPolicy(config, env, this.manualOverrideNetworkKey);
     if (decision.suppressedByManualOverride) {
@@ -8316,6 +8419,9 @@ export class ProxyManagerImpl implements IProxyManager {
     // `out world` SSID where the router already handles the landing).
     const snap: ProxySettingsSnapshot | null = this.settings !== null
       ? await this.settings.loadAll() : null;
+    if (this.shutDown) {
+      return decision;
+    }
     const chainEnabled: boolean = snap !== null && snap.chainAdvanced.enabled;
     const action: NetworkAutoAction =
       upgradeAutomationActionForChain(decision.action, chainEnabled);
@@ -8435,6 +8541,9 @@ export class ProxyManagerImpl implements IProxyManager {
   // --------------------------------------------------------------------------
 
   private publish(state: ProxyRuntimeState, changed: boolean = false): void {
+    if (this.shutDown) {
+      return;
+    }
     this.state = state;
     this.snapshot.state = state;
     this.snapshot.mode = this.mode;
