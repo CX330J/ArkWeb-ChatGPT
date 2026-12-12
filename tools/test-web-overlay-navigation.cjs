@@ -53,6 +53,10 @@ assert.equal(page.onBackPress(), false, 'closed webpage retains system exit beha
 page.webOverlayOpen = true;
 assert.equal(page.onBackPress(), true, 'open webpage overlay consumes system Back');
 assert.deepEqual(page.calls, ['web-overlay']);
+page = pageFixture(); page.webOverlayOpen = true;
+page.controller.accessStep = () => true;
+assert.equal(page.onBackPress(), true);
+assert.deepEqual(page.calls, ['web-overlay'], 'open sidebar consumes Back even when webpage history is available');
 page = pageFixture(); page.webOverlayOpen = true; page.hubVisible = true;
 assert.equal(page.onBackPress(), true); assert.equal(page.hubVisible, false);
 assert.deepEqual(page.calls, [], 'native sheets take priority over webpage overlays');
@@ -120,6 +124,62 @@ const checks = async function () {
   check(window.reports.at(-1) === true, 'newly mounted English sidebar controls are discovered');
   window.__ohosDismissWebOverlay(); await tick();
   check(window.reports.at(-1) === false, 'removing the active sidebar clears its state');
+  const trigger = document.createElement('button');
+  trigger.setAttribute('aria-label', '显示侧边栏');
+  trigger.setAttribute('aria-expanded', 'false');
+  trigger.style.cssText = 'position:fixed;left:20px;top:20px;width:48px;height:48px;z-index:10';
+  let headerClicks = 0, panelClicks = 0;
+  trigger.onclick = () => headerClicks++;
+  document.body.appendChild(trigger); await tick();
+  check(window.reports.at(-1) === false, 'visible signed-in show trigger does not report an open sidebar');
+  trigger.setAttribute('aria-label', '隐藏侧边栏');
+  trigger.setAttribute('aria-expanded', 'true'); await tick();
+  check(window.reports.at(-1) === true, 'same signed-in trigger changing its label reports opening without a click');
+  trigger.setAttribute('aria-expanded', 'false'); await tick();
+  check(window.reports.at(-1) === false, 'collapsed expanded state overrides a stale hide label');
+  trigger.setAttribute('aria-expanded', 'true'); await tick();
+  check(window.reports.at(-1) === true, 'expanded-only changes are observed on the tracked trigger');
+  const panel = document.createElement('aside');
+  panel.style.cssText = 'position:fixed;inset:0;z-index:20;background:white';
+  panel.innerHTML = '<button aria-label="隐藏侧边栏" aria-expanded="true" style="position:absolute;left:280px;top:20px;width:48px;height:48px"><span>关闭</span></button>';
+  panel.firstChild.onclick = () => {
+    panelClicks++; panel.remove();
+    trigger.setAttribute('aria-label', '显示侧边栏');
+    trigger.setAttribute('aria-expanded', 'false');
+  };
+  document.body.appendChild(panel); await tick();
+  check(window.reports.at(-1) === true && !trigger.contains(document.elementFromPoint(44, 44)),
+    'signed-in panel covers the earlier header trigger while keeping an exposed close control');
+  attachment.showPopover(); await tick();
+  check(window.__ohosDismissWebOverlay() === true && !attachment.matches(':popover-open') && panel.isConnected && panelClicks === 0,
+    'attachment popover dismisses before the signed-in sidebar');
+  await tick();
+  check(window.reports.at(-1) === true, 'dismissing the popover retains the open sidebar state');
+  const sidebarUrl = location.href, historySteps = window.nativeHistorySteps;
+  check(window.nativePage.onBackPress() === true && panelClicks === 1 && headerClicks === 0,
+    'Back clicks the exposed panel control instead of its covered header duplicate');
+  await tick();
+  check(window.nativeHistorySteps === historySteps && location.href === sidebarUrl,
+    'production native Back closes the signed-in sidebar without navigating webpage history');
+  check(window.reports.at(-1) === false && window.__ohosDismissWebOverlay() === false,
+    'signed-in dismissal clears state and the next Back has no webpage overlay');
+  trigger.setAttribute('aria-label', 'Hide Sidebar');
+  trigger.setAttribute('aria-expanded', 'true'); await tick();
+  check(window.reports.at(-1) === true, 'English signed-in hide label is recognized on the same tracked button');
+  trigger.setAttribute('aria-label', 'Show sidebar'); await tick();
+  check(window.reports.at(-1) === false, 'show label clears the sidebar even before expanded state catches up');
+  trigger.remove(); await tick();
+  const edgeBackdrop = document.createElement('button');
+  edgeBackdrop.setAttribute('aria-label', 'Close Sidebar');
+  edgeBackdrop.style.cssText = 'position:fixed;inset:0;z-index:30';
+  const cover = document.createElement('aside');
+  cover.style.cssText = 'position:fixed;left:0;top:0;bottom:0;right:8px;z-index:31;background:white';
+  let edgeClicks = 0;
+  edgeBackdrop.onclick = () => { edgeClicks++; edgeBackdrop.remove(); cover.remove(); };
+  document.body.append(edgeBackdrop, cover); await tick();
+  check(window.reports.at(-1) === true && window.__ohosDismissWebOverlay() === true && edgeClicks === 1,
+    'an exposed backdrop edge remains dismissible when the panel covers its center');
+  await tick();
   attachment.showPopover(); await tick(); attachment.remove(); await tick();
   check(window.reports.at(-1) === false, 'removing an open popover clears its state');
   const count = window.reports.length; window.eval(window.productionScript); await tick();
@@ -131,7 +191,21 @@ const setup = `
 // Keep production DOM/Popover APIs while advancing its scheduled frame work.
 window.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 16);
 window.reports = []; window.sidebarClicks = 0;
-window.ohosBridge = { onWebOverlayState(open) { window.reports.push(open); } };
+window.NativeHarness = new Function('DISMISS_WEB_OVERLAY_JS', ${JSON.stringify(compiled + '\nreturn Harness;')})(${JSON.stringify(mod.exports.DISMISS_WEB_OVERLAY_JS)});
+window.nativeHistorySteps = 0;
+window.nativePage = new window.NativeHarness();
+Object.assign(window.nativePage, {
+  webAttached: true, pageDisposed: false, webOverlayOpen: false, showMenu: false,
+  dismissCapsuleSettings: () => false,
+  controller: {
+    accessStep: () => true,
+    backward() { window.nativeHistorySteps++; },
+    runJavaScript(code, callback) { callback(null, String(window.eval(code))); }
+  }
+});
+window.ohosBridge = { onWebOverlayState(open) {
+  window.reports.push(open); window.nativePage.webOverlayOpen = open;
+} };
 document.querySelector('#backdrop').onclick = function () { window.sidebarClicks++; this.classList.remove('open'); };
 document.querySelector('#hidden-close').onclick = function () { throw Error('hidden duplicate clicked'); };
 window.productionScript = ${JSON.stringify(script)};
@@ -156,6 +230,6 @@ const found = run.stdout.match(/<pre id="result">([^<]+)<\/pre>/);
 assert.ok(found, 'browser returned a result');
 const result = JSON.parse(found[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
 assert.ok(!result.error, JSON.stringify(result));
-assert.equal(result.passed.length, 15, 'all browser checks completed');
+assert.equal(result.passed.length, 28, 'all browser checks completed');
 console.log(JSON.stringify(result));
 console.log('PASS production overlay discovery, actual Popover API and incremental streaming filter');
