@@ -106,13 +106,18 @@ export const SVG_EVENODD_FIX_JS: string = '(function(){'
   + 'function boot(){'
   + 'apply();'
   + 'var mo=new MutationObserver(function(records){'
-  + 'var i;'
+  + 'var i,j,n;'
   + 'for(i=0;i<records.length;i++){'
   + 'var r=records[i];'
   // href 变化（文件夹开/合）只关心 <use> 自身。
   + 'if(r.type==="attributes"&&r.target&&r.target.tagName&&r.target.tagName.toLowerCase()==="use"){'
-  + 'apply();return;}}'
-  + 'apply();});'
+  + 'apply();return;}'
+  // 流式文本与普通段落的增删不改变 SVG 引用。只检查新增子树，避免每次
+  // token 更新都全页 querySelectorAll("use")；修复自己插入的内联副本也会跳过。
+  + 'for(j=0;j<r.addedNodes.length;j++){n=r.addedNodes[j];'
+  + 'if(!n||n.nodeType!==1)continue;'
+  + 'if((n.tagName&&n.tagName.toLowerCase()==="use")||n.querySelector("use")){'
+  + 'apply();return;}}}});'
   + 'mo.observe(d.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["href"]});}'
   + 'if(d.readyState==="loading"){d.addEventListener("DOMContentLoaded",boot,{once:true});}else{boot();}'
   + '})();';
