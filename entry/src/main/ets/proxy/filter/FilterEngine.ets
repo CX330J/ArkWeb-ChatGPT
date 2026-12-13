@@ -520,7 +520,7 @@ export function applyStaticFilters(nodes: Array<ProxyNode>, config: NodeFilterCo
       rejected.push({ node: enriched, reason: REASON_NOT_NATIVE });
       continue;
     }
-    // Dedupe by name, then by server:port (dedupeMode from config).
+    // Shared gateways can serve distinct accounts and routes. Respect the selected key.
     // Chained candidates only dedupe by their (unique) structured name: many
     // landing chains legitimately share one front node's server:port.
     if (structured) {
@@ -535,7 +535,7 @@ export function applyStaticFilters(nodes: Array<ProxyNode>, config: NodeFilterCo
     const dupName = seenNames.has(enriched.name);
     const endpoint = enriched.server + ':' + enriched.port;
     const dupEndpoint = seenEndpoints.has(endpoint);
-    const isDup = config.dedupeMode === 'server_port' ? dupEndpoint : (dupName || dupEndpoint);
+    const isDup = config.dedupeMode === 'server_port' ? dupEndpoint : dupName;
     if (isDup) {
       rejected.push({ node: enriched, reason: REASON_DUPLICATE });
       continue;
