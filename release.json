@@ -1,0 +1,11 @@
+{
+  "tagName": "v8.4.4",
+  "version": "8.4.4",
+  "title": "ArkWeb-ChatGPT v8.4.4 — 下载与返回修复",
+  "notes": "【修复】\n- 修复首屏偶发加载失败的问题\n- 修复侧栏和附件菜单打开时返回键误退的问题\n- 修复取消下载时重复关闭弹窗的问题\n- 避免上次下载的延迟回调关闭新任务\n\n【优化】\n- 缩短通用设置切换动画，消除账号文字残影\n\n附件为未签名安装包，需自行签名后安装。",
+  "publishedAt": "2026-12-13T08:52:35Z",
+  "htmlUrl": "https://github.com/CX330J/ArkWeb-ChatGPT/releases/tag/v8.4.4",
+  "hapAssetName": "ArkWeb-ChatGPT-v8.4.4-unsigned.hap",
+  "hapDownloadUrl": "https://github.com/CX330J/ArkWeb-ChatGPT/releases/download/v8.4.4/ArkWeb-ChatGPT-v8.4.4-unsigned.hap",
+  "hapSizeBytes": 59003921
+}
