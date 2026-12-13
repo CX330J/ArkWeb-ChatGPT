@@ -33,7 +33,7 @@ const DIALOG_MIDDLE_HEIGHT: number = 24;
  *         修法：aboutToAppear 里把 on() 的返回值保存成成员，aboutToDisappear 原样 off。
  * [BUG-2] 取消顺序：先 close() 再 cancelDownload() → 组件已销毁后 cancel 里的 toast/状态更新
  *         打到已解绑的 controller 上；且 cancel 内部又关一次窗（重复）。
- *         修法：先 cancel（有 item 才提示取消）→ 再 close 自己。
+ *         修法：由宿主监听关闭事件，弹窗不再自行关闭。
  * [BUG-3] 点"保存"后 startDownload 抛错/返回 false 时界面没有任何变化（"点了没反应"）。
  *         修法：根据返回值回滚 isDownloading，并给出提示。
  * [BUG-4] 进度事件没校验范围，脏数据会让 Progress 越界。
@@ -67,7 +67,10 @@ export struct DownloadConfirmDialog {
     const stateListener: EmitterCallback<number> = (event: emitter.GenericEventData<number>) => {
       const state: number = event?.data ?? DownloadState.IDLE
       // 下载真正结束（完成/失败/取消）时才切回"确认态"，保证下次打开是干净的
-      if (state === DownloadState.DOWNLOADING) {
+      if (state === DownloadState.PENDING) {
+        this.isDownloading = false
+        this.downloadProgress = 0
+      } else if (state === DownloadState.DOWNLOADING) {
         this.isDownloading = true
       } else if (state === DownloadState.SUCCESS || state === DownloadState.FAILED || state === DownloadState.IDLE) {
         this.isDownloading = false
@@ -105,31 +108,18 @@ export struct DownloadConfirmDialog {
     return '网页文件'
   }
 
-  /**
-   * 统一的取消流程
-   * 原问题：先 close() 再 cancelDownload()，组件已走完 aboutToDisappear，
-   *   cancelDownload 里的 promptAction / 事件投递作用在已解绑的上下文上，
-   *   且 cancelDownload 内部也会 close 弹窗 —— 一次点击关两次。
-   * 修法：先 cancel（它负责取消下载 + 发关闭事件），再 close 自己，顺序固定。
-   */
+  // Only the page owns the controller. The helper posts the close event.
   private handleCancel(): void {
     WebDownloadFileHelper.cancelDownload()
-    this.dialogController.close()
   }
 
   private confirmDownload(): void {
-    // 防连点：已经进入下载态就直接忽略
     if (this.isDownloading) {
       return
     }
-    const started: boolean = WebDownloadFileHelper.startDownload()
-    if (started) {
-      this.isDownloading = true
-    } else {
-      // 原问题：startDownload 内部 throw 被吞掉，UI 停在"确认态"且无提示 → 点了没反应。
-      // 现在：回滚状态 + 关闭弹窗 + 明确告知，用户能感知到发生了什么。
-      this.isDownloading = false
-      this.dialogController.close()
+    this.isDownloading = WebDownloadFileHelper.startDownload()
+    if (!this.isDownloading) {
+      WebDownloadFileHelper.cancelDownload()
     }
   }
 

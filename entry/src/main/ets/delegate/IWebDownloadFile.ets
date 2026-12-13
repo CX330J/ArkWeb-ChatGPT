@@ -63,6 +63,8 @@ export abstract class IAbstractDownloadHandler {
   private callbacksBound: boolean = false
   /** 下载项的 guid → 防止旧 item 的事件串到新 item 上（多标签/连续下载） */
   protected currentGuid: string = ''
+  /** Monotonic token so an async save cannot finish a newer session. */
+  private revision: number = 0
 
   /**
    * 设置下载委托
@@ -136,6 +138,9 @@ export abstract class IAbstractDownloadHandler {
     if (!item) {
       return false
     }
+    const tempPath: string = this.isCustomPath ? '' : this.safeGetFullPath(item)
+    // cancel() may synchronously report failure. Retire this session first.
+    this.cleanupDownloadSession()
     let cancelled: boolean = false
     try {
       item.cancel()
@@ -143,8 +148,6 @@ export abstract class IAbstractDownloadHandler {
     } catch (error) {
       console.error(`${TAG} cancel 异常: ${JSON.stringify(error)}`)
     }
-    const tempPath: string = this.safeGetFullPath(item)
-    this.cleanupDownloadSession()
     // 取消后立刻删掉临时半截文件，避免缓存膨胀
     if (tempPath !== '') {
       this.deleteQuietly(tempPath)
@@ -245,17 +248,18 @@ export abstract class IAbstractDownloadHandler {
    */
   protected cleanupDownloadSession(): void {
     this.webDownloadItem = null
+    this.revision += 1
     this.downloadProgress = 0
     this.currentGuid = ''
     this.isCustomPath = false
-    this.purgeTempFiles()
+    this.purgeTempFiles(this.revision)
   }
 
   /**
    * 清理下载临时目录内的残留文件（任务点 10）
    * 只删 web_download 子目录下的文件，不碰 cacheDir 其它内容；异步执行，不阻塞 UI 线程。
    */
-  private purgeTempFiles(): void {
+  private purgeTempFiles(revision: number): void {
     try {
       const dir: string = `${getContext().cacheDir}/${DOWNLOAD_TEMP_SUBDIR}`
       if (!this.checkPathExists(dir)) {
@@ -265,7 +269,7 @@ export abstract class IAbstractDownloadHandler {
       // 注意：ListFileOptions 是 @ohos.file.fs 的顶层导出，不在 fileIo 命名空间内，
       // 这里用无参重载即可，避免额外的类型导入。
       fileIo.listFile(dir).then((files: Array<string>) => {
-        if (!files) {
+        if (!files || this.revision !== revision) {
           return
         }
         for (let i = 0; i < files.length; i++) {
@@ -356,8 +360,20 @@ export abstract class IAbstractDownloadHandler {
   private setupDelegateCallbacks(delegate: webview.WebDownloadDelegate): void {
     delegate.onBeforeDownload((item: webview.WebDownloadItem) => {
       try {
+        const previous: webview.WebDownloadItem | null = this.webDownloadItem
+        if (this.isCurrentItem(item)) {
+          return
+        }
         this.webDownloadItem = item
         this.currentGuid = this.safeGetGuid(item)
+        this.revision += 1
+        if (previous !== null) {
+          try {
+            previous.cancel()
+          } catch (error) {
+            console.warn(`${TAG} cancel superseded download failed: ${JSON.stringify(error)}`)
+          }
+        }
         this.downloadProgress = 0
         this.isCustomPath = false
         this.handleDownloadStart()
@@ -394,17 +410,25 @@ export abstract class IAbstractDownloadHandler {
     })
 
     delegate.onDownloadFinish(async (item: webview.WebDownloadItem) => {
+      const sid: number = this.revision
       try {
         if (!this.isCurrentItem(item)) {
           return
         }
+        const customPath: boolean = this.isCustomPath
         const filePath = item.getFullPath()
         // 仅非自定义路径需要另存操作（自定义路径是用户直接指定的目标文件）
-        if (!this.isCustomPath) {
+        if (!customPath) {
           await this.saveFile(filePath)
+        }
+        if (sid !== this.revision || !this.isCurrentItem(item)) {
+          return
         }
         this.handleDownloadSuccess()
       } catch (error) {
+        if (sid !== this.revision || !this.isCurrentItem(item)) {
+          return
+        }
         // 用户在选择器里取消保存：属于正常操作，不该弹"失败"
         if (error instanceof UserCancelError) {
           this.handleDownloadFailure('已取消保存')
@@ -419,7 +443,7 @@ export abstract class IAbstractDownloadHandler {
   /** 取 guid，异常时返回空串（不抛出，避免打断内核回调链） */
   private safeGetGuid(item: webview.WebDownloadItem): string {
     try {
-      return item.getGuid()
+      return item.getGuid() ?? ''
     } catch {
       return ''
     }
@@ -438,13 +462,16 @@ export abstract class IAbstractDownloadHandler {
   /** 回调是否属于当前下载项 */
   private isCurrentItem(item: webview.WebDownloadItem): boolean {
     if (this.webDownloadItem === null) {
-      return true // 已被清理，交给后续逻辑兜底
+      return false
     }
-    if (this.currentGuid === '') {
+    if (item === this.webDownloadItem) {
       return true
     }
+    if (this.currentGuid === '') {
+      return false
+    }
     const guid: string = this.safeGetGuid(item)
-    return guid === '' || guid === this.currentGuid
+    return guid !== '' && guid === this.currentGuid
   }
 
   /**

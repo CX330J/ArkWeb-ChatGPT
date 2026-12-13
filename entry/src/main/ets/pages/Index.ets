@@ -2145,10 +2145,13 @@ struct WebComponent {
   // 下载弹窗事件回调：必须保存具名引用，否则 off 时用新的匿名箭头函数永远注销不掉，
   // 每次进出页面都会多留一个监听，弹窗开合越来越卡。
   // 类型用 EmitterUtil 导出的 EmitterCallback（emitter.on 的回调签名），注销时原样传回即可匹配。
+  private downloadDialogOpen: boolean = false;
   private readonly onDownloadEvent: EmitterCallback<number> = (event: emitter.GenericEventData<number>): void => {
-    if (event?.data === 1) {
+    if (event?.data === 1 && !this.downloadDialogOpen) {
       this.downloadWebLoading.open();
-    } else {
+      this.downloadDialogOpen = true;
+    } else if (event?.data === 2 && this.downloadDialogOpen) {
+      this.downloadDialogOpen = false;
       this.downloadWebLoading.close();
     }
   };
@@ -2417,6 +2420,10 @@ struct WebComponent {
     // 不显式复位的话，若本页被重新创建而复用了同一实例状态，后续权限请求会被一直拒绝。
     this.permissionDialogShowing = false;
     EmitterUtil.off<number>('affffa', this.onDownloadEvent);
+    if (this.downloadDialogOpen) {
+      this.downloadDialogOpen = false;
+      this.downloadWebLoading.close();
+    }
     webview.WebCookieManager.saveCookieAsync((error) => {
       if (error) {
         console.error('Cookie保存失败: ' + error.code + ',  ' + error.message);
