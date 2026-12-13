@@ -1704,7 +1704,7 @@ export const SILENT_SCREEN_MIN_GAP_MS: number = 1500;
 export const POST_BOOT_SILENT_WARMUP_DELAY_MS: number = 1800;
 /** Gap between staggered post-boot warm-up passes (ms). */
 export const POST_BOOT_SILENT_WARMUP_INTERVAL_MS: number = 2500;
-/** Max staggered post-boot warm-up passes per boot cycle. */
+/** Base pass budget; a depleted pool scales it up, bounded by 60 candidates. */
 export const POST_BOOT_SILENT_WARMUP_MAX_PASSES: number = 4;
 /**
  * Max freshly admitted replacement chains probed in ONE silent pass. The
@@ -2443,6 +2443,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private postBootWarmupTimerId: number = -1;
   /** Post-boot warm-up passes already run this boot cycle. */
   private postBootWarmupPass: number = 0;
+  private postBootWarmupPassLimit: number = POST_BOOT_SILENT_WARMUP_MAX_PASSES;
   /**
    * Zero-disconnect ping admission: plain out-of-pool node -> the strict 2-hop
    * chain minted for it by a hot reload. Cleared implicitly: a stale entry is
@@ -6278,10 +6279,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * The verified boot race opens the ArkWeb gate as soon as ONE route is
    * proven, which routinely leaves the rest of the pool unprobed. Once the
    * gate is open and the first page load has its TLS handshake, a few
-   * low-concurrency 204 passes quietly fill the pool latencies (≤2 probes per
-   * pass, 2.5 s apart, at most 4 passes). It stops immediately when the
-   * confirmed-alive floor is restored or the boot cycle ends, so it can never
-   * compete with the live route or turn into a probe storm.
+   * low-concurrency 204 passes fill missing pool measurements (≤2 probes per
+   * pass, one in background, 2.5 s apart). The bounded budget includes retry
+   * headroom for the missing nodes, and stops at the alive floor or exhaustion.
    */
   private schedulePostBootSilentWarmup(generation: number): void {
     if (!this.autoSilentScreenEnabled) {
@@ -6292,6 +6292,12 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.clearPostBootSilentWarmup();
     this.postBootWarmupPass = 0;
+    const alive: number = this.getLiveAliveNodeCount();
+    if (!isSilentScreenBelowThreshold(alive, this.autoSilentScreenMinAlive)) {
+      return;
+    }
+    this.postBootWarmupPassLimit = Math.max(POST_BOOT_SILENT_WARMUP_MAX_PASSES,
+      Math.min(DEFAULT_CANDIDATE_POOL_SIZE, (this.autoSilentScreenMinAlive - alive) * 2));
     this.armPostBootSilentWarmup(generation, POST_BOOT_SILENT_WARMUP_DELAY_MS);
   }
 
@@ -6304,12 +6310,13 @@ export class ProxyManagerImpl implements IProxyManager {
         return;
       }
       this.maybeRunSilentPoolScreen('post-boot').then((probes: number): void => {
-        if (generation !== this.lifecycleGeneration ||
+        if (!this.autoSilentScreenEnabled || generation !== this.lifecycleGeneration ||
           this.state !== ProxyRuntimeState.RUNNING) {
           return;
         }
         this.postBootWarmupPass++;
-        if (this.postBootWarmupPass >= POST_BOOT_SILENT_WARMUP_MAX_PASSES) {
+        if (this.postBootWarmupPass >= this.postBootWarmupPassLimit ||
+          (probes === 0 && this.silentScreenCycleDoneAt > 0)) {
           return;
         }
         if (!isSilentScreenBelowThreshold(this.getLiveAliveNodeCount(),
@@ -6330,6 +6337,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.postBootWarmupTimerId = -1;
     }
     this.postBootWarmupPass = 0;
+    this.postBootWarmupPassLimit = POST_BOOT_SILENT_WARMUP_MAX_PASSES;
   }
 
   /**
