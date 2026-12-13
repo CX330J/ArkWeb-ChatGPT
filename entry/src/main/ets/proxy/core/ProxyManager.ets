@@ -7142,7 +7142,10 @@ export class ProxyManagerImpl implements IProxyManager {
           this.recordMeasuredDelay(nodeName, delayMs);
         };
       const probeStartedAt: number = Date.now();
-      const pick: InitialPickResult = await this.stickyHealth.selectInitialBestFast(
+      const pick: InitialPickResult = preferredDelay > 0
+        ? { selected: preferredName, tier: this.tierForName(preferredName), score: 0, probed: 1,
+          succeeded: 1, rows: [], slot0Hit: false }
+        : await this.stickyHealth.selectInitialBestFast(
         probeFn, concurrency, targetSuccesses, graceAfterFirstMs, probeTimeoutMs,
         onProbeResult, firstWaveSize, totalBudgetMs);
       if (generation !== this.lifecycleGeneration) {
@@ -8169,6 +8172,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const mode: string = targetMode.toString();
     const topology: string = this.poolTopologyFingerprint();
     const context: string = network + '|' + mode + '|' + topology + '|' + computePoolSignature(nodes);
+    if (this.poolRestoreContext === context && this.restoredPoolNames.size > 0) { return; }
     if (this.poolRestoreContext.length > 0 && this.poolRestoreContext !== context) {
       this.measuredDelays.clear();
       this.resetSilentScreenCycle();

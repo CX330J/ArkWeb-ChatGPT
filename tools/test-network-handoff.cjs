@@ -413,6 +413,24 @@ function cellular() {
       }
     } finally { Object.assign(io, oldIo); }
   });
+  await test('same URL retry ignores old request objects, early errors, local content and non-GET replays', () => {
+    const { HandoffNavigation } = require(path.join(root, 'web/HandoffNavigation.ets'));
+    const nav = new HandoffNavigation();
+    const u = 'https://example.invalid/a';
+    const old = { getRequestMethod: () => 'GET' };
+    const current = { getRequestMethod: () => 'GET' };
+    nav.request(u, 1, old); nav.begin(u, 1); nav.clear(); nav.request(u, 2, current);
+    assert.equal(nav.acceptsError(u, 2), false);
+    nav.begin(u, 2);
+    assert.equal(nav.acceptsError(u, 2, old), false);
+    assert.equal(nav.acceptsError(u, 2, current), true);
+    nav.present('resource://rawfile/web_error.html');
+    assert.equal(nav.hasContent, false);
+    nav.present(u);
+    assert.equal(nav.acceptsError(u, 2, current), false);
+    nav.clear(); nav.request(u, 3, { getRequestMethod: () => 'POST' });
+    assert.equal(nav.canReplay(), false);
+  });
   await test('busy lifecycle defers handoff verification and drains afterwards', async () => {
     const manager = await managerFixture();
     manager.busy = true;

@@ -1730,17 +1730,19 @@ export class AppCoordinator {
   private async initRuntimeBranch(context: common.UIAbilityContext,
     settings: ProxySettingsStore, prefs: IPreferencesStore, vault: ISecureVault,
     logger: ILogger): Promise<void> {
-    await settings.loadAll();
-    if (this.disposed) {
-      return;
-    }
-    await this.proxyManager.init(context, context.filesDir, context.bundleCodeDir);
+    await Promise.all([settings.loadAll(), this.proxyManager.init(context, context.filesDir, context.bundleCodeDir)]);
     if (this.disposed) {
       return;
     }
     this.proxyManager.wireDependencies(prefs, vault, logger);
     this.proxyManager.setChainInjectionBuilder((): Promise<ChainConfigInjection | null> =>
       this.buildChainInjection());
+    const coreStartMs: number = Date.now();
+    const coreReady: Promise<void> = this.proxyManager.ensureCoreLoadedAsync().then((): void => {
+      this.initCoreLoadMs = Date.now() - coreStartMs;
+    }).catch((): void => {
+      // startCore owns the retry and will surface a persistent failure through the gate.
+    });
     this.subs = this.proxyManager.getSubscriptions();
     if (this.subs !== null) {
       await this.subs.init();
@@ -1751,23 +1753,19 @@ export class AppCoordinator {
       // this branch; time them separately so the `init timing:` line shows
       // which one dominates a slow cold start.
       const subStartMs: number = Date.now();
-      await this.subs.getActiveData();
+      if (settings.getCached().chainAdvanced.enabled) {
+        await this.subs.getEnabledPooledData();
+      } else {
+        await this.subs.getActiveData();
+      }
       if (this.disposed) {
         return;
       }
       this.initSubLoadMs = Date.now() - subStartMs;
     }
-    // Warm the NAPI core here. Iter 39: JOIN the AbilityStage's in-flight
-    // `MihomoCore.loadAsync()` single-flight promise instead of a synchronous
-    // `ensureCoreLoaded()` — the worker may still hold the native loader
-    // mutex, so a sync call would block the ArkUI main JS thread for the rest
-    // of the 68 MB dlopen (exactly the stall this pillar removes).
-    const coreStartMs: number = Date.now();
-    await this.proxyManager.ensureCoreLoadedAsync();
-    if (this.disposed) {
-      return;
-    }
-    this.initCoreLoadMs = Date.now() - coreStartMs;
+    if (this.disposed) { return; }
+    await coreReady;
+    if (this.disposed) { return; }
     await this.startProxyEarlyIfReady(settings);
   }
 
@@ -1806,6 +1804,12 @@ export class AppCoordinator {
     this.automationState =
       mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
     this.evaluateProxyRequirement(snap, this.networkEnv);
+    if (this.automationBootsProxy && this.proxyRequired && !this.manualDirectIntent) {
+      // Dispatch the real policy once while the profile branch is still finishing.
+      this.earlyStartupTriggered = true;
+      this.proxyManager.startNetworkWatcher();
+      return;
+    }
     if (!shouldStartProxyEarlyDuringInit(this.proxyRequired, this.automationBootsProxy,
       this.manualDirectIntent, this.proxyManager.getSnapshot().state)) {
       return;
