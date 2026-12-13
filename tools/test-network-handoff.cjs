@@ -378,6 +378,41 @@ function cellular() {
     assert.equal(issued, 1);
     assert.equal(samples, 0);
   });
+  await test('candidate files and selected route commit together or roll back under rejection, timeout and stop', async () => {
+    const io = kit['@kit.CoreFileKit'].fileIo;
+    const oldIo = { ...io };
+    try {
+      for (const failure of ['none', 'reassert', 'timeout', 'stop', 'rollback', 'rename']) {
+        const m = await managerFixture();
+        let renamed = false, applied = 0, proofs = 0;
+        Object.assign(io, { openSync: () => ({ fd: 1 }), closeSync() {}, writeSync() {}, unlinkSync() {},
+          renameSync() { if (failure === 'rename') throw Error('disk'); renamed = true; } });
+        m.filesDir = '/fixture';
+        m.snapshot.activeGroup = 'G'; m.snapshot.activeNode = 'A';
+        m.snapshot.controllerPort = 22; m.snapshot.mixedPort = 33;
+        m.fetchGroupMembersDetailed = async () => ({ ok: true, members: ['A'] });
+        m.applyKernelConfig = async file => {
+          applied++;
+          assert.equal(file.endsWith('.candidate'), applied === 1);
+          assert.equal(m.snapshot.verifiedExitReady, false);
+          assert.equal(renamed, false);
+          if (failure === 'stop') { m.lifecycleGeneration++; m.publish(ProxyRuntimeState.IDLE); }
+          return failure !== 'rollback' && !(failure === 'timeout' && applied === 1);
+        };
+        m.writeRoute = async () => { proofs++; return failure === 'reassert' && proofs === 1 ? -1 : 41; };
+        m.applyChainPolicy = m.applyAutoScheduleValues = m.restoreValidatedPool = () => {};
+        const ok = await m.hotReloadConfig({ candidateSettings: { chainAdvanced: {} }, candidateNodes: [],
+          candidateYaml: 'fixture', candidateRevision: m.selectionRevision, controllerPort: 22,
+          mixedPort: 33, exitGroup: 'G', signature: 'new' });
+        assert.equal(ok, failure === 'none');
+        assert.equal(renamed, ok);
+        assert.equal(m.configRevision, ok ? 1 : 0);
+        assert.equal(m.snapshot.verifiedExitReady, !['stop', 'rollback'].includes(failure));
+        assert.equal(applied, ok || failure === 'stop' ? 1 : 2);
+        m.stopNetworkWatcher();
+      }
+    } finally { Object.assign(io, oldIo); }
+  });
   await test('busy lifecycle defers handoff verification and drains afterwards', async () => {
     const manager = await managerFixture();
     manager.busy = true;

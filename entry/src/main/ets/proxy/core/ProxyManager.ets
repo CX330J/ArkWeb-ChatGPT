@@ -325,6 +325,10 @@ export function formatBootTiming(sample: BootTimingSample): string {
 
 /** Result of building + atomically writing the live mihomo config. */
 interface ActiveConfigResult {
+  candidateYaml?: string;
+  candidateSettings?: ProxySettingsSnapshot;
+  candidateNodes?: Array<ProxyNode>;
+  candidateRevision?: number;
   ok: boolean;
   error?: string;
   configPath: string;
@@ -2488,6 +2492,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.poolTasksStopped = false;
     this.filesDir = filesDir;
+    removeActiveConfigFile(filesDir + ACTIVE_CONFIG_FILENAME + '.candidate');
     this.bundleCodeDir = bundleCodeDir;
     // Phase 2 passes concrete implementations; this branch compiles against
     // the contracts only. Casts through Object are the documented DI seam.
@@ -4002,7 +4007,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     const generation: number = this.lifecycleGeneration;
     try {
-      const cfg: ActiveConfigResult = await this.buildActiveConfig(false);
+      const cfg: ActiveConfigResult = await this.buildActiveConfig(false, true);
       if (!cfg.ok) {
         this.logWarn('preferred rebuild: config build failed; falling back to a verified restart');
         return this.restartLiveConfigForSelection('正在重建链式候选池…');
@@ -4014,7 +4019,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // ZERO-DISCONNECT hot reload. The active chain is still a pool member
       // (ChainBuilder pins a healthy champion), so it is re-asserted by
       // hotReloadConfig() and no live connection is dropped.
-      const reloaded: boolean = await this.hotReloadConfig(cfg.configPath);
+      const reloaded: boolean = await this.hotReloadConfig(cfg);
       if (generation !== this.lifecycleGeneration ||
         this.state !== ProxyRuntimeState.RUNNING) {
         return false;
@@ -4230,7 +4235,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const previousPin: string = this.preferredChainNode;
     try {
       this.preferredChainNode = canonical;
-      const cfg: ActiveConfigResult = await this.buildActiveConfig(false);
+      const cfg: ActiveConfigResult = await this.buildActiveConfig(false, true);
       if (!cfg.ok) {
         if (this.preferredChainNode === canonical) {
           this.preferredChainNode = previousPin;
@@ -4245,7 +4250,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // It also re-asserts the previously verified leaf after the group
       // rebuild, so the live route is never silently moved to an unverified
       // index-0 member.
-      const reloaded: boolean = await this.hotReloadConfig(cfg.configPath);
+      const reloaded: boolean = await this.hotReloadConfig(cfg);
       if (!reloaded) {
         if (this.preferredChainNode === canonical) {
           this.preferredChainNode = previousPin;
@@ -4884,7 +4889,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // Rebuild from the fresh probe samples: the chain builder folds every
       // delay through scoreTransitForPool, so confirmed-dead slots sink behind
       // all alive AND unprobed spares and the pool refills up to its target.
-      const cfg: ActiveConfigResult = await this.buildActiveConfig(false);
+      const cfg: ActiveConfigResult = await this.buildActiveConfig(false, true);
       if (!cfg.ok) {
         this.logWarn('pool replenish: config rebuild failed: ' +
           (cfg.error !== undefined ? cfg.error : 'unknown'));
@@ -4902,9 +4907,9 @@ export class ProxyManagerImpl implements IProxyManager {
       // Zero-disconnect hot reload. The active chain is re-asserted when it is
       // still a pool member; a rejected reload keeps the OLD verified config
       // live (fail closed — never a downgrade or a direct route).
-      const reloaded: boolean = await this.hotReloadConfig(cfg.configPath);
+      const reloaded: boolean = await this.hotReloadConfig(cfg);
       if (!reloaded) {
-        this.logWarn('pool replenish: hot reload rejected; keeping the verified live pool');
+        this.logWarn('pool replenish: candidate not committed');
         return unchanged;
       }
       if (generation !== this.lifecycleGeneration ||
@@ -5471,7 +5476,7 @@ export class ProxyManagerImpl implements IProxyManager {
     try {
       const parsed: DelayResponse = JSON.parse(result.body) as DelayResponse;
       if (typeof parsed.delay === 'number' && parsed.delay > 0) {
-        this.recordMeasuredDelay(nodeName, parsed.delay);
+        if (!this.routeWriting) { this.recordMeasuredDelay(nodeName, parsed.delay); }
         return parsed.delay;
       }
     } catch (err) {
@@ -5683,7 +5688,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * (`failClosedChained`): a user who requested chained routing must never be
    * silently downgraded to an unchained airport IP.
    */
-  private async buildActiveConfig(applyModeFromSettings: boolean): Promise<ActiveConfigResult> {
+  private async buildActiveConfig(applyModeFromSettings: boolean, candidate: boolean = false): Promise<ActiveConfigResult> {
+    const candidateRevision: number = this.selectionRevision;
+    const buildGeneration: number = this.lifecycleGeneration;
     const generation: number = this.lifecycleGeneration;
     // Numeric-only sub-phase timing (iter38b): the boot log splits `config`
     // into inputs / chain / yaml / write so the remaining duplicate reads and
@@ -5725,30 +5732,18 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     // P1-UI-20: the user's chain policy (fail threshold / switch cooldown)
     // must actually reach the sticky controller on every config build.
-    this.applyChainPolicy(snap.chainAdvanced);
-    // Apply the persisted auto schedule on every config build (boot/restart),
-    // so the live heartbeat and proactive gates always match the saved UI.
-    this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec,
-      snap.autoSwitchEnabled);
-    // STRICT chained exit: an enabled chain ALWAYS runs chained, even when
-    // a legacy persisted `snap.mode` still says DIRECT/STANDARD. Heal that
-    // persisted mode too so the next cold boot is chained from the first
-    // settings read.
-    this.mode = resolveEffectiveProxyMode(snap.mode, snap.chainAdvanced.enabled,
+    const effectiveMode: ProxyMode = resolveEffectiveProxyMode(snap.mode, snap.chainAdvanced.enabled,
       applyModeFromSettings, this.mode);
-    if (snap.chainAdvanced.enabled && snap.mode !== ProxyMode.CHAINED) {
-      this.logWarn('persisted mode was ' + snap.mode.toString() +
-        ' while the chained exit is enabled; healing to chained');
-      await settings.saveMode(ProxyMode.CHAINED);
-      if (this.shutDown || generation !== this.lifecycleGeneration) {
-        return fail('config build canceled');
+    if (candidate && effectiveMode !== this.mode) { return fail('mode change requires restart'); }
+    if (!candidate) {
+      this.applyChainPolicy(snap.chainAdvanced);
+      this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec, snap.autoSwitchEnabled);
+      this.mode = effectiveMode;
+      if (snap.chainAdvanced.enabled && snap.mode !== ProxyMode.CHAINED) {
+        await settings.saveMode(ProxyMode.CHAINED);
+        if (this.poolTasksStopped || buildGeneration !== this.lifecycleGeneration) { return fail('config build canceled'); }
       }
     }
-    // Local-only read (never network here; explicit refresh paths own that).
-    // MODE-AWARE POOL:
-    //  - CHAINED merges ONLY enabled subscriptions (enabled !== false);
-    //  - STANDARD boots ONLY the single active subscription, so switching it
-    //    can never silently drag another provider's nodes into the config.
     let data: ParsedSubscriptionData | null = null;
     if (this.mode === ProxyMode.CHAINED) {
       data = await subs.getEnabledPooledData();
@@ -5772,7 +5767,8 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.shutDown || generation !== this.lifecycleGeneration) {
       return fail('config build canceled');
     }
-    this.restoreValidatedPool(data.proxies, this.mode);
+    if (this.poolTasksStopped || buildGeneration !== this.lifecycleGeneration) { return fail('config build canceled'); }
+    if (!candidate) { this.restoreValidatedPool(data.proxies, this.mode); }
     // Phase 1D chain injection (optional): resolve transit/landing YAML.
     //
     // Iter 44C audit of the `cfgChain` sub-phase (176-337 ms in v16): the cost
@@ -5824,32 +5820,35 @@ export class ProxyManagerImpl implements IProxyManager {
     const yamlStartedAt: number = Date.now();
     const yaml: string = ConfigBuilder.buildMihomoConfig(input);
     timing.yamlMs = Date.now() - yamlStartedAt;
+    if (this.poolTasksStopped || buildGeneration !== this.lifecycleGeneration) { return fail('config build canceled'); }
     const configPath: string = this.filesDir + ACTIVE_CONFIG_FILENAME;
     // Atomic replace: write the sibling .tmp file, close it, then rename over
     // the live config. A crash/freeze mid-write can therefore never leave a
     // truncated mihomo_active.yaml that the next start would parse.
-    const tmpPath: string = configPath + '.tmp';
-    const writeStartedAt: number = Date.now();
-    try {
-      const f = fileIo.openSync(tmpPath,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+    if (!candidate) {
+      const tmpPath: string = configPath + '.tmp';
+      const writeStartedAt: number = Date.now();
       try {
-        fileIo.writeSync(f.fd, yaml);
-      } finally {
-        fileIo.closeSync(f);
-      }
-      fileIo.renameSync(tmpPath, configPath);
-    } catch (err) {
-      // Never leave a partial temp file behind for the next start to trip on.
-      try {
-        fileIo.unlinkSync(tmpPath);
-      } catch (cleanupErr) {
-        // Best effort: the temp file is inert if it cannot be removed.
+        const f = fileIo.openSync(tmpPath,
+          fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+        try {
+          fileIo.writeSync(f.fd, yaml);
+        } finally {
+          fileIo.closeSync(f);
+        }
+        fileIo.renameSync(tmpPath, configPath);
+      } catch (err) {
+        // Never leave a partial temp file behind for the next start to trip on.
+        try {
+          fileIo.unlinkSync(tmpPath);
+        } catch (cleanupErr) {
+          // Best effort: the temp file is inert if it cannot be removed.
+        }
+        timing.writeMs = Date.now() - writeStartedAt;
+        return fail('config write failed: ' + this.errText(err));
       }
       timing.writeMs = Date.now() - writeStartedAt;
-      return fail('config write failed: ' + this.errText(err));
     }
-    timing.writeMs = Date.now() - writeStartedAt;
     // CHAINED fast-boot seed (iter32a): the strict landing chains the composer
     // just baked into `自动容灾优选`, validated all-or-nothing. Empty in
     // STANDARD mode or on any non-chain member, so `startCore()` then keeps
@@ -5868,6 +5867,12 @@ export class ProxyManagerImpl implements IProxyManager {
       preseededFallbackChains: preseededFallbackChains,
       timing: timing
     };
+    if (candidate) {
+      result.candidateYaml = yaml;
+      result.candidateNodes = data.proxies;
+      result.candidateSettings = snap;
+      result.candidateRevision = candidateRevision;
+    }
     return result;
   }
 
@@ -7987,7 +7992,7 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       // Real pool change: rebuild + atomically rewrite the config so the hot
       // reload actually sees the new nodes (startCore() is not re-run here).
-      const cfg: ActiveConfigResult = await this.buildActiveConfig(false);
+      const cfg: ActiveConfigResult = await this.buildActiveConfig(false, true);
       if (!cfg.ok) {
         this.logWarn('timed pool refresh: config rebuild failed: ' +
           (cfg.error !== undefined ? cfg.error : 'unknown'));
@@ -8004,7 +8009,7 @@ export class ProxyManagerImpl implements IProxyManager {
         return;
       }
       // Apply without dropping live connections.
-      const reloaded: boolean = await this.hotReloadConfig(cfg.configPath);
+      const reloaded: boolean = await this.hotReloadConfig(cfg);
       if (generation !== this.lifecycleGeneration) {
         return;
       }
@@ -8018,7 +8023,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // teardown of a perfectly good proxy (Defect A). The rebuilt config is
       // already written to disk and will be used on the next start; the live
       // kernel keeps serving existing and new connections (zero disconnect).
-      this.logInfo('timed pool refresh: hot reload unsupported; refreshed pool saved for next start');
+      this.logInfo('timed pool refresh: candidate not committed');
       return;
     } finally {
       this.timedRefreshRunning = false;
@@ -8031,75 +8036,103 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /** `PUT /configs?force=false` with `{ path }` — zero-disconnect reload. */
-  private async hotReloadConfig(configPath: string): Promise<boolean> {
-    // P1-PROXY-4: a hot reload rebuilds the groups from the generated YAML
-    // (`store-selected: false`), so the live leaf selection is lost. Remember
-    // it BEFORE the reload and re-assert it afterwards.
-    const previousLeaf: string = this.snapshot.activeNode;
-    const payload: string = JSON.stringify({ path: configPath });
-    const result: ControlResult = await this.control('/configs?force=false',
-      http.RequestMethod.PUT, payload);
-    if (!result.ok) {
-      return false;
-    }
-    if (previousLeaf.length > 0) {
-      // P1-9: re-assert the previous leaf in the group that ACTUALLY holds it.
-      // The old code only looked in `自动容灾优选` (GROUP_FALLBACK), which does
-      // not exist in STANDARD mode; there the reload silently reverted to the
-      // YAML index-0 member with NO probe while `verifiedExitReady` stayed
-      // true, moving live traffic onto an unverified/dead node. Resolve the
-      // live exit group first, then the fallback pool (chained topology).
-      const liveGroup: string = this.snapshot.activeGroup.length > 0
-        ? this.snapshot.activeGroup : GROUP_FALLBACK;
-      const liveRead: GroupMembersFetchResult = await this.fetchGroupMembersDetailed(liveGroup);
-      const reassertGroup: string = liveRead.ok && liveRead.members.indexOf(previousLeaf) >= 0
-        ? liveGroup : GROUP_FALLBACK;
-      const reassertRead: GroupMembersFetchResult = reassertGroup === liveGroup
-        ? liveRead : await this.fetchGroupMembersDetailed(reassertGroup);
-      const stillMember: boolean = reassertRead.ok &&
-        reassertRead.members.indexOf(previousLeaf) >= 0;
-      if (stillMember) {
-        const put: ControlResult = await this.putSelection(reassertGroup, previousLeaf);
-        if (!put.ok) {
-          this.logWarn('hot reload: re-assert selection rejected: ' + previousLeaf);
-        } else {
-          const now: string = await this.fetchGroupNow(reassertGroup);
-          if (now !== previousLeaf) {
-            this.logWarn('hot reload: selection verify mismatch (now=' + now +
-              ' expected=' + previousLeaf + ')');
-          }
-        }
-        // The exit group must still route through the fallback pool.
-        if (this.snapshot.activeGroup.length > 0 &&
-          this.snapshot.activeGroup !== GROUP_FALLBACK && reassertGroup === GROUP_FALLBACK) {
-          await this.putSelection(this.snapshot.activeGroup, GROUP_FALLBACK);
-        }
-      } else if (reassertRead.ok) {
-        // P1-9: the previous leaf is GONE (replenished/rebuilt pool). Do NOT
-        // silently land on an unverified index-0 member — re-run the verified
-        // select so the live route is a freshly probed one.
-        this.logWarn('hot reload: previous leaf gone; re-running verified selection');
-        this.snapshot.verifiedExitReady = false;
-        const verified: boolean = await this.verifyAndSelectInitialExit(this.lifecycleGeneration);
-        if (!verified) {
-          // Could not re-verify: keep the gate closed (fail closed), never
-          // report a healthy unverified route.
-          this.snapshot.verifiedExitReady = false;
-          this.publish(ProxyRuntimeState.RUNNING);
-          return false;
-        }
-        this.snapshot.verifiedExitReady = true;
-        this.snapshot.gateReason = '';
-        // The gate reopened on a fresh verified route: notify listeners now.
-        this.publish(ProxyRuntimeState.RUNNING, true);
-      }
-    }
-    // Give the kernel a beat to swap routes, then re-resolve the live leaf.
-    await this.syncLiveActiveSelection(this.snapshot.activeGroup);
-    return true;
+  private async applyKernelConfig(path: string): Promise<boolean> {
+    const result: ControlResult = await this.control('/configs?force=false', http.RequestMethod.PUT,
+      JSON.stringify({ path: path }));
+    return result.ok;
   }
 
-  /** Live `now` selection of a controller group ('' when unavailable). */
+  private async hotReloadConfig(cfg: ActiveConfigResult): Promise<boolean> {
+    const generation: number = this.lifecycleGeneration;
+    const epoch: number = this.networkHandoffEpoch;
+    const id: number = NetworkWatcher.currentNetId();
+    const old: string = this.snapshot.activeNode;
+    const group: string = this.stickyTargetGroup.length > 0 ? this.stickyTargetGroup : this.snapshot.activeGroup;
+    const active: string = this.filesDir + ACTIVE_CONFIG_FILENAME;
+    const candidate: string = active + '.candidate';
+    const snap: ProxySettingsSnapshot | undefined = cfg.candidateSettings;
+    const nodes: Array<ProxyNode> | undefined = cfg.candidateNodes;
+    if (!this.routeCurrent(generation, epoch, id) || this.routeWriting || this.snapshot.networkTransitionPending ||
+      !this.snapshot.verifiedExitReady || !old || !group || !snap || !nodes || !cfg.candidateYaml ||
+      cfg.exitGroup !== this.snapshot.activeGroup || cfg.controllerPort !== this.snapshot.controllerPort ||
+      cfg.mixedPort !== this.snapshot.mixedPort || cfg.candidateRevision !== this.selectionRevision) { return false; }
+    this.routeWriting = true;
+    this.selectionRevision++;
+    let submitted: boolean = false;
+    let committed: boolean = false;
+    try {
+      const f = fileIo.openSync(candidate, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+      try { fileIo.writeSync(f.fd, cfg.candidateYaml); } finally { fileIo.closeSync(f); }
+      WebEgressGate.beginHandoff();
+      this.snapshot.verifiedExitReady = false;
+      this.publish(this.state);
+      submitted = true;
+      if (!await this.applyKernelConfig(candidate) || !this.routeCurrent(generation, epoch, id)) { return false; }
+      const membership: GroupMembersFetchResult = await this.fetchGroupMembersDetailed(group);
+      if (!membership.ok || !this.routeCurrent(generation, epoch, id)) { return false; }
+      let leaf: string = old;
+      if (membership.members.indexOf(old) < 0) {
+        const choices: Array<string> = this.mode === ProxyMode.CHAINED
+          ? filterLandingChainCandidates(membership.members) : membership.members;
+        leaf = '';
+        for (let i = 0; i < Math.min(choices.length, 3); i++) {
+          if (isBuiltinProxyName(choices[i])) { continue; }
+          const delay: number = await this.probeDelay(choices[i], PRIMARY_PROBE_URL, STARTUP_PROBE_TIMEOUT_MS);
+          if (!this.routeCurrent(generation, epoch, id)) { return false; }
+          if (delay > 0) { leaf = choices[i]; break; }
+        }
+      }
+      if (leaf.length === 0) { return false; }
+      const proof: number = await this.writeRoute(group, leaf, generation, epoch, id);
+      if (proof <= 0 || !this.routeCurrent(generation, epoch, id)) { return false; }
+      fileIo.renameSync(candidate, active);
+      committed = true;
+      this.configRevision++;
+      this.applyChainPolicy(snap.chainAdvanced);
+      this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec, snap.autoSwitchEnabled);
+      this.restoreValidatedPool(nodes, this.mode);
+      this.lastPoolSignature = cfg.signature;
+      this.updateActiveSnapshot(leaf, proof);
+      this.stickyHealth.observeActive(leaf, this.tierForName(leaf));
+      this.snapshot.verifiedExitReady = true;
+      if (leaf !== old) { this.bumpPipelinedRouteSwitchTick(); }
+      this.publish(ProxyRuntimeState.RUNNING, true);
+      return true;
+    } catch (err) {
+      if (committed && this.routeCurrent(generation, epoch, id)) { this.fail('代理配置同步失败，请重试'); }
+      return false;
+    } finally {
+      try {
+        // A timeout does not tell us which file the kernel is using. Reapply the
+        // last committed file and prove its complete route before resuming.
+        if (submitted && !committed && generation === this.lifecycleGeneration && !this.poolTasksStopped) {
+          const restored: boolean = await this.applyKernelConfig(active);
+          if (generation === this.lifecycleGeneration && !this.poolTasksStopped) {
+            if (!restored) {
+              this.fail('无法确认代理配置，请重试');
+            } else if (this.routeCurrent(generation, epoch, id)) {
+              const proof: number = await this.writeRoute(group, old, generation, epoch, id);
+              if (this.routeCurrent(generation, epoch, id)) {
+                if (proof > 0) {
+                  this.snapshot.verifiedExitReady = true;
+                  this.updateActiveSnapshot(old, proof);
+                  this.publish(ProxyRuntimeState.RUNNING);
+                } else { this.fail('原代理出口复验失败，请重试'); }
+              }
+            }
+          }
+        }
+      } catch (err) {
+        if (generation === this.lifecycleGeneration && !this.poolTasksStopped) { this.fail('代理恢复失败，请重试'); }
+      } finally {
+        if (!committed) { removeActiveConfigFile(candidate); }
+        this.routeWriting = false;
+        this.reconcileNetwork();
+        this.schedulePendingLifecycleDrain();
+      }
+    }
+  }
+
   private async fetchGroupNow(group: string): Promise<string> {
     if (group.length === 0) {
       return '';
