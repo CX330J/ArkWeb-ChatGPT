@@ -237,6 +237,77 @@ function cellular() {
     assert.equal(lastNativeRoute, -1);
     manager.stopNetworkWatcher();
   });
+  await test('late lost events and callbacks from a stopped watcher leave both approved paths intact', async () => {
+    for (const reverse of [false, true]) {
+      const wifi = { netId: 1, bearer: 1, ssid: 'fixture' };
+      const mobile = { netId: 2, bearer: 2, ssid: '' };
+      environment = reverse ? mobile : wifi;
+      const previous = environment.netId;
+      const m = await managerFixture();
+      environment = reverse ? wifi : mobile;
+      callbacks.netAvailable({ netId: environment.netId });
+      flush();
+      await m.networkEvaluationTail;
+      const before = nativeBlocks;
+      callbacks.netLost({ netId: previous });
+      assert.equal(nativeBlocks, before);
+      const stale = callbacks.netLost;
+      m.stopNetworkWatcher();
+      m.startNetworkWatcher();
+      stale({ netId: environment.netId });
+      assert.equal(nativeBlocks, before);
+      await m.networkEvaluationTail;
+      m.stopNetworkWatcher();
+    }
+  });
+  await test('a silent default-network replacement invalidates the outstanding proof and requires a fresh one', async () => {
+    const m = await managerFixture();
+    const resolvers = [];
+    m.verifyAndSelectInitialExit = () => new Promise(resolve => resolvers.push(resolve));
+    cellular();
+    flush();
+    await ticks();
+    environment = { netId: 3, bearer: 2, ssid: '' };
+    resolvers.shift()(true);
+    await ticks();
+    assert.equal(m.snapshot.networkTransitionPending, true);
+    assert.equal(m.snapshot.verifiedExitReady, false);
+    resolvers.shift()(true);
+    await m.networkEvaluationTail;
+    assert.equal(m.snapshot.approvedDirectNetworkId, 3);
+    assert.equal(m.snapshot.networkTransitionPending, false);
+    let probes = 0;
+    m.verifyAndSelectInitialExit = async () => { probes++; return true; };
+    environment.netId = 4;
+    m.recordManualOverride();
+    await m.applyAutomationNow(false);
+    assert.equal(probes, 1);
+    assert.ok(m.manualOverrideNetworkKey);
+    m.stopNetworkWatcher();
+  });
+  await test('successful manual retry releases a previously failed handoff', async () => {
+    const m = await managerFixture();
+    m.verifyAndSelectInitialExit = async () => false;
+    cellular();
+    flush();
+    await m.networkEvaluationTail;
+    assert.equal(m.state, ProxyRuntimeState.ERROR);
+    m.mode = ProxyMode.STANDARD;
+    const cfg = { mode: m.mode, chainAdvanced: { enabled: false } };
+    m.settings = { getCached: () => cfg, loadAll: async () => cfg, saveEnabled: async () => {} };
+    m.subs = {};
+    m.startCore = async () => {
+      m.snapshot.verifiedExitReady = true;
+      m.verifiedNetworkEpoch = m.networkHandoffEpoch;
+      return { ok: true };
+    };
+    assert.equal(await m.enable(), true);
+    await ticks();
+    await m.networkEvaluationTail;
+    assert.equal(m.snapshot.networkTransitionPending, false);
+    assert.equal(m.snapshot.verifiedExitReady, true);
+    m.stopNetworkWatcher();
+  });
   await test('busy lifecycle defers handoff verification and drains afterwards', async () => {
     const manager = await managerFixture();
     manager.busy = true;

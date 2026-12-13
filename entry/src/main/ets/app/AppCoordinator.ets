@@ -2468,7 +2468,7 @@ export class AppCoordinator {
       return proxyTransitionBusy();
     }
     try {
-      if (this.automationConfig.enabled) {
+      if (this.automationConfig.enabled || this.proxyManager.getSnapshot().networkTransitionPending === true) {
         try {
           await this.proxyManager.applyAutomationNow();
         } catch (err) {
@@ -3606,6 +3606,7 @@ export class AppCoordinator {
         this.targetMode = settings.getCached().mode;
       }
       this.proxyGateReady = false;
+      WebEgressGate.block();
       this.proxyGateStatusText = this.targetMode === ProxyMode.CHAINED
         ? '正在建立链式代理并验证出口…' : '正在建立安全代理并验证节点…';
       this.proxyGateError = '';
@@ -6458,11 +6459,15 @@ export class AppCoordinator {
       });
   }
 
+  private lastNetworkResumeAt: number = 0;
+
   onPageShow(): void {
     if (this.disposed) {
       return;
     }
+    const repeated: boolean = this.pageVisible && this.lastNetworkResumeAt > 0 && Date.now() - this.lastNetworkResumeAt < 500;
     this.pageVisible = true;
+    if (this.initialized) { this.proxyManager.reconcileNetwork(); }
     // Foreground cadence: 20 s sticky heartbeat (snappy failover).
     this.proxyManager.setAppForeground(true);
     this.refreshProxyData();
@@ -6484,13 +6489,15 @@ export class AppCoordinator {
     // Foreground self-heal: revive a kernel frozen by an overnight background
     // freeze, then let the 30-minute-throttled updater refresh stale
     // providers. Both are fire-and-forget and never block the page show.
+    if (repeated && this.proxySnapshot.networkTransitionPending !== true) { return; }
+    this.lastNetworkResumeAt = Date.now();
     this.healKernelOnForeground();
     this.maybeAutoUpdateSubscriptions();
     // P0-APP-1: a network handoff that happened while the app was backgrounded
     // or frozen must be enforced IMMEDIATELY on foreground. applyAutomationNow
     // re-evaluates the CURRENT network and (re)boots the proxy/chain, then the
     // requirement is re-armed before any web request can leave.
-    if (this.initialized && this.automationConfig.enabled) {
+    if (this.initialized && (this.automationConfig.enabled || this.proxySnapshot.networkTransitionPending === true)) {
       this.lifecycleQueue.enqueue(PROXY_LANE_AUTOMATION, 'foreground-automation',
         async (seq: number): Promise<ProxyTransitionResult> => {
           if (this.disposed) {
@@ -6500,7 +6507,7 @@ export class AppCoordinator {
             return proxyTransitionBusy();
           }
           try {
-            await this.proxyManager.applyAutomationNow();
+            await this.proxyManager.applyAutomationNow(false);
           } catch (err) {
             CoreServices.logger.warn(TAG,
               'foreground automation apply failed: ' + this.errText(err));

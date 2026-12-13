@@ -55,7 +55,7 @@ import {
 export type NetworkEnvironmentListener = (env: NetworkEnvironmentSnapshot) => void;
 
 /** Debounce window for transitions that END online (incl. bearer switches). */
-const ONLINE_DEBOUNCE_MS: number = 350;
+const ONLINE_DEBOUNCE_MS: number = 120;
 
 /**
  * Grace window for transitions that END offline. Long enough to swallow the
@@ -90,6 +90,8 @@ export class NetworkWatcher {
   private static transitionListener: (() => void) | null = null;
   private static transitionPending: boolean = false;
   private static lastNetId: number = 0;
+  private static registration: number = 0;
+  private static burstAt: number = 0;
 
   /** Start listening; idempotent, re-invocations only swap the listener. */
   static start(listener: NetworkEnvironmentListener, onTransition?: () => void): void {
@@ -98,6 +100,7 @@ export class NetworkWatcher {
     if (NetworkWatcher.netConnection !== null) {
       return;
     }
+    NetworkWatcher.registration++;
     NetworkWatcher.lastEnv = NetworkWatcher.queryCurrentEnvironment();
     NetworkWatcher.lastNetId = NetworkWatcher.currentNetId();
     try {
@@ -106,15 +109,23 @@ export class NetworkWatcher {
       // this reference blocks a second start() from double-registering.
       NetworkWatcher.netConnection = net;
       net.on('netAvailable', (handle: connection.NetHandle) => {
+        if (NetworkWatcher.netConnection !== net) { return; }
         NetworkWatcher.handleSystemEvent();
       });
       net.on('netCapabilitiesChange', (info: connection.NetCapabilityInfo) => {
+        if (NetworkWatcher.netConnection !== net) { return; }
         NetworkWatcher.handleSystemEvent();
       });
       net.on('netLost', (handle: connection.NetHandle) => {
+        if (NetworkWatcher.netConnection !== net) { return; }
+        const id: number = NetworkWatcher.currentNetId();
+        if (handle && handle.netId > 0 && id > 0 && handle.netId !== id && id === NetworkWatcher.lastNetId &&
+          !NetworkWatcher.transitionPending && NetworkWatcher.lastEnv !== null &&
+          NetworkWatcher.queryCurrentEnvironment().networkKey === NetworkWatcher.lastEnv.networkKey) { return; }
         NetworkWatcher.handleSystemEvent(true);
       });
       net.on('netUnavailable', () => {
+        if (NetworkWatcher.netConnection !== net) { return; }
         NetworkWatcher.handleSystemEvent(true);
       });
       net.register((err: Object) => {
@@ -149,6 +160,8 @@ export class NetworkWatcher {
 
   /** Stop all listeners and release system registrations. */
   static stop(): void {
+    NetworkWatcher.registration++;
+    NetworkWatcher.burstAt = 0;
     NetworkWatcher.listener = null;
     NetworkWatcher.transitionListener = null;
     NetworkWatcher.transitionPending = false;
@@ -253,7 +266,8 @@ export class NetworkWatcher {
   private static scheduleFire(): void {
     // Any raw event supersedes a pending SSID retry and starts a fresh
     // transition, re-arming the one-retry budget.
-    NetworkWatcher.cancelSsidRetry();
+    if (NetworkWatcher.ssidRetryTimer !== 0) { return; }
+    if (NetworkWatcher.burstAt === 0) { NetworkWatcher.burstAt = Date.now(); }
     NetworkWatcher.ssidRetryUsed = false;
     if (NetworkWatcher.debounceTimer !== 0) {
       clearTimeout(NetworkWatcher.debounceTimer);
@@ -266,8 +280,9 @@ export class NetworkWatcher {
         // A newer schedule replaced this one; nothing to do.
         return;
       }
+      NetworkWatcher.burstAt = 0;
       NetworkWatcher.evaluateAndNotify(false);
-    }, NetworkWatcher.currentDebounceMs());
+    }, Math.min(NetworkWatcher.currentDebounceMs(), Math.max(0, 1200 - (Date.now() - NetworkWatcher.burstAt))));
   }
 
   /**
@@ -338,7 +353,8 @@ export class NetworkWatcher {
   private static publish(env: NetworkEnvironmentSnapshot, forced: boolean): void {
     const prev: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
     if (!forced && !NetworkWatcher.transitionPending && prev !== null &&
-      prev.networkKey === env.networkKey && prev.online === env.online) {
+      prev.networkKey === env.networkKey && prev.online === env.online &&
+        NetworkWatcher.currentNetId() === NetworkWatcher.lastNetId) {
       // Nothing actually changed; keep lastEnv.detectedAt fresh but stay quiet.
       NetworkWatcher.lastEnv = env;
       return;
@@ -482,9 +498,12 @@ export class NetworkWatcher {
       return;
     }
     try {
+      const registration: number = NetworkWatcher.registration;
       wifiManager.on('wifiConnectionChange', (status: number) => {
         // 0 = disconnected, 1 = connected; both can flip the SSID.
-        NetworkWatcher.handleSystemEvent(status === 0);
+        if (registration !== NetworkWatcher.registration) { return; }
+        const previous: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
+        NetworkWatcher.handleSystemEvent(status === 0 && (previous === null || previous.transport === NetworkTransportType.WIFI));
       });
       NetworkWatcher.wifiRegistered = true;
     } catch (err) {
