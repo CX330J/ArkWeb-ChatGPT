@@ -308,6 +308,76 @@ function cellular() {
     assert.equal(m.snapshot.verifiedExitReady, true);
     m.stopNetworkWatcher();
   });
+  await test('route proof requires both writes, both readbacks and a working web proxy', async () => {
+    const m = await managerFixture();
+    m.snapshot.activeGroup = 'outer';
+    const calls = [];
+    m.putSelection = async (group, name) => { calls.push([group, name]); return { ok: group !== 'outer' }; };
+    let probes = 0;
+    m.probeWebRoute = async () => { probes++; return 32; };
+    const prove = () => m.writeRoute('inner', 'B', m.lifecycleGeneration, m.networkHandoffEpoch, 1);
+    assert.equal(await prove(), -1);
+    assert.deepEqual(calls, [['inner', 'B'], ['outer', 'inner']]);
+    m.putSelection = async () => ({ ok: true });
+    m.fetchGroupNow = async g => g === 'outer' ? 'wrong' : 'B';
+    assert.equal(await prove(), -1);
+    assert.equal(probes, 0);
+    m.fetchGroupNow = async g => g === 'outer' ? 'inner' : 'B';
+    assert.equal(await prove(), 32);
+    m.probeWebRoute = async () => -1;
+    assert.equal(await prove(), -1);
+    m.stopNetworkWatcher();
+  });
+  await test('remembered boot consumes one fresh sample and a failed manual choice leaves the old route alone', async () => {
+    const m = await managerFixture();
+    m.mode = ProxyMode.STANDARD;
+    m.snapshot.activeGroup = 'G';
+    m.snapshot.verifiedExitReady = false;
+    m.buildAutoSelectPlan = async () => ({ candidates: ['A', 'B'], targetGroup: 'G' });
+    m.preferredBootPlainNode = () => '';
+    m.stickyHealth.getLastGoodNode = () => 'A';
+    let samples = 0, puts = 0;
+    m.stickyHealth.recordProbe = () => samples++;
+    m.putSelection = async () => { puts++; return { ok: true }; };
+    m.fetchGroupNow = async () => 'A';
+    m.probeWebRoute = async () => 40;
+    m.schedulePostBootPoolReplenish = m.schedulePostBootSilentWarmup = () => {};
+    assert.equal(await m.tryPipelinedRememberedBoot(m.lifecycleGeneration), true);
+    flush(); await ticks();
+    assert.equal(samples, 1);
+    m.snapshot.verifiedExitReady = true;
+    m.probeDelay = async () => -1;
+    assert.equal(await m.selectNode('G', 'B'), false);
+    assert.equal(m.snapshot.activeNode, 'A');
+    assert.equal(puts, 1);
+    m.measuredDelays.set('B', 90);
+    assert.equal(await m.stickySwitch('B', 'near', 'proactive'), false);
+    assert.equal(m.snapshot.activeNode, 'A');
+    let finish;
+    m.probeDelay = () => new Promise(resolve => { finish = resolve; });
+    const pending = m.stickySwitch('B', 'near', 'proactive');
+    m.lifecycleGeneration++;
+    m.publish(ProxyRuntimeState.IDLE);
+    finish(25);
+    assert.equal(await pending, false);
+    assert.equal(m.state, ProxyRuntimeState.IDLE);
+    m.stopNetworkWatcher();
+  });
+  await test('deadline stops new probes and late samples; labels never cross providers', async () => {
+    const { resolveChainedSelectionTarget } = require(path.join(root, 'proxy/core/ProxyManager.ets'));
+    const { formatLandingChainName } = require(path.join(root, 'proxy/chain/ChainModel.ets'));
+    assert.equal(resolveChainedSelectionTarget(formatLandingChainName('one', 'same', ''),
+      [formatLandingChainName('two', 'same', '')], []), '');
+    const m = new ProxyManagerImpl(log);
+    let issued = 0, samples = 0, finish;
+    const wave = m.stickyHealth.runFastWaveBounded(['A', 'B'], () => {
+      issued++; return new Promise(resolve => { finish = resolve; });
+    }, 1, 1, 0, 5500, () => samples++, 'fixture', Date.now() + 500);
+    flush(); await wave;
+    finish(18); await ticks();
+    assert.equal(issued, 1);
+    assert.equal(samples, 0);
+  });
   await test('busy lifecycle defers handoff verification and drains afterwards', async () => {
     const manager = await managerFixture();
     manager.busy = true;

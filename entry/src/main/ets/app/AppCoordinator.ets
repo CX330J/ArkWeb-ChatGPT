@@ -2363,8 +2363,7 @@ export class AppCoordinator {
         view.statusText = '网络保护入口尚未就绪';
         view.errorText = '已保持阻断，请重试连接';
       }
-    } else if (this.proxySnapshot.networkTransitionPending !== true ||
-      this.proxySnapshot.state === ProxyRuntimeState.ERROR || !WebEgressGate.isWaitingForRoute()) {
+    } else if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING || !WebEgressGate.isWaitingForRoute()) {
       WebEgressGate.block();
     }
     this.proxyGateReady = view.ready;

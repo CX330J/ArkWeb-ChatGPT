@@ -665,6 +665,8 @@ interface FastWaveResult {
  * the worker pool ArkTS-safe: nested functions are not allowed.
  */
 class FastBootWaveState {
+  deadlineTimer: number = -1;
+  deadlineMs: number = 0;
   wave: Array<string> = [];
   cursor: number = 0;
   workersDone: number = 0;
@@ -2137,63 +2139,19 @@ export class StickyHealthController {
     onProbeResult: ((nodeName: string, delayMs: number) => void) | undefined,
     probeUrl: string, deadlineMs: number, slot0HeadStart: boolean = false,
     headStartMs: number = FAST_BOOT_SLOT0_HEADSTART_MS): Promise<FastWaveResult> {
-    const race: Promise<FastWaveResult> = this.runFastWave(wave, probeFn, concurrency,
-      targetSuccesses, graceAfterFirstMs, probeBudgetMs, onProbeResult, probeUrl, slot0HeadStart,
-      headStartMs);
-    if (deadlineMs <= 0) {
-      return race;
-    }
-    const remainingMs: number = deadlineMs - Date.now();
-    if (remainingMs <= 0) {
-      const expired: FastWaveResult = { rows: [], succeeded: 0, offline: false, slot0Name: '' };
-      return Promise.resolve(expired);
-    }
-    return new Promise<FastWaveResult>((resolve: (value: FastWaveResult) => void): void => {
-      let settled: boolean = false;
-      const timer: number = setTimeout((): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        const timedOut: FastWaveResult = { rows: [], succeeded: 0, offline: false, slot0Name: '' };
-        resolve(timedOut);
-      }, remainingMs);
-      race.then((value: FastWaveResult): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        clearTimeout(timer);
-        resolve(value);
-      }).catch((): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        clearTimeout(timer);
-        const failed: FastWaveResult = { rows: [], succeeded: 0, offline: false, slot0Name: '' };
-        resolve(failed);
-      });
-    });
-  }
-
-  /**
-   * Run one bounded wave. Resolves early (without awaiting the remaining
-   * in-flight probes) once the race is decided; the stragglers still record
-   * their samples into the rolling history in the background.
-   */
-  private runFastWave(wave: Array<string>, probeFn: StickyProbeFn, concurrency: number,
-    targetSuccesses: number, graceAfterFirstMs: number, probeBudgetMs: number,
-    onProbeResult: ((nodeName: string, delayMs: number) => void) | undefined,
-    probeUrl: string, slot0HeadStart: boolean = false,
-    headStartMs: number = FAST_BOOT_SLOT0_HEADSTART_MS): Promise<FastWaveResult> {
     return new Promise<FastWaveResult>((resolve: (value: FastWaveResult) => void): void => {
       const state: FastBootWaveState = new FastBootWaveState();
+      state.resolveFn = resolve;
+      state.deadlineMs = deadlineMs;
+      if (deadlineMs > 0) {
+        const remaining: number = deadlineMs - Date.now();
+        if (remaining <= 0) { this.settleFastWave(state); return; }
+        state.deadlineTimer = setTimeout((): void => { this.settleFastWave(state); }, remaining);
+      }
       state.wave = wave;
       state.targetSuccesses = targetSuccesses;
       state.graceAfterFirstMs = graceAfterFirstMs;
       state.workerCount = Math.max(1, Math.min(concurrency, wave.length));
-      state.resolveFn = resolve;
       state.onProbeResult = onProbeResult !== undefined ? onProbeResult : null;
       state.slot0Name = wave.length > 0 ? wave[0] : '';
       // Fast-pack head start: ONLY a single-success boot wave with siblings to
@@ -2264,6 +2222,7 @@ export class StickyHealthController {
       }
     }
     while (!state.settled) {
+      if (state.deadlineMs > 0 && Date.now() >= state.deadlineMs) { this.settleFastWave(state); break; }
       const index: number = state.cursor;
       state.cursor = index + 1;
       if (index >= state.wave.length) {
@@ -2275,6 +2234,10 @@ export class StickyHealthController {
         delay = await probeFn(name, probeUrl, probeBudgetMs);
       } catch (err) {
         delay = STICKY_PROBE_FAIL;
+      }
+      if (state.settled || (state.deadlineMs > 0 && Date.now() >= state.deadlineMs)) {
+        this.settleFastWave(state);
+        break;
       }
       if (delay === STICKY_PROBE_OFFLINE) {
         state.offline = true;
@@ -2329,6 +2292,7 @@ export class StickyHealthController {
       return;
     }
     state.settled = true;
+    if (state.deadlineTimer !== -1) { clearTimeout(state.deadlineTimer); state.deadlineTimer = -1; }
     if (state.graceTimer !== -1) {
       clearTimeout(state.graceTimer);
       state.graceTimer = -1;

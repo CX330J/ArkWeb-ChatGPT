@@ -28,7 +28,7 @@
 import { ValidatedPoolCache, poolFingerprint } from './ValidatedPoolCache';
 import { normalizePoolTargetCount } from './PoolTargetPolicy';
 import { fileIo } from '@kit.CoreFileKit';
-import { http } from '@kit.NetworkKit';
+import { connection, http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import {
   ILogger,
@@ -1195,7 +1195,7 @@ export const POOL_REPLENISH_COOLDOWN_MS: number = 15000;
  * settled into `measuredDelays`, short enough that a pool depleted during
  * boot refills while the user is still on the first page.
  */
-const POST_BOOT_POOL_REPLENISH_DELAY_MS: number = 2500;
+const POST_BOOT_POOL_REPLENISH_DELAY_MS: number = 6500;
 /** Max freshly admitted replacement chains probed after one replenish pass. */
 const REPLENISH_PROBE_MAX_CHAINS: number = 12;
 
@@ -1649,15 +1649,18 @@ export function resolveChainedSelectionTarget(requestedNode: string,
   }
   // The pool may have been composed under a different airport tag (a
   // re-imported / renamed subscription): fall back to the chain LABEL.
+  if (wantedAirport.length > 0) { return ''; }
+  let match: string = '';
   for (let i = 0; i < fallbackMembers.length; i++) {
     const member: string = fallbackMembers[i];
     const parsedMember: StructuredNodeName | null = parseChainNameParts(member);
     if (parsedMember !== null && parsedMember.role === 'landing' &&
       parsedMember.label === label) {
-      return member;
+      if (match.length > 0) { return ''; }
+      match = member;
     }
   }
-  return '';
+  return match;
 }
 
 // --------------------------------------------------------------------------
@@ -1703,7 +1706,7 @@ const SILENT_SCREEN_PROBE_TIMEOUT_MS: number = PROBE_TIMEOUT_MS;
 /** Minimum gap between two automatic silent screening passes (ms). */
 export const SILENT_SCREEN_MIN_GAP_MS: number = 1500;
 /** Delay before the first staggered post-boot warm-up pass (ms). */
-export const POST_BOOT_SILENT_WARMUP_DELAY_MS: number = 1800;
+export const POST_BOOT_SILENT_WARMUP_DELAY_MS: number = 5500;
 /** Gap between staggered post-boot warm-up passes (ms). */
 export const POST_BOOT_SILENT_WARMUP_INTERVAL_MS: number = 2500;
 /** Base pass budget; a depleted pool scales it up, bounded by 60 candidates. */
@@ -2414,13 +2417,6 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private pipelinedRouteSwitchTick: number = 0;
   /**
-   * Iter 40B: the remembered slot-0 route the pipelined background pass is
-   * currently re-verifying ('' outside that pass). `runAutoSelectInternal`
-   * bumps `pipelinedRouteSwitchTick` when an ESCALATED verified pick selects
-   * a DIFFERENT node, i.e. the stuck initial load has a healthy replacement.
-   */
-  private pipelinedExpectedNode: string = '';
-  /**
    * User-tapped transit that must stay inside the chained build even when it
    * is outside the normal 60-slot pool (temporary preferred override).
    */
@@ -2699,7 +2695,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.shutDown) {
       return;
     }
-    if (isLifecycleKernelOwned(this.busy, this.autoSelecting, this.replenishingPool,
+    if (this.routeWriting || isLifecycleKernelOwned(this.busy, this.autoSelecting, this.replenishingPool,
       this.timedRefreshRunning, this.silentScreenRunning)) {
       // Still owned: keep the flags and retry from the next owner's finally.
       // Every owner (including the auto-select race and the silent timed
@@ -3441,7 +3437,12 @@ export class ProxyManagerImpl implements IProxyManager {
         return this.rejectSelection(SELECTION_BUSY_ERROR);
       }
     }
+    if (this.routeWriting || this.poolTasksStopped || this.snapshot.networkTransitionPending) { return false; }
     this.busy = true;
+    this.selectionRevision++;
+    const selectionEpoch: number = this.networkHandoffEpoch;
+    const selectionId: number = NetworkWatcher.currentNetId();
+    let selectionGeneration: number = this.lifecycleGeneration;
     try {
       let chainedTarget: ChainedSelectionTarget | null = null;
       let selectedGroup: string = group;
@@ -3530,29 +3531,16 @@ export class ProxyManagerImpl implements IProxyManager {
           }
           selectedGroup = chainedTarget.group;
           selectedNode = chainedTarget.node;
-          // A1: a rebuilt 池外 chain is probed BEFORE it may become the live
-          // route. A dead/timed-out tap must never strand the runtime; the
-          // positive sample is reused for the delay display below (no double
-          // probe).
-          if (preferredSelection.length > 0) {
-            preflightDelay = await this.probeDelay(selectedNode);
-            if (preflightDelay <= 0) {
-              return this.keepVerifiedChainAfterDeadTap(preferredSelection);
-            }
+          selectionGeneration = this.lifecycleGeneration;
+          if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
+          preflightDelay = await this.probeDelay(selectedNode);
+          if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
+          if (preflightDelay <= 0) {
+            if (preferredSelection.length > 0) { return this.keepVerifiedChainAfterDeadTap(preferredSelection); }
+            return this.rejectSelection('节点暂不可用，未切换');
           }
-          const put: ControlResult = await this.putSelection(selectedGroup, selectedNode);
-          if (!put.ok) {
-            return this.rejectSelection('链式节点切换被内核拒绝: ' + selectedNode);
-          }
-          if (selectedGroup === GROUP_FALLBACK && exitGroup.length > 0 &&
-            exitGroup !== GROUP_FALLBACK) {
-            // The exit group must actually route through the fallback pool or
-            // the tap has no effect on the live route.
-            const exitPut: ControlResult = await this.putSelection(exitGroup, GROUP_FALLBACK);
-            if (!exitPut.ok) {
-              return this.rejectSelection('链式出口无法切换到自动容灾优选组');
-            }
-          }
+          if (await this.selectVerifiedRoute(selectedGroup, selectedNode, selectionGeneration,
+            selectionEpoch, selectionId) <= 0) { return false; }
           if (preferredSelection.length > 0 && this.preferredChainNode === preferredSelection) {
             // P2-09: the pin existed only to rebuild the config for this one
             // out-of-pool tap. The rebuilt chain is live AND selected now, so
@@ -3573,29 +3561,22 @@ export class ProxyManagerImpl implements IProxyManager {
           // STANDARD: the remembered activeGroup can be stale after a mode
           // toggle or config rebuild, so a rejected PUT falls back to
           // discovering the REAL Selector group that currently lists the node.
-          const target: string = group.length > 0 ? group : node;
-          const put: ControlResult = await this.putSelection(target, node);
-          if (!put.ok) {
-            const discovered: ChainedSelectionTarget | null =
-              await this.discoverSelectorForNode(node);
-            if (discovered === null) {
-              return this.rejectSelection('未找到包含该节点的可选代理组: ' + node);
-            }
-            const retry: ControlResult =
-              await this.putSelection(discovered.group, discovered.node);
-            if (!retry.ok) {
-              return this.rejectSelection('节点切换被内核拒绝: ' + node);
-            }
+          selectionGeneration = this.lifecycleGeneration;
+          selectedGroup = group.length > 0 ? group : this.snapshot.activeGroup;
+          preflightDelay = await this.probeDelay(node);
+          if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
+          if (preflightDelay <= 0) { return this.rejectSelection('节点暂不可用，未切换'); }
+          const members: Array<string> = await this.fetchGroupMembers(selectedGroup);
+          if (members.indexOf(node) < 0) {
+            const discovered: ChainedSelectionTarget | null = await this.discoverSelectorForNode(node);
+            if (discovered === null) { return this.rejectSelection('未找到可用代理组'); }
             selectedGroup = discovered.group;
             selectedNode = discovered.node;
-            this.snapshot.activeGroup = discovered.group;
-            this.logInfo('standard select auto-discovered Selector group: ' +
-              discovered.group + ' -> ' + discovered.node);
-          } else {
-            selectedGroup = target;
-            selectedNode = node;
           }
+          if (await this.selectVerifiedRoute(selectedGroup, selectedNode, selectionGeneration,
+            selectionEpoch, selectionId) <= 0) { return false; }
         }
+        if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
       } else if (this.state === ProxyRuntimeState.IDLE) {
         // P2-18: the proxy is OFF. The node explorer deliberately stays
         // visible while idle (`poolViewMode()` shows the chained pool when a
@@ -3657,6 +3638,7 @@ export class ProxyManagerImpl implements IProxyManager {
         // the live chatgpt.com stream keeps its established sockets.
         // Manual selection must also refresh the live snapshot: the node list
         // and 链路检测 both read these fields.
+        if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
         const delay: number = preflightDelay > 0
           ? preflightDelay : await this.probeDelay(selectedNode);
         this.recordMeasuredDelay(selectedNode, delay);
@@ -3694,6 +3676,7 @@ export class ProxyManagerImpl implements IProxyManager {
         }
         // A successful manual tap clears any previous selection error (e.g.
         // the outside-pool notice consumed by the dynamic rebuild).
+        if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
         this.lastError = '';
         this.snapshot.lastError = '';
         this.publish(ProxyRuntimeState.RUNNING, true);
@@ -6182,6 +6165,9 @@ export class ProxyManagerImpl implements IProxyManager {
     // above minted it into this boot's strict 2-hop pool and the verified
     // race honoured it; clear it so a historical tap can never keep pinning
     // an extra slot into every future build.
+    if (verified && generation === this.lifecycleGeneration && this.sameNetwork(networkEpochAtStart, bootNetId, bootKey)) {
+      this.markFastGateOpen(fastGate ? 'remembered' : 'verified');
+    }
     await this.consumePendingPreferredNode();
     // Single-line boot telemetry: phase durations, the config sub-phases, the
     // full applyProxyOverride latency vs its residual join wait, and the
@@ -6220,7 +6206,6 @@ export class ProxyManagerImpl implements IProxyManager {
       // Immediate gate-open marker, right BEFORE the fail-closed state
       // transition the next publish carries to snapshot listeners. Guarded so
       // a pipelined boot logs only its FIRST (fast-gate) open.
-      this.markFastGateOpen('verified');
       this.snapshot.verifiedExitReady = this.sameNetwork(networkEpochAtStart, bootNetId, bootKey) &&
           this.networkObservationSettled && bootNetId > 0;
         if (this.snapshot.verifiedExitReady) {
@@ -6389,6 +6374,18 @@ export class ProxyManagerImpl implements IProxyManager {
   private async verifyAndSelectInitialExit(generation: number): Promise<boolean> {
     // Defaults come from `fastBootRaceConfig(true)` (the same pure contract
     // pinned by ProxyGatePolicy.test.ets).
+    if (this.snapshot.networkTransitionPending && this.snapshot.activeNode.length > 0) {
+      const group: string = this.stickyTargetGroup.length > 0 ? this.stickyTargetGroup : this.snapshot.activeGroup;
+      const epoch: number = this.networkHandoffEpoch;
+      const id: number = NetworkWatcher.currentNetId();
+      const delay: number = await this.writeRoute(group, this.snapshot.activeNode, generation, epoch, id);
+      if (!this.routeCurrent(generation, epoch, id)) { return false; }
+      if (delay > 0) {
+        this.snapshot.activeDelayMs = delay;
+        this.stickyHealth.recordProbe(this.snapshot.activeNode, delay);
+        return true;
+      }
+    }
     let verified: boolean = await this.runAutoSelectInternal(true, generation);
     let attempt: number = 0;
     // D2-5: the retry is only justified when the failed pass actually had
@@ -6472,62 +6469,26 @@ export class ProxyManagerImpl implements IProxyManager {
       true, true)) {
       return false;
     }
-    const exitGroup: string = this.snapshot.activeGroup;
-    const selectionPuts: Array<Promise<ControlResult>> = [
-      this.putSelection(plan.targetGroup, remembered)
-    ];
-    if (plan.targetGroup === GROUP_FALLBACK && exitGroup.length > 0 &&
-      exitGroup !== GROUP_FALLBACK) {
-      // Point the exit group at the fallback pool in the SAME RTT; the
-      // chained config already lists it, so this is only a re-assert.
-      selectionPuts.push(this.putSelection(exitGroup, GROUP_FALLBACK));
-    }
-    const putResults: Array<ControlResult> = await Promise.all(selectionPuts);
-    if (putResults.some((result: ControlResult): boolean => !result.ok) || generation !== this.lifecycleGeneration) {
-      // The remembered selection was rejected (or a newer lifecycle owns the
-      // kernel): never open the gate on an unapplied route.
-      return false;
-    }
-    const verifiedDelay: number = await this.probeDelay(remembered, PRIMARY_PROBE_URL, STARTUP_PROBE_TIMEOUT_MS);
-    if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING || verifiedDelay <= 0) {
-      return false;
-    }
-    this.stickyHealth.recordProbe(remembered, verifiedDelay);
-    this.snapshot.activeDelayMs = verifiedDelay;
-    this.snapshot.activeNode = remembered;
-    // Immediate gate-open marker, right BEFORE the fail-closed state
-    // transition that the next publish carries to snapshot listeners. This is
-    // the true navigation-release moment of a pipelined boot; the later
-    // `boot timing` line is not.
-    this.markFastGateOpen('pipelined');
-    this.snapshot.verifiedExitReady = true;
-    this.snapshot.gateReason = '';
-    this.snapshot.lastError = '';
+    const epoch: number = this.networkHandoffEpoch;
+    const netId: number = NetworkWatcher.currentNetId();
+    const started: number = Date.now();
+    const delay: number = await this.selectVerifiedRoute(plan.targetGroup, remembered, generation, epoch, netId);
+    this.lastBootProbeWallMs += Date.now() - started;
+    if (!this.routeCurrent(generation, epoch, netId) || delay <= 0) { return false; }
+    // One live measurement is one sample. Let the regular heartbeat do the next check.
+    this.stickyHealth.observeActive(remembered, this.tierForName(remembered));
+    this.stickyHealth.recordProbe(remembered, delay);
+    this.recordMeasuredDelay(remembered, delay);
+    this.updateActiveSnapshot(remembered, delay);
+    this.stickyTargetGroup = plan.targetGroup;
     this.lastBootSlot0Hit = true;
-    if (this.mode === ProxyMode.CHAINED) {
-      const front: string = resolveTransitNameForChain(remembered);
-      this.snapshot.attribution.activeChainName = remembered;
-      this.snapshot.attribution.activeFrontName = front.length > 0 ? front : remembered;
-    }
-    this.logInfo('remembered boot: fresh route probe passed before gate release');
-    // Fire-and-forget: the focused probe race re-verifies the remembered
-    // route (and every fallback wave) while ArkWeb already loads its page.
-    this.verifyPipelinedBootInBackground(generation, remembered).catch(
-      (err: Object): void => {
-        this.logWarn('pipelined boot background verification failed: ' + this.errText(err));
-      });
+    this.bootPlanCache = null;
+    this.persistStickyState(true);
+    this.schedulePostBootPoolReplenish(generation);
+    this.schedulePostBootSilentWarmup(generation);
     return true;
   }
 
-  /**
-   * Immediate numeric gate-open marker (iter38b).
-   *
-   * Logged at the exact moment the fail-closed gate flips open — BEFORE the
-   * state publish that carries `verifiedExitReady` to snapshot listeners —
-   * because the `boot timing` line is emitted later and historically trails
-   * the actual navigation dispatch (`LoadUrlWithHeaders`) by ~1 s. First open
-   * per boot cycle wins; later re-verifications never overwrite it.
-   */
   private markFastGateOpen(source: string): void {
     if (this.fastGateOpenAtMs >= 0) {
       return;
@@ -6540,149 +6501,101 @@ export class ProxyManagerImpl implements IProxyManager {
       'ms src=' + source);
   }
 
-  /**
-   * Background half of the pipelined fast gate (iter35a, gentled in Iter 40B).
-   *
-   * `tryPipelinedRememberedBoot()` freshly verified the remembered route,
-   * opened the ArkWeb gate, and ArkWeb is already dialing its primary `chatgpt.com`
-   * document over the SAME 2-hop exit. The live probe report (iter38a §1.2 /
-   * §2.2) proved that a simultaneous background probe burst interleaves a
-   * second cold 2-hop TLS handshake with that document load and produces
-   * `ERR_CONNECTION_CLOSED` + `NetworkTransactionTimeout` storms costing
-   * 5.8–6.9 s per cold start. This pass is therefore GENTLE:
-   *
-   *  1. wait `PIPELINED_BG_VERIFY_HEADSTART_MS` so the primary document
-   *     TLS+HTTP/2 connection gets exclusive priority (a disable / restart /
-   *     mode switch during the wait bumps the generation and cancels here);
-   *  2. probe ONLY `expectedNode` (the route the gate is already open on) —
-   *     ONE probe, never a 4-way burst, so no redundant 2-hop dials run while
-   *     the page loads;
-   *  3. fast path (`isPipelinedSlot0Healthy(delay, probeWall)`): the
-   *     remembered route answered with a positive delay inside the
-   *     `PIPELINED_SLOT0_MAX_WALL_MS` wall-clock bar — update `activeDelayMs`,
-   *     record the healthy sticky state + `lastGoodNodes`, publish WITHOUT
-   *     the redundant `PUT /proxies/<group>` (avoiding an unnecessary
-   *     connection reset) and schedule the post-boot self-heal;
-   *  4. escalation (probe failed / timed out / answered slower than the
-   *     wall-clock bar): demote the dead OR flaky-slow remembered route
-   *     immediately (a slow-but-positive `/delay` is recorded as a synthetic
-   *     timeout so it is evicted from `lastGoodNodes[0]` and the NEXT cold
-   *     start picks a genuinely crisp route), then run the SAME bounded
-   *     verified race the synchronous boot would have run. A verified
-   *     DIFFERENT winner bumps `pipelinedSwitchTick` inside
-   *     `runAutoSelectInternal` (before its publish) so the web host can
-   *     reload a still-stuck initial load over the fresh route; if EVERY
-   *     candidate fails the gate closes fail-closed exactly like the
-   *     synchronous path (never direct, never a 1-hop chain).
-   *
-   * Every step re-checks the lifecycle generation, so a disable / restart /
-   * mode switch can never let a stale probe or decision outlive its boot.
-   */
-  private async verifyPipelinedBootInBackground(generation: number,
-    expectedNode: string): Promise<void> {
+  private routeWriting: boolean = false;
+  private selectionRevision: number = 0;
+
+  private routeCurrent(generation: number, epoch: number, id: number): boolean {
+    return !this.poolTasksStopped && this.state === ProxyRuntimeState.RUNNING &&
+      generation === this.lifecycleGeneration && epoch === this.networkHandoffEpoch &&
+      id > 0 && id === NetworkWatcher.currentNetId();
+  }
+
+  // Exercise the same local HTTP proxy as the web ingress. A fresh connection
+  // avoids accidentally reusing a previous selection's pooled TLS connection.
+  private async probeWebRoute(): Promise<number> {
+    const port: number = this.snapshot.mixedPort;
+    if (port <= 0 || port > 65535) { return -1; }
+    const request = http.createHttp();
+    const started: number = Date.now();
     try {
-      // 1) Clean head start for ArkWeb's primary document TLS handshake.
-      await ProxyManagerImpl.sleep(PIPELINED_BG_VERIFY_HEADSTART_MS);
-      if (generation !== this.lifecycleGeneration ||
-        this.state !== ProxyRuntimeState.RUNNING) {
-        return;
-      }
-      // 2) ONE gentle slot-0 probe over the already-open route. Iter 44C
-      //    measures BOTH signals: mihomo's reported `/delay` (unified-delay
-      //    under-reports the real 2-hop cost by ~5x) and the REAL wall-clock
-      //    duration of this single probe. A degraded/retrying chain can still
-      //    answer `/delay` with ~300 ms while every real page load dies, so
-      //    the wall clock is the honest health signal.
-      const probeStartedAt: number = Date.now();
-      const delay: number = await this.probeDelay(expectedNode, PRIMARY_PROBE_URL,
-        STARTUP_PROBE_TIMEOUT_MS);
-      const probeWallMs: number = Date.now() - probeStartedAt;
-      if (generation !== this.lifecycleGeneration ||
-        this.state !== ProxyRuntimeState.RUNNING) {
-        return;
-      }
-      if (isPipelinedSlot0Healthy(delay, probeWallMs)) {
-        // 3) FAST PATH: the remembered route answered with a positive delay
-        //    inside the wall-clock health bar. No PUT — the route is already
-        //    selected; re-applying it would only reset connections.
-        this.stickyHealth.observeActive(expectedNode, this.tierForName(expectedNode));
-        this.stickyHealth.recordProbe(expectedNode, delay);
-        this.snapshot.activeNode = expectedNode;
-        this.snapshot.activeDelayMs = delay;
-        this.snapshot.verifiedExitReady = true;
-        this.snapshot.gateReason = '';
-        this.persistStickyState(true);
-        // The boot plan cache was kept for THIS pass; the fast path never
-        // needs it, so drop it — a later `verifyAndSelectInitialExit` must
-        // rebuild the plan from the then-live groups instead of reusing a
-        // stale boot-time topology.
-        this.bootPlanCache = null;
-        this.publish(ProxyRuntimeState.RUNNING);
-        this.schedulePostBootPoolReplenish(generation);
-        this.schedulePostBootSilentWarmup(generation);
-        // Numeric-only marker: never a node name, URL or secret.
-        this.logInfo('pipelined bg slot0 ok delay=' + delay.toString() +
-          'ms wall=' + probeWallMs.toString() + 'ms');
-        return;
-      }
-      // 4) ESCALATION: the remembered slot-0 route failed its live probe OR
-      //    answered slower than `PIPELINED_SLOT0_MAX_WALL_MS` (a flaky-slow
-      //    route whose real page loads are already failing). `recordProbe`
-      //    treats a positive delay as a success and would PROMOTE the flaky
-      //    route, so a wall-clock-degraded probe is recorded as a synthetic
-      //    timeout (-1): that is what demotes/evicts it from
-      //    `lastGoodNodes[0]` so the NEXT cold start picks a genuinely crisp
-      //    route. A controller-offline result (-2) is NOT a node verdict:
-      //    `recordProbe` ignores it and no UI timeout is recorded for it.
-      const degradedSlow: boolean = delay > 0;
-      this.stickyHealth.recordProbe(expectedNode, degradedSlow ? -1 : delay);
-      if (delay !== STICKY_PROBE_OFFLINE) {
-        this.recordMeasuredDelay(expectedNode, -1);
-      }
-      this.logInfo('pipelined bg slot0 degraded; escalating delay=' +
-        delay.toString() + 'ms wall=' + probeWallMs.toString() + 'ms');
-      this.pipelinedExpectedNode = expectedNode;
-      const verified: boolean = await this.verifyAndSelectInitialExit(generation);
-      if (generation !== this.lifecycleGeneration ||
-        this.state !== ProxyRuntimeState.RUNNING) {
-        return;
-      }
-      if (verified) {
-        // The gate is OPEN on a freshly VERIFIED route: self-heal the dead
-        // pool slots the race just confirmed, exactly like the sync path.
-        this.schedulePostBootPoolReplenish(generation);
-        this.schedulePostBootSilentWarmup(generation);
-        return;
-      }
-      // Every candidate failed (genuine outage / dead exit): fail closed NOW.
-      // Stop the heartbeat armed by prepareStickyRuntime(): the runtime drops
-      // to ERROR, where stickyTick() short-circuits, so a live timer would
-      // only spin forever until the next enable/restart re-arms it.
-      this.stopStickyHeartbeat();
-      this.clearPostBootSilentWarmup();
-      this.clearPostBootPoolReplenish();
-      this.snapshot.verifiedExitReady = false;
-      this.snapshot.gateReason = '代理节点/链式出口测速均不可用，已阻止直连防泄露';
-      this.lastError = this.snapshot.gateReason;
-      this.snapshot.lastError = this.snapshot.gateReason;
-      this.publish(ProxyRuntimeState.ERROR);
-      this.logError('pipelined boot background verification failed; closing gate');
+      const proxy: connection.HttpProxy = { host: '127.0.0.1', port: port, exclusionList: [] };
+      const response = await request.request(PRIMARY_PROBE_URL, {
+        method: http.RequestMethod.HEAD, usingProxy: proxy, usingCache: false,
+        header: { 'Connection': 'close' }, connectTimeout: STARTUP_PROBE_TIMEOUT_MS,
+        readTimeout: STARTUP_PROBE_TIMEOUT_MS
+      });
+      const code: number = response.responseCode;
+      return code >= 200 && code < 500 && code !== 407 && code !== 408 && code !== 429
+        ? Math.max(1, Date.now() - started) : -1;
+    } catch (err) {
+      return -1;
     } finally {
-      // The pass owns the expected-node marker only while it runs.
-      this.pipelinedExpectedNode = '';
-      // The fast gate returned while `busy` was still held; once this
-      // background pass has released `autoSelecting`, a deferred pool-change /
-      // automation evaluation can finally drain.
+      request.destroy();
+    }
+  }
+
+  private async readRoute(group: string, leaf: string): Promise<boolean> {
+    const exit: string = this.snapshot.activeGroup;
+    if (exit.length === 0 || group.length === 0 || leaf.length === 0) { return false; }
+    if (exit === group) { return (await this.fetchGroupNow(group)) === leaf; }
+    const selected: Array<string> = await Promise.all([this.fetchGroupNow(exit), this.fetchGroupNow(group)]);
+    return selected[0] === group && selected[1] === leaf;
+  }
+
+  private async writeRoute(group: string, leaf: string, generation: number, epoch: number,
+    id: number): Promise<number> {
+    if (!this.routeCurrent(generation, epoch, id) || !group || !leaf || !this.snapshot.activeGroup) { return -1; }
+    const writes: Array<Promise<ControlResult>> = [this.putSelection(group, leaf)];
+    if (group !== this.snapshot.activeGroup) { writes.push(this.putSelection(this.snapshot.activeGroup, group)); }
+    const results: Array<ControlResult> = await Promise.all(writes);
+    if (results.some((v: ControlResult): boolean => !v.ok) || !this.routeCurrent(generation, epoch, id) ||
+      !await this.readRoute(group, leaf) || !this.routeCurrent(generation, epoch, id)) { return -1; }
+    const delay: number = await this.probeWebRoute();
+    if (delay <= 0 || !this.routeCurrent(generation, epoch, id) || !await this.readRoute(group, leaf) ||
+      !this.routeCurrent(generation, epoch, id)) { return -1; }
+    return delay;
+  }
+
+  private async selectVerifiedRoute(group: string, leaf: string, generation: number,
+    epoch: number, id: number): Promise<number> {
+    if (this.routeWriting || !this.routeCurrent(generation, epoch, id)) { return -1; }
+    const old: string = this.snapshot.activeNode;
+    const approved: boolean = this.snapshot.verifiedExitReady === true;
+    this.routeWriting = true;
+    this.selectionRevision++;
+    try {
+      if (approved) {
+        WebEgressGate.beginHandoff();
+        this.snapshot.verifiedExitReady = false;
+        this.publish(ProxyRuntimeState.RUNNING);
+      }
+      const measured: number = await this.writeRoute(group, leaf, generation, epoch, id);
+      if (!this.routeCurrent(generation, epoch, id)) { this.reconcileNetwork(); return -1; }
+      if (measured > 0) {
+        if (approved) { this.snapshot.verifiedExitReady = true; }
+        return measured;
+      }
+      if (approved) {
+        const oldGroup: string = this.mode === ProxyMode.CHAINED && this.stickyTargetGroup.length > 0
+          ? this.stickyTargetGroup : this.snapshot.activeGroup;
+        const restored: number = old.length > 0 ? await this.writeRoute(oldGroup, old, generation, epoch, id) : -1;
+        if (!this.routeCurrent(generation, epoch, id)) { this.reconcileNetwork(); return -1; }
+        if (restored > 0) {
+          this.snapshot.activeDelayMs = restored;
+          this.snapshot.verifiedExitReady = true;
+          this.stickyHealth.observeActive(old, this.tierForName(old));
+          this.publish(ProxyRuntimeState.RUNNING);
+        } else {
+          this.fail('代理出口验证失败，请重试');
+        }
+      }
+      return -1;
+    } finally {
+      this.routeWriting = false;
       this.schedulePendingLifecycleDrain();
     }
   }
 
-  /**
-   * Iter 40B: bump the monotonic mid-load route-switch counter carried on
-   * `ProxySnapshot.pipelinedSwitchTick`. Called BEFORE the selection publish
-   * so the snapshot that carries the replacement `activeNode` also carries
-   * the switch signal the web host reloads on.
-   */
   private bumpPipelinedRouteSwitchTick(): void {
     this.pipelinedRouteSwitchTick++;
     this.snapshot.pipelinedSwitchTick = this.pipelinedRouteSwitchTick;
@@ -6726,6 +6639,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * falsely report `前置中转故障 · +0ms`).
    */
   private async syncLiveActiveSelection(exitGroup: string): Promise<LiveGroupMembers> {
+    const generation: number = this.lifecycleGeneration;
+    const revision: number = this.selectionRevision;
+    const epoch: number = this.networkHandoffEpoch;
     const members: LiveGroupMembers = { byGroup: new Map<string, Array<string>>() };
     if (exitGroup.length === 0) {
       return members;
@@ -6772,6 +6688,13 @@ export class ProxyManagerImpl implements IProxyManager {
       leafName = info.all[0];
     }
     if (leafName.length === 0) {
+      return members;
+    }
+    if (generation !== this.lifecycleGeneration || revision !== this.selectionRevision ||
+      epoch !== this.networkHandoffEpoch || this.routeWriting || this.poolTasksStopped) { return members; }
+    if (this.snapshot.verifiedExitReady && this.snapshot.activeNode !== leafName) {
+      this.beginNetworkChange(true);
+      this.schedulePendingLifecycleDrain();
       return members;
     }
     this.snapshot.activeNode = leafName;
@@ -7133,6 +7056,8 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.autoSelecting) {
       return false;
     }
+    const epoch: number = this.networkHandoffEpoch;
+    const id: number = NetworkWatcher.currentNetId();
     this.autoSelecting = true;
     try {
       // Boot-cycle dedupe: `prepareStickyRuntime()` already walked the live
@@ -7263,39 +7188,13 @@ export class ProxyManagerImpl implements IProxyManager {
       if (bestName.length === 0) {
         return false;
       }
-      // Selection IPC (iter32a): the fallback selection and the exit-group
-      // delegation are independent PUTs, so they run CONCURRENTLY — one RTT
-      // instead of two on the cold-boot critical path. The primary PUT's
-      // `ok` still gates the race; the delegation stays best-effort (a
-      // non-member rejection is harmless).
-      const selectionPuts: Array<Promise<ControlResult>> = [
-        this.putSelection(plan.targetGroup, bestName)
-      ];
-      const delegateExit: boolean = plan.targetGroup === GROUP_FALLBACK &&
-        this.snapshot.activeGroup.length > 0 &&
-        this.snapshot.activeGroup !== GROUP_FALLBACK;
-      if (delegateExit) {
-        selectionPuts.push(this.putSelection(this.snapshot.activeGroup, GROUP_FALLBACK));
-      }
-      const putResults: Array<ControlResult> = await Promise.all(selectionPuts);
-      const put: ControlResult = putResults[0];
-      if (!put.ok) {
-        return false;
-      }
-      if (generation !== this.lifecycleGeneration) {
-        return false;
-      }
-      this.snapshot.activeNode = bestName;
-      // Iter 40B: a pipelined boot's ESCALATED race selecting a DIFFERENT
-      // verified replacement means the initial page load is stuck on the dead
-      // remembered route. Bump the tick BEFORE the publish below so the very
-      // snapshot that carries the new `activeNode` also carries the switch
-      // signal the web host reloads on. The sync boot path and manual
-      // auto-select keep `pipelinedExpectedNode === ''` and never tick.
-      if (initial && this.pipelinedExpectedNode.length > 0 &&
-        bestName !== this.pipelinedExpectedNode) {
+      if (bestDelay <= 0 || !this.routeCurrent(generation, epoch, id)) { return false; }
+      const proof: number = await this.selectVerifiedRoute(plan.targetGroup, bestName, generation, epoch, id);
+      if (proof <= 0 || !this.routeCurrent(generation, epoch, id)) { return false; }
+      if (this.snapshot.activeNode.length > 0 && this.snapshot.activeNode !== bestName) {
         this.bumpPipelinedRouteSwitchTick();
       }
+      this.snapshot.activeNode = bestName;
       this.snapshot.activeDelayMs = bestDelay > 0 ? bestDelay : 0;
       let frontName: string = bestName;
       if (this.mode === ProxyMode.CHAINED) {
@@ -7776,36 +7675,18 @@ export class ProxyManagerImpl implements IProxyManager {
       return false;
     }
     const previous: string = this.snapshot.activeNode;
-    const put: ControlResult = await this.putSelection(group, nodeName);
-    if (!put.ok) {
-      this.logWarn('sticky switch rejected: ' + nodeName + ' in ' + group +
-        ' tier=' + tier.toString());
-      return false;
-    }
-    if (group === GROUP_FALLBACK && this.snapshot.activeGroup.length > 0 &&
-      this.snapshot.activeGroup !== GROUP_FALLBACK) {
-      await this.putSelection(this.snapshot.activeGroup, GROUP_FALLBACK);
-    }
-    // Emergency failover only: close the dead node's sockets. Everything else
-    // keeps established streams alive (零断连).
+    const generation: number = this.lifecycleGeneration;
+    const epoch: number = this.networkHandoffEpoch;
+    const id: number = NetworkWatcher.currentNetId();
+    const revision: number = this.selectionRevision;
+    const fresh: number = await this.probeDelay(nodeName);
+    if (fresh <= 0 || !this.routeCurrent(generation, epoch, id) || revision !== this.selectionRevision ||
+      this.busy || this.autoSelecting || this.snapshot.networkTransitionPending) { return false; }
+    const delay: number = await this.selectVerifiedRoute(group, nodeName, generation, epoch, id);
+    if (delay <= 0 || !this.routeCurrent(generation, epoch, id)) { return false; }
     if (shouldCloseConnectionsOnSwitch(reason, isEmergencyFailoverReason(reason))) {
       await this.closeConnectionsForDeadProxy(previous);
-    }
-    let delay: number = await this.probeDelay(nodeName);
-    if (delay <= 0) {
-      // The confirmation probe can fail transiently right after the PUT
-      // (kernel still swapping routes). Never publish a meaningless 0 ms
-      // active delay: fall back to the last measured delay, then to the
-      // controller's last good sample for this node.
-      const measured: number | undefined = this.measuredDelays.get(nodeName);
-      if (measured !== undefined && measured > 0) {
-        delay = measured;
-      } else {
-        const stats: NodeHealthStats | null = this.stickyHealth.computeStats(nodeName);
-        if (stats !== null && stats.lastDelay !== null && stats.lastDelay > 0) {
-          delay = stats.lastDelay;
-        }
-      }
+      if (!this.routeCurrent(generation, epoch, id) || revision + 1 !== this.selectionRevision) { return false; }
     }
     this.recordMeasuredDelay(nodeName, delay);
     this.updateActiveSnapshot(nodeName, delay);
@@ -7939,6 +7820,9 @@ export class ProxyManagerImpl implements IProxyManager {
         // Surface the actionable failure: no verified replacement exists.
         this.lastError = FAILOVER_EXHAUSTED_ERROR;
         this.snapshot.lastError = FAILOVER_EXHAUSTED_ERROR;
+        this.snapshot.verifiedExitReady = false;
+        this.publish(ProxyRuntimeState.ERROR);
+        return;
       }
       this.publish(ProxyRuntimeState.RUNNING);
     }
@@ -8456,7 +8340,7 @@ export class ProxyManagerImpl implements IProxyManager {
       networkId <= 0 || networkId !== NetworkWatcher.currentNetId()) {
       return decision;
     }
-    if (this.busy) {
+    if (this.busy || this.routeWriting || this.autoSelecting || this.replenishingPool || this.timedRefreshRunning) {
       this.pendingAutomationEval = true;
       return decision;
     }
