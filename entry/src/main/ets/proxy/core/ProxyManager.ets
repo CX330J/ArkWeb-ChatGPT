@@ -2269,6 +2269,8 @@ export class ProxyManagerImpl implements IProxyManager {
     new StickyHealthController(undefined, DEFAULT_MOBILE_STICKY_POLICY);
   /** Pending heartbeat timeout id (-1 = none scheduled). */
   private stickyTimerId: number = -1;
+  /** Absolute deadline of the pending health check; zero while it is running. */
+  private stickyHeartbeatDueAt: number = 0;
   /** Pending one-shot post-boot pool self-heal timer id (-1 = none). */
   private postBootReplenishTimerId: number = -1;
   /** True while the adaptive heartbeat loop owns scheduling. */
@@ -7549,8 +7551,10 @@ export class ProxyManagerImpl implements IProxyManager {
       this.stickyTimerId = -1;
     }
     const delay: number = Math.max(1000, Math.round(delayMs));
+    this.stickyHeartbeatDueAt = Date.now() + delay;
     this.stickyTimerId = setTimeout((): void => {
       this.stickyTimerId = -1;
+      this.stickyHeartbeatDueAt = 0;
       this.runStickyHeartbeatCycle();
     }, delay);
   }
@@ -7593,6 +7597,7 @@ export class ProxyManagerImpl implements IProxyManager {
   /** Stop the heartbeat, cancelling any pending timeout (no leaks). */
   private stopStickyHeartbeat(): void {
     this.stickyHeartbeatActive = false;
+    this.stickyHeartbeatDueAt = 0;
     if (this.stickyTimerId !== -1) {
       clearTimeout(this.stickyTimerId);
       this.stickyTimerId = -1;
@@ -7600,10 +7605,9 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
-   * Foreground/background cadence hook (Index.onPageShow / onPageHide).
-   * Foreground = 20 s (snappy failover, fast upgrades); background = 90 s
-   * (low battery/CPU load). Only restarts the timer when the cadence
-   * actually changed and the heartbeat is running.
+   * Foreground/background cadence hook. Preserve a pending earlier deadline
+   * and maintenance progress so repeated app switching cannot starve checks.
+   * The next completed check adopts the current foreground/background cadence.
    */
   setAppForeground(foreground: boolean): void {
     if (this.appForeground === foreground) {
@@ -7614,8 +7618,16 @@ export class ProxyManagerImpl implements IProxyManager {
     if (!this.stickyHeartbeatActive) {
       return;
     }
-    this.stopStickyHeartbeat();
-    this.startStickyHeartbeat();
+    if (this.stickyTimerId === -1) {
+      // An in-flight check owns rearming; do not create a competing timer.
+      return;
+    }
+    const nextDelay: number = computeStickyRescheduleDelayMs(
+      this.normalHeartbeatIntervalSec(), this.stickyHealth.getActiveFailRounds(),
+      !this.stickyHealth.isNetworkOffline());
+    if (this.stickyHeartbeatDueAt > Date.now() + nextDelay) {
+      this.scheduleStickyHeartbeat(nextDelay);
+    }
   }
 
   /**
