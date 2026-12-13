@@ -42,6 +42,8 @@ struct Gate {
     int port = 0;
     Route route;
     bool waitingForRoute = false;
+    int pausedProxyPort = -1;
+    int64_t resumeBy = 0;
     std::condition_variable routeChanged;
     unsigned loggedStages = 0;
     size_t clients = 0;
@@ -66,11 +68,26 @@ bool CurrentLocked(const Gate &gate, const Route &route)
     return gate.route.epoch == route.epoch && gate.route.upstreamPort >= 0;
 }
 
+// No sends while approval is pending. Only an already proxied route can wait.
+bool AwaitRoute(Gate &gate, std::unique_lock<std::mutex> &lock, const Route &route)
+{
+    if (route.upstreamPort > 0 && gate.waitingForRoute && gate.route.epoch == route.epoch &&
+        gate.pausedProxyPort == route.upstreamPort) {
+        const int64_t remaining = gate.resumeBy - NowMs();
+        if (remaining <= 0 || !gate.routeChanged.wait_for(lock, std::chrono::milliseconds(remaining), [&] {
+            return !gate.waitingForRoute || gate.route.epoch != route.epoch;
+        })) {
+            return false;
+        }
+    }
+    return CurrentLocked(gate, route) && gate.route.upstreamPort == route.upstreamPort;
+}
+
 bool Current(const Route &route)
 {
     Gate &gate = State();
-    std::lock_guard<std::mutex> lock(gate.mutex);
-    return CurrentLocked(gate, route);
+    std::unique_lock<std::mutex> lock(gate.mutex);
+    return AwaitRoute(gate, lock, route);
 }
 
 enum class IoStage : unsigned { DNS, BIND, CONNECT, RECEIVED, HEADER };
@@ -144,8 +161,8 @@ bool SendAll(int fd, const char *bytes, size_t length, const Route &route)
         ssize_t count;
         {
             Gate &gate = State();
-            std::lock_guard<std::mutex> lock(gate.mutex);
-            if (!CurrentLocked(gate, route)) {
+            std::unique_lock<std::mutex> lock(gate.mutex);
+            if (!AwaitRoute(gate, lock, route)) {
                 return false;
             }
             // Nonblocking send is serialized with the barrier. Once Block
@@ -509,6 +526,8 @@ void AcceptLoop(int listener)
 
 void BlockLocked(Gate &gate)
 {
+    gate.pausedProxyPort = -1;
+    gate.resumeBy = 0;
     gate.route.epoch++;
     gate.route.upstreamPort = -1;
     gate.waitingForRoute = false;
@@ -571,6 +590,13 @@ void BlockWebEgressGate(bool handoff)
 {
     Gate &gate = State();
     std::lock_guard<std::mutex> lock(gate.mutex);
+    if (handoff && gate.route.upstreamPort > 0) {
+        gate.pausedProxyPort = gate.route.upstreamPort;
+        gate.resumeBy = NowMs() + HANDOFF_WAIT_MS;
+        gate.route.upstreamPort = -1;
+        gate.waitingForRoute = true;
+        return;
+    }
     BlockLocked(gate);
     gate.waitingForRoute = handoff;
 }
@@ -586,9 +612,11 @@ bool OpenWebEgressGate(int upstreamPort, int directNetworkId)
     }
     if (gate.route.upstreamPort != upstreamPort ||
         (upstreamPort == 0 && gate.route.directNetworkId != directNetworkId)) {
-        if (!gate.waitingForRoute) {
+        if (!gate.waitingForRoute || (gate.pausedProxyPort > 0 &&
+            (gate.pausedProxyPort != upstreamPort || NowMs() >= gate.resumeBy))) {
             BlockLocked(gate);
         }
+        gate.pausedProxyPort = -1;
         gate.route.upstreamPort = upstreamPort;
         gate.route.directNetworkId = upstreamPort == 0 ? directNetworkId : 0;
         gate.waitingForRoute = false;

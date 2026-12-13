@@ -2618,6 +2618,15 @@ export class ProxyManagerImpl implements IProxyManager {
   // IProxyManager surface
   // --------------------------------------------------------------------------
 
+  private configRevision: number = 0;
+
+  protectedRouteKey(): string {
+    if (this.state !== ProxyRuntimeState.RUNNING || !this.snapshot.verifiedExitReady ||
+      this.snapshot.activeNode.length === 0) { return ''; }
+    return JSON.stringify([this.lifecycleGeneration.toString(), this.configRevision.toString(),
+      this.mode.toString(), this.snapshot.activeGroup, this.snapshot.activeNode]);
+  }
+
   getSnapshot(): ProxySnapshot {
     return this.snapshot;
   }

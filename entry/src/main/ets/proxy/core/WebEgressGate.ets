@@ -14,6 +14,8 @@ export class WebEgressGate {
   private static lastOpenedPort: number = -1;
   private static waiting: boolean = false;
   private static epoch: number = 0;
+  private static routeKey: string = '';
+  private static pausedKey: string = '';
 
   static generation(): number {
     return WebEgressGate.epoch;
@@ -94,6 +96,8 @@ export class WebEgressGate {
     if (WebEgressGate.isOpen() || WebEgressGate.waiting) {
       WebEgressGate.epoch++;
     }
+    WebEgressGate.routeKey = '';
+    WebEgressGate.pausedKey = '';
     WebEgressGate.waiting = false;
     if (WebEgressGate.port > 0) {
       mihomoNative.webEgressBlock();
@@ -106,6 +110,7 @@ export class WebEgressGate {
 
   static beginHandoff(): void {
     WebEgressGate.epoch++;
+    WebEgressGate.pausedKey = WebEgressGate.routeKey;
     WebEgressGate.waiting = WebEgressGate.ingressApplied;
     WebEgressGate.lastOpenedPort = -1;
     if (WebEgressGate.port > 0) {
@@ -118,7 +123,7 @@ export class WebEgressGate {
    * Called only by the coordinator's authoritative gate projection.
    * Repeating an allowed route does not disconnect existing streams.
    */
-  static open(proxyRequired: boolean, mixedPort: number, directNetworkId: number): boolean {
+  static open(proxyRequired: boolean, mixedPort: number, directNetworkId: number, key: string = ''): boolean {
     if (!WebEgressGate.ingressApplied) {
       return false;
     }
@@ -131,6 +136,11 @@ export class WebEgressGate {
       WebEgressGate.block();
       return false;
     }
+    if (WebEgressGate.waiting && (key.length === 0 || key !== WebEgressGate.pausedKey || !proxyRequired)) {
+      mihomoNative.webEgressBlock();
+    }
+    WebEgressGate.pausedKey = '';
+    WebEgressGate.routeKey = proxyRequired ? key : '';
     const opened: boolean = mihomoNative.webEgressRoute(port, directNetworkId);
     WebEgressGate.waiting = false;
     if (!opened) {

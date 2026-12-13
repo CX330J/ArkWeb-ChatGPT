@@ -144,6 +144,13 @@ int main()
     Require(Read(waiting).find("200 Connection Established") != std::string::npos &&
         proxy->accepted == oldProxyCount + 1 && echo->accepted == oldOriginCount,
         "held CONNECT uses only the replacement route");
+    muse::BlockWebEgressGate(true);
+    Require(Send(waiting, "hold"), "queue data on a protected tunnel");
+    Require(poll(&held, 1, 100) == 0, "no forwarding while revalidation is pending");
+    Require(muse::OpenWebEgressGate(proxy->port, 0) && Read(waiting) == "hold" &&
+        proxy->accepted == oldProxyCount + 1, "same approved proxy resumes original tunnel");
+    muse::BlockWebEgressGate(true);
+    Require(muse::OpenWebEgressGate(0, 1) && Read(waiting).empty(), "a direct route cannot inherit a proxy stream");
     close(waiting);
     muse::BlockWebEgressGate(true);
     const int canceled = Dial(gate);
