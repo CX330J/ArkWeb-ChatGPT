@@ -526,6 +526,7 @@ export struct EdgeControlPill {
   @State private dockSide: string = PILL_SIDE_RIGHT;
   /** Live horizontal drag offset from the docked edge (vp). */
   @State private dragDxVp: number = 0;
+  @State private dragging: boolean = false;
   /**
    * Docked handle width used by the horizontal center / edge-snap math (vp).
    * The capsule's own width animates between the handle and the summary row,
@@ -668,6 +669,10 @@ export struct EdgeControlPill {
 
   /** Side-aware capsule corners: flat edge against the screen border. */
   private capsuleRadius(): BorderRadiuses {
+    if (this.dragging) {
+      const r: number = this.expanded ? PILL_EXPANDED_HEIGHT_VP / 2 : PILL_WIDTH_VP / 2;
+      return { topLeft: r, topRight: r, bottomLeft: r, bottomRight: r };
+    }
     const radius: number = PILL_DOCK_RADIUS_VP;
     if (this.dockSide === PILL_SIDE_LEFT) {
       const left: BorderRadiuses = {
@@ -934,7 +939,7 @@ export struct EdgeControlPill {
     .borderRadius(this.capsuleRadius())
     .backgroundColor(this.pillSurfaceColor())
     .border({
-      width: this.dockSide === PILL_SIDE_LEFT
+      width: this.dragging ? 1 : this.dockSide === PILL_SIDE_LEFT
         ? { left: 0, top: 1, bottom: 1, right: 1 }
         : { left: 1, top: 1, bottom: 1, right: 0 },
       color: this.palette().border
@@ -968,6 +973,7 @@ export struct EdgeControlPill {
           // A drag is user intent: cancel the pending auto-collapse so the
           // capsule never shrinks out from under the finger mid-drag.
           this.clearAutoCollapse();
+          this.dragging = true;
           // The drag math always uses the 34vp handle width, so the snap
           // distance is identical whether the capsule is open or closed.
           this.pillWidthVp = PILL_WIDTH_VP;
@@ -984,7 +990,9 @@ export struct EdgeControlPill {
           // Direct state write (no animateTo) keeps dragging immediate; the
           // IME cap still prevents the capsule from entering the keyboard.
           this.displayTopVp = this.renderedTop(this.fabTopVp);
-          this.dragDxVp = event.offsetX;
+          const travel: number = Math.max(0, this.screenWidthVp - this.capsuleWidthVp());
+          this.dragDxVp = this.dragStartSide === PILL_SIDE_LEFT
+            ? Math.max(0, Math.min(travel, event.offsetX)) : Math.min(0, Math.max(-travel, event.offsetX));
         })
         .onActionEnd((event: GestureEvent) => {
           const width: number = this.pillWidthVp > 0 ? this.pillWidthVp : PILL_WIDTH_VP;
@@ -1002,11 +1010,21 @@ export struct EdgeControlPill {
             expectedFrameRateRange: FRAME_RATE_120HZ
           }, () => {
             this.dockSide = nextSide;
+            this.dragging = false;
             this.dragDxVp = 0;
             this.fabTopVp = nextTop;
             this.displayTopVp = nextTop;
           });
+          if (this.expanded) { this.scheduleAutoCollapse(); }
           this.onPositionCommitted(nextSide, yRatio);
+        })
+        .onActionCancel(() => {
+          if (!this.dragging) { return; }
+          this.dragging = false;
+          this.dragDxVp = 0;
+          this.fabTopVp = this.clampTop(this.dragStartTopVp);
+          this.displayTopVp = this.renderedTop(this.fabTopVp);
+          if (this.expanded) { this.scheduleAutoCollapse(); }
         })
     )
   }
