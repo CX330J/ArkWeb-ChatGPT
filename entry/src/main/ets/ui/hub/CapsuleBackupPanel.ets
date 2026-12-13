@@ -14,8 +14,9 @@ import {
 export const CAPSULE_SETTINGS_OPEN_KEY: string = 'ui.capsule.generalSettingsOpen';
 
 export function capsuleSettingsTransition(): TransitionEffect {
-  return TransitionEffect.OPACITY.combine(TransitionEffect.translate({ x: 16 }))
-    .animation({ duration: 210, curve: curves.cubicBezierCurve(0.2, 0.75, 0.25, 1),
+  // Keep the page opaque so account labels never blend into the settings text.
+  return TransitionEffect.translate({ x: 12 })
+    .animation({ duration: 150, curve: curves.cubicBezierCurve(0.2, 0.75, 0.25, 1),
       expectedFrameRateRange: FRAME_RATE_120HZ });
 }
 
