@@ -63,6 +63,8 @@
  *   score            = (median || 2000) + sample + fail + jitter + ewma + host
  */
 
+import { AutoSelectScoreWeights } from '../../contracts/ProxyContracts';
+import { defaultAutoSelectScoreWeights, normalizeAutoSelectScoreWeights } from '../core/AutoSelectScorePolicy';
 import { FALLBACK_PROBE_URL, PRIMARY_PROBE_URL } from '../core/ProxyConstants';
 
 /** Two-tier topology. `NEAR` = JP/HK/TW/SG/KR; `FAR` = US/EU/other. */
@@ -762,6 +764,12 @@ function clonePolicy(policy: StickyHealthPolicy): StickyHealthPolicy {
 
 export class StickyHealthController {
   private policy: StickyHealthPolicy;
+  private scoreWeights: AutoSelectScoreWeights = defaultAutoSelectScoreWeights();
+
+  /** Live scoring update; existing history, cooldown and active route are preserved. */
+  applyScoreWeights(weights: AutoSelectScoreWeights | undefined): void {
+    this.scoreWeights = normalizeAutoSelectScoreWeights(weights);
+  }
   private readonly clockFn: ClockFn;
 
   private topology: Map<string, NodeTopologyMeta> = new Map<string, NodeTopologyMeta>();
@@ -1176,15 +1184,17 @@ export class StickyHealthController {
     const hostRep: StickyHostState | undefined = this.hostState.get(host);
     const hostEwma: number = hostRep !== undefined ? hostRep.ewmaFail : 0;
 
-    const samplePenalty: number = Math.max(this.policy.minSamples - total, 0) * this.policy.samplePenaltyMs;
-    const failPenalty: number = (1.0 - adjustedSuccess) * this.policy.failPenaltyMs;
+    const samplePenalty: number = Math.max(this.policy.minSamples - total, 0) * this.policy.samplePenaltyMs *
+      this.scoreWeights.sampleConfidence / 100;
+    const failPenalty: number = (1.0 - adjustedSuccess) * this.policy.failPenaltyMs * this.scoreWeights.success / 100;
     const jitterPenalty: number = Math.min(jitter !== null ? jitter : 0, this.policy.jitterCapMs) *
-      this.policy.jitterWeight;
-    const ewmaPenalty: number = ewma * this.policy.ewmaPenaltyMs;
-    const hostPenalty: number = hostEwma * this.policy.hostEwmaPenaltyMs;
+      this.policy.jitterWeight * this.scoreWeights.jitter / 100;
+    const ewmaPenalty: number = ewma * this.policy.ewmaPenaltyMs * this.scoreWeights.nodeFailure / 100;
+    const hostPenalty: number = hostEwma * this.policy.hostEwmaPenaltyMs * this.scoreWeights.hostFailure / 100;
 
     const lastRow: StickySample = rows[rows.length - 1];
-    const score: number = (median !== null ? median : this.policy.defaultScoreMedianMs) +
+    const score: number = (median !== null ? median : this.policy.defaultScoreMedianMs) *
+      this.scoreWeights.latency / 100 +
       jitterPenalty + failPenalty + samplePenalty + ewmaPenalty + hostPenalty;
 
     const stats: NodeHealthStats = {

@@ -37,6 +37,7 @@ import {
 } from '../../contracts/ProxyContracts';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import { normalizePoolTargetCount } from '../../proxy/core/PoolTargetPolicy';
+import { normalizeAutoSelectScoreWeights } from '../../proxy/core/AutoSelectScorePolicy';
 import {
   FONT_BODY_SM,
   FONT_CAPTION,
@@ -149,6 +150,7 @@ export function cloneFilterConfig(config: NodeFilterConfig): NodeFilterConfig {
     // rules on every panel edit.
     autoSilentScreen: config.autoSilentScreen,
     minAliveThreshold: config.minAliveThreshold,
+    autoSelectWeights: normalizeAutoSelectScoreWeights(config.autoSelectWeights),
     enableMultiVerify: config.enableMultiVerify,
     enableScoring: config.enableScoring,
     enableAdvancedRules: config.enableAdvancedRules

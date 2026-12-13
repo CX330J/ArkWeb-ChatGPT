@@ -19,6 +19,8 @@ import { emitter } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { CoreServices } from '../core/CoreServices';
 import { normalizePoolTargetCount } from '../proxy/core/PoolTargetPolicy';
+import { hasAutoSelectScoreWeight, normalizeAutoSelectScoreWeights } from '../proxy/core/AutoSelectScorePolicy';
+import { AutoSelectScoreWeights } from '../contracts/ProxyContracts';
 import { AppNotificationService } from '../core/notifications/AppNotificationService';
 import {
   APP_FOREGROUND_KEY,
@@ -2341,6 +2343,7 @@ export class AppCoordinator {
 
   /** Push the filter's silent-screen policy into the live ProxyManager. */
   private syncSilentScreenPolicy(config: NodeFilterConfig): void {
+    this.proxyManager.setAutoSelectScoreWeights(config.autoSelectWeights);
     this.proxyManager.setAutoSilentScreenEnabled(config.autoSilentScreen !== false,
       this.clampMinAliveThreshold(config.minAliveThreshold));
   }
@@ -2596,6 +2599,7 @@ export class AppCoordinator {
       requireStrictUnknownNotClean: this.readBoolOr(parsed.requireStrictUnknownNotClean,
         defaults.requireStrictUnknownNotClean),
       weights: weights,
+      autoSelectWeights: normalizeAutoSelectScoreWeights(parsed.autoSelectWeights),
       minSamples: this.readNumberOr(parsed.minSamples, defaults.minSamples),
       minSuccessRate: this.readNumberOr(parsed.minSuccessRate, defaults.minSuccessRate),
       maxEwmaFail: this.readNumberOr(parsed.maxEwmaFail, defaults.maxEwmaFail),
@@ -4953,6 +4957,45 @@ export class AppCoordinator {
       this.filterError = '可用节点数量保存失败，请重试';
       this.toast(this.filterError);
       CoreServices.logger.warn(TAG, 'persist pool target failed');
+    } finally {
+      this.filterSaving = false;
+      this.publish();
+    }
+  }
+
+  /** Save scoring independently, preserving unrelated filter drafts and the live route. */
+  async setAutoSelectScoreWeights(weights: AutoSelectScoreWeights): Promise<void> {
+    if (this.disposed || this.filterSaving) {
+      return;
+    }
+    if (!hasAutoSelectScoreWeight(weights)) {
+      this.filterError = '至少保留一项大于 0 的权重';
+      this.publish();
+      return;
+    }
+    const normalized: AutoSelectScoreWeights = normalizeAutoSelectScoreWeights(weights);
+    const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterConfig);
+    committed.autoSelectWeights = normalized;
+    this.filterSaving = true;
+    this.filterError = '';
+    this.publish();
+    try {
+      const prefs: IPreferencesStore = CoreServices.prefs;
+      if (prefs.putStringDurable !== undefined) {
+        await prefs.putStringDurable(FILTER_CONFIG_JSON, JSON.stringify(committed));
+      } else {
+        await prefs.putString(FILTER_CONFIG_JSON, JSON.stringify(committed));
+      }
+      this.filterConfig = committed;
+      const draft: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
+      draft.autoSelectWeights = normalizeAutoSelectScoreWeights(normalized);
+      this.filterDraft = draft;
+      this.proxyManager.setAutoSelectScoreWeights(normalized);
+      this.toast('自动选优评分权重已保存');
+    } catch (err) {
+      this.filterError = '评分权重保存失败，请重试';
+      this.toast(this.filterError);
+      CoreServices.logger.warn(TAG, 'persist auto-select weights failed');
     } finally {
       this.filterSaving = false;
       this.publish();

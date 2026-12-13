@@ -193,6 +193,16 @@ export interface ScoreWeights {
   email: number;
 }
 
+/** Independent percentages of the existing automatic-selection score terms. */
+export interface AutoSelectScoreWeights {
+  latency: number;
+  success: number;
+  jitter: number;
+  nodeFailure: number;
+  hostFailure: number;
+  sampleConfidence: number;
+}
+
 /**
  * Screening pipeline filter configuration.
  *
@@ -226,6 +236,8 @@ export interface NodeFilterConfig {
   autoSilentScreen?: boolean;
   /** Alive-node count that triggers an automatic silent screen. Default 10. */
   minAliveThreshold?: number;
+  /** Live route-selection scoring; separate from exit-purity screening weights. */
+  autoSelectWeights?: AutoSelectScoreWeights;
   /**
    * 3-sample `oks >= 2` verification. Default `false`: a single successful
    * network probe qualifies immediately (fast screening).

@@ -37,6 +37,7 @@ import {
 } from '../../contracts/CoreContracts';
 import { appLogger } from '../../core/logging/SafeLogger';
 import {
+  AutoSelectScoreWeights,
   ChainAdvancedConfig,
   HopAttributionResult,
   IProxyManager,
@@ -4321,6 +4322,11 @@ export class ProxyManagerImpl implements IProxyManager {
    * Disabling also cancels a pending staggered post-boot warm-up; the running
    * kernel and the live route are never touched.
    */
+  /** Reweight the live selection engine without replacing its measured history. */
+  setAutoSelectScoreWeights(weights: AutoSelectScoreWeights | undefined): void {
+    this.stickyHealth.applyScoreWeights(weights);
+  }
+
   setAutoSilentScreenEnabled(enabled: boolean, minAliveThreshold?: number): void {
     const wasEnabled: boolean = this.autoSilentScreenEnabled;
     const previousTarget: number = this.autoSilentScreenMinAlive;

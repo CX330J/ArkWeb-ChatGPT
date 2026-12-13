@@ -16,6 +16,7 @@ import {
   MuseAccountProfile
 } from '../contracts/ProfileContracts';
 import {
+  AutoSelectScoreWeights,
   ChainAdvancedConfig,
   NodeFilterConfig,
   ProxyMode,
@@ -258,6 +259,9 @@ export struct AdvancedTabHost {
       },
       onPoolTargetSave: (count: number): void => {
         this.coordinator?.setMinAliveThreshold(count);
+      },
+      onAutoSelectWeightsSave: (weights: AutoSelectScoreWeights): void => {
+        this.coordinator?.setAutoSelectScoreWeights(weights);
       },
       onToggleMultiVerify: (enabled: boolean): void => {
         this.coordinator?.updateFilterToggle('enableMultiVerify', enabled);

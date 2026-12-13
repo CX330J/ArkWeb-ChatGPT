@@ -4,10 +4,10 @@ import {
   ProxyUiColors,
   isProxyUiDark
 } from '../proxy/ProxyUiModels';
-import { NumberFieldRow, PrimaryButton, ErrorBanner } from '../proxy/ProxyUiWidgets';
-import { CARD_RADIUS, FONT_CAPTION, FONT_SECTION, WEIGHT_SEMI } from '../theme/DesignTokens';
+import { NumberFieldRow, ErrorBanner } from '../proxy/ProxyUiWidgets';
+import { CARD_RADIUS, FONT_CAPTION, FONT_CONTROL, FONT_SECTION, WEIGHT_SEMI } from '../theme/DesignTokens';
 
-/** Shared across both advanced-proxy sub-tabs; saves only the pool target. */
+/** Compact, collapsible pool settings owned by the smart-filter tab. */
 @Component
 export struct PoolTargetCard {
   @Prop @Watch('syncTarget') targetCount: number = 10;
@@ -17,6 +17,7 @@ export struct PoolTargetCard {
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onSave: (count: number) => void = () => {};
   @State private draftCount: number = 10;
+  @State private expanded: boolean = false;
 
   aboutToAppear(): void {
     this.syncTarget();
@@ -35,34 +36,59 @@ export struct PoolTargetCard {
 
   build() {
     Column({ space: 10 }) {
-      Text('节点池')
-        .fontSize(FONT_SECTION)
-        .fontWeight(WEIGHT_SEMI)
-        .fontColor(ProxyUiColors.text(this.darkMode))
-
-      NumberFieldRow({
-        label: '可用节点目标数',
-        hint: '1–60 个',
-        fieldValue: this.draftCount.toString(),
-        onFieldChange: (value: string) => this.updateCount(value)
-      })
-
-      Text(this.autoScreenEnabled
-        ? '低于目标时自动补充，达到后停止筛查。已有可用节点继续保留。'
-        : '开启“智能筛选”中的后台自动补池后，按此数量补充可用节点。')
-        .fontSize(FONT_CAPTION)
-        .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-        .width('100%')
-
-      if (this.lastError.length > 0) {
-        ErrorBanner({ message: this.lastError })
+      Row({ space: 8 }) {
+        Text('节点池')
+          .fontSize(FONT_SECTION)
+          .fontWeight(WEIGHT_SEMI)
+          .fontColor(ProxyUiColors.text(this.darkMode))
+        Text('目标 ' + normalizePoolTargetCount(this.targetCount).toString() + ' 个')
+          .fontSize(FONT_CAPTION)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          .layoutWeight(1)
+          .textAlign(TextAlign.End)
+        Text(this.expanded ? '收起 ▴' : '展开 ▾')
+          .fontSize(FONT_CONTROL)
+          .fontColor(ProxyUiColors.primary(this.darkMode))
       }
+        .width('100%')
+        .height(40)
+        .onClick(() => this.expanded = !this.expanded)
+        .accessibilityText('节点池设置，' + (this.expanded ? '已展开，点击收起' : '已收起，点击展开'))
 
-      PrimaryButton({
-        label: this.saving ? '保存中…' : '保存数量',
-        isEnabled: !this.saving,
-        onButtonClick: (): void => this.onSave(this.draftCount)
-      })
+      if (this.expanded) {
+        NumberFieldRow({
+          label: '可用节点目标数',
+          hint: '1–60 个',
+          fieldValue: this.draftCount.toString(),
+          onFieldChange: (value: string) => this.updateCount(value)
+        })
+
+        Text(this.autoScreenEnabled
+          ? '低于目标时自动补充，已有可用节点继续保留。'
+          : '开启后台自动补池后，按此数量补充可用节点。')
+          .fontSize(FONT_CAPTION)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          .width('100%')
+
+        if (this.lastError.length > 0) {
+          ErrorBanner({ message: this.lastError })
+        }
+
+        Row() {
+          Button(this.saving ? '保存中…' : '保存')
+            .fontSize(FONT_CONTROL)
+            .height(32)
+            .padding({ left: 16, right: 16 })
+            .borderRadius(8)
+            .fontColor(ProxyUiColors.primary(this.darkMode))
+            .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+            .enabled(!this.saving)
+            .onClick(() => this.onSave(this.draftCount))
+            .accessibilityText('保存节点池数量')
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.End)
+      }
     }
     .width('100%')
     .padding(14)

@@ -12,6 +12,7 @@
  */
 
 import {
+  AutoSelectScoreWeights,
   ChainAdvancedConfig,
   HopAttributionResult,
   NodeFilterConfig,
@@ -31,6 +32,8 @@ import { DisplaySync120HzBooster } from '../../core/performance/FrameRateHelper'
 import { ChainedProxyCard, defaultChainConfig, defaultAttribution } from './ChainedProxyCard';
 import { SmartFilterPanel, defaultProgress } from './SmartFilterPanel';
 import { PoolTargetCard } from './PoolTargetCard';
+import { AutoSelectScoreCard } from './AutoSelectScoreCard';
+import { normalizeAutoSelectScoreWeights } from '../../proxy/core/AutoSelectScorePolicy';
 
 /** Sub-segment index. */
 enum AdvancedSubTab {
@@ -98,6 +101,7 @@ export struct AdvancedProxyTabView {
   onFilterSave: (config?: NodeFilterConfig) => void = () => {};
   onToggleAutoSilentScreen: (enabled: boolean) => void = () => {};
   onPoolTargetSave: (count: number) => void = () => {};
+  onAutoSelectWeightsSave: (weights: AutoSelectScoreWeights) => void = () => {};
   onToggleMultiVerify: (enabled: boolean) => void = () => {};
   onToggleScoring: (enabled: boolean) => void = () => {};
   onToggleAdvancedRules: (enabled: boolean) => void = () => {};
@@ -194,15 +198,6 @@ export struct AdvancedProxyTabView {
 
       Scroll() {
         Column({ space: 10 }) {
-          PoolTargetCard({
-            targetCount: this.filterConfig.minAliveThreshold !== undefined
-              ? this.filterConfig.minAliveThreshold : 10,
-            autoScreenEnabled: this.autoSilentScreen,
-            saving: this.filterSaving,
-            lastError: this.filterError,
-            onSave: (count: number): void => this.onPoolTargetSave(count)
-          })
-
           // Both bodies stay alive; the hidden one is removed from layout
           // (Visibility.None) and hit-testing so it can never steal gestures.
           Stack({ alignContent: Alignment.TopStart }) {
@@ -227,7 +222,21 @@ export struct AdvancedProxyTabView {
             .hitTestBehavior(this.subTab === AdvancedSubTab.CHAINED
               ? HitTestMode.Default : HitTestMode.None)
 
-            Column() {
+            Column({ space: 10 }) {
+              PoolTargetCard({
+                targetCount: this.filterConfig.minAliveThreshold !== undefined
+                  ? this.filterConfig.minAliveThreshold : 10,
+                autoScreenEnabled: this.autoSilentScreen,
+                saving: this.filterSaving,
+                lastError: this.filterError,
+                onSave: (count: number): void => this.onPoolTargetSave(count)
+              })
+              AutoSelectScoreCard({
+                weights: normalizeAutoSelectScoreWeights(this.filterConfig.autoSelectWeights),
+                saving: this.filterSaving,
+                lastError: this.filterError,
+                onSave: (weights: AutoSelectScoreWeights): void => this.onAutoSelectWeightsSave(weights)
+              })
               SmartFilterPanel({
                 filterConfig: this.filterConfig,
                 progress: this.screeningProgress,

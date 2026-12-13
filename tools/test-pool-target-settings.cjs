@@ -51,7 +51,10 @@ function fixture() {
     filterDraft: { minAliveThreshold: 10, autoSilentScreen: true, nativeOnly: true },
     cloneFilterConfig: config => JSON.parse(JSON.stringify(config)),
     publish() {}, toast: message => messages.push(message),
-    proxyManager: { setAutoSilentScreenEnabled: (enabled, count) => runtime.push([enabled, count]) }
+    proxyManager: {
+      setAutoSelectScoreWeights() {},
+      setAutoSilentScreenEnabled: (enabled, count) => runtime.push([enabled, count])
+    }
   });
   sandbox.CoreServices.prefs = {
     putStringDurable: async (key, json) => writes.push([key, JSON.parse(json)]),

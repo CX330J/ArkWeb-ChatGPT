@@ -22,6 +22,7 @@ import {
   REGION_OTHER
 } from './RegionDict';
 import { parseStructuredName, StructuredNodeName } from '../chain/ChainModel';
+import { defaultAutoSelectScoreWeights, normalizeAutoSelectScoreWeights } from '../core/AutoSelectScorePolicy';
 
 /** Reason strings emitted for dropped nodes (stable, unit-tested). */
 export const REASON_METADATA = 'metadata';
@@ -87,6 +88,7 @@ export function defaultFilterConfig(): NodeFilterConfig {
     replaceRatio: 1.25,
     autoSilentScreen: true,
     minAliveThreshold: 10,
+    autoSelectWeights: defaultAutoSelectScoreWeights(),
     enableMultiVerify: false,
     enableScoring: false,
     enableAdvancedRules: false
@@ -572,6 +574,7 @@ function relaxedFilterConfig(config: NodeFilterConfig): NodeFilterConfig {
     replaceRatio: config.replaceRatio,
     autoSilentScreen: config.autoSilentScreen,
     minAliveThreshold: config.minAliveThreshold,
+    autoSelectWeights: normalizeAutoSelectScoreWeights(config.autoSelectWeights),
     enableMultiVerify: config.enableMultiVerify,
     enableScoring: config.enableScoring,
     enableAdvancedRules: false
