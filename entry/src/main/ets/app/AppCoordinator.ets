@@ -18,6 +18,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { emitter } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { CoreServices } from '../core/CoreServices';
+import { normalizePoolTargetCount } from '../proxy/core/PoolTargetPolicy';
 import { AppNotificationService } from '../core/notifications/AppNotificationService';
 import {
   APP_FOREGROUND_KEY,
@@ -2335,10 +2336,7 @@ export class AppCoordinator {
 
   /** Clamp the silent-screen alive floor into the shipped 1..60 range. */
   private clampMinAliveThreshold(value: number | undefined): number {
-    if (value === undefined || !Number.isFinite(value)) {
-      return MIN_ALIVE_AUTO_SCREEN_THRESHOLD;
-    }
-    return Math.max(1, Math.min(60, Math.floor(value)));
+    return normalizePoolTargetCount(value);
   }
 
   /** Push the filter's silent-screen policy into the live ProxyManager. */
@@ -4924,6 +4922,40 @@ export class AppCoordinator {
       await CoreServices.prefs.putString(FILTER_CONFIG_JSON, JSON.stringify(committed));
     } catch (err) {
       CoreServices.logger.warn(TAG, 'persist auto-silent toggle failed');
+    }
+  }
+
+  /** Persist only the available-node target, then apply it without a kernel restart. */
+  async setMinAliveThreshold(value: number): Promise<void> {
+    if (this.disposed || this.filterSaving) {
+      return;
+    }
+    const target: number = this.clampMinAliveThreshold(value);
+    const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterConfig);
+    committed.minAliveThreshold = target;
+    this.filterSaving = true;
+    this.filterError = '';
+    this.publish();
+    try {
+      const prefs: IPreferencesStore = CoreServices.prefs;
+      if (prefs.putStringDurable !== undefined) {
+        await prefs.putStringDurable(FILTER_CONFIG_JSON, JSON.stringify(committed));
+      } else {
+        await prefs.putString(FILTER_CONFIG_JSON, JSON.stringify(committed));
+      }
+      this.filterConfig = committed;
+      const draft: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
+      draft.minAliveThreshold = target;
+      this.filterDraft = draft;
+      this.syncSilentScreenPolicy(committed);
+      this.toast('已保存：目标 ' + target.toString() + ' 个可用节点');
+    } catch (err) {
+      this.filterError = '可用节点数量保存失败，请重试';
+      this.toast(this.filterError);
+      CoreServices.logger.warn(TAG, 'persist pool target failed');
+    } finally {
+      this.filterSaving = false;
+      this.publish();
     }
   }
 

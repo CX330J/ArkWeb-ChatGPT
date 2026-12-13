@@ -256,6 +256,9 @@ export struct AdvancedTabHost {
       onToggleAutoSilentScreen: (enabled: boolean): void => {
         this.coordinator?.setAutoSilentScreenEnabled(enabled);
       },
+      onPoolTargetSave: (count: number): void => {
+        this.coordinator?.setMinAliveThreshold(count);
+      },
       onToggleMultiVerify: (enabled: boolean): void => {
         this.coordinator?.updateFilterToggle('enableMultiVerify', enabled);
       },

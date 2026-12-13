@@ -26,6 +26,7 @@
  */
 
 import { ValidatedPoolCache, poolFingerprint } from './ValidatedPoolCache';
+import { normalizePoolTargetCount } from './PoolTargetPolicy';
 import { fileIo } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
@@ -4321,12 +4322,17 @@ export class ProxyManagerImpl implements IProxyManager {
    * kernel and the live route are never touched.
    */
   setAutoSilentScreenEnabled(enabled: boolean, minAliveThreshold?: number): void {
+    const wasEnabled: boolean = this.autoSilentScreenEnabled;
+    const previousTarget: number = this.autoSilentScreenMinAlive;
     this.autoSilentScreenEnabled = enabled;
     if (minAliveThreshold !== undefined && Number.isFinite(minAliveThreshold)) {
-      this.autoSilentScreenMinAlive = Math.max(1, Math.floor(minAliveThreshold));
+      this.autoSilentScreenMinAlive = normalizePoolTargetCount(minAliveThreshold);
     }
     if (!enabled) {
       this.clearPostBootSilentWarmup();
+    } else if ((!wasEnabled || previousTarget !== this.autoSilentScreenMinAlive) &&
+      this.state === ProxyRuntimeState.RUNNING) {
+      this.schedulePostBootSilentWarmup(this.lifecycleGeneration);
     }
     this.logInfo('silent pool screen ' + (enabled ? 'enabled' : 'disabled') +
       ' threshold=' + this.autoSilentScreenMinAlive.toString());

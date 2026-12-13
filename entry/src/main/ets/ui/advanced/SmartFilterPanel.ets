@@ -36,6 +36,7 @@ import {
   ScoreWeights
 } from '../../contracts/ProxyContracts';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
+import { normalizePoolTargetCount } from '../../proxy/core/PoolTargetPolicy';
 import {
   FONT_BODY_SM,
   FONT_CAPTION,
@@ -345,7 +346,8 @@ export struct SmartFilterPanel {
       })
 
       ToggleRow({
-        label: '后台静默自动筛查（可用 < 10 自动触发）',
+        label: '后台自动补池（可用不足 ' +
+          normalizePoolTargetCount(this.draftConfig.minAliveThreshold).toString() + ' 个时补充）',
         isOn: this.autoSilentScreenOn,
         onToggle: (on: boolean) => this.setAutoSilentScreen(on)
       })

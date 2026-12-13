@@ -30,6 +30,7 @@ import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import { DisplaySync120HzBooster } from '../../core/performance/FrameRateHelper';
 import { ChainedProxyCard, defaultChainConfig, defaultAttribution } from './ChainedProxyCard';
 import { SmartFilterPanel, defaultProgress } from './SmartFilterPanel';
+import { PoolTargetCard } from './PoolTargetCard';
 
 /** Sub-segment index. */
 enum AdvancedSubTab {
@@ -96,6 +97,7 @@ export struct AdvancedProxyTabView {
   /** Optional argument carries the exact draft being saved. */
   onFilterSave: (config?: NodeFilterConfig) => void = () => {};
   onToggleAutoSilentScreen: (enabled: boolean) => void = () => {};
+  onPoolTargetSave: (count: number) => void = () => {};
   onToggleMultiVerify: (enabled: boolean) => void = () => {};
   onToggleScoring: (enabled: boolean) => void = () => {};
   onToggleAdvancedRules: (enabled: boolean) => void = () => {};
@@ -192,6 +194,15 @@ export struct AdvancedProxyTabView {
 
       Scroll() {
         Column({ space: 10 }) {
+          PoolTargetCard({
+            targetCount: this.filterConfig.minAliveThreshold !== undefined
+              ? this.filterConfig.minAliveThreshold : 10,
+            autoScreenEnabled: this.autoSilentScreen,
+            saving: this.filterSaving,
+            lastError: this.filterError,
+            onSave: (count: number): void => this.onPoolTargetSave(count)
+          })
+
           // Both bodies stay alive; the hidden one is removed from layout
           // (Visibility.None) and hit-testing so it can never steal gestures.
           Stack({ alignContent: Alignment.TopStart }) {
