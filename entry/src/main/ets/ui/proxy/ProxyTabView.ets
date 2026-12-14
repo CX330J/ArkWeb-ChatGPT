@@ -64,8 +64,12 @@ import {
 import {
   animateAt120Hz,
   DisplaySync120HzBooster,
-  FRAME_RATE_120HZ
+  FRAME_BOOST_SCROLL_COALESCE_MS,
+  FRAME_BOOST_SCROLL_MS,
+  FRAME_RATE_120HZ,
+  shouldAllowScrollBoost
 } from '../../core/performance/FrameRateHelper';
+import { APP_FOREGROUND_KEY } from '../../core/notifications/NotificationModels';
 
 /** 120 Hz interpolation window shared by all collapsible drawers. */
 const DRAWER_ANIM_MS: number = 180;
@@ -446,19 +450,44 @@ export struct ProxyTabView {
 
   /**
    * Holds the vsync pump at 120 Hz while the tab scrolls; the idle timeout
-   * relaxes it as soon as the finger lifts (same pattern as AccountTabView).
+   * relaxes it as soon as the finger lifts, and explicit releases fire on
+   * scroll stop, hidden surface and app background.
    */
   private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
+  /** App foreground state published by EntryAbility (false = background). */
+  @StorageProp(APP_FOREGROUND_KEY) @Watch('onAppForegroundChanged')
+  private appForeground: boolean = true;
+  /** Latest visible-area ratio reported by onVisibleAreaChange (0 = hidden). */
+  private scrollVisibleRatio: number = 1;
 
   aboutToAppear(): void {
     // A reused/re-appeared instance gets a fresh pump after teardown.
     if (this.scrollBooster.isDisposed()) {
       this.scrollBooster = new DisplaySync120HzBooster();
     }
+    this.scrollVisibleRatio = 1;
   }
 
   aboutToDisappear(): void {
     this.scrollBooster.dispose();
+  }
+
+  /** Backgrounding must drop the 120 Hz request immediately. */
+  private onAppForegroundChanged(): void {
+    if (!shouldAllowScrollBoost(this.appForeground, this.scrollVisibleRatio)) {
+      this.scrollBooster.stop();
+    }
+  }
+
+  /** Hidden tab / dismissed sheet (visible area 0) drops the pump at once. */
+  private onScrollSurfaceVisibilityChanged(currentRatio: number): void {
+    if (this.scrollVisibleRatio === currentRatio) {
+      return;
+    }
+    this.scrollVisibleRatio = currentRatio;
+    if (!shouldAllowScrollBoost(this.appForeground, this.scrollVisibleRatio)) {
+      this.scrollBooster.stop();
+    }
   }
 
   /**
@@ -1008,8 +1037,17 @@ export struct ProxyTabView {
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)
       // 120 Hz pump while the list scrolls (coalesced; idle-relaxed).
+      // The coalesce gap is shorter than the idle window so a continuous
+      // scroll extends the deadline instead of letting it expire mid-drag.
       .onDidScroll(() => {
-        this.scrollBooster.coalescedBoostFor(120);
+        if (shouldAllowScrollBoost(this.appForeground, this.scrollVisibleRatio)) {
+          this.scrollBooster.coalescedBoostFor(FRAME_BOOST_SCROLL_MS,
+            FRAME_BOOST_SCROLL_COALESCE_MS);
+        }
+      })
+      // Release on the exact frame the gesture/fling stops (power saving).
+      .onScrollStop(() => {
+        this.scrollBooster.stop();
       })
       // Official sheet gesture handoff: swipe up expands the sheet to
       // full-screen first, then scrolls the tab content.
@@ -1023,5 +1061,9 @@ export struct ProxyTabView {
     .width('100%')
     .height('100%')
     .backgroundColor(ProxyUiColors.bg(this.darkMode))
+    // Hidden hub tab / dismissed sheet reports visible area 0 → stop boost.
+    .onVisibleAreaChange([0.0, 0.5, 1.0], (_isExpanding: boolean, currentRatio: number): void => {
+      this.onScrollSurfaceVisibilityChanged(currentRatio);
+    })
   }
 }

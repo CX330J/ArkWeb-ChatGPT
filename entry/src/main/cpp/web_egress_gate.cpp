@@ -2,8 +2,10 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -11,7 +13,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -25,6 +29,11 @@ namespace muse {
 namespace {
 constexpr size_t MAX_HEADER = 32768;
 constexpr size_t MAX_CLIENTS = 64;
+// Relay workers only hold small header/relay buffers (~20 KB deepest frame),
+// so cap each detached thread stack at 256 KB (>= PTHREAD_STACK_MIN) to keep
+// peak virtual/RSS memory compact under 64 concurrent SSE/WS/media tunnels.
+constexpr size_t RELAY_THREAD_STACK_BYTES = 256 * 1024;
+constexpr size_t RELAY_STACK_PAGE_BYTES = 4096;
 constexpr int IO_SLICE_MS = 1000;
 constexpr int CONNECT_TIMEOUT_MS = 10000;
 constexpr int HANDOFF_WAIT_MS = 12000;
@@ -61,6 +70,18 @@ int64_t NowMs()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+size_t RelayThreadStackBytes()
+{
+    size_t bytes = RELAY_THREAD_STACK_BYTES;
+#ifdef PTHREAD_STACK_MIN
+    const size_t minimum = static_cast<size_t>(PTHREAD_STACK_MIN);
+    if (bytes < minimum) {
+        bytes = minimum;
+    }
+#endif
+    return (bytes + RELAY_STACK_PAGE_BYTES - 1) & ~(RELAY_STACK_PAGE_BYTES - 1);
 }
 
 bool CurrentLocked(const Gate &gate, const Route &route)
@@ -485,6 +506,44 @@ void Serve(int client, Route route)
     gate.clients--;
 }
 
+struct RelayJob {
+    int client;
+    Route route;
+};
+
+void *RelayThreadMain(void *argument)
+{
+    std::unique_ptr<RelayJob> job(static_cast<RelayJob *>(argument));
+    Serve(job->client, job->route);
+    return nullptr;
+}
+
+bool StartRelayThread(int client, const Route &route)
+{
+    RelayJob *job = new (std::nothrow) RelayJob{client, route};
+    if (job == nullptr) {
+        return false;
+    }
+    pthread_attr_t attributes;
+    if (pthread_attr_init(&attributes) != 0) {
+        delete job;
+        return false;
+    }
+    bool started = false;
+    if (pthread_attr_setstacksize(&attributes, RelayThreadStackBytes()) == 0 &&
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED) == 0) {
+        pthread_t thread;
+        if (pthread_create(&thread, &attributes, RelayThreadMain, job) == 0) {
+            started = true;
+        }
+    }
+    pthread_attr_destroy(&attributes);
+    if (!started) {
+        delete job;
+    }
+    return started;
+}
+
 void AcceptLoop(int listener)
 {
     while (true) {
@@ -514,9 +573,7 @@ void AcceptLoop(int listener)
             close(client);
             continue;
         }
-        try {
-            std::thread(Serve, client, route).detach();
-        } catch (...) {
+        if (!StartRelayThread(client, route)) {
             CloseSocket(client);
             std::lock_guard<std::mutex> lock(gate.mutex);
             gate.clients--;

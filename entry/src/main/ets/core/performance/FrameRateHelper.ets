@@ -98,6 +98,20 @@ export const FRAME_BOOST_REARM_COALESCE_MS: number = 250;
  */
 export const FRAME_BOOST_FLING_MS: number = 1600;
 
+/**
+ * Scroll-surface idle window (ms). Short enough that a scroll stream which
+ * stops without firing `onScrollStop` relaxes quickly to the idle rate.
+ */
+export const FRAME_BOOST_SCROLL_MS: number = 120;
+
+/**
+ * Coalesce gap for scroll-driven boosters (ms). Must stay BELOW
+ * `FRAME_BOOST_SCROLL_MS` so a continuous scroll re-arms the deadline before
+ * the idle timer expires; otherwise the pump would stop and restart
+ * mid-scroll (the default 250 ms touch gap is longer than a 120 ms window).
+ */
+export const FRAME_BOOST_SCROLL_COALESCE_MS: number = 100;
+
 /** Clamps a finite duration into [minValue, maxValue]; NaN/Infinity → min. */
 function clampDurationMs(value: number, minValue: number, maxValue: number): number {
   if (!isFinite(value)) {
@@ -116,6 +130,17 @@ function clampDurationMs(value: number, minValue: number, maxValue: number): num
 export function sanitizeAnimationDurationMs(durationMs: number): number {
   return Math.round(clampDurationMs(durationMs, MIN_ANIMATION_DURATION_MS,
     MAX_ANIMATION_DURATION_MS));
+}
+
+/**
+ * True while a scroll surface may arm or keep the 120 Hz pump: the app must
+ * be foregrounded and the surface must still have a visible area. Callers
+ * stop the booster when this turns false so 120 Hz is never held while the
+ * tab/sheet is hidden or the app is backgrounded.
+ */
+export function shouldAllowScrollBoost(appForeground: boolean,
+  visibleRatio: number): boolean {
+  return appForeground && isFinite(visibleRatio) && visibleRatio > 0;
 }
 
 /** Rounds and clamps a display-sync burst to [16, 60000] ms. */
@@ -426,8 +451,11 @@ export class DisplaySync120HzBooster {
       durationMs);
     this.deadlineMs = nextDeadlineMs;
     this.hasDeadline = true;
-    // Re-arm exactly to the (possibly unchanged) monotonic deadline.
-    this.armIdleTimer(boostRemainingMs(nextDeadlineMs, nowMs));
+    // Gestures extend the deadline in place. The existing timer checks it
+    // when due, so move events do not allocate and cancel timers per sample.
+    if (this.idleTimer === -1) {
+      this.armIdleTimer(boostRemainingMs(nextDeadlineMs, nowMs));
+    }
   }
 
   /**
@@ -470,6 +498,10 @@ export class DisplaySync120HzBooster {
     // window instead of inheriting a stale one.
     this.hasDeadline = false;
     this.deadlineMs = 0;
+    // Coalescing only applies inside one continuous gesture; a stopped
+    // window must never swallow the next gesture's first sample.
+    this.hasCoalescedArm = false;
+    this.lastCoalescedArmMs = 0;
     const pump: DisplaySyncPump | null = this.pump;
     this.pump = null;
     this.running = false;
@@ -533,11 +565,16 @@ export class DisplaySync120HzBooster {
     }
   }
 
-  /** (Re-)arms the automatic idle timeout that relaxes the pump. */
+  /** Wake once at the scheduled deadline, then account for any later fling. */
   private armIdleTimer(durationMs: number): void {
-    this.clearIdleTimer();
+    const scheduledDeadline: number = this.deadlineMs;
     this.idleTimer = this.timerHost.armTimeout((): void => {
       this.idleTimer = -1;
+      const now: number = this.timerHost.nowMs();
+      if (this.deadlineMs > scheduledDeadline && this.deadlineMs > now) {
+        this.armIdleTimer(boostRemainingMs(this.deadlineMs, now));
+        return;
+      }
       this.stop();
     }, durationMs);
   }

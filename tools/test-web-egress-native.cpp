@@ -10,6 +10,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 void Require(bool condition, const char *name)
@@ -188,6 +189,52 @@ int main()
     Require(muse::OpenWebEgressGate(0, 1), "restore direct");
     Require(Tunnel(gate, "127.0.0.1:bad") < 0 && Tunnel(gate, "user@127.0.0.1:443") < 0,
         "malformed authority rejected");
+
+    // Bounded-stack relay workers: all 64 concurrent tunnels must run
+    // independently, the cap must reject overflow, and capacity must recover.
+    muse::BlockWebEgressGate();
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct for concurrency");
+    usleep(100000);
+    std::vector<int> clients;
+    clients.reserve(64);
+    for (int i = 0; i < 64; i++) {
+        const int tunnel = Tunnel(gate, authority);
+        if (tunnel < 0) {
+            break;
+        }
+        clients.push_back(tunnel);
+    }
+    Require(clients.size() == 64, "64 concurrent relay threads admitted");
+    bool independent = true;
+    for (size_t i = 0; i < clients.size(); i++) {
+        const std::string payload = "tunnel-" + std::to_string(i);
+        if (!Send(clients[i], payload) || Read(clients[i]) != payload) {
+            independent = false;
+            break;
+        }
+    }
+    Require(independent, "64 concurrent tunnels relay independently");
+    const int overflow = Dial(gate);
+    if (overflow >= 0) {
+        Send(overflow, handshake);
+        Require(Read(overflow).empty(), "client cap rejects overflow tunnel");
+        close(overflow);
+    } else {
+        Require(false, "client cap rejects overflow tunnel");
+    }
+    for (int fd : clients) {
+        close(fd);
+    }
+    bool recovered = false;
+    for (int attempt = 0; attempt < 40 && !recovered; attempt++) {
+        usleep(25000);
+        const int probe = Tunnel(gate, authority);
+        if (probe >= 0) {
+            recovered = true;
+            close(probe);
+        }
+    }
+    Require(recovered, "relay capacity recovers after concurrent tunnels close");
     std::cout << "Native loopback gate tests passed." << std::endl;
     return 0;
 }
