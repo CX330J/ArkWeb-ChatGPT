@@ -61,6 +61,13 @@ export const HUKS_PAYLOAD_PREFIX: string = 'huks1:';
 /** Minimum plausible envelope size: version + IV + tag. */
 const MIN_ENVELOPE_BYTES: number = 1 + IV_LENGTH_BYTES + GCM_TAG_LENGTH_BYTES;
 
+/** Bound HUKS work buffers to keep malformed/caller-controlled input bounded. */
+export const MAX_VAULT_INPUT_BYTES: number = 1024 * 1024;
+/** Maximum framed size produced for a maximum-size plaintext. */
+export const MAX_VAULT_ENVELOPE_BYTES: number = MAX_VAULT_INPUT_BYTES + MIN_ENVELOPE_BYTES;
+/** Maximum canonical Base64 characters for a bounded envelope. */
+export const MAX_VAULT_BASE64_CHARS: number = Math.ceil(MAX_VAULT_ENVELOPE_BYTES / 3) * 4;
+
 /** Standard RFC 4648 Base64 alphabet (index === 6-bit value). */
 const BASE64_ALPHABET: string =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -305,9 +312,10 @@ function makeSessionProperties(purpose: huks.HuksKeyPurpose, nonce: Uint8Array):
  * finishSession(plaintext). Returns the combined ciphertext||tag.
  */
 async function gcmEncrypt(nonce: Uint8Array, plain: Uint8Array): Promise<Uint8Array> {
+  const workingPlain: Uint8Array = plain.slice();
   const options: huks.HuksOptions = {
     properties: makeSessionProperties(huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT, nonce),
-    inData: plain
+    inData: workingPlain
   };
   try {
     const sessionHandle: huks.HuksSessionHandle = await huks.initSession(VAULT_KEY_ALIAS, options);
@@ -321,6 +329,8 @@ async function gcmEncrypt(nonce: Uint8Array, plain: Uint8Array): Promise<Uint8Ar
     // Rethrow unchanged: callers surface the contextual HUKS failure and the
     // vault stays fail-closed. Swallowing here would return bogus ciphertext.
     throw err as Error;
+  } finally {
+    workingPlain.fill(0);
   }
 }
 
@@ -352,6 +362,9 @@ async function gcmDecrypt(nonce: Uint8Array, combined: Uint8Array): Promise<Uint
     // Rethrow unchanged: a failed decrypt must never look like empty
     // plaintext (that would silently drop an account session).
     throw err as Error;
+  } finally {
+    aeadTag.fill(0);
+    cipherOnly.fill(0);
   }
 }
 
@@ -405,7 +418,15 @@ export class HuksVault implements ISecureVault {
   encryptString(plainText: string): Promise<string> {
     const plainBytes: Uint8Array = utf8Encode(plainText);
     return this.encryptBytes(plainBytes).then((envelope: Uint8Array): string => {
-      return HUKS_PAYLOAD_PREFIX + encodeBase64(envelope);
+      try {
+        return HUKS_PAYLOAD_PREFIX + encodeBase64(envelope);
+      } finally {
+        plainBytes.fill(0);
+        envelope.fill(0);
+      }
+    }, (err: Error): Promise<string> => {
+      plainBytes.fill(0);
+      return Promise.reject(err);
     });
   }
 
@@ -414,6 +435,10 @@ export class HuksVault implements ISecureVault {
       return Promise.reject(new Error('HuksVault: payload lacks "' + HUKS_PAYLOAD_PREFIX + '" prefix'));
     }
     const b64: string = cipherPayload.substring(HUKS_PAYLOAD_PREFIX.length);
+    if (b64.length > MAX_VAULT_BASE64_CHARS) {
+      return Promise.reject(new Error('HuksVault: payload exceeds ' + MAX_VAULT_BASE64_CHARS.toString()
+        + ' Base64 characters'));
+    }
     let envelope: Uint8Array;
     try {
       envelope = decodeBase64(b64);
@@ -421,7 +446,15 @@ export class HuksVault implements ISecureVault {
       return Promise.reject(new Error('HuksVault: payload is not valid Base64'));
     }
     return this.decryptBytes(envelope).then((plainBytes: Uint8Array): string => {
-      return utf8Decode(plainBytes);
+      try {
+        return utf8Decode(plainBytes);
+      } finally {
+        plainBytes.fill(0);
+        envelope.fill(0);
+      }
+    }, (err: Error): Promise<string> => {
+      envelope.fill(0);
+      return Promise.reject(err);
     });
   }
 
@@ -481,13 +514,38 @@ export class HuksVault implements ISecureVault {
     if (data.length === 0) {
       return Promise.reject(new Error('HuksVault: empty input'));
     }
-    if (purpose === huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT) {
-      const iv: Uint8Array = randomBytes(IV_LENGTH_BYTES);
-      const cipherBody: Uint8Array = await gcmEncrypt(iv, data);
-      return packEnvelope(ENVELOPE_VERSION, iv, cipherBody);
+    const maxBytes: number = purpose === huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT
+      ? MAX_VAULT_INPUT_BYTES : MAX_VAULT_ENVELOPE_BYTES;
+    if (data.length > maxBytes) {
+      return Promise.reject(new Error('HuksVault: input exceeds ' + maxBytes.toString() + ' bytes'));
     }
-    const parts: EnvelopeParts = unpackEnvelope(data);
-    return gcmDecrypt(parts.iv, parts.body);
+    // Keep caller-owned buffers untouched while ensuring temporary plaintext,
+    // nonce and ciphertext slices are released on both success and failure.
+    const working: Uint8Array = data.slice();
+    try {
+      if (purpose === huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT) {
+        const iv: Uint8Array = randomBytes(IV_LENGTH_BYTES);
+        try {
+          const cipherBody: Uint8Array = await gcmEncrypt(iv, working);
+          try {
+            return packEnvelope(ENVELOPE_VERSION, iv, cipherBody);
+          } finally {
+            cipherBody.fill(0);
+          }
+        } finally {
+          iv.fill(0);
+        }
+      }
+      const parts: EnvelopeParts = unpackEnvelope(working);
+      try {
+        return await gcmDecrypt(parts.iv, parts.body);
+      } finally {
+        parts.iv.fill(0);
+        parts.body.fill(0);
+      }
+    } finally {
+      working.fill(0);
+    }
   }
 }
 

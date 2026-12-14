@@ -43,6 +43,9 @@ import {
 /** Sentinel SSID used in networkKey when the SSID cannot be read. */
 export const UNKNOWN_SSID_PLACEHOLDER: string = '<unknown>';
 
+/** Other transient SSID values emitted by platform/compatibility stacks. */
+const UNKNOWN_SSID_LABEL: string = '<unknown ssid>';
+
 /** Label reported when automation holds because the Wi-Fi SSID is unreadable. */
 export const UNKNOWN_WIFI_HOLD_LABEL: string = 'Wi-Fi SSID 待识别';
 
@@ -63,13 +66,15 @@ export function normalizeSsid(raw: string): string {
   if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
     value = value.substring(1, value.length - 1);
   }
-  return value.trim();
+  // NFC makes composed/decomposed Unicode SSIDs compare as the same network.
+  return value.trim().normalize('NFC');
 }
 
 /** True when an SSID carries no usable network identity. */
 export function isUnknownWifiSsid(ssid: string): boolean {
   const value: string = normalizeSsid(ssid);
-  return value.length === 0 || value.toLowerCase() === UNKNOWN_SSID_PLACEHOLDER;
+  const lowered: string = value.toLowerCase();
+  return value.length === 0 || lowered === UNKNOWN_SSID_PLACEHOLDER || lowered === UNKNOWN_SSID_LABEL;
 }
 
 /**
@@ -216,8 +221,12 @@ export function matchSsidPattern(ssid: string, pattern: string, mode: SsidMatchM
 /** Build the deterministic network identity key for a snapshot's transport. */
 export function buildNetworkKey(transport: NetworkTransportType, ssid: string): string {
   if (transport === NetworkTransportType.WIFI) {
-    const normalized: string = normalizeSsid(ssid);
-    return 'wifi:' + (normalized.length > 0 ? normalized : UNKNOWN_SSID_PLACEHOLDER);
+    if (isUnknownWifiSsid(ssid)) {
+      return 'wifi:' + UNKNOWN_SSID_PLACEHOLDER;
+    }
+    // Network identity is case-insensitive just like SSID rule matching.
+    const normalized: string = normalizeSsid(ssid).toLowerCase();
+    return 'wifi:' + normalized;
   }
   if (transport === NetworkTransportType.CELLULAR) {
     return 'cellular';
@@ -266,7 +275,7 @@ export function evaluateNetworkPolicy(config: NetworkAutomationConfig,
   // tells the caller to do nothing this round.
   if (config.respectManualOverrideUntilNetworkChanges &&
     manualOverrideNetworkKey.length > 0 &&
-    manualOverrideNetworkKey === env.networkKey) {
+    sameNetworkKey(manualOverrideNetworkKey, env.networkKey)) {
     const suppressed: AutomationDecision = base;
     suppressed.suppressedByManualOverride = true;
     return suppressed;
@@ -313,4 +322,19 @@ export function evaluateNetworkPolicy(config: NetworkAutomationConfig,
   }
   // UNKNOWN transport: conservative KEEP.
   return base;
+}
+
+/** Compare persisted/live network keys using the same canonical SSID rules. */
+function sameNetworkKey(left: string, right: string): boolean {
+  const a: string = left.trim();
+  const b: string = right.trim();
+  if (a.toLowerCase().startsWith('wifi:') && b.toLowerCase().startsWith('wifi:')) {
+    const aSsid: string = normalizeSsid(a.substring(5)).toLowerCase();
+    const bSsid: string = normalizeSsid(b.substring(5)).toLowerCase();
+    if (isUnknownWifiSsid(aSsid) && isUnknownWifiSsid(bSsid)) {
+      return true;
+    }
+    return aSsid === bSsid;
+  }
+  return a.toLowerCase() === b.toLowerCase();
 }

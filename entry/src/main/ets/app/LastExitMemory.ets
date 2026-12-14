@@ -142,7 +142,30 @@ export function shouldAutomationOverrideLastExit(lastMode: LastProxyMode,
   if (!hasLastExitMode(lastMode) || !automationEnabled || !explicitWifiRuleMatched) {
     return false;
   }
-  return lastNetworkKey !== currentNetworkKey;
+  return !networkKeysEqual(lastNetworkKey, currentNetworkKey);
+}
+
+/** Compare persisted/live keys without treating SSID case or Unicode form as a network change. */
+export function networkKeysEqual(left: string, right: string): boolean {
+  const a: string = left.trim();
+  const b: string = right.trim();
+  if (a.toLowerCase().startsWith('wifi:') && b.toLowerCase().startsWith('wifi:')) {
+    const aSsid: string = normalizeNetworkSsid(a.substring(5));
+    const bSsid: string = normalizeNetworkSsid(b.substring(5));
+    if (aSsid === '<unknown>' || aSsid === '<unknown ssid>') {
+      return bSsid === '<unknown>' || bSsid === '<unknown ssid>';
+    }
+    return aSsid === bSsid;
+  }
+  return a.toLowerCase() === b.toLowerCase();
+}
+
+function normalizeNetworkSsid(value: string): string {
+  let text: string = value.trim();
+  if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
+    text = text.substring(1, text.length - 1);
+  }
+  return text.trim().normalize('NFC').toLowerCase();
 }
 
 /** Strict parse of the persisted incognito flag ('1' only). */
