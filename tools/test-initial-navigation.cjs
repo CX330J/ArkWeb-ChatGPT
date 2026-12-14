@@ -3,6 +3,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const ts = require(process.argv[2] || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+require.extensions['.ets'] = (module, filename) => {
+  module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+  }).outputText, filename);
+};
+const { shouldReloadOnGateOpen } = require(path.join(__dirname,
+  '../entry/src/main/ets/web/HandoffNavigation.ets'));
 const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/Index.ets'), 'utf8');
 function method(name, visibility = 'private ') {
   const start = source.indexOf('  ' + visibility + name + '(');
@@ -17,7 +24,8 @@ const compiled = ts.transpileModule('class Harness {\n' + methods.join('\n') + '
 }).outputText;
 const gate = { open: false, isOpen() { return this.open; } };
 const Harness = new Function('WebEgressGate', 'url', 'BENCH_PAGE_URL', 'BenchConsoleModifier',
-  compiled + '\nreturn Harness;')(gate, 'https://chatgpt.com', 'resource://rawfile/chatgpt_fluency_bench.html', class {});
+  'shouldReloadOnGateOpen', compiled + '\nreturn Harness;')(gate, 'https://chatgpt.com',
+  'resource://rawfile/chatgpt_fluency_bench.html', class {}, shouldReloadOnGateOpen);
 function fixture() {
   gate.open = false;
   const page = new Harness();

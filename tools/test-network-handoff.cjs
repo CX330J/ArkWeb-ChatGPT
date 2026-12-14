@@ -13,6 +13,7 @@ require.extensions['.ets'] = (module, filename) => {
 const callbacks = {};
 const timers = new Map();
 let timerSeq = 0, nativeBlocks = 0, applied = 0, lastNativeRoute = -1, lastDirectNetwork = 0;
+let lastPauseFlag = null;
 let environment = { netId: 1, bearer: 1, ssid: 'fixture-wifi' };
 const originalTimeout = global.setTimeout;
 const originalClear = global.clearTimeout;
@@ -21,7 +22,13 @@ global.clearTimeout = id => timers.delete(id);
 const log = { info() {}, debug() {}, warn() {}, error() {}, fatal() {} };
 const native = {
   webEgressPort: () => 31999,
-  webEgressBlock: () => { nativeBlocks++; lastNativeRoute = -1; },
+  // The argument distinguishes the PAUSED handoff (`true`) from a hard block
+  // (`undefined`): holding a handoff must never issue the latter.
+  webEgressBlock: paused => {
+    nativeBlocks++;
+    lastPauseFlag = paused === true;
+    lastNativeRoute = -1;
+  },
   webEgressRoute: (port, networkId) => {
     lastNativeRoute = port;
     lastDirectNetwork = networkId;
@@ -67,6 +74,11 @@ const { WebEgressGate } = require(path.join(root, 'proxy/core/WebEgressGate.ets'
 const { NetworkWatcher } = require(path.join(root, 'proxy/core/NetworkWatcher.ets'));
 const { ProxyManagerImpl, shouldWaitForSelectionIdle, shouldCommitAutoSelection } = require(path.join(root, 'proxy/core/ProxyManager.ets'));
 const { ProxyRuntimeState, ProxyMode } = require(path.join(root, 'contracts/ProxyContracts.ets'));
+const {
+  HandoffNavigation, shouldPreserveDocumentAcrossHandoff, shouldPublishWebNetworkOffline,
+  shouldReloadOnGateOpen, shouldShowStartupLoading
+} = require(path.join(root, 'web/HandoffNavigation.ets'));
+const { GateHoldAction, resolveGateHoldAction } = require(path.join(root, 'proxy/core/ProxyRecoveryPolicy.ets'));
 const flush = () => {
   const pending = [...timers.values()];
   timers.clear();
@@ -197,6 +209,81 @@ function cellular() {
     await manager.networkEvaluationTail;
     assert.equal(manager.snapshot.networkTransitionPending, false);
     manager.stopNetworkWatcher();
+  });
+  await test('Wi-Fi direct to cellular boot keeps the ingress paused and retains the loaded document', async () => {
+    // Wi-Fi with proxy intentionally off: the gate is OPEN in DIRECT mode.
+    environment = { netId: 1, bearer: 1, ssid: 'fixture-wifi' };
+    assert.equal(WebEgressGate.open(false, 0, 1), true);
+    assert.equal(WebEgressGate.isOpen(), true);
+    assert.equal(WebEgressGate.isWaitingForRoute(), false);
+    const m = new ProxyManagerImpl(log);
+    m.state = ProxyRuntimeState.IDLE;
+    m.snapshot.state = ProxyRuntimeState.IDLE;
+    m.snapshot.mode = ProxyMode.DIRECT;
+    // The cellular policy boots the proxy: the runtime is STARTING while the
+    // exit is verified, exactly the window that used to hard-block the gate.
+    m.evaluateAndApply = async env => {
+      if (env.transport === 'cellular') {
+        m.state = ProxyRuntimeState.STARTING;
+        m.snapshot.state = ProxyRuntimeState.STARTING;
+      }
+      return { action: 'keep' };
+    };
+    m.startNetworkWatcher();
+    await m.networkEvaluationTail;
+    assert.equal(m.snapshot.state, ProxyRuntimeState.IDLE);
+    const blocksBefore = nativeBlocks;
+    cellular();
+    // The raw transition listener cut + paused BEFORE any debounce/policy work.
+    assert.equal(m.snapshot.networkTransitionPending, true);
+    assert.equal(WebEgressGate.isWaitingForRoute(), true);
+    assert.equal(WebEgressGate.isOpen(), false);
+    assert.equal(nativeBlocks, blocksBefore + 1);
+    assert.equal(lastPauseFlag, true, 'handoff must PAUSE the ingress, not hard-block it');
+    flush();
+    await m.networkEvaluationTail;
+    assert.equal(m.snapshot.state, ProxyRuntimeState.STARTING);
+    assert.equal(m.snapshot.networkTransitionPending, true);
+
+    // The coordinator projection (AppCoordinator.refreshGateView) holds the
+    // pause instead of calling block() while the boot owns the route.
+    assert.equal(resolveGateHoldAction(m.snapshot.networkTransitionPending === true,
+      m.snapshot.state, WebEgressGate.isWaitingForRoute()), GateHoldAction.HOLD);
+    assert.equal(resolveGateHoldAction(false, ProxyRuntimeState.STARTING, false), GateHoldAction.HOLD);
+    assert.equal(resolveGateHoldAction(false, ProxyRuntimeState.RUNNING, true), GateHoldAction.HOLD);
+    assert.equal(resolveGateHoldAction(false, ProxyRuntimeState.RUNNING, false), GateHoldAction.BLOCK);
+    assert.equal(resolveGateHoldAction(false, ProxyRuntimeState.IDLE, false), GateHoldAction.BLOCK);
+    assert.equal(resolveGateHoldAction(false, ProxyRuntimeState.ERROR, true), GateHoldAction.BLOCK);
+    const blocksBeforeHold = nativeBlocks;
+    if (resolveGateHoldAction(m.snapshot.networkTransitionPending === true,
+      m.snapshot.state, WebEgressGate.isWaitingForRoute()) === GateHoldAction.HOLD) {
+      if (!WebEgressGate.isWaitingForRoute()) { WebEgressGate.beginHandoff(); }
+    } else {
+      WebEgressGate.block();
+    }
+    assert.equal(nativeBlocks, blocksBeforeHold, 'holding an already-paused gate issues no extra cut');
+    assert.equal(WebEgressGate.isWaitingForRoute(), true);
+
+    // The loaded conversation is retained in place: no reload is scheduled and
+    // no bogus setNetworkAvailable(false) is emitted while the route is paused.
+    const nav = new HandoffNavigation();
+    const chat = 'https://chatgpt.com/chat/fixture';
+    nav.request(chat, 1);
+    nav.present(chat);
+    assert.equal(nav.hasContent, true);
+    assert.equal(shouldPreserveDocumentAcrossHandoff(nav.hasContent, WebEgressGate.isProtected()), true);
+    assert.equal(shouldReloadOnGateOpen(true, true, nav.hasContent), false);
+    assert.equal(shouldPublishWebNetworkOffline(true, WebEgressGate.isWaitingForRoute()), false);
+    // No full-screen opaque loading mask over a retained, error-free document.
+    assert.equal(shouldShowStartupLoading(false, 0, true, false, true, false, false), false);
+    assert.equal(shouldShowStartupLoading(false, 0, false, false, true, false, false), true);
+
+    // Contrast: a hard block drops the waiting state and would emit the bogus
+    // offline signal / force the destructive path.
+    WebEgressGate.block();
+    assert.equal(WebEgressGate.isWaitingForRoute(), false);
+    assert.equal(shouldPublishWebNetworkOffline(true, WebEgressGate.isWaitingForRoute()), true);
+    m.stopNetworkWatcher();
   });
   await test('old verified flag on a new bearer cannot skip re-verification', async () => {
     const manager = await managerFixture();

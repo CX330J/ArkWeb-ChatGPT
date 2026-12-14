@@ -54,8 +54,12 @@ import {
 /** Callback fired on a confirmed environment change (or forced refresh). */
 export type NetworkEnvironmentListener = (env: NetworkEnvironmentSnapshot) => void;
 
-/** Debounce window for transitions that END online (incl. bearer switches). */
-const ONLINE_DEBOUNCE_MS: number = 120;
+/**
+ * Debounce window for transitions that END online (incl. bearer switches).
+ * 80 ms keeps the confirmed handoff policy fast on a Wi-Fi -> cellular switch
+ * while still coalescing the OS's back-to-back bearer callbacks.
+ */
+const ONLINE_DEBOUNCE_MS: number = 80;
 
 /**
  * Grace window for transitions that END offline. Long enough to swallow the

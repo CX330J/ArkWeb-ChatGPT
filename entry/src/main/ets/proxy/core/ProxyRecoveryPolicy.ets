@@ -88,6 +88,40 @@ export function computeProxyGateView(initialized: boolean, proxyRequired: boolea
   return waiting;
 }
 
+/** What the coordinator must do with the web ingress when the gate is not ready. */
+export enum GateHoldAction {
+  /** No live handoff/boot owns the ingress: hard-block it. */
+  BLOCK = 'block',
+  /**
+   * A network handoff or a boot still owns the route: keep the ingress PAUSED
+   * (fail-closed, zero IP leak) so a retained document can resume without a
+   * full block / reload. A hard block here drops the waiting state and forces
+   * the web host to tear the loaded conversation down.
+   */
+  HOLD = 'hold'
+}
+
+/**
+ * Fail-closed fallback decision for `refreshGateView()` when the gate is not
+ * ready.
+ *
+ * HOLD whenever a live handoff/boot owns the ingress:
+ *  - `networkTransitionPending` — a bearer switch cut + paused the route;
+ *  - `STARTING` — a boot is rebuilding/verifying the route;
+ *  - `RUNNING` + `waitingForRoute` — a hot reload / node switch paused the
+ *    existing route and is about to resume it (no full block, no reload).
+ * Every other state (IDLE / ERROR / STOPPING, or RUNNING with no pause) is a
+ * hard block.
+ */
+export function resolveGateHoldAction(networkTransitionPending: boolean,
+  state: ProxyRuntimeState, waitingForRoute: boolean): GateHoldAction {
+  if (networkTransitionPending || state === ProxyRuntimeState.STARTING) {
+    return GateHoldAction.HOLD;
+  }
+  return state === ProxyRuntimeState.RUNNING && waitingForRoute
+    ? GateHoldAction.HOLD : GateHoldAction.BLOCK;
+}
+
 /**
  * True ONLY for an emergency dead-node failover. Proactive latency upgrades,
  * fast upgrades, far->near promotions, auto-select and manual node switches

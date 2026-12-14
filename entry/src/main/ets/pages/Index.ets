@@ -44,7 +44,7 @@ import { WebMemoryTrimSink } from '../web/WebMemoryTrim';
 // 原生入口（WebEgressGate）在切换时切断传输但保留 DOM；HandoffNavigation 负责
 // 区分"屏幕上仍是旧文档"与"新导航已在途"，让被切断的旧 epoch 错误不会顶掉会话页面。
 import { WebEgressGate } from '../proxy/core/WebEgressGate';
-import { HandoffNavigation } from '../web/HandoffNavigation';
+import { HandoffNavigation, shouldPreserveDocumentAcrossHandoff, shouldPublishWebNetworkOffline, shouldReloadOnGateOpen, shouldShowStartupLoading } from '../web/HandoffNavigation';
 // ===== 冷启动加速（从 ArkWeb-Muse 移植）=====
 // Blankless 首屏快照两阶段协议（get before load / set after load）+ 账号/无痕
 // 隐私隔离；post-gate 精简 CDN 预连接（仅代理门禁验证通过且首屏绘制后）。
@@ -537,15 +537,9 @@ function buildEmptyWebLoadState(): WebLoadState {
 /** Width threshold (vp) below which the Control Hub renders as a bottom sheet. */
 const PHONE_BREAKPOINT_VP: number = 700;
 
-/**
- * 网络切换时是否保留当前文档。
- * 只有"已有可见文档"且"原生入口已接管并能终止每一条 socket"时才保留；
- * 冷启动（还没有文档）或入口未生效时一律不保留。
- */
-export function shouldPreserveDocumentAcrossHandoff(hasVisibleDocument: boolean,
-  protectedIngress: boolean): boolean {
-  return hasVisibleDocument && protectedIngress;
-}
+// 网络切换文档保留/重载/离线提示策略见 HandoffNavigation.ets 的纯函数：
+// 只有"已有可见文档 + 原生入口已接管"才保留；保留成功时绝不重载、绝不在
+// 入口等待新路由期间向网页发布离线错误；保留文档也绝不覆盖全屏加载遮罩。
 
 /** True for main-frame targets that can reach the network through the native ingress. */
 function isHttpOrHttpsUrl(target: string): boolean {
@@ -890,7 +884,8 @@ struct WebComponent {
       }
     }
     // 补发只发生在"没有任何可见文档会被顶掉"的前提下：保留成功、或补发前文档已经可见，都不补发。
-    const shouldReload: boolean = this.needsReloadOnGateOpen && !resumed && !this.handoffNav.hasContent;
+    const shouldReload: boolean = shouldReloadOnGateOpen(this.needsReloadOnGateOpen, resumed,
+      this.handoffNav.hasContent);
     const reloadUrl: string = this.handoffReloadUrl;
     this.needsReloadOnGateOpen = false;
     this.handoffReloadUrl = '';
@@ -922,7 +917,7 @@ struct WebComponent {
       this.needsReloadOnGateOpen = false;
       this.handoffReloadUrl = '';
       console.info('handoff document retained');
-      if (!WebEgressGate.isWaitingForRoute()) {
+      if (shouldPublishWebNetworkOffline(retain, WebEgressGate.isWaitingForRoute())) {
         // 在线/离线事件帮助网页自己的重连逻辑；真正的屏障由原生入口执行，
         // 不是这条面向 JS 的标志。切换等待期间入口会把请求就地挂起，不需要离线错误。
         this.publishWebNetwork(false);
@@ -3181,8 +3176,9 @@ struct WebComponent {
       // 与 ArkWeb-Muse 1:1：收起时是带状态环的 G1/G2 徽章，
       // 第一次点击展开为账号名 + 路由摘要，第二次点击打开 Control Hub。
       // Hub 打开时隐藏浮窗（不压在遮罩上），与参考实现一致。
-      if (!this.benchMode && this.ui.proxyGateError.length === 0 && !this.retainedNetworkDocument &&
-        (!this.ui.proxyGateReady || (!this.firstPaintSeen && !this.showingPreview) || this.dispatchFailed)) {
+      if (shouldShowStartupLoading(this.benchMode, this.ui.proxyGateError.length,
+        this.retainedNetworkDocument, this.ui.proxyGateReady, this.firstPaintSeen,
+        this.showingPreview, this.dispatchFailed)) {
         StartupLoadingView({ dark: this.sysIsDark, topInset: this.topInsetVp(),
           connecting: !this.ui.proxyGateReady, failed: this.dispatchFailed && this.ui.proxyGateReady,
           onRetry: (): void => { this.retryUnpaintedDocument(); },

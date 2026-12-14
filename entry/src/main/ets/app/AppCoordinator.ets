@@ -119,8 +119,10 @@ import {
   computeProxyGateView,
   ConfigApplyAction,
   formatBatchRefreshSummary,
+  GateHoldAction,
   ProxyGateView,
   resolveConfigApplyAction,
+  resolveGateHoldAction,
   shouldRetryEnableAfterFailure
 } from '../proxy/core/ProxyRecoveryPolicy';
 import {
@@ -2373,7 +2375,17 @@ export class AppCoordinator {
         view.statusText = '网络保护入口尚未就绪';
         view.errorText = '已保持阻断，请重试连接';
       }
-    } else if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING || !WebEgressGate.isWaitingForRoute()) {
+    } else if (resolveGateHoldAction(this.proxySnapshot.networkTransitionPending === true,
+      this.proxySnapshot.state, WebEgressGate.isWaitingForRoute()) === GateHoldAction.HOLD) {
+      // A live handoff / boot still owns the route: keep the ingress PAUSED
+      // (fail-closed, zero IP leak) instead of a hard block. `block()` would
+      // clear the waiting state, emit a bogus offline signal and force the
+      // retained document to reload. `beginHandoff()` is idempotent here: an
+      // already-waiting gate is left untouched (no extra epoch bump / cut).
+      if (!WebEgressGate.isWaitingForRoute()) {
+        WebEgressGate.beginHandoff();
+      }
+    } else {
       WebEgressGate.block();
     }
     this.proxyGateReady = view.ready;

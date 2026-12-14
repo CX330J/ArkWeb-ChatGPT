@@ -73,3 +73,58 @@ export class HandoffNavigation {
     this.method = 'GET';
   }
 }
+
+/**
+ * Network-handoff document retention policy (pure).
+ *
+ * Keep the live document ONLY when it is already on screen AND the native
+ * ingress took over every socket (fail-closed). A cold start (no document) or
+ * an ingress that is not installed must never pretend to retain anything.
+ */
+export function shouldPreserveDocumentAcrossHandoff(hasVisibleDocument: boolean,
+  protectedIngress: boolean): boolean {
+  return hasVisibleDocument && protectedIngress;
+}
+
+/**
+ * Gate-open reload policy (pure).
+ *
+ * A retained document resumes in place: its DOM was never destroyed, so a
+ * reload would only throw away the conversation / stream that survived the
+ * handoff. Only an unpainted, cut navigation that has no visible document to
+ * protect is replayed.
+ */
+export function shouldReloadOnGateOpen(needsReload: boolean, retainedDocument: boolean,
+  hasVisibleDocument: boolean): boolean {
+  return needsReload && !retainedDocument && !hasVisibleDocument;
+}
+
+/**
+ * Web-side offline signal policy (pure).
+ *
+ * While the native ingress is WAITING for a new route it already suspends every
+ * request in place, so publishing `setNetworkAvailable(false)` to the page is
+ * both unnecessary and harmful (the page may abort its in-flight stream). Only
+ * a retained document whose route is no longer waiting gets the offline hint.
+ */
+export function shouldPublishWebNetworkOffline(retainedDocument: boolean,
+  waitingForRoute: boolean): boolean {
+  return retainedDocument && !waitingForRoute;
+}
+
+/**
+ * Startup loading overlay admission policy (pure).
+ *
+ * A retained (already loaded) document must NEVER be covered by the opaque
+ * full-screen `StartupLoadingView` while there is no gate error: the loaded
+ * conversation stays visible through the whole handoff. `benchMode` and a real
+ * gate error have their own surfaces and never use this overlay either.
+ */
+export function shouldShowStartupLoading(benchMode: boolean, gateErrorLength: number,
+  retainedDocument: boolean, proxyGateReady: boolean, firstPaintSeen: boolean,
+  showingPreview: boolean, dispatchFailed: boolean): boolean {
+  if (benchMode || gateErrorLength > 0 || retainedDocument) {
+    return false;
+  }
+  return !proxyGateReady || (!firstPaintSeen && !showingPreview) || dispatchFailed;
+}
