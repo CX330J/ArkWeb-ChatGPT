@@ -232,7 +232,9 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 入口处再挡一次浮层子树（P0-3）：observer 已经过滤，这里兜住 fullScan / 未来
   // 新增调用路径，保证任何扫描都不会走进 popover / dialog / composer。
   // 侧栏同理：扫描入口直接返回，nav/aside 下的任何节点都不会被登记。
-  + 'function scan(root){if(root.nodeType!==1)return;'
+  // Mutation records and an older scan batch can both contain nodes that have
+  // since been removed by SPA navigation. Never enroll their descendants.
+  + 'function scan(root){if(root.nodeType!==1||!root.isConnected)return;'
   + 'if(root.closest&&root.closest(OVERLAY_SEL))return;'
   + 'if(root.closest&&root.closest(SIDEBAR_SEL))return;'
   + 'if(root.matches(selector)){enroll(root,isGeneralEl(root));return;}'
