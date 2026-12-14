@@ -548,6 +548,24 @@ void BlockLocked(Gate &gate)
         close(pending);
     }
 }
+void PauseWatchdog()
+{
+    Gate &gate = State();
+    std::unique_lock<std::mutex> lock(gate.mutex);
+    while (true) {
+        gate.routeChanged.wait(lock, [&] { return gate.pausedProxyPort > 0; });
+        while (gate.pausedProxyPort > 0) {
+            const int64_t remaining = gate.resumeBy - NowMs();
+            if (remaining <= 0) {
+                BlockLocked(gate);
+                break;
+            }
+            gate.routeChanged.wait_for(lock, std::chrono::milliseconds(remaining), [&] {
+                return gate.pausedProxyPort <= 0;
+            });
+        }
+    }
+}
 } // namespace
 
 int EnsureWebEgressGate()
@@ -577,6 +595,7 @@ int EnsureWebEgressGate()
     }
     try {
         std::thread(AcceptLoop, fd).detach();
+        std::thread(PauseWatchdog).detach();
     } catch (...) {
         close(fd);
         return 0;
@@ -595,6 +614,7 @@ void BlockWebEgressGate(bool handoff)
         gate.resumeBy = NowMs() + HANDOFF_WAIT_MS;
         gate.route.upstreamPort = -1;
         gate.waitingForRoute = true;
+        gate.routeChanged.notify_all();
         return;
     }
     BlockLocked(gate);
