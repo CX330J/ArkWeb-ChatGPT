@@ -192,6 +192,11 @@ const FAST_BOOT_MIN_REMAINING_MS = 400;
  * other proven routes behind it.
  */
 export const FAST_BOOT_TOP_GOOD_MAX: number = 4;
+/** Hard ceiling for live node/host bookkeeping, independent of input size. */
+export const STICKY_MAX_TRACKED_NODES: number = 256;
+export const STICKY_MAX_TRACKED_HOSTS: number = 256;
+/** History policy may be tuned, but never retain an unbounded per-node sample list. */
+export const STICKY_MAX_HISTORY_PER_NODE: number = 120;
 
 /**
  * Fast-pack size of the `targetSuccesses === 1` boot head start.
@@ -867,6 +872,12 @@ export class StickyHealthController {
     for (const name of this.farPool) {
       known.add(name);
     }
+    const knownHosts: Set<string> = new Set<string>();
+    this.topology.forEach((meta: NodeTopologyMeta) => {
+      if (meta.frontHost !== 'unknown') {
+        knownHosts.add(meta.frontHost);
+      }
+    });
     // P2-PROXY-16: an observed active that vanished from the new topology
     // must be cleared — otherwise failover keeps excluding a ghost node and
     // `getActiveNode()` reports a route that no longer exists.
@@ -880,11 +891,27 @@ export class StickyHealthController {
     this.pruneMapToKnown(this.abandoned, known);
     this.pruneMapToKnown(this.quarantine, known);
     this.pruneMapToKnown(this.backoffUntil, known);
+    this.pruneMapToKnown(this.hostState, knownHosts);
+    this.pruneMapToLimit(this.history, STICKY_MAX_TRACKED_NODES);
+    this.pruneMapToLimit(this.nodeState, STICKY_MAX_TRACKED_NODES);
+    this.pruneMapToLimit(this.hostState, STICKY_MAX_TRACKED_HOSTS);
+    this.pruneMapToLimit(this.abandoned, STICKY_MAX_TRACKED_NODES);
+    this.pruneMapToLimit(this.quarantine, STICKY_MAX_TRACKED_NODES);
+    this.pruneMapToLimit(this.backoffUntil, STICKY_MAX_TRACKED_NODES);
+    const liveLastGood: Array<string> = [];
+    for (const name of this.lastGoodNodes) {
+      if (known.has(name)) {
+        liveLastGood.push(name);
+      }
+    }
+    this.lastGoodNodes = liveLastGood;
+    this.syncLastGoodNode();
   }
 
   private registerPool(nodes: Array<NodeTopologyMeta>, tier: PoolTier, target: Array<string>): void {
     for (const node of nodes) {
-      if (node.name.length === 0 || this.topology.has(node.name)) {
+      if (node.name.length === 0 || this.topology.has(node.name) ||
+        this.topology.size >= STICKY_MAX_TRACKED_NODES) {
         continue;
       }
       const frontHost: string = node.frontHost.length > 0 ? node.frontHost : 'unknown';
@@ -904,6 +931,19 @@ export class StickyHealthController {
     const stale: Array<string> = [];
     map.forEach((value: T, key: string): void => {
       if (!known.has(key)) {
+        stale.push(key);
+      }
+    });
+    for (const key of stale) {
+      map.delete(key);
+    }
+  }
+
+  /** Map insertion order makes oldest-first eviction deterministic. */
+  private pruneMapToLimit<T>(map: Map<string, T>, limit: number): void {
+    const stale: Array<string> = [];
+    map.forEach((value: T, key: string) => {
+      if (map.size - stale.length > limit) {
         stale.push(key);
       }
     });
@@ -1284,8 +1324,13 @@ export class StickyHealthController {
       delayMs: success ? delayMs : null
     };
     rows.push(sample);
-    const start: number = Math.max(rows.length - this.policy.historyMax, 0);
+    const requestedHistoryLimit: number = Number.isFinite(this.policy.historyMax)
+      ? Math.floor(this.policy.historyMax) : DEFAULT_MOBILE_STICKY_POLICY.historyMax;
+    const historyLimit: number = Math.max(1, Math.min(STICKY_MAX_HISTORY_PER_NODE,
+      requestedHistoryLimit));
+    const start: number = Math.max(rows.length - historyLimit, 0);
     this.history.set(nodeName, rows.slice(start));
+    this.pruneMapToLimit(this.history, STICKY_MAX_TRACKED_NODES);
 
     this.updateNodeReputation(nodeName, success, atSec);
     // Remember the ACTIVE route for the NEXT cold start. A standby /
@@ -1324,6 +1369,7 @@ export class StickyHealthController {
       this.backoffUntil.set(nodeName, atSec + this.backoffSecondsFor(state.failStreak));
     }
     this.nodeState.set(nodeName, state);
+    this.pruneMapToLimit(this.nodeState, STICKY_MAX_TRACKED_NODES);
   }
 
   private updateHostReputation(host: string, success: boolean, atSec: number): void {
@@ -1348,6 +1394,7 @@ export class StickyHealthController {
       state.lastFailureAt = atSec;
     }
     this.hostState.set(host, state);
+    this.pruneMapToLimit(this.hostState, STICKY_MAX_TRACKED_HOSTS);
   }
 
   // --------------------------------------------------------------------------
@@ -3457,6 +3504,9 @@ export class StickyHealthController {
     this.hostState.clear();
     this.abandoned.clear();
     this.quarantine.clear();
+    this.backoffUntil.clear();
+    this.history.clear();
+    this.delayRevision++;
     // A restored last-good pack only primes the next boot race; it is never
     // trusted as an active selection until a probe verifies it again. Legacy
     // blobs carry only the single `lastGoodNode`: restore it as a 1-entry
@@ -3487,6 +3537,7 @@ export class StickyHealthController {
         lastFailureAt: this.safeTimestamp(entry.lastFailureAt)
       };
       this.nodeState.set(name, state);
+      this.pruneMapToLimit(this.nodeState, STICKY_MAX_TRACKED_NODES);
     }
 
     const hostEntries: Array<StickyPersistedHostState> = parsed.hostState !== undefined &&
@@ -3507,10 +3558,13 @@ export class StickyHealthController {
         lastOkAt: this.safeTimestamp(entry.lastOkAt)
       };
       this.hostState.set(host, state);
+      this.pruneMapToLimit(this.hostState, STICKY_MAX_TRACKED_HOSTS);
     }
 
     this.importTimestamps(parsed.abandoned, this.abandoned);
     this.importTimestamps(parsed.quarantine, this.quarantine);
+    this.pruneMapToLimit(this.abandoned, STICKY_MAX_TRACKED_NODES);
+    this.pruneMapToLimit(this.quarantine, STICKY_MAX_TRACKED_NODES);
 
     const nowSec: number = this.now();
     const savedSwitch: number = this.safeTimestamp(parsed.lastSwitchAt);
