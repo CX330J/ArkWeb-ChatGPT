@@ -10,8 +10,8 @@
  *     recent history; one lucky probe is never enough.
  *   * Proactive (latency) switching is seamless: a verified, proven candidate
  *     that is meaningfully faster than a degraded active (>= 60 ms and
- *     >= 20%), OR dramatically faster than a healthy active (>= 100 ms and
- *     >= 30%), is adopted without dropping connections. Anti-thrash comes
+ *     >= 20%), OR dramatically faster than a healthy active (>= 80 ms and
+ *     >= 25%), is adopted without dropping connections. Anti-thrash comes
  *     from the cooldown + verification gates, not from a frozen route.
  *   * Every switch starts a cooldown; the node we left is temporarily
  *     abandoned and, after an emergency failure switch, quarantined.
@@ -115,6 +115,20 @@ export const STICKY_ACTION_PROACTIVE_DEFERRED = 'proactive-deferred';
 export const STICKY_ACTION_PROACTIVE_UNPROVEN = 'proactive-unproven';
 export const STICKY_ACTION_NO_CANDIDATE = 'no-candidate';
 export const STICKY_ACTION_SKIPPED = 'skipped';
+
+/**
+ * Dramatic-upgrade cooldown acceleration (healthy active node).
+ *
+ * A clean candidate that beats the current active by at least 150 ms AND a
+ * 40% composite-score advantage is a user-visible latency win, so it may be
+ * adopted after the accelerated 60 s gate instead of the full proactive
+ * cooldown (180 s by default, up to 300 s). The accelerated gate is floored
+ * at `emergencyMinGapSec` so two switches can never stack closer than the
+ * emergency anti-thrash gap.
+ */
+export const DRAMATIC_UPGRADE_MIN_ADVANTAGE_MS: number = 150;
+export const DRAMATIC_UPGRADE_MIN_ADVANTAGE_RATIO: number = 0.40;
+export const DRAMATIC_UPGRADE_COOLDOWN_SEC: number = 60;
 
 /**
  * Hop attribution tokens surfaced on every tick. They mirror the router
@@ -393,9 +407,9 @@ export const DEFAULT_MOBILE_STICKY_POLICY: StickyHealthPolicy = {
   proactiveMinAdvantageRatio: 0.20,
   proactiveDegradedMedianMs: 280,
   proactiveDegradedSuccess: 0.85,
-  fastUpgradeMinAdvantageMs: 100,
-  fastUpgradeMinAdvantageRatio: 0.30,
-  fastUpgradeMinSamples: 3,
+  fastUpgradeMinAdvantageMs: 80,
+  fastUpgradeMinAdvantageRatio: 0.25,
+  fastUpgradeMinSamples: 2,
   // Mobile adaptation: a far -> near promotion is the single most important
   // recovery action (the landing exit is already in the US, so staying on a
   // US transit is pure added latency). Two samples at 85% are enough.
@@ -2942,8 +2956,13 @@ export class StickyHealthController {
    * failing nodes:
    *  1. degraded active (median >= 280 ms or success < 0.85): a proven,
    *     independent-host candidate with >= 60 ms AND >= 20% advantage;
-   *  2. healthy active: a proven candidate with >= 3 samples, success
-   *     >= 0.85 and a >= 100 ms AND >= 30% advantage (fast upgrade).
+   *  2. healthy active: a proven candidate with >= 2 samples, success
+   *     >= 0.85 and a >= 80 ms AND >= 25% advantage (fast upgrade).
+   *
+   * A DRAMATIC fast upgrade (>= 150 ms AND >= 40% composite-score advantage)
+   * uses the accelerated `min(proactiveCooldownSec, 60 s)` gate instead of the
+   * full proactive cooldown, so a user-visible latency collapse is adopted
+   * within a minute while the emergency gap (§30 s) still prevents thrash.
    *
    * A FAR -> NEAR promotion is evaluated FIRST whenever the active tier is
    * FAR, and only waits for `emergencyMinGapSec` (never the full proactive
@@ -3010,11 +3029,22 @@ export class StickyHealthController {
       return none;
     }
 
-    if (!this.promotionSwitchAllowed(promotion)) {
+    // Dramatic-upgrade detection uses the PRE-verification stats: the gate is
+    // about the advantage that motivated this pass. `verifyCandidate()` still
+    // runs its full multi-probe confirmation below and can veto the switch.
+    let dramaticUpgrade: boolean = false;
+    if (!promotion) {
+      const gateCurrent: NodeHealthStats | null = this.computeStats(activeName);
+      const gateCandidate: NodeHealthStats | null = this.computeStats(candidate);
+      if (gateCurrent !== null && gateCandidate !== null) {
+        dramaticUpgrade = this.isDramaticUpgrade(gateCurrent, gateCandidate);
+      }
+    }
+
+    if (!this.promotionSwitchAllowed(promotion, dramaticUpgrade)) {
       const deferred: StickyTickDecision = this.baseDecision(STICKY_ACTION_PROACTIVE_DEFERRED, STICKY_PROBE_FAIL);
       const elapsed: number = this.now() - this.lastSwitchAt;
-      const gateSec: number = promotion && this.activeTier === PoolTier.FAR
-        ? this.policy.emergencyMinGapSec : this.policy.proactiveCooldownSec;
+      const gateSec: number = this.proactiveGateSec(promotion, dramaticUpgrade);
       deferred.reason = reason;
       deferred.detail = 'switch deferred: cooldown remaining=' +
         Math.max(gateSec - elapsed, 0).toString() + 's';
@@ -3175,7 +3205,7 @@ export class StickyHealthController {
   /**
    * Healthy-active fast-upgrade path: even a healthy active is upgraded
    * seamlessly when a proven candidate is dramatically faster
-   * (>= 100 ms AND >= 30% composite advantage).
+   * (>= 80 ms AND >= 25% composite advantage).
    */
   private findFastUpgradeCandidate(): string {
     if (this.activeTier === null) {
@@ -3240,6 +3270,42 @@ export class StickyHealthController {
   }
 
   /**
+   * True when a candidate is a DRAMATIC upgrade over the current active:
+   * >= `DRAMATIC_UPGRADE_MIN_ADVANTAGE_MS` AND
+   * >= `DRAMATIC_UPGRADE_MIN_ADVANTAGE_RATIO` composite-score advantage.
+   * Score is lower-is-better, so the advantage is `current - candidate`.
+   */
+  private isDramaticUpgrade(current: NodeHealthStats, candidate: NodeHealthStats): boolean {
+    const advantageMs: number = current.score - candidate.score;
+    if (advantageMs < DRAMATIC_UPGRADE_MIN_ADVANTAGE_MS) {
+      return false;
+    }
+    if (current.score <= 0) {
+      return false;
+    }
+    return advantageMs / current.score >= DRAMATIC_UPGRADE_MIN_ADVANTAGE_RATIO;
+  }
+
+  /**
+   * Cooldown (seconds) for one proactive pass.
+   *
+   * Priority: FAR -> NEAR promotion (emergency gap) > dramatic upgrade
+   * (accelerated gate, floored at the emergency gap) > full proactive
+   * cooldown.
+   */
+  private proactiveGateSec(promotion: boolean, dramaticUpgrade: boolean): number {
+    if (promotion && this.activeTier === PoolTier.FAR) {
+      return this.policy.emergencyMinGapSec;
+    }
+    if (dramaticUpgrade) {
+      const accelerated: number = Math.min(this.policy.proactiveCooldownSec,
+        DRAMATIC_UPGRADE_COOLDOWN_SEC);
+      return Math.max(this.policy.emergencyMinGapSec, accelerated);
+    }
+    return this.policy.proactiveCooldownSec;
+  }
+
+  /**
    * Switch gate for a promotion / proactive pass.
    *
    * A FAR -> NEAR promotion is the phone's escape from a US transit node and
@@ -3247,13 +3313,13 @@ export class StickyHealthController {
    * shorter) emergency gap instead of the full 180 s proactive cooldown.
    * Without this the phone stayed stuck on a US transit for up to 30 minutes
    * after HK/JP/SG recovered.
+   *
+   * A dramatic healthy-active upgrade waits only
+   * `min(proactiveCooldownSec, 60 s)` (never below `emergencyMinGapSec`).
    */
-  private promotionSwitchAllowed(promotion: boolean): boolean {
+  private promotionSwitchAllowed(promotion: boolean, dramaticUpgrade: boolean = false): boolean {
     const elapsed: number = this.now() - this.lastSwitchAt;
-    if (promotion && this.activeTier === PoolTier.FAR) {
-      return elapsed >= this.policy.emergencyMinGapSec;
-    }
-    return elapsed >= this.policy.proactiveCooldownSec;
+    return elapsed >= this.proactiveGateSec(promotion, dramaticUpgrade);
   }
 
   private applySwitch(nodeName: string, tier: PoolTier, emergency: boolean): void {

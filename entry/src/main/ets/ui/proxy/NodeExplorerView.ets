@@ -144,7 +144,7 @@ const SEARCH_DEBOUNCE_MS: number = 100;
 /** Safety window before an un-echoed optimistic selection is retired (ms). */
 const OPTIMISTIC_ACTIVE_TIMEOUT_MS: number = 2000;
 
-/** 120 Hz interpolation windows for chips and the timed-out drawer. */
+/** 120 Hz interpolation windows for chips and collapsible drawers. */
 const CHIP_ANIM_MS: number = 140;
 const DRAWER_ANIM_MS: number = 180;
 
@@ -787,13 +787,13 @@ export struct NodeExplorerView {
         : ProxyUiColors.chipRestText(this.darkMode))
       .backgroundColor(this.countryKey === bucket.key
         ? ProxyUiColors.chipSelected(this.darkMode) : ProxyUiColors.chipRest(this.darkMode))
-      .borderRadius(8)
-      .height(30)
+      .borderRadius(9)
+      .height(32)
       .padding({ left: 12, right: 12 })
       .maxLines(1)
       .textAlign(TextAlign.Center)
-      // 30vp visual, 36vp vertical touch band (the strip below is 36vp).
-      .responseRegion({ x: 0, y: 0, width: '100%', height: 36 })
+      // 32vp visual, 38vp vertical touch band (the strip below is 38vp).
+      .responseRegion({ x: 0, y: 0, width: '100%', height: 38 })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .accessibilityText('地区筛选 ' + bucket.label
         + (this.countryKey === bucket.key ? '，已选中' : '，未选中'))
@@ -905,9 +905,12 @@ export struct NodeExplorerView {
   }
 
   /**
-   * Compact node card (~50vp). Height is driven by padding + minHeight only:
+   * Compact node card (~54vp). Height is driven by padding + minHeight only:
    * a `.height('100%')` anywhere inside would resolve against the unbounded
    * parent Scroll viewport and inflate every row to full-screen height.
+   *
+   * Visual hierarchy: node name (13fp) → subtitle badges/tags (11fp) →
+   * semantic latency pill (tinted, never a flat gray chip) + compact 测.
    */
   @Builder
   nodeRow(node: ProxyNode, badge: NodeRegionBadge) {
@@ -916,7 +919,7 @@ export struct NodeExplorerView {
       // This whole area is the "select node" target. It is a SEPARATE sibling
       // of the 测 button, so tapping 测 can never bubble into onSelectNode.
       Row({ space: 10 }) {
-        Column({ space: 2 }) {
+        Column({ space: 3 }) {
           Row({ space: 6 }) {
             // A node name that already carries its flag (e.g. `🇯🇵AWS日本09`)
             // must not get a second, separate flag badge in front of it.
@@ -960,6 +963,20 @@ export struct NodeExplorerView {
           .width('100%')
 
           Row({ space: 6 }) {
+            if (this.isRowActive(node.name)) {
+              Text('当前')
+                // Badge tier (11fp).
+                .fontSize(FONT_BADGE)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(ProxyUiColors.success(this.darkMode))
+                // The active row itself is successSoft; the badge uses the
+                // card surface so it still reads as a distinct chip.
+                .backgroundColor(ProxyUiColors.card(this.darkMode))
+                .borderRadius(5)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                .maxLines(1)
+                .accessibilityText('当前出口节点')
+            }
             if (this.showPoolBadges()) {
               Text(this.isChainedEligible(node.name) ? '池内' : '池外')
                 .fontSize(FONT_CAPTION)
@@ -991,8 +1008,8 @@ export struct NodeExplorerView {
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
-        // Right: purity chip + subtle latency dot. The active row is marked
-        // by the green frame around the whole card (no checkmark glyph).
+        // Right: purity chip + semantic latency pill. The active row is
+        // marked by the green frame AND the `当前` badge (no checkmark glyph).
         Row({ space: 6 }) {
           if (this.purityFor(node.name) >= 0) {
             // Honest label: this is the composite score, not a purity figure.
@@ -1007,24 +1024,26 @@ export struct NodeExplorerView {
               .padding({ left: 6, right: 6, top: 2, bottom: 2 })
           }
 
+          // Semantic latency pill: green <250ms, amber 250–600ms, red >600ms,
+          // neutral untested / timeout (never a flat gray "unknown" chip for a
+          // measured fast node).
           Row({ space: 4 }) {
             Circle()
               .width(6)
               .height(6)
-              .fill(latencyDotColor(node.delayMs, this.darkMode))
+              .fill(latencyPillDot(node.delayMs, this.darkMode))
             Text(formatDelayText(node.delayMs))
               // Latency badge tier (11fp).
               .fontSize(FONT_BADGE)
               .fontWeight(FontWeight.Medium)
-              .fontColor(node.delayMs > 0 ? ProxyUiColors.textSecondary(this.darkMode)
-                : (node.delayMs === 0 ? ProxyUiColors.danger(this.darkMode)
-                  : ProxyUiColors.textTertiary(this.darkMode)))
+              .fontColor(latencyPillInk(node.delayMs, this.darkMode))
               .maxLines(1)
           }
-          .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+          .padding({ left: 7, right: 8, top: 3, bottom: 3 })
           .borderRadius(8)
-          .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+          .backgroundColor(latencyPillBackground(node.delayMs, this.darkMode))
           .alignItems(VerticalAlign.Center)
+          .accessibilityText('延迟 ' + formatDelayText(node.delayMs))
         }
         .alignItems(VerticalAlign.Center)
       }
@@ -1045,7 +1064,7 @@ export struct NodeExplorerView {
         .fontWeight(FontWeight.Medium)
         .fontColor(ProxyUiColors.primary(this.darkMode))
         .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-        .borderRadius(8)
+        .borderRadius(9)
         .width(40)
         .height(30)
         .padding({ left: 0, right: 0 })
@@ -1060,10 +1079,10 @@ export struct NodeExplorerView {
           + (this.pingingNodeName === node.name ? '，测速中' : ''))
     }
     .width('100%')
-    .constraintSize({ minHeight: 50 })
-    .padding({ left: 10, right: 8, top: 8, bottom: 8 })
+    .constraintSize({ minHeight: 54 })
+    .padding({ left: 12, right: 8, top: 9, bottom: 9 })
     .alignItems(VerticalAlign.Center)
-    .borderRadius(10)
+    .borderRadius(12)
     // Active selection is a crisp green frame + soft green tint ONLY — the
     // old checkmark glyph was redundant and stole horizontal space.
     .backgroundColor(this.isRowActive(node.name)
@@ -1076,21 +1095,52 @@ export struct NodeExplorerView {
   }
 
   build() {
-    Column({ space: 8 }) {
+    Column({ space: 0 }) {
       Row({ space: 8 }) {
-        Text('节点列表 · ' + this.nodes.length.toString())
+        Text('节点列表')
           .fontSize(FONT_SECTION)
           .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
-          .layoutWeight(1)
-        Text(this.expanded ? '收起 ▴' : '展开 ▾')
-          .fontSize(FONT_CONTROL)
+          .maxLines(1)
+        Text(this.nodes.length.toString())
+          // Count badge tier (11fp).
+          .fontSize(FONT_BADGE)
+          .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
+          .borderRadius(8)
+          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+          .maxLines(1)
+        Text(this.isChainedMode && this.chainedEligibleNames.length > 0
+          ? '池内 ' + this.chainedEligibleNames.length.toString()
+          : '筛选后 ' + this.resultCount.toString())
+          // Status description tier (11fp caption).
+          .fontSize(FONT_CAPTION)
+          .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+          .maxLines(1)
+          .textAlign(TextAlign.End)
+          .layoutWeight(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.expanded ? '收起 ▴' : '展开 ▾')
+          // Compact inline action tier (12fp control).
+          .fontSize(FONT_CONTROL)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.primary(this.darkMode))
+          .maxLines(1)
       }
       .width('100%')
       .constraintSize({ minHeight: 44 })
+      .alignItems(VerticalAlign.Center)
+      // Press feedback lands on touch-down; the drawer flips on the same tap
+      // frame inside the 120 Hz animator (same recipe as 自动优选巡检).
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+      .onClick(() => {
+        animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
+          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+            this.expanded = !this.expanded;
+          });
+      })
       .accessibilityText((this.expanded ? '收起' : '展开') + '节点列表，共' + this.nodes.length.toString() + '个节点')
-      .onClick(() => { this.expanded = !this.expanded; })
       if (this.expanded) {
         this.explorerContent()
       }
@@ -1100,44 +1150,69 @@ export struct NodeExplorerView {
 
   @Builder
   explorerContent() {
-    Column({ space: 8 }) {
+    Column({ space: 10 }) {
+      // Subtle hairline separating the always-visible header from the
+      // expanded toolbar/list body.
+      Divider()
+        .color(ProxyUiColors.divider(this.darkMode))
+        .strokeWidth(0.5)
+        .width('100%')
+
       Row({ space: 8 }) {
-        Text(this.isChainedMode ? '池内 ' + this.chainedEligibleNames.length.toString() + ' · 按延迟排序' : '按延迟排序')
-          .fontSize(FONT_CAPTION)
-          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-          .layoutWeight(1)
-        Text('仅看可用')
-          // Toggle label tier (12fp control).
+        Text(this.isChainedMode
+          ? '池内 ' + this.chainedEligibleNames.length.toString() + ' · 按延迟排序'
+          : '按延迟排序')
+          // Toolbar title tier (12fp control).
           .fontSize(FONT_CONTROL)
+          .fontWeight(FontWeight.Medium)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-          // Generous tap target: the whole label toggles, not just the switch.
-          .padding({ top: 6, bottom: 6, left: 4, right: 2 })
-          // Label-only control: guarantee the 36vp minimum touch band.
-          .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-          .onClick(() => {
-            animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-              curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-                this.availableOnly = !this.availableOnly;
-              });
-          })
-          .accessibilityText('仅看可用' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
-        Toggle({ type: ToggleType.Switch, isOn: this.availableOnly })
-          // Native Switch is 36x20vp; extend to the 36vp touch band.
-          .responseRegion({ x: 0, y: -8, width: 36, height: 36 })
-          .accessibilityText('仅看可用开关' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
-          .onChange((on: boolean) => {
-            // Echo guard: a snapshot re-render may deliver the same value back.
-            if (on !== this.availableOnly) {
+          .maxLines(1)
+          .layoutWeight(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+        // Compact availability pill: label + switch read as ONE control so the
+        // toolbar keeps a clean, breathable right edge.
+        Row({ space: 2 }) {
+          Text('仅看可用')
+            // Toggle label tier (12fp control).
+            .fontSize(FONT_CONTROL)
+            .fontWeight(this.availableOnly ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.availableOnly ? ProxyUiColors.primary(this.darkMode)
+              : ProxyUiColors.textSecondary(this.darkMode))
+            // Generous tap target: the whole label toggles, not just the switch.
+            .padding({ top: 5, bottom: 5, left: 6, right: 2 })
+            // Label-only control: guarantee the 36vp minimum touch band.
+            .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+            .onClick(() => {
               animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
                 curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-                  this.availableOnly = on;
+                  this.availableOnly = !this.availableOnly;
                 });
-            }
-          })
+            })
+            .accessibilityText('仅看可用' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
+          Toggle({ type: ToggleType.Switch, isOn: this.availableOnly })
+            // Native Switch is 36x20vp; extend to the 36vp touch band.
+            .responseRegion({ x: 0, y: -8, width: 36, height: 36 })
+            .accessibilityText('仅看可用开关' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
+            .onChange((on: boolean) => {
+              // Echo guard: a snapshot re-render may deliver the same value back.
+              if (on !== this.availableOnly) {
+                animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
+                  curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                    this.availableOnly = on;
+                  });
+              }
+            })
+        }
+        .constraintSize({ minHeight: 34 })
+        .padding({ left: 4, right: 3 })
+        .borderRadius(17)
+        .backgroundColor(this.availableOnly ? ProxyUiColors.primarySoft(this.darkMode)
+          : ProxyUiColors.chipRest(this.darkMode))
+        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      // minHeight (not a fixed height) so the native Switch is never clipped.
       .constraintSize({ minHeight: 38 })
       .alignItems(VerticalAlign.Center)
 
@@ -1147,11 +1222,12 @@ export struct NodeExplorerView {
         TextInput({ placeholder: '搜索节点名 / 地区 / 协议...', text: this.searchText })
           // Search input text tier (13fp body-sm).
           .fontSize(FONT_BODY_SM)
-          .height(34)
+          .height(38)
           .layoutWeight(1)
           .backgroundColor(ProxyUiColors.field(this.darkMode))
           .fontColor(ProxyUiColors.text(this.darkMode))
-          .borderRadius(9)
+          .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
+          .borderRadius(10)
           .accessibilityText('搜索节点')
           .onChange((value: string) => {
             this.searchText = value;
@@ -1163,12 +1239,12 @@ export struct NodeExplorerView {
             .fontSize(FONT_CONTROL)
             .fontColor(ProxyUiColors.textSecondary(this.darkMode))
             .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
-            .borderRadius(9)
-            .width(34)
-            .height(34)
+            .borderRadius(10)
+            .width(38)
+            .height(38)
             .padding(0)
-            // 34vp visual, 36vp minimum touch target.
-            .responseRegion({ x: -1, y: -1, width: 36, height: 36 })
+            // 38vp visual, 44vp minimum touch target.
+            .responseRegion({ x: -3, y: -3, width: 44, height: 44 })
             .stateEffect(true)
             .onClick(() => {
               // Clear instantly — no debounce delay for an explicit reset.
@@ -1200,8 +1276,8 @@ export struct NodeExplorerView {
       // strip (API 26 defaults to 0.75).
       .friction(0.6)
       .align(Alignment.Start)
-      // 36vp strip = the pills' minimum touch band, zero layout shift.
-      .height(36)
+      // 38vp strip = the pills' minimum touch band, zero layout shift.
+      .height(38)
       .width('100%')
 
       // Alive rows are latency-first; timed-out rows live in the drawer below.
@@ -1316,7 +1392,13 @@ export struct NodeExplorerView {
       }
     }
     .width('100%')
+    .padding({ top: 2 })
     .alignItems(HorizontalAlign.Start)
+    .transition(TransitionEffect.OPACITY.animation({
+      duration: DRAWER_ANIM_MS,
+      curve: curves.responsiveSpringMotion(0.3, 0.9),
+      expectedFrameRateRange: FRAME_RATE_120HZ
+    }))
   }
 }
 
@@ -1334,21 +1416,40 @@ export function nodeBadgePrefix(nodeName: string): string {
 }
 
 /**
- * Subtle latency dot: `<150ms` green, `<350ms` amber, `>=350ms` orange,
- * timeout (0) red, never-measured (<0) neutral gray.
+ * Semantic latency pill ink: green `<250ms`, amber `250–600ms`, red `>600ms`.
+ * Untested (`<0`) and timeout (`0`) are neutral: they carry no speed signal.
  */
-function latencyDotColor(delayMs: number, dark: boolean): string {
-  if (delayMs < 0) {
-    return ProxyUiColors.neutralDot(dark);
+function latencyPillInk(delayMs: number, dark: boolean): string {
+  if (delayMs <= 0) {
+    return ProxyUiColors.textTertiary(dark);
   }
-  if (delayMs === 0) {
-    return ProxyUiColors.danger(dark);
-  }
-  if (delayMs < 150) {
+  if (delayMs < 250) {
     return ProxyUiColors.success(dark);
   }
-  if (delayMs < 350) {
+  if (delayMs <= 600) {
     return ProxyUiColors.warn(dark);
   }
-  return dark ? '#FB923C' : '#EA580C';
+  return ProxyUiColors.danger(dark);
+}
+
+/** Soft tinted background matching the semantic latency ink. */
+function latencyPillBackground(delayMs: number, dark: boolean): string {
+  if (delayMs <= 0) {
+    return ProxyUiColors.chipRest(dark);
+  }
+  if (delayMs < 250) {
+    return ProxyUiColors.successSoft(dark);
+  }
+  if (delayMs <= 600) {
+    return ProxyUiColors.warnSoft(dark);
+  }
+  return ProxyUiColors.dangerSoft(dark);
+}
+
+/** Leading status dot ink: neutral for untested/timeout, semantic otherwise. */
+function latencyPillDot(delayMs: number, dark: boolean): string {
+  if (delayMs <= 0) {
+    return ProxyUiColors.neutralDot(dark);
+  }
+  return latencyPillInk(delayMs, dark);
 }

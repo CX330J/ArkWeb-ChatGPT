@@ -67,6 +67,12 @@ export interface UiNetworkAutomationState {
   offlineAction: UiNetworkAutoAction;
   ssidRules: Array<UiWifiSsidRule>;
   lastDecisionText: string;
+  /**
+   * True when the current network is under an active manual override, so the
+   * rule that WOULD match is intentionally paused until the user taps
+   * `立即执行一次` or changes network.
+   */
+  suppressedByManualOverride: boolean;
 }
 
 /** One smart-screening winner shown inside the 智能筛选 card (Top 3). */

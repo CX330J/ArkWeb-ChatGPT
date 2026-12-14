@@ -580,6 +580,36 @@ function cellular() {
     const verifiedUnmeasured = { ...verified, activeDelayMs: 0 };
     assert.equal(uiModels.formatHubProxyStatusText(verifiedUnmeasured, true), '链式 · 已连接');
   });
+  await test('automation card state carries manual-override suppression for the current network', () => {
+    const { mapAutomationConfig } = require(path.join(root, 'app/ProxyAutomationMapper.ets'));
+    const config = {
+      enabled: true,
+      respectManualOverrideUntilNetworkChanges: true,
+      cellularAction: 'keep',
+      defaultWifiAction: 'disable_proxy',
+      ethernetAction: 'keep',
+      offlineAction: 'disable_proxy',
+      ssidRules: []
+    };
+    const suppressed = mapAutomationConfig(config, {
+      matched: true,
+      ruleLabel: 'Wi-Fi: Home',
+      action: 'disable_proxy',
+      suppressedByManualOverride: true,
+      networkKey: 'wifi:Home'
+    });
+    assert.equal(suppressed.suppressedByManualOverride, true);
+    assert.equal(suppressed.lastDecisionText, '手动操作优先，自动化在本网络暂停');
+    const active = mapAutomationConfig(config, {
+      matched: true,
+      ruleLabel: 'Wi-Fi: Home',
+      action: 'disable_proxy',
+      suppressedByManualOverride: false,
+      networkKey: 'wifi:Home'
+    });
+    assert.equal(active.suppressedByManualOverride, false);
+    assert.equal(active.lastDecisionText, '匹配 Wi-Fi: Home → 关闭代理（直连）');
+  });
   await test('auto-select favors lower latency, demotes frequently failing nodes, ignores offline probes, and recovers', async () => {
     const { StickyHealthController, PoolTier, STICKY_PROBE_OFFLINE } = require(path.join(root, 'proxy/chain/StickyHealthController.ets'));
     let fakeSec = 1000;
@@ -622,6 +652,103 @@ function cellular() {
     }
     const flakyRecovered = ctrl.computeStats('JP-Flaky');
     assert.ok(flakyRecovered.score < flakyBefore.score, 'recovered node score should improve');
+  });
+  await test('dramatic latency drop fast-upgrades after 60s instead of the full proactive cooldown', async () => {
+    const { StickyHealthController, PoolTier } = require(path.join(root, 'proxy/chain/StickyHealthController.ets'));
+    let fakeSec = 5000;
+    const ctrl = new StickyHealthController(() => fakeSec);
+    ctrl.setTopology([
+      { name: 'JP-Slow', frontName: 'JP-Slow', frontHost: 'h1', provider: 'p1', tier: PoolTier.NEAR },
+      { name: 'JP-Fast', frontName: 'JP-Fast', frontHost: 'h2', provider: 'p2', tier: PoolTier.NEAR }
+    ], []);
+    // 20 clean samples each: active ~270ms, candidate ~60ms → >=150ms and >=40% score advantage.
+    for (let i = 0; i < 20; i++) {
+      fakeSec += 5;
+      ctrl.recordProbe('JP-Slow', 270);
+      ctrl.recordProbe('JP-Fast', 60);
+    }
+    ctrl.observeActive('JP-Slow', PoolTier.NEAR);
+    let probes = 0, switches = 0;
+    const probeFn = async () => { probes++; return 60; };
+    const switchFn = async () => { switches++; return true; };
+
+    // 59s: still inside the accelerated gate → deferred, zero verification probes.
+    fakeSec += 59;
+    const early = await ctrl.evaluateProactiveOrPromote(probeFn, switchFn);
+    assert.equal(early.action, 'proactive-deferred');
+    assert.equal(early.switched, false);
+    assert.equal(probes, 0);
+    assert.equal(switches, 0);
+
+    // 61s: accelerated gate passed → multi-probe verification then seamless switch.
+    fakeSec += 2;
+    const late = await ctrl.evaluateProactiveOrPromote(probeFn, switchFn);
+    assert.equal(late.action, 'proactive-switched');
+    assert.equal(late.switched, true);
+    assert.equal(late.switchedTo, 'JP-Fast');
+    assert.equal(late.isEmergencyFailover, false);
+    assert.equal(probes, 2, 'proven candidate needs the 2/3 verification probes');
+    assert.equal(switches, 1);
+    assert.equal(ctrl.getActiveNode(), 'JP-Fast');
+  });
+  await test('small latency advantage never fast-upgrades even after the cooldown', async () => {
+    const { StickyHealthController, PoolTier } = require(path.join(root, 'proxy/chain/StickyHealthController.ets'));
+    let fakeSec = 6000;
+    const ctrl = new StickyHealthController(() => fakeSec);
+    ctrl.setTopology([
+      { name: 'JP-Slow', frontName: 'JP-Slow', frontHost: 'h1', provider: 'p1', tier: PoolTier.NEAR },
+      { name: 'JP-Fast', frontName: 'JP-Fast', frontHost: 'h2', provider: 'p2', tier: PoolTier.NEAR }
+    ], []);
+    // ~50ms score advantage is below the 80ms / 25% fast-upgrade gate.
+    for (let i = 0; i < 20; i++) {
+      fakeSec += 5;
+      ctrl.recordProbe('JP-Slow', 270);
+      ctrl.recordProbe('JP-Fast', 220);
+    }
+    ctrl.observeActive('JP-Slow', PoolTier.NEAR);
+    fakeSec += 1000;
+    let probes = 0, switches = 0;
+    const decision = await ctrl.evaluateProactiveOrPromote(async () => { probes++; return 220; },
+      async () => { switches++; return true; });
+    assert.equal(decision.action, 'no-candidate');
+    assert.equal(decision.switched, false);
+    assert.equal(probes, 0);
+    assert.equal(switches, 0);
+    assert.equal(ctrl.getActiveNode(), 'JP-Slow');
+  });
+  await test('fixed mode never switches even for a dramatic latency drop', async () => {
+    const { StickyHealthController, PoolTier, DEFAULT_MOBILE_STICKY_POLICY } = require(path.join(root, 'proxy/chain/StickyHealthController.ets'));
+    let fakeSec = 7000;
+    // Keep proactiveEnabled true: ONLY the autoSwitchEnabled strict guard may
+    // suppress the switch.
+    const fixedPolicy = Object.assign({}, DEFAULT_MOBILE_STICKY_POLICY,
+      { autoSwitchEnabled: false, proactiveEnabled: true });
+    const ctrl = new StickyHealthController(() => fakeSec, fixedPolicy);
+    ctrl.setTopology([
+      { name: 'JP-Slow', frontName: 'JP-Slow', frontHost: 'h1', provider: 'p1', tier: PoolTier.NEAR },
+      { name: 'JP-Fast', frontName: 'JP-Fast', frontHost: 'h2', provider: 'p2', tier: PoolTier.NEAR }
+    ], []);
+    for (let i = 0; i < 20; i++) {
+      fakeSec += 5;
+      ctrl.recordProbe('JP-Slow', 270);
+      ctrl.recordProbe('JP-Fast', 60);
+    }
+    ctrl.observeActive('JP-Slow', PoolTier.NEAR);
+    fakeSec += 1000;
+    let probes = 0, switches = 0;
+    const switchFn = async () => { switches++; return true; };
+    const decision = await ctrl.evaluateProactiveOrPromote(async () => { probes++; return 60; }, switchFn);
+    assert.equal(decision.action, 'skipped');
+    assert.equal(decision.switched, false);
+    assert.equal(probes, 0);
+    assert.equal(switches, 0);
+    // Emergency failover is suppressed in fixed mode too.
+    for (let round = 0; round < 4; round++) {
+      fakeSec += 10;
+      await ctrl.tickActiveHealth(async () => -1, switchFn);
+    }
+    assert.equal(switches, 0, 'fixed mode must never call the switch callback');
+    assert.equal(ctrl.getActiveNode(), 'JP-Slow');
   });
   await test('HTTP 405 unsupported PUT /configs preserves live proxy without error overlay and caches fast-skip', async () => {
     const { fileIo: io } = require('@kit.CoreFileKit');

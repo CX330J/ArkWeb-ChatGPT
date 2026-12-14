@@ -2284,6 +2284,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private lastApplyKernelStatusCode: number = 0;
   /** Network automation: last decision + manual override protection. */
   private lastDecision: AutomationDecision | null = null;
+  /** Last seen automation config (cache for live manual-override projection). */
+  private lastAutomationConfig: NetworkAutomationConfig | null = null;
   private networkHandoffEpoch: number = 0;
   private verifiedNetworkEpoch: number = -1;
   private networkObservationSettled: boolean = true;
@@ -5360,15 +5362,65 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   getLastAutomationDecision(): AutomationDecision | null {
-    return this.lastDecision;
+    // A manual enable/disable/mode change records `manualOverrideNetworkKey`
+    // immediately but does not itself run a policy evaluation, so the last
+    // stored decision can still say `suppressed=false`. Project the LIVE
+    // override state here so NetworkAutomationCard can explain why the
+    // matching Wi-Fi rule is paused right after the manual toggle.
+    if (this.manualOverrideNetworkKey.length === 0) {
+      return this.withoutManualOverrideFlag(this.lastDecision);
+    }
+    const config: NetworkAutomationConfig | null = this.lastAutomationConfig;
+    if (config === null || !config.enabled || !config.respectManualOverrideUntilNetworkChanges) {
+      // Without manual-override protection enabled there is nothing to
+      // explain: a recorded key must not masquerade as a paused rule.
+      return this.withoutManualOverrideFlag(this.lastDecision);
+    }
+    try {
+      const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+      if (this.manualOverrideNetworkKey !== env.networkKey) {
+        return this.withoutManualOverrideFlag(this.lastDecision);
+      }
+      if (this.lastDecision !== null && this.lastDecision.suppressedByManualOverride) {
+        return this.lastDecision;
+      }
+      const visible: AutomationDecision = {
+        matched: this.lastDecision !== null ? this.lastDecision.matched : false,
+        ruleLabel: this.lastDecision !== null ? this.lastDecision.ruleLabel : '',
+        action: this.lastDecision !== null ? this.lastDecision.action : NetworkAutoAction.KEEP,
+        suppressedByManualOverride: true,
+        networkKey: env.networkKey
+      };
+      return visible;
+    } catch (err) {
+      return this.withoutManualOverrideFlag(this.lastDecision);
+    }
+  }
+
+  /** Clears a stale suppression flag when override protection is off. */
+  private withoutManualOverrideFlag(decision: AutomationDecision | null): AutomationDecision | null {
+    if (decision === null || !decision.suppressedByManualOverride) {
+      return decision;
+    }
+    const visible: AutomationDecision = {
+      matched: decision.matched,
+      ruleLabel: decision.ruleLabel,
+      action: decision.action,
+      suppressedByManualOverride: false,
+      networkKey: decision.networkKey
+    };
+    return visible;
   }
 
   async getAutomationConfig(): Promise<NetworkAutomationConfig> {
     if (this.settings === null) {
       // Single source of truth for the default automation policy.
-      return createDefaultAutomationConfig();
+      const fallback: NetworkAutomationConfig = createDefaultAutomationConfig();
+      this.lastAutomationConfig = fallback;
+      return fallback;
     }
     const snap: ProxySettingsSnapshot = await this.settings.loadAll();
+    this.lastAutomationConfig = snap.automation;
     // init() reads this before the first UI publish: adopt the persisted auto
     // schedule immediately so 自动优选巡检 never shows stale defaults.
     this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec,
@@ -5439,6 +5491,7 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   async saveAutomationConfig(cfg: NetworkAutomationConfig): Promise<void> {
+    this.lastAutomationConfig = cfg;
     if (this.settings === null) {
       return;
     }

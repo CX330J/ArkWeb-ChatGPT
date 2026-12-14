@@ -73,7 +73,7 @@ import {
   FRAME_RATE_120HZ
 } from '../../core/performance/FrameRateHelper';
 
-/** 120 Hz interpolation window for the 自动优选巡检 drawer. */
+/** 120 Hz interpolation window shared by all collapsible drawers. */
 const DRAWER_ANIM_MS: number = 180;
 
 /**
@@ -1012,8 +1012,13 @@ export struct ProxyTabView {
       .width('100%')
       .height(40)
       .alignItems(VerticalAlign.Center)
+      // Same 120 Hz spring recipe as 自动优选巡检 / NodeExplorerView.
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => {
-        this.diagExpanded = !this.diagExpanded;
+        animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
+          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+            this.diagExpanded = !this.diagExpanded;
+          });
         if (this.diagExpanded) {
           this.refreshDiagnostics();
         }
@@ -1075,6 +1080,11 @@ export struct ProxyTabView {
         .width('100%')
         .padding({ top: 2, bottom: 10 })
         .alignItems(HorizontalAlign.Start)
+        .transition(TransitionEffect.OPACITY.animation({
+          duration: DRAWER_ANIM_MS,
+          curve: curves.responsiveSpringMotion(0.3, 0.9),
+          expectedFrameRateRange: FRAME_RATE_120HZ
+        }))
       }
     }
     .width('100%')
@@ -1143,7 +1153,7 @@ export struct ProxyTabView {
             })
           }
           .width('100%')
-          .padding(12)
+          .padding({ left: 12, right: 12, top: 8, bottom: 10 })
           .borderRadius(CARD_RADIUS)
           .backgroundColor(ProxyUiColors.card(this.darkMode))
           .alignItems(HorizontalAlign.Start)

@@ -189,7 +189,8 @@ export function mapAutomationConfig(config: NetworkAutomationConfig,
     ethernetAction: mapActionToUi(config.ethernetAction),
     offlineAction: mapActionToUi(config.offlineAction),
     ssidRules: rules,
-    lastDecisionText: formatDecisionText(decision)
+    lastDecisionText: formatDecisionText(decision),
+    suppressedByManualOverride: decision !== null && decision.suppressedByManualOverride
   };
   return state;
 }

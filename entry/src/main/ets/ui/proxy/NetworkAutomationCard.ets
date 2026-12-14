@@ -499,11 +499,14 @@ export struct NetworkAutomationCard {
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.state.enabled
-            ? (this.currentEnv.online ? this.pillInkColor()
-              : ProxyUiColors.textSecondary(this.darkMode))
+            ? (this.state.suppressedByManualOverride ? ProxyUiColors.warn(this.darkMode)
+              : (this.currentEnv.online ? this.pillInkColor()
+                : ProxyUiColors.textSecondary(this.darkMode)))
             : ProxyUiColors.textTertiary(this.darkMode))
-          .backgroundColor(this.state.enabled && this.currentEnv.online
-            ? ProxyUiColors.successSoft(this.darkMode)
+          .backgroundColor(this.state.enabled
+            ? (this.state.suppressedByManualOverride ? ProxyUiColors.warnSoft(this.darkMode)
+              : (this.currentEnv.online ? ProxyUiColors.successSoft(this.darkMode)
+                : ProxyUiColors.chipRest(this.darkMode)))
             : ProxyUiColors.chipRest(this.darkMode))
           .borderRadius(8)
           .padding({ left: 7, right: 7, top: 2, bottom: 2 })
@@ -511,7 +514,8 @@ export struct NetworkAutomationCard {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           // A long SSID never starves the toggle / chevron of room.
           .constraintSize({ maxWidth: '46%' })
-          .accessibilityText('网络切换状态 ' + this.compactPillText())
+          .accessibilityText('网络切换状态 ' + this.compactPillText()
+            + (this.state.suppressedByManualOverride ? '，已手动覆盖' : ''))
 
         Blank()
 
@@ -559,10 +563,31 @@ export struct NetworkAutomationCard {
       .constraintSize({ minHeight: 24 })
       .alignItems(VerticalAlign.Center)
 
+      // Manual override visibility: the rule below would normally apply the
+      // Wi-Fi → Direct action, but a manual enable/disable/mode change is
+      // intentionally honoured until the user runs automation once.
+      if (this.state.enabled && this.state.respectManualOverrideUntilNetworkChanges
+        && this.state.suppressedByManualOverride) {
+        Text('已手动覆盖 · 点「立即执行一次」恢复规则')
+          .fontSize(FONT_CAPTION)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ProxyUiColors.warn(this.darkMode))
+          .backgroundColor(ProxyUiColors.warnSoft(this.darkMode))
+          .borderRadius(8)
+          .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+          .width('100%')
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .margin({ top: 6 })
+          .accessibilityText('已手动覆盖，点立即执行一次恢复规则')
+      }
+
       if (this.expanded) {
         Column({ space: 8 }) {
           // Last engine decision — one calm caption line, hidden when empty.
-          if (this.state.lastDecisionText.length > 0) {
+          // While suppressed, the dedicated override banner above already
+          // explains the pause; repeating the decision line adds noise.
+          if (this.state.lastDecisionText.length > 0 && !this.state.suppressedByManualOverride) {
             Text(this.state.lastDecisionText)
               .fontSize(FONT_CAPTION)
               .fontColor(ProxyUiColors.textTertiary(this.darkMode))
@@ -784,7 +809,8 @@ export function defaultAutomationState(): UiNetworkAutomationState {
     ethernetAction: 'keep',
     offlineAction: 'disable_proxy',
     ssidRules: [],
-    lastDecisionText: ''
+    lastDecisionText: '',
+    suppressedByManualOverride: false
   };
   return state;
 }
