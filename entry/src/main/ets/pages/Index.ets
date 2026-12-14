@@ -3282,16 +3282,25 @@ struct WebComponent {
         })
 
       if (!this.ui.proxyGateReady && this.ui.proxyGateError.length > 0 && !this.benchMode) {
-        Column({ space: 16 }) {
-          Text('网络连接需要处理').fontSize(20).fontWeight(FontWeight.Medium)
-            .fontColor(this.palette().textPrimary)
-          Text(this.ui.proxyGateError).fontSize(14).fontColor(this.palette().textSecondary)
-            .textAlign(TextAlign.Center)
-          Button('重试').onClick((): void => { this.coordinator.retryProxyGate(); })
-          Button('代理设置').onClick((): void => { this.hubTab = HubTab.PROXY; this.hubVisible = true; })
-          Button('切回直连').onClick((): void => { this.coordinator.toggleProxy(false); })
+        if (this.retainedNetworkDocument && !this.hubVisible) {
+          Button('网络暂停 · 重试')
+            .height(36).fontSize(13).fontColor(this.palette().textPrimary)
+            .backgroundColor(this.palette().bgCard)
+            .position({ x: 12, y: this.topInsetVp() + 8 })
+            .accessibilityText(this.ui.proxyGateError + '，点击重试')
+            .onClick((): void => { this.coordinator.retryProxyGate(); })
+        } else if (!this.hubVisible) {
+          Column({ space: 12 }) {
+            Text(this.ui.proxyGateError).fontSize(14).fontColor(this.palette().textSecondary)
+              .textAlign(TextAlign.Center)
+            Row({ space: 12 }) {
+              Button('重试').onClick((): void => { this.coordinator.retryProxyGate(); })
+              Button('代理设置').onClick((): void => { this.hubTab = HubTab.PROXY; this.hubVisible = true; })
+            }
+          }
+          .padding(20).width('88%').backgroundColor(this.palette().bgCard).borderRadius(20)
+          .position({ x: '6%', y: '35%' })
         }
-        .padding(24).width('88%').backgroundColor(this.palette().bgCard).borderRadius(20)
       }
 
       // ===== 网络切换（handoff）文档保留提示 =====

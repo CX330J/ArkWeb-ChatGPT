@@ -437,8 +437,10 @@ function cellular() {
   await test('candidate files and selected route commit together or roll back under rejection, timeout and stop', async () => {
     const io = kit['@kit.CoreFileKit'].fileIo;
     const oldIo = { ...io };
+    const sleep = ProxyManagerImpl.sleep;
+    ProxyManagerImpl.sleep = async () => {};
     try {
-      for (const failure of ['none', 'reassert', 'timeout', 'stop', 'rollback', 'rename']) {
+      for (const failure of ['none', 'reassert', 'timeout', 'stop', 'rollback', 'rename', 'transient', 'proofRetry', 'cancelRetry']) {
         const m = await managerFixture();
         let renamed = false, applied = 0, proofs = 0;
         Object.assign(io, { openSync: () => ({ fd: 1 }), closeSync() {}, writeSync() {}, unlinkSync() {},
@@ -453,9 +455,12 @@ function cellular() {
           assert.equal(m.snapshot.verifiedExitReady, false);
           assert.equal(renamed, false);
           if (failure === 'stop') { m.lifecycleGeneration++; m.publish(ProxyRuntimeState.IDLE); }
+          if (failure === 'cancelRetry' && applied === 2) { m.lifecycleGeneration++; }
+          if (['transient', 'cancelRetry'].includes(failure) && applied <= 2) return false;
+          if (failure === 'proofRetry' && applied === 1) return false;
           return failure !== 'rollback' && !(failure === 'timeout' && applied === 1);
         };
-        m.writeRoute = async () => { proofs++; return failure === 'reassert' && proofs === 1 ? -1 : 41; };
+        m.writeRoute = async () => { proofs++; return ['reassert', 'proofRetry'].includes(failure) && proofs === 1 ? -1 : 41; };
         m.applyChainPolicy = m.applyAutoScheduleValues = m.restoreValidatedPool = () => {};
         const ok = await m.hotReloadConfig({ candidateSettings: { chainAdvanced: {} }, candidateNodes: [],
           candidateYaml: 'fixture', candidateRevision: m.selectionRevision, controllerPort: 22,
@@ -463,11 +468,14 @@ function cellular() {
         assert.equal(ok, failure === 'none');
         assert.equal(renamed, ok);
         assert.equal(m.configRevision, ok ? 1 : 0);
-        assert.equal(m.snapshot.verifiedExitReady, !['stop', 'rollback'].includes(failure));
-        assert.equal(applied, ok || failure === 'stop' ? 1 : 2);
+        assert.equal(m.snapshot.verifiedExitReady, !['stop', 'rollback', 'cancelRetry'].includes(failure));
+        assert.equal(applied, ok || failure === 'stop' ? 1 : failure === 'rollback' ? 4 : failure === 'transient' ? 3 : 2);
+        if (failure === 'proofRetry') assert.equal(proofs, 2);
+        if (failure === 'rollback') assert.equal(m.state, ProxyRuntimeState.ERROR);
+        if (failure === 'transient') assert.equal(m.state, ProxyRuntimeState.RUNNING);
         m.stopNetworkWatcher();
       }
-    } finally { Object.assign(io, oldIo); }
+    } finally { ProxyManagerImpl.sleep = sleep; Object.assign(io, oldIo); }
   });
   await test('same URL retry ignores old request objects, early errors, local content and non-GET replays', () => {
     const { HandoffNavigation } = require(path.join(root, 'web/HandoffNavigation.ets'));

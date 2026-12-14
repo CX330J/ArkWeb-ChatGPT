@@ -8119,20 +8119,36 @@ export class ProxyManagerImpl implements IProxyManager {
         // A timeout does not tell us which file the kernel is using. Reapply the
         // last committed file and prove its complete route before resuming.
         if (submitted && !committed && generation === this.lifecycleGeneration && !this.poolTasksStopped) {
-          const restored: boolean = await this.applyKernelConfig(active);
-          if (generation === this.lifecycleGeneration && !this.poolTasksStopped) {
-            if (!restored) {
-              this.fail('无法确认代理配置，请重试');
-            } else if (this.routeCurrent(generation, epoch, id)) {
-              const proof: number = await this.writeRoute(group, old, generation, epoch, id);
-              if (this.routeCurrent(generation, epoch, id)) {
-                if (proof > 0) {
-                  this.snapshot.verifiedExitReady = true;
-                  this.updateActiveSnapshot(old, proof);
-                  this.publish(ProxyRuntimeState.RUNNING);
-                } else { this.fail('原代理出口复验失败，请重试'); }
-              }
+          // A controller timeout is ambiguous. Keep ingress closed until both
+          // the committed file and the original exit have been confirmed.
+          let restored: boolean = false;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) {
+              if (!this.routeCurrent(generation, epoch, id)) { break; }
+              await ProxyManagerImpl.sleep(attempt * 250);
+              if (!this.routeCurrent(generation, epoch, id)) { break; }
             }
+            if (!restored) {
+              try { restored = await this.applyKernelConfig(active); } catch (err) { restored = false; }
+            }
+            if (generation !== this.lifecycleGeneration || this.poolTasksStopped) { break; }
+            if (!restored) {
+              if (attempt === 2 || !this.routeCurrent(generation, epoch, id)) {
+                this.fail('无法确认代理配置，请重试');
+                break;
+              }
+              continue;
+            }
+            if (!this.routeCurrent(generation, epoch, id)) { break; }
+            const proof: number = await this.writeRoute(group, old, generation, epoch, id);
+            if (!this.routeCurrent(generation, epoch, id)) { break; }
+            if (proof > 0) {
+              this.snapshot.verifiedExitReady = true;
+              this.updateActiveSnapshot(old, proof);
+              this.publish(ProxyRuntimeState.RUNNING);
+              break;
+            }
+            if (attempt === 2) { this.fail('原代理出口复验失败，请重试'); }
           }
         }
       } catch (err) {
