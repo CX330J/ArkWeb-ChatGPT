@@ -135,49 +135,8 @@ export struct AdvancedProxyTabView {
     return this.isChainedMode || this.chainEnabled;
   }
 
-  /**
-   * Mode + sub-tab aware guidance line. The chained studio and the smart
-   * filter never show the same sentence, so the active mode is unmistakable
-   * on BOTH sub-tabs.
-   */
-  private modeGuidanceText(): string {
-    if (this.subTab === AdvancedSubTab.CHAINED) {
-      return this.effectiveChainedMode()
-        ? '双跳链路：前置中转 → 落地出口'
-        : '单跳直连：链式设置需先启用链式代理';
-    }
-    return this.effectiveChainedMode()
-      ? '为链式代理挑选落地出口节点'
-      : '为普通模式挑选单跳直连节点';
-  }
-
   build() {
     Column({ space: 10 }) {
-      // Unmistakable STANDARD vs CHAINED banner above the sub-segments.
-      Row({ space: 8 }) {
-        Text(this.effectiveChainedMode() ? '当前：链式代理模式' : '当前：普通模式')
-          // Mode banner chip tier (11fp badge).
-          .fontSize(FONT_BADGE)
-          .fontWeight(WEIGHT_SEMI)
-          .fontColor(this.effectiveChainedMode() ? ProxyUiColors.warn(this.darkMode)
-            : ProxyUiColors.primary(this.darkMode))
-          .backgroundColor(this.effectiveChainedMode() ? ProxyUiColors.warnSoft(this.darkMode)
-            : ProxyUiColors.primarySoft(this.darkMode))
-          .borderRadius(8)
-          .padding({ left: 9, right: 9, top: 4, bottom: 4 })
-          .maxLines(1)
-        Text(this.modeGuidanceText())
-          .fontSize(FONT_CAPTION)
-          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-          .maxLines(2)
-          .layoutWeight(1)
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 6 })
-      .alignItems(VerticalAlign.Center)
-      .accessibilityText((this.effectiveChainedMode() ? '当前链式代理模式，' : '当前普通模式，')
-        + this.modeGuidanceText())
-
       // Sub-segment bar — inset 16vp so it aligns flush with the cards below.
       Column() {
         SegmentedBar({

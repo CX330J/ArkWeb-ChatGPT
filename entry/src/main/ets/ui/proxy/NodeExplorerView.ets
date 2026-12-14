@@ -66,8 +66,7 @@ import {
   NodeRowPartition,
   nodeMatchesActiveKeys,
   nodeMatchesListFilter,
-  partitionNodeRows,
-  proxyModeSummaryLabel
+  partitionNodeRows
 } from './NodeListModel';
 import {
   FONT_BADGE,
@@ -435,6 +434,7 @@ export struct NodeExplorerView {
   @State searchText: string = '';
   @State @Watch('onFilterChanged') debouncedSearch: string = '';
   @State @Watch('onFilterChanged') countryKey: string = 'all';
+  @State private expanded: boolean = false;
   @State @Watch('onFilterChanged') availableOnly: boolean = false;
   /** Row count after filtering, mirrored from the data source for the empty state. */
   @State resultCount: number = 0;
@@ -808,55 +808,6 @@ export struct NodeExplorerView {
       })
   }
 
-  /**
-   * Mode banner: STANDARD vs CHAINED is unmistakable at a glance.
-   * Chained-only chrome (pool size + landing exit) never renders in standard
-   * mode, so no `链式池` copy leaks into the single-hop list.
-   */
-  @Builder
-  modeStrip() {
-    Row({ space: 6 }) {
-      Text(proxyModeSummaryLabel(this.isChainedMode))
-        // Mode badge tier (11fp).
-        .fontSize(FONT_BADGE)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.isChainedMode ? ProxyUiColors.warn(this.darkMode)
-          : ProxyUiColors.primary(this.darkMode))
-        .backgroundColor(this.isChainedMode ? ProxyUiColors.warnSoft(this.darkMode)
-          : ProxyUiColors.primarySoft(this.darkMode))
-        .borderRadius(7)
-        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-        .maxLines(1)
-      if (this.isChainedMode && this.chainedEligibleNames.length > 0) {
-        Text('链式池 ' + this.chainedEligibleNames.length.toString() + ' 节点')
-          .fontSize(FONT_CAPTION)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(ProxyUiColors.success(this.darkMode))
-          .backgroundColor(ProxyUiColors.successSoft(this.darkMode))
-          .borderRadius(6)
-          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-          .maxLines(1)
-      }
-      if (this.isChainedMode && this.landingDisplayName.length > 0) {
-        Text('落地出口：' + this.landingDisplayName)
-          .fontSize(FONT_CAPTION)
-          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-      } else {
-        Blank()
-      }
-    }
-    .width('100%')
-    .alignItems(VerticalAlign.Center)
-    .accessibilityText(proxyModeSummaryLabel(this.isChainedMode)
-      + (this.isChainedMode && this.chainedEligibleNames.length > 0
-        ? '，链式池 ' + this.chainedEligibleNames.length.toString() + ' 个节点' : '')
-      + (this.isChainedMode && this.landingDisplayName.length > 0
-        ? '，落地出口 ' + this.landingDisplayName : ''))
-  }
-
   /** Empty-state title: "all timed out" reads differently from "no rows". */
   private emptyStateTitle(): string {
     if (this.availableOnly || this.timedOutRows.length > 0) {
@@ -1002,7 +953,7 @@ export struct NodeExplorerView {
               // `池外` is informational only, never a disabled / warned state,
               // and every row stays fully selectable + speed-testable.
               .fontColor(ProxyUiColors.text(this.darkMode))
-              .maxLines(1)
+              .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
           }
@@ -1010,7 +961,7 @@ export struct NodeExplorerView {
 
           Row({ space: 6 }) {
             if (this.showPoolBadges()) {
-              Text(this.isChainedEligible(node.name) ? '链式池' : '池外')
+              Text(this.isChainedEligible(node.name) ? '池内' : '池外')
                 .fontSize(FONT_CAPTION)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.isChainedEligible(node.name)
@@ -1126,29 +1077,35 @@ export struct NodeExplorerView {
 
   build() {
     Column({ space: 8 }) {
-      // Mode banner first: 普通模式 vs 链式代理 is never ambiguous.
-      this.modeStrip()
-
-      // Compact title row: section title + availability switch on ONE line.
-      // ProxyTabView renders no separate title, so this is the only one.
       Row({ space: 8 }) {
-        Row({ space: 6 }) {
-          Text('节点列表')
-            // Section header tier (14fp semibold).
-            .fontSize(FONT_SECTION)
-            .fontWeight(WEIGHT_SEMI)
-            .fontColor(ProxyUiColors.text(this.darkMode))
-            .maxLines(1)
-          Text('按延迟排序')
-            .fontSize(FONT_CAPTION)
-            .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-            .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
-            .borderRadius(6)
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-            .maxLines(1)
-        }
-        .layoutWeight(1)
-        .alignItems(VerticalAlign.Center)
+        Text('节点列表 · ' + this.nodes.length.toString())
+          .fontSize(FONT_SECTION)
+          .fontWeight(WEIGHT_SEMI)
+          .fontColor(ProxyUiColors.text(this.darkMode))
+          .layoutWeight(1)
+        Text(this.expanded ? '收起 ▴' : '展开 ▾')
+          .fontSize(FONT_CONTROL)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 44 })
+      .accessibilityText((this.expanded ? '收起' : '展开') + '节点列表，共' + this.nodes.length.toString() + '个节点')
+      .onClick(() => { this.expanded = !this.expanded; })
+      if (this.expanded) {
+        this.explorerContent()
+      }
+    }
+    .width('100%')
+  }
+
+  @Builder
+  explorerContent() {
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        Text(this.isChainedMode ? '池内 ' + this.chainedEligibleNames.length.toString() + ' · 按延迟排序' : '按延迟排序')
+          .fontSize(FONT_CAPTION)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          .layoutWeight(1)
         Text('仅看可用')
           // Toggle label tier (12fp control).
           .fontSize(FONT_CONTROL)
