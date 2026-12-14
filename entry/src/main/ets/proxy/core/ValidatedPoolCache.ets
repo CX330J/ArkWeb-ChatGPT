@@ -2,6 +2,10 @@ import { ProxyNode } from '../../contracts/ProxyContracts';
 
 export const VALIDATED_POOL_TTL_MS: number = 24 * 60 * 60 * 1000;
 const MAX_SAMPLES: number = 256;
+/** In-memory latency-sample retention after a memory-pressure trim. */
+export const VALIDATED_POOL_MEMORY_SAMPLE_CAP: number = 64;
+/** Reject pathological cache payloads before JSON.parse allocates them. */
+export const VALIDATED_POOL_MAX_JSON_CHARS: number = 256 * 1024;
 
 interface PoolSample {
   identity: string;
@@ -45,6 +49,9 @@ export class ValidatedPoolCache {
   importJson(raw: string): void {
     this.samples = [];
     this.members = [];
+    if (raw.length === 0 || raw.length > VALIDATED_POOL_MAX_JSON_CHARS) {
+      return;
+    }
     try {
       const envelope: PoolEnvelope = JSON.parse(raw);
       if (envelope === null || envelope.version !== 1 || !Array.isArray(envelope.samples)) { return; }
@@ -64,6 +71,26 @@ export class ValidatedPoolCache {
   }
 
   setMembers(members: Array<string>): void { this.members = members.slice(0, 60); }
+
+  /** Drops every cached latency sample and pool membership (reset/teardown). */
+  clear(): void {
+    this.samples = [];
+    this.members = [];
+  }
+
+  /**
+   * Evicts the oldest latency samples under system memory pressure, keeping
+   * the newest bounded window that still ranks recent candidates.
+   */
+  trimForMemoryPressure(maxSamples: number = VALIDATED_POOL_MEMORY_SAMPLE_CAP): void {
+    let safeMax: number = VALIDATED_POOL_MEMORY_SAMPLE_CAP;
+    if (Number.isFinite(maxSamples) && maxSamples > 0) {
+      safeMax = Math.min(Math.floor(maxSamples), MAX_SAMPLES);
+    }
+    if (this.samples.length > safeMax) {
+      this.samples = this.samples.slice(-safeMax);
+    }
+  }
 
   record(node: ProxyNode, route: string, delayMs: number, network: string,
     mode: string, topology: string, nowMs: number): void {

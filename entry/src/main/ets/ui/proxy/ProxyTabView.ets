@@ -175,45 +175,6 @@ function heroStateColor(snapshot: ProxySnapshot, dark: boolean): string {
 }
 
 /**
- * Hero delay badge text. A stopped proxy — or a snapshot without a positive
- * measured delay — never renders the scary red `超时` pill; an unverified
- * running route shows `待验证` instead of stale latency or `未测速`.
- */
-function heroDelayText(snapshot: ProxySnapshot): string {
-  if (snapshot.state === ProxyRuntimeState.RUNNING && snapshot.mode !== ProxyMode.DIRECT &&
-    !hasVerifiedProxyRoute(snapshot)) {
-    return '待验证';
-  }
-  if (!hasVerifiedProxyRoute(snapshot) || snapshot.activeDelayMs <= 0) {
-    return '未测速';
-  }
-  return formatDelayText(snapshot.activeDelayMs);
-}
-
-/** Hero delay badge background: neutral slate unless a verified live delay exists. */
-function heroDelayBackground(snapshot: ProxySnapshot, dark: boolean): string {
-  if (!hasVerifiedProxyRoute(snapshot) || snapshot.activeDelayMs <= 0) {
-    return ProxyUiColors.neutralSurfaceAlt(dark);
-  }
-  // Theme-aware fill: deepened light-mode bands (white ink >= 4.5:1) vs the
-  // bright dark-mode pastels (near-black ink >= 7:1).
-  return delayStatusFill(snapshot.activeDelayMs, dark);
-}
-
-/**
- * Hero delay badge foreground. The latency fill is a solid band color, so the
- * ink must be chosen per fill: light mode uses crisp WHITE on the deepened
- * green/amber/red bands (the live light-mode screenshot showed muddy dark ink
- * on `269 ms`), while the bright dark-mode pastels keep near-black ink.
- */
-function heroDelayForeground(snapshot: ProxySnapshot, dark: boolean): string {
-  if (!hasVerifiedProxyRoute(snapshot) || snapshot.activeDelayMs <= 0) {
-    return ProxyUiColors.neutralText(dark);
-  }
-  return readableForegroundOn(delayStatusFill(snapshot.activeDelayMs, dark));
-}
-
-/**
  * Hero exit-node text. In CHAINED mode a missing node — or a stray direct
  * marker left over from a previous mode — must never surface `直连`.
  */
@@ -368,6 +329,48 @@ export function autoSwitchCaption(autoSwitchEnabled: boolean): string {
   return autoSwitchEnabled
     ? '延迟过高或断线时自动优选切换'
     : '已关闭自动切换，严格固定当前节点与 IP';
+}
+
+/** Precomputed subscription-bar labels (one tally per rebuild). */
+interface SubscriptionBarModel {
+  title: string;
+  accessibility: string;
+}
+
+/** Precomputed hero-card labels/flags (one snapshot pass per rebuild). */
+interface HeroCardModel {
+  showStatusPill: boolean;
+  statusText: string;
+  statusDotColor: string;
+  statusSolid: boolean;
+  modeText: string;
+  nodeText: string;
+  delayText: string;
+  delayInk: string;
+  delayBackground: string;
+  trafficText: string;
+  connectionsText: string;
+  showErrorBanner: boolean;
+  errorMessage: string;
+  running: boolean;
+  canToggle: boolean;
+  toggleLabel: string;
+  autoSelectLabel: string;
+  autoSelectAccessibility: string;
+  batchLabel: string;
+  batchAccessibility: string;
+  canAutoSelect: boolean;
+  canBatchTest: boolean;
+  busy: boolean;
+  progressText: string;
+  showIdleSummary: boolean;
+  rootAccessibility: string;
+}
+
+/** Precomputed auto-schedule card labels. */
+interface AutoScheduleModel {
+  statusText: string;
+  caption: string;
 }
 
 @Component
@@ -531,20 +534,84 @@ export struct ProxyTabView {
     return this.isChainedMode || this.chainConfigured;
   }
 
+  /**
+   * Derives every hero-card label/colour once per rebuild so the ArkUI
+   * @Builder never re-runs the same snapshot helpers (status text, mode
+   * label, delay fill, traffic formatting) multiple times.
+   */
+  private heroCardModel(): HeroCardModel {
+    const snapshot: ProxySnapshot = this.snapshot;
+    const dark: boolean = this.darkMode;
+    const verified: boolean = hasVerifiedProxyRoute(snapshot);
+    const running: boolean = snapshot.state === ProxyRuntimeState.RUNNING;
+    const idleDirect: boolean = snapshot.state === ProxyRuntimeState.IDLE &&
+      snapshot.mode === ProxyMode.DIRECT;
+    const statusText: string = resolveHeroProxyStateText(snapshot);
+    const modeText: string = heroModeLabel(snapshot.mode, snapshot.state,
+      this.heroChainedConfigured(), this.landingDisplayName);
+    const hasDelay: boolean = verified && snapshot.activeDelayMs > 0;
+    let delayText: string = '未测速';
+    if (running && snapshot.mode !== ProxyMode.DIRECT && !verified) {
+      delayText = '待验证';
+    } else if (hasDelay) {
+      delayText = formatDelayText(snapshot.activeDelayMs);
+    }
+    const delayBackground: string = hasDelay
+      ? delayStatusFill(snapshot.activeDelayMs, dark)
+      : ProxyUiColors.neutralSurfaceAlt(dark);
+    const delayInk: string = hasDelay
+      ? readableForegroundOn(delayBackground)
+      : ProxyUiColors.neutralText(dark);
+    const busy: boolean = this.autoSelecting || this.batchTesting;
+    const showErrorBanner: boolean = snapshot.lastError.length > 0 &&
+      !(busy && snapshot.lastError === '正在测速或切换中，请稍候再试');
+    const model: HeroCardModel = {
+      showStatusPill: !idleDirect,
+      statusText: statusText,
+      statusDotColor: heroStateColor(snapshot, dark),
+      statusSolid: verified,
+      modeText: modeText,
+      nodeText: stripInvisibleTwFlag(heroNodeText(snapshot.mode, snapshot.activeNode)),
+      delayText: delayText,
+      delayInk: delayInk,
+      delayBackground: delayBackground,
+      trafficText: '↑ ' + formatByteSize(snapshot.traffic.uploadBytes)
+        + '  ↓ ' + formatByteSize(snapshot.traffic.downloadBytes),
+      connectionsText: snapshot.traffic.activeConnections.toString() + ' 连接',
+      showErrorBanner: showErrorBanner,
+      errorMessage: showErrorBanner ? toUserFacingProxyError(snapshot.lastError) : '',
+      running: running,
+      canToggle: snapshot.state !== ProxyRuntimeState.STARTING
+        && snapshot.state !== ProxyRuntimeState.STOPPING,
+      toggleLabel: running ? '关闭代理' : '开启代理',
+      autoSelectLabel: this.autoSelecting ? '选优中' : '自动选优',
+      autoSelectAccessibility: this.autoSelecting ? '正在自动选优' : '自动选优',
+      batchLabel: this.batchTesting ? '测速中' : '测速',
+      batchAccessibility: this.batchTesting ? '正在测速' : '测速',
+      canAutoSelect: !this.autoSelecting && !this.batchTesting,
+      canBatchTest: !this.batchTesting && !this.autoSelecting,
+      busy: busy,
+      progressText: busy ? this.progressStatusText() : '',
+      showIdleSummary: !busy && this.batchTestStatusText.length > 0,
+      rootAccessibility: '代理主控卡片' + (idleDirect ? '' : '，状态' + statusText)
+        + '，模式' + modeText
+    };
+    return model;
+  }
+
   @Builder
-  heroCard() {
+  heroCard(model: HeroCardModel) {
     Column({ space: 6 }) {
       // Status line: status pill + mode pill
       Row({ space: 8 }) {
-        if (this.snapshot.state !== ProxyRuntimeState.IDLE || this.snapshot.mode !== ProxyMode.DIRECT) {
+        if (model.showStatusPill) {
           StatusPill({
-            text: resolveHeroProxyStateText(this.snapshot),
-            dotColor: heroStateColor(this.snapshot, this.darkMode),
-            solid: hasVerifiedProxyRoute(this.snapshot)
+            text: model.statusText,
+            dotColor: model.statusDotColor,
+            solid: model.statusSolid
           })
         }
-        Text(heroModeLabel(this.snapshot.mode, this.snapshot.state,
-          this.heroChainedConfigured(), this.landingDisplayName))
+        Text(model.modeText)
           .layoutWeight(1)
           .textAlign(TextAlign.End)
           .fontSize(FONT_CONTROL)
@@ -562,7 +629,7 @@ export struct ProxyTabView {
       // Active exit node (CHAINED never renders a 直连 fallback). Display-only
       // strip: the CN ROM paints a raw 🇹🇼 pair as a blank gap, so composite
       // names like `203.0.113.7 | example-airport | 🇹🇼 V-TW 01` must not leave one.
-      Text(stripInvisibleTwFlag(heroNodeText(this.snapshot.mode, this.snapshot.activeNode)))
+      Text(model.nodeText)
         // Hero card primary title tier (16fp semibold).
         .fontSize(FONT_TITLE)
         .fontWeight(WEIGHT_SEMI)
@@ -574,26 +641,25 @@ export struct ProxyTabView {
 
       // Latency + traffic counters
       Row({ space: 8 }) {
-        Text(heroDelayText(this.snapshot))
+        Text(model.delayText)
           // Delay badge tier (11fp).
           .fontSize(FONT_BADGE)
           .fontWeight(FontWeight.Medium)
-          .fontColor(heroDelayForeground(this.snapshot, this.darkMode))
-          .backgroundColor(heroDelayBackground(this.snapshot, this.darkMode))
+          .fontColor(model.delayInk)
+          .backgroundColor(model.delayBackground)
           .borderRadius(8)
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
           .maxLines(1)
 
         Blank()
 
-        Text('↑ ' + formatByteSize(this.snapshot.traffic.uploadBytes)
-          + '  ↓ ' + formatByteSize(this.snapshot.traffic.downloadBytes))
+        Text(model.trafficText)
           // Traffic counter tier (11fp caption).
           .fontSize(FONT_CAPTION)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.snapshot.traffic.activeConnections.toString() + ' 连接')
+        Text(model.connectionsText)
           // Connection counter tier (11fp caption).
           .fontSize(FONT_CAPTION)
           .fontColor(ProxyUiColors.textTertiary(this.darkMode))
@@ -605,10 +671,8 @@ export struct ProxyTabView {
 
       // Error banner — raw English engine errors never reach the user, and a
       // transient busy notice does not stack a red banner onto the active spinner.
-      if (this.snapshot.lastError.length > 0 &&
-        !((this.autoSelecting || this.batchTesting) &&
-          this.snapshot.lastError === '正在测速或切换中，请稍候再试')) {
-        ErrorBanner({ message: toUserFacingProxyError(this.snapshot.lastError) })
+      if (model.showErrorBanner) {
+        ErrorBanner({ message: model.errorMessage })
       }
 
       // Actions: three equal-width buttons, zero clipping on narrow phones
@@ -618,7 +682,7 @@ export struct ProxyTabView {
             SymbolGlyph($r('sys.symbol.power'))
               .fontSize(FONT_CONTROL)
               .fontColor(['#FFFFFF'])
-            Text(this.snapshot.state === ProxyRuntimeState.RUNNING ? '关闭代理' : '开启代理')
+            Text(model.toggleLabel)
               // Control CTA tier (12fp) — balanced single-line at 320-360vp.
               .fontSize(FONT_CONTROL)
               .fontWeight(WEIGHT_SEMI)
@@ -629,7 +693,7 @@ export struct ProxyTabView {
           .alignItems(VerticalAlign.Center)
           .justifyContent(FlexAlign.Center)
         }
-        .backgroundColor(this.snapshot.state === ProxyRuntimeState.RUNNING
+        .backgroundColor(model.running
           ? ProxyUiColors.danger(this.darkMode)
           : ProxyUiColors.chipSelected(this.darkMode))
         .borderRadius(8)
@@ -638,13 +702,11 @@ export struct ProxyTabView {
         // Zero horizontal padding: the three labels must never clip on a
         // 320-360vp phone.
         .padding({ left: 0, right: 0 })
-        .enabled(this.snapshot.state !== ProxyRuntimeState.STARTING
-          && this.snapshot.state !== ProxyRuntimeState.STOPPING)
+        .enabled(model.canToggle)
         // 34vp visual, 36vp minimum touch band; press feedback on touch-down.
         .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-        .accessibilityText(this.snapshot.state === ProxyRuntimeState.RUNNING
-          ? '关闭代理' : '开启代理')
+        .accessibilityText(model.toggleLabel)
         .onClick(() => this.onToggleProxy())
 
         Button({ type: ButtonType.Normal, stateEffect: true }) {
@@ -652,7 +714,7 @@ export struct ProxyTabView {
             SymbolGlyph($r('sys.symbol.wand_and_stars'))
               .fontSize(FONT_CONTROL)
               .fontColor([ProxyUiColors.primary(this.darkMode)])
-            Text(this.autoSelecting ? '选优中' : '自动选优')
+            Text(model.autoSelectLabel)
               // Control CTA tier (12fp).
               .fontSize(FONT_CONTROL)
               .fontWeight(WEIGHT_MEDIUM)
@@ -669,11 +731,11 @@ export struct ProxyTabView {
         .layoutWeight(1)
         .padding({ left: 0, right: 0 })
         // Never run two selection passes at once.
-        .enabled(!this.autoSelecting && !this.batchTesting)
+        .enabled(model.canAutoSelect)
         .stateEffect(true)
         .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-        .accessibilityText(this.autoSelecting ? '正在自动选优' : '自动选优')
+        .accessibilityText(model.autoSelectAccessibility)
         .onClick(() => this.onSmartSelect())
 
         Button({ type: ButtonType.Normal, stateEffect: true }) {
@@ -681,7 +743,7 @@ export struct ProxyTabView {
             SymbolGlyph($r('sys.symbol.stopwatch'))
               .fontSize(FONT_CONTROL)
               .fontColor([ProxyUiColors.primary(this.darkMode)])
-            Text(this.batchTesting ? '测速中' : '测速')
+            Text(model.batchLabel)
               // Control CTA tier (12fp).
               .fontSize(FONT_CONTROL)
               .fontWeight(WEIGHT_MEDIUM)
@@ -697,23 +759,23 @@ export struct ProxyTabView {
         .height(34)
         .layoutWeight(1)
         .padding({ left: 0, right: 0 })
-        .enabled(!this.batchTesting && !this.autoSelecting)
+        .enabled(model.canBatchTest)
         .stateEffect(true)
         .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-        .accessibilityText(this.batchTesting ? '正在测速' : '测速')
+        .accessibilityText(model.batchAccessibility)
         .onClick(() => this.onBatchTest())
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      if (this.batchTesting || this.autoSelecting) {
+      if (model.busy) {
         Row({ space: 8 }) {
           LoadingProgress()
             .width(14)
             .height(14)
             .color(ProxyUiColors.primary(this.darkMode))
-          Text(this.progressStatusText())
+          Text(model.progressText)
             // Live progress line tier (11fp caption).
             .fontSize(FONT_CAPTION)
             .fontColor(ProxyUiColors.textSecondary(this.darkMode))
@@ -725,7 +787,7 @@ export struct ProxyTabView {
       }
 
       // Idle summary of the last batch test (e.g. `测速完成：38 / 60 可用`).
-      if (!this.batchTesting && !this.autoSelecting && this.batchTestStatusText.length > 0) {
+      if (model.showIdleSummary) {
         Text(this.batchTestStatusText)
           // Idle summary tier (11fp caption).
           .fontSize(FONT_CAPTION)
@@ -739,31 +801,32 @@ export struct ProxyTabView {
     .padding(10)
     .borderRadius(CARD_RADIUS)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
-    .accessibilityText('代理主控卡片' + (this.snapshot.state === ProxyRuntimeState.IDLE &&
-      this.snapshot.mode === ProxyMode.DIRECT ? '' : '，状态' + resolveHeroProxyStateText(this.snapshot))
-      + '，模式' + heroModeLabel(this.snapshot.mode, this.snapshot.state,
-        this.heroChainedConfigured(), this.landingDisplayName))
+    .accessibilityText(model.rootAccessibility)
   }
 
   /**
    * One-line subscription bar caption: `<name> · <N> 节点`.
    *
-   * The name and the node count used to be two separate `Text`s with
-   * `.layoutWeight(1)` on the first only, which pushed the count to the far
-   * right and left a huge awkward middle gap (`ExampleAirport 等 3 订阅        · 181 节点`).
-   * They are now composed into ONE string so they read naturally side by side.
+   * The name and node count are resolved ONCE per rebuild into a small model
+   * (previously the bar text and accessibility text each re-ran the chained
+   * subscription tally).
    */
-  private subscriptionBarText(): string {
-    return this.subscriptionDisplayName() + ' · '
-      + this.subscriptionNodeCount().toString() + ' 节点';
+  private subscriptionBarModel(): SubscriptionBarModel {
+    const name: string = this.subscriptionDisplayName();
+    const count: number = this.subscriptionNodeCount();
+    const model: SubscriptionBarModel = {
+      title: name + ' · ' + count.toString() + ' 节点',
+      accessibility: '订阅栏，' + name + '，' + count.toString() + '个节点'
+    };
+    return model;
   }
 
   @Builder
-  subscriptionBar() {
+  subscriptionBar(model: SubscriptionBarModel) {
     // ONE crisp row: subscription name + node-count caption inline. The old
     // `当前订阅` eyebrow line was redundant and cost a full caption row.
     Row({ space: 8 }) {
-      Text(this.subscriptionBarText())
+      Text(model.title)
         // Subscription bar primary line → body-sm tier (13fp semibold).
         .fontSize(FONT_BODY_SM)
         .fontWeight(WEIGHT_SEMI)
@@ -789,13 +852,12 @@ export struct ProxyTabView {
     .borderRadius(10)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
     .alignItems(VerticalAlign.Center)
-    .accessibilityText('订阅栏，' + this.subscriptionDisplayName() + '，'
-      + this.subscriptionNodeCount().toString() + '个节点')
+    .accessibilityText(model.accessibility)
   }
 
   @Builder
-  probePresetChip(seconds: number) {
-    Text(autoSchedulePresetLabel(seconds))
+  probePresetChip(seconds: number, label: string) {
+    Text(label)
       // Preset chip tier (12fp control).
       .fontSize(FONT_CONTROL)
       .fontWeight(this.autoProbeIntervalSec === seconds ? FontWeight.Medium : FontWeight.Normal)
@@ -815,13 +877,13 @@ export struct ProxyTabView {
         this.onAutoScheduleChange(seconds, this.autoSwitchCooldownSec,
           this.autoSwitchEnabled);
       })
-      .accessibilityText('自动测速间隔 ' + autoSchedulePresetLabel(seconds)
+      .accessibilityText('自动测速间隔 ' + label
         + (this.autoProbeIntervalSec === seconds ? '，已选中' : ''))
   }
 
   @Builder
-  cooldownPresetChip(seconds: number) {
-    Text(autoSchedulePresetLabel(seconds))
+  cooldownPresetChip(seconds: number, label: string) {
+    Text(label)
       // Preset chip tier (12fp control).
       .fontSize(FONT_CONTROL)
       .fontWeight(this.autoSwitchCooldownSec === seconds
@@ -842,8 +904,18 @@ export struct ProxyTabView {
         this.onAutoScheduleChange(this.autoProbeIntervalSec, seconds,
           this.autoSwitchEnabled);
       })
-      .accessibilityText('切换冷却时间 ' + autoSchedulePresetLabel(seconds)
+      .accessibilityText('切换冷却时间 ' + label
         + (this.autoSwitchCooldownSec === seconds ? '，已选中' : ''))
+  }
+
+  /** Resolves the schedule summary + caption once per rebuild. */
+  private autoScheduleModel(): AutoScheduleModel {
+    const model: AutoScheduleModel = {
+      statusText: autoScheduleStatusText(this.autoProbeIntervalSec,
+        this.autoSwitchCooldownSec, this.autoSwitchEnabled),
+      caption: autoSwitchCaption(this.autoSwitchEnabled)
+    };
+    return model;
   }
 
   /**
@@ -852,7 +924,7 @@ export struct ProxyTabView {
    * re-arm only, zero kernel restart / zero disconnect).
    */
   @Builder
-  autoScheduleCard() {
+  autoScheduleCard(model: AutoScheduleModel) {
     Column({ space: 0 }) {
       Row({ space: 8 }) {
         Text('自动优选巡检')
@@ -861,8 +933,7 @@ export struct ProxyTabView {
           .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
           .maxLines(1)
-        Text(autoScheduleStatusText(this.autoProbeIntervalSec,
-          this.autoSwitchCooldownSec, this.autoSwitchEnabled))
+        Text(model.statusText)
           // Status description tier (11fp caption).
           .fontSize(FONT_CAPTION)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
@@ -888,8 +959,7 @@ export struct ProxyTabView {
             this.scheduleExpanded = !this.scheduleExpanded;
           });
       })
-      .accessibilityText('自动优选巡检，' + autoScheduleStatusText(this.autoProbeIntervalSec,
-        this.autoSwitchCooldownSec, this.autoSwitchEnabled)
+      .accessibilityText('自动优选巡检，' + model.statusText
         + (this.scheduleExpanded ? '，已展开' : '，点按调整'))
 
       if (this.scheduleExpanded) {
@@ -908,13 +978,13 @@ export struct ProxyTabView {
 
           // Reassurance caption: OFF = strict fixed node/IP (no proactive
           // upgrade, no failover jump); ON = automatic preferred switching.
-          Text(autoSwitchCaption(this.autoSwitchEnabled))
+          Text(model.caption)
             // Status description tier (11fp caption).
             .fontSize(FONT_CAPTION)
             .fontColor(ProxyUiColors.textTertiary(this.darkMode))
             .maxLines(2)
             .width('100%')
-            .accessibilityText(autoSwitchCaption(this.autoSwitchEnabled))
+            .accessibilityText(model.caption)
 
           Column({ space: 5 }) {
             Text('自动测速间隔')
@@ -924,7 +994,7 @@ export struct ProxyTabView {
               .width('100%')
             Row({ space: 6 }) {
               ForEach(PROBE_INTERVAL_PRESETS, (seconds: number) => {
-                this.probePresetChip(seconds)
+                this.probePresetChip(seconds, autoSchedulePresetLabel(seconds))
               }, (seconds: number) => 'p_' + seconds.toString()
                 + (this.autoProbeIntervalSec === seconds ? '_on' : '_off'))
             }
@@ -941,7 +1011,7 @@ export struct ProxyTabView {
               .width('100%')
             Row({ space: 6 }) {
               ForEach(SWITCH_COOLDOWN_PRESETS, (seconds: number) => {
-                this.cooldownPresetChip(seconds)
+                this.cooldownPresetChip(seconds, autoSchedulePresetLabel(seconds))
               }, (seconds: number) => 'c_' + seconds.toString()
                 + (this.autoSwitchCooldownSec === seconds ? '_on' : '_off'))
             }
@@ -979,9 +1049,9 @@ export struct ProxyTabView {
       // viewport, stretching each node row to ~2113px on HarmonyOS 7.
       Scroll() {
         Column({ space: 6 }) {
-          this.heroCard()
+          this.heroCard(this.heroCardModel())
 
-          this.subscriptionBar()
+          this.subscriptionBar(this.subscriptionBarModel())
 
           NetworkAutomationCard({
             state: this.automationState,
@@ -1000,7 +1070,7 @@ export struct ProxyTabView {
 
           // 自动优选巡检 sits between network automation and the node list:
           // collapsed to one line by default, live-tuning when expanded.
-          this.autoScheduleCard()
+          this.autoScheduleCard(this.autoScheduleModel())
 
           // NodeExplorerView owns its compact `节点列表` + `仅看可用` top
           // row, so this wrapper deliberately renders no duplicate title.

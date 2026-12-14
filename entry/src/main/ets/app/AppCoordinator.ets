@@ -1068,10 +1068,11 @@ export class AppCoordinator {
   private downloadStateListener: Callback<emitter.GenericEventData<number>> | null = null;
   /** P2-20: resolved download file name (string emitter event). */
   private downloadNameListener: Callback<emitter.GenericEventData<string>> | null = null;
-  /** 5 s live traffic/connection counter refresh (RUNNING + visible only). */
+  /** One completion-paced live counter refresh (RUNNING + visible hub only). */
   private trafficRefreshTimerId: number = -1;
   /** Guards against stacking polls on a wedged local controller. */
   private trafficRefreshInFlight: boolean = false;
+  private trafficRefreshGeneration: number = 0;
   /** True once Index.aboutToDisappear() tore this coordinator down. */
   private disposed: boolean = false;
 
@@ -1290,9 +1291,8 @@ export class AppCoordinator {
   /**
    * Control Hub visibility (Index pushes this from its `hubVisible` watch).
    *
-   * While the hub is closed, background traffic ticks update the internal
-   * snapshot but skip `publish()`. Opening the hub refreshes the projection
-   * and publishes immediately, so the sheet never renders a stale state.
+   * Closing the hub stops UI polling. Its surface-appeared callback refreshes
+   * the projection and counters when the sheet is next opened.
    */
   setHubVisible(visible: boolean): void {
     const wasVisible: boolean = this.hubVisible;
@@ -6309,10 +6309,11 @@ export class AppCoordinator {
    *
    * P1-1: the hub is the only consumer of these counters, so a closed hub
    * stops the poll entirely — zero `/connections` probes while the user is
-   * browsing ArkWeb, and the interval is re-armed by `setHubVisible(true)`.
+   * browsing ArkWeb, and the one-shot refresh is re-armed by
+   * `setHubVisible(true)` or by the previous request's completion.
    */
   private syncTrafficRefresh(state: ProxyRuntimeState): void {
-    if (shouldPollLiveTraffic(this.disposed, this.pageVisible, this.hubVisible, state)) {
+    if (shouldPollLiveTraffic(this.disposed, this.isAppForeground(), this.hubVisible, state)) {
       this.startTrafficRefresh();
       return;
     }
@@ -6320,36 +6321,43 @@ export class AppCoordinator {
   }
 
   private startTrafficRefresh(): void {
-    if (this.disposed || this.trafficRefreshTimerId !== -1) {
+    if (this.disposed || this.trafficRefreshInFlight || this.trafficRefreshTimerId !== -1) {
       return;
     }
-    this.trafficRefreshTimerId = setInterval((): void => {
+    this.trafficRefreshTimerId = setTimeout((): void => {
+      this.trafficRefreshTimerId = -1;
       this.refreshTrafficTick();
     }, TRAFFIC_REFRESH_INTERVAL_MS);
   }
 
   private stopTrafficRefresh(): void {
+    this.trafficRefreshGeneration++;
     if (this.trafficRefreshTimerId !== -1) {
-      clearInterval(this.trafficRefreshTimerId);
+      clearTimeout(this.trafficRefreshTimerId);
       this.trafficRefreshTimerId = -1;
     }
   }
 
   private refreshTrafficTick(): void {
-    if (this.disposed || !this.pageVisible
-      || this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+    if (!shouldPollLiveTraffic(this.disposed, this.isAppForeground(), this.hubVisible,
+      this.proxySnapshot.state)) {
       this.stopTrafficRefresh();
       return;
     }
     if (this.trafficRefreshInFlight) {
       return;
     }
+    if (this.trafficRefreshTimerId !== -1) {
+      clearTimeout(this.trafficRefreshTimerId);
+      this.trafficRefreshTimerId = -1;
+    }
+    const generation: number = this.trafficRefreshGeneration;
     this.trafficRefreshInFlight = true;
     this.proxyManager.refreshTraffic()
       .then((traffic: ProxyTraffic): void => {
-        this.trafficRefreshInFlight = false;
-        // The runtime may have left RUNNING while the probe was in flight.
-        if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
+        if (generation !== this.trafficRefreshGeneration ||
+          !shouldPollLiveTraffic(this.disposed, this.isAppForeground(), this.hubVisible,
+            this.proxySnapshot.state)) {
           return;
         }
         const current: ProxyTraffic = this.proxySnapshot.traffic;
@@ -6361,17 +6369,13 @@ export class AppCoordinator {
         const next: ProxySnapshot = copyProxySnapshot(this.proxySnapshot);
         next.traffic = traffic;
         this.proxySnapshot = next;
-        // The hero card's traffic counters are the ONLY consumer of this
-        // update. While the hub is closed nobody paints them, so the publish
-        // (and its whole-tree ArkUI diff) is skipped — full 120 Hz headroom
-        // for the ArkWeb surface. setHubVisible(true) republishes on open.
-        if (this.hubVisible) {
-          this.publish();
-        }
+        this.publish();
       })
       .catch((err: Object): void => {
-        this.trafficRefreshInFlight = false;
         CoreServices.logger.warn(TAG, 'traffic refresh failed: ' + this.errText(err));
+      }).finally((): void => {
+        this.trafficRefreshInFlight = false;
+        this.syncTrafficRefresh(this.proxySnapshot.state);
       });
   }
 
@@ -6616,6 +6620,9 @@ export class AppCoordinator {
       return;
     }
     appLogger.info(TAG, 'memory trim ' + plan.levelName);
+    if (plan.trimUiCaches) {
+      this.proxyManager.trimMemoryCaches();
+    }
     if (plan.trimFingerprintCache) {
       // Rebuildable LRU of document-start scripts — profiles and UA untouched.
       resetFingerprintScriptCache();

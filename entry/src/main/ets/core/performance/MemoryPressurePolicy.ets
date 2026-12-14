@@ -273,7 +273,8 @@ export class MemoryPressurePolicy {
   private readonly ramCacheFlushCooldownMs: number;
   private lastAppliedAtMs: number = -1;
   private lastSeverity: MemoryTrimSeverity = MemoryTrimSeverity.NONE;
-  private lastPlan: MemoryTrimPlan | null = null;
+  /** Only the level name is retained — never the whole applied plan object. */
+  private lastLevelName: string = '';
   private lastRamFlushAtMs: number = -1;
 
   constructor(cooldownMs: number = MEMORY_TRIM_COOLDOWN_MS,
@@ -308,7 +309,7 @@ export class MemoryPressurePolicy {
         applied = withoutRamCacheFlush(plan);
       }
     }
-    this.lastPlan = applied;
+    this.lastLevelName = applied.levelName;
     return applied;
   }
 
@@ -319,7 +320,7 @@ export class MemoryPressurePolicy {
   reset(): void {
     this.lastAppliedAtMs = -1;
     this.lastSeverity = MemoryTrimSeverity.NONE;
-    this.lastPlan = null;
+    this.lastLevelName = '';
     this.lastRamFlushAtMs = -1;
   }
 
@@ -343,6 +344,6 @@ export class MemoryPressurePolicy {
 
   /** Name of the last applied plan ('' before the first apply). */
   getLastLevelName(): string {
-    return this.lastPlan === null ? '' : this.lastPlan.levelName;
+    return this.lastLevelName;
   }
 }

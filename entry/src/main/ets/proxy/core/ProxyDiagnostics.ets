@@ -15,6 +15,8 @@ import { fileIo } from '@kit.CoreFileKit';
 export const PROXY_DIAG_FILENAME: string = '/proxy_diagnostics.jsonl';
 export const PROXY_DIAG_MAX_ENTRIES: number = 200;
 export const PROXY_DIAG_MAX_BYTES: number = 32768;
+/** In-memory retention after a system memory-pressure trim. */
+export const PROXY_DIAG_MEMORY_TRIM_ENTRIES: number = 50;
 
 /** Whitelisted event identifiers (anything else is rejected to `'unknown'`). */
 const ALLOWED_EVENTS: Set<string> = new Set<string>([
@@ -212,6 +214,24 @@ class ProxyDiagnosticsStore {
       fileIo.unlinkSync(this.filePath);
     } catch (err) {
       // Missing file or transient I/O error: best effort.
+    }
+  }
+
+  /**
+   * Evicts the oldest in-memory entries under system memory pressure. The
+   * on-disk journal keeps its own strict byte cap; this only bounds the live
+   * array while the app is under pressure.
+   */
+  trimForMemoryPressure(maxEntries: number = PROXY_DIAG_MEMORY_TRIM_ENTRIES): void {
+    if (!this.loaded && this.filePath.length > 0) {
+      this.loadFromDisk();
+    }
+    let safeMax: number = PROXY_DIAG_MEMORY_TRIM_ENTRIES;
+    if (Number.isFinite(maxEntries) && maxEntries > 0) {
+      safeMax = Math.min(Math.floor(maxEntries), PROXY_DIAG_MAX_ENTRIES);
+    }
+    if (this.entries.length > safeMax) {
+      this.entries.splice(0, this.entries.length - safeMax);
     }
   }
 

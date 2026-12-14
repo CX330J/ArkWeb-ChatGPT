@@ -21,6 +21,14 @@ import {
   regionLabelOf,
   regionSearchAliases
 } from '../../proxy/filter/RegionDict';
+import {
+  formatDelayText,
+  nodeRegionBadge,
+  NodeRegionBadge,
+  nodeSubTagText,
+  regionBadgeText,
+  stripInvisibleTwFlag
+} from './ProxyUiModels';
 
 /**
  * Codes that are NOT part of the `其他` bucket. Every code with a dedicated
@@ -129,12 +137,9 @@ function classifyEffectiveRegion(node: ProxyNode): string {
  * server hostname second). Ambiguous / unknown names map to `OTHER` — never
  * an empty string, so the explorer can always bucket the row.
  */
-export function effectiveRegionCode(node: ProxyNode): string {
-  const raw: string = node.regionCode.trim().toUpperCase();
-  if (raw.length === 2) {
-    return raw;
-  }
-  return classifyEffectiveRegion(node);
+export function effectiveRegionCode(node: ProxyNode,
+  regionMemo?: Map<string, string>): string {
+  return effectiveRegionCodeWithMemo(node, regionMemo);
 }
 
 /**
@@ -298,6 +303,67 @@ export function buildNodeRowKey(nodeName: string, delayMs: number, alive: boolea
     + '_' + (isPinging ? 'p' : 'i')
     + '_' + purityScore.toString()
     + '_' + poolMark;
+}
+
+/**
+ * Leading flag badge for a node row. Returns '' when the node name already
+ * contains the flag itself (e.g. `🇯🇵AWS日本09`), so the row never renders
+ * the same flag twice.
+ */
+export function nodeBadgePrefix(nodeName: string): string {
+  const badge: string = regionBadgeText(nodeName);
+  if (badge.length === 0 || nodeName.indexOf(badge) >= 0) {
+    return '';
+  }
+  return badge;
+}
+
+/**
+ * Precomputed presentation values for one node row. The row `@Builder` used
+ * to re-run the active matcher, purity lookup, pool membership scan, badge
+ * derivation and text formatting several times per row; computing them once
+ * here keeps every ArkUI rebuild allocation/recomputation bounded.
+ */
+export interface NodeRowVisual {
+  badge: NodeRegionBadge;
+  flagPrefix: string;
+  displayName: string;
+  subTag: string;
+  delayText: string;
+  active: boolean;
+  purity: number;
+  poolMark: string;
+  showPoolBadges: boolean;
+  eligible: boolean;
+}
+
+/** Builds the immutable per-row visual snapshot consumed by `nodeRow`. */
+export function buildNodeRowVisual(node: ProxyNode, active: boolean, purityScore: number,
+  poolMark: string, badge: NodeRegionBadge): NodeRowVisual {
+  const visual: NodeRowVisual = {
+    badge: badge,
+    flagPrefix: nodeBadgePrefix(node.name),
+    displayName: stripInvisibleTwFlag(node.name),
+    subTag: nodeSubTagText(node.type, node.multiplier === undefined ? 0 : node.multiplier,
+      node.ispTag === undefined ? '' : node.ispTag, node.isNativeTag),
+    delayText: formatDelayText(node.delayMs),
+    active: active,
+    purity: purityScore,
+    poolMark: poolMark,
+    showPoolBadges: poolMark !== '-',
+    eligible: poolMark === 'e'
+  };
+  return visual;
+}
+
+/**
+ * Resolves the region badge + visual snapshot for a row in one pass. Kept
+ * pure so the explorer and unit tests share the exact same derivation.
+ */
+export function buildNodeRowVisualFor(node: ProxyNode, active: boolean, purityScore: number,
+  poolMark: string, regionCode: string): NodeRowVisual {
+  return buildNodeRowVisual(node, active, purityScore, poolMark,
+    nodeRegionBadge(regionCode, node.name));
 }
 
 /**

@@ -2297,6 +2297,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private verifiedNetworkEpoch: number = -1;
   private networkObservationSettled: boolean = true;
   private networkEvaluationTail: Promise<void> = Promise.resolve();
+  private pendingNetworkEvaluation: Promise<AutomationDecision> | null = null;
+  private trafficRequest: Promise<ProxyTraffic> | null = null;
   private manualOverrideNetworkKey: string = '';
   private watcherStarted: boolean = false;
 
@@ -2312,6 +2314,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private postBootReplenishTimerId: number = -1;
   /** True while the adaptive heartbeat loop owns scheduling. */
   private stickyHeartbeatActive: boolean = false;
+  private stickyHeartbeatGeneration: number = 0;
   /** Heartbeat counter driving the slower proactive/promotion cadence. */
   private stickyTickCount: number = 0;
   /** Group the sticky switch callback selects inside. */
@@ -5579,18 +5582,33 @@ export class ProxyManagerImpl implements IProxyManager {
     return -1;
   }
 
-  async refreshTraffic(): Promise<ProxyTraffic> {
+  refreshTraffic(): Promise<ProxyTraffic> {
+    if (this.trafficRequest !== null) {
+      return this.trafficRequest;
+    }
+    this.trafficRequest = this.readTraffic().finally((): void => {
+      this.trafficRequest = null;
+    });
+    return this.trafficRequest;
+  }
+
+  private async readTraffic(): Promise<ProxyTraffic> {
     const empty: ProxyTraffic = {
       uploadBytes: 0,
       downloadBytes: 0,
       activeConnections: 0
     };
-    if (this.state !== ProxyRuntimeState.RUNNING) {
+    if (this.poolTasksStopped || this.state !== ProxyRuntimeState.RUNNING) {
       return empty;
     }
     // A transient controller hiccup must not blank the hero-card counters.
     const previous: ProxyTraffic = this.snapshot.traffic;
+    const context: string = this.poolProbeContext();
     const result: ControlResult = await this.control('/connections', http.RequestMethod.GET);
+    if (this.poolTasksStopped || this.state !== ProxyRuntimeState.RUNNING ||
+      context !== this.poolProbeContext()) {
+      return this.snapshot.traffic;
+    }
     if (!result.ok || result.body.length === 0) {
       return trafficAfterProbe(previous, null);
     }
@@ -7636,11 +7654,12 @@ export class ProxyManagerImpl implements IProxyManager {
    * as soon as the active recovers).
    */
   private runStickyHeartbeatCycle(): void {
+    const generation: number = this.stickyHeartbeatGeneration;
     this.stickyTick().then((): void => {
-      this.rescheduleStickyHeartbeat();
+      if (generation === this.stickyHeartbeatGeneration) { this.rescheduleStickyHeartbeat(); }
     }).catch((err: Object): void => {
       this.logWarn('sticky heartbeat failed: ' + this.errText(err));
-      this.rescheduleStickyHeartbeat();
+      if (generation === this.stickyHeartbeatGeneration) { this.rescheduleStickyHeartbeat(); }
     });
   }
 
@@ -7667,12 +7686,23 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Stop the heartbeat, cancelling any pending timeout (no leaks). */
   private stopStickyHeartbeat(): void {
+    this.stickyHeartbeatGeneration++;
     this.stickyHeartbeatActive = false;
     this.stickyHeartbeatDueAt = 0;
     if (this.stickyTimerId !== -1) {
       clearTimeout(this.stickyTimerId);
       this.stickyTimerId = -1;
     }
+  }
+
+  /**
+   * Releases rebuildable in-memory proxy caches under system memory pressure.
+   * Persisted settings, cookies, the live kernel and the active route are
+   * untouched; only diagnostic log history and latency ranking samples shrink.
+   */
+  trimMemoryCaches(): void {
+    ProxyDiagnostics.trimForMemoryPressure();
+    this.validatedPool.trimForMemoryPressure();
   }
 
   /**
@@ -8521,8 +8551,16 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Serialize policy applications; every queued evaluation re-reads the OS. */
   private queueNetworkEvaluation(): Promise<AutomationDecision> {
+    if (this.pendingNetworkEvaluation !== null) {
+      return this.pendingNetworkEvaluation;
+    }
     const task: Promise<AutomationDecision> = this.networkEvaluationTail.then(
-      (): Promise<AutomationDecision> => this.runNetworkEvaluation());
+      (): Promise<AutomationDecision> => {
+        this.pendingNetworkEvaluation = null;
+        return this.runNetworkEvaluation();
+      });
+    // At most one running evaluation plus one pending pass, even in a flap storm.
+    this.pendingNetworkEvaluation = task;
     this.networkEvaluationTail = task.then((): void => {
     }).catch((): void => {
       this.logWarn('network policy evaluation failed; transport remains blocked');

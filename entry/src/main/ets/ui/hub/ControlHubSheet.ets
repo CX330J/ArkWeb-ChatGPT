@@ -91,6 +91,19 @@ const HUB_TAB_COUNT: number = 3;
  */
 const HUB_SEGMENT_BAR_HEIGHT: number = 36;
 
+/** Frame-0 thumb fallback width before the track reports its exact vp size. */
+const SEGMENT_THUMB_FALLBACK_WIDTH: string = (100 / HUB_TAB_COUNT).toFixed(4) + '%';
+/** Shared zero origin for the measured thumb (avoids a per-build Position). */
+const SEGMENT_THUMB_ORIGIN: Position = { x: 0, y: 0 };
+/** Shared light/dark thumb shadows (avoids per-build ShadowOptions objects). */
+const SEGMENT_SHADOW_LIGHT: ShadowOptions = {
+  radius: 6,
+  color: '#14000000',
+  offsetX: 0,
+  offsetY: 2
+};
+const SEGMENT_SHADOW_DARK: ShadowOptions = { radius: 0, color: '#00000000' };
+
 /**
  * Header icon geometry. The vertical touch band stays a comfortable 44vp, but
  * the horizontal bleed is capped at 4vp per side so adjacent buttons inside
@@ -272,6 +285,10 @@ export struct ControlHubSheet {
   };
   /** Local inline-card visibility; the header version chip toggles it. */
   @State private updateDrawerOpen: boolean = false;
+  /** Cached sanitized release-notes preview (keyed by raw notes string). */
+  private notesPreviewSource: string = '';
+  private notesPreviewValue: string = '';
+  private notesPreviewComputed: boolean = false;
 
   /**
    * P2-7 lazy first-visit tab mount. A tab body is built only when it is
@@ -340,6 +357,56 @@ export struct ControlHubSheet {
     return this.surfaceWidthVp < PHONE_BREAKPOINT_VP;
   }
 
+  /** Live proxy strip; receives the resolved status text + state once. */
+  @Builder
+  private proxyBar(statusText: string, isRunning: boolean, toggleEnabled: boolean) {
+    Column() {
+      Row() {
+        Circle()
+          .width(7)
+          .height(7)
+          .fill(this.proxyDotColor())
+          .accessibilityText('代理状态 ' + statusText)
+
+        Text(statusText)
+          // Status description tier (11fp caption).
+          .fontSize(FONT_CAPTION)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.palette().textPrimary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+          .margin({ left: SPACE_SM })
+
+        Toggle({ type: ToggleType.Switch, isOn: isRunning })
+          .selectedColor(this.palette().accent)
+          // Native Switch is 36x20vp; extend to the 36vp touch band.
+          .responseRegion({ x: 0, y: -8, width: 36, height: 36 })
+          // Programmatic state flips (STARTING/STOPPING) must not be
+          // re-fired as user toggles — that used to double-restart the
+          // kernel (fail-open) while a transition was already in flight.
+          .enabled(toggleEnabled)
+          .onChange((isOn: boolean) => {
+            if (isOn === isRunning) {
+              return;
+            }
+            this.onToggleProxy(isOn);
+          })
+          .accessibilityText('代理开关，' + statusText
+            + (isRunning ? '，当前开启' : '，当前关闭'))
+      }
+      .width('100%')
+      .height(32)
+      .padding({ left: 12, right: 10 })
+      .borderRadius(10)
+      .backgroundColor(this.palette().bgCard)
+      .border({ width: 0.5, color: this.palette().border })
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .padding({ left: SPACE_LG, right: SPACE_LG, top: 0, bottom: 4 })
+  }
+
   /** Recessed segmented track: a touch darker than the page surface. */
   private segmentTrackColor(): string {
     return this.isDark ? '#15181D' : '#E9EDF2';
@@ -352,10 +419,7 @@ export struct ControlHubSheet {
 
   /** Subtle elevated-thumb shadow in light mode only. */
   private segmentShadow(): ShadowOptions {
-    if (this.isDark) {
-      return { radius: 0, color: '#00000000' };
-    }
-    return { radius: 6, color: '#14000000', offsetX: 0, offsetY: 2 };
+    return this.isDark ? SEGMENT_SHADOW_DARK : SEGMENT_SHADOW_LIGHT;
   }
 
   /** Exact thumb width: one third of the measured inner track. */
@@ -363,7 +427,7 @@ export struct ControlHubSheet {
     if (this.segmentTrackInnerWidthVp > 0) {
       return this.segmentTrackInnerWidthVp / HUB_TAB_COUNT;
     }
-    return (100 / HUB_TAB_COUNT).toFixed(4) + '%';
+    return SEGMENT_THUMB_FALLBACK_WIDTH;
   }
 
   /**
@@ -374,8 +438,7 @@ export struct ControlHubSheet {
    */
   private segmentThumbPosition(): Position {
     if (this.segmentTrackInnerWidthVp > 0) {
-      const measured: Position = { x: 0, y: 0 };
-      return measured;
+      return SEGMENT_THUMB_ORIGIN;
     }
     const fallback: Position = {
       x: computeSegmentThumbOffsetPercent(hubTabIndex(this.currentTab), HUB_TAB_COUNT),
@@ -499,8 +562,15 @@ export struct ControlHubSheet {
     if (release === null) {
       return '暂无更新说明';
     }
+    if (this.notesPreviewComputed && this.notesPreviewSource === release.notes) {
+      return this.notesPreviewValue;
+    }
     const preview: string = formatReleaseNotesPreview(release.notes, 600);
-    return preview.length > 0 ? preview : '暂无更新说明';
+    const text: string = preview.length > 0 ? preview : '暂无更新说明';
+    this.notesPreviewSource = release.notes;
+    this.notesPreviewValue = text;
+    this.notesPreviewComputed = true;
+    return text;
   }
 
   /** Release page first, `.hap` asset as fallback ('' when neither exists). */
@@ -514,16 +584,16 @@ export struct ControlHubSheet {
 
   /** One crisp collapsed row: `发现新版本 vX · 查看更新内容 ›`. */
   @Builder
-  private updateBanner() {
+  private updateBanner(tagName: string, ink: string, surface: string) {
     Row() {
       Circle()
         .width(6)
         .height(6)
-        .fill(this.updateAccentInk())
-      Text('发现新版本 ' + this.updateTagName() + ' · 查看更新内容 ›')
+        .fill(ink)
+      Text('发现新版本 ' + tagName + ' · 查看更新内容 ›')
         .fontSize(FONT_CAPTION)
         .fontWeight(WEIGHT_SEMI)
-        .fontColor(this.updateAccentInk())
+        .fontColor(ink)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
@@ -533,13 +603,13 @@ export struct ControlHubSheet {
     .height(30)
     .padding({ left: SPACE_MD, right: SPACE_MD })
     .borderRadius(10)
-    .backgroundColor(this.updateAccentSurface())
+    .backgroundColor(surface)
     .alignItems(VerticalAlign.Center)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onClick(() => {
       this.updateDrawerOpen = true;
     })
-    .accessibilityText('发现新版本 ' + this.updateTagName() + '，点击查看更新内容')
+    .accessibilityText('发现新版本 ' + tagName + '，点击查看更新内容')
   }
 
   /**
@@ -968,62 +1038,18 @@ export struct ControlHubSheet {
         .padding({ left: SPACE_LG, right: SPACE_LG, top: 2, bottom: 6 })
       } else if (shouldShowUpdateBadge(this.updateState)) {
         Column() {
-          this.updateBanner()
+          this.updateBanner(this.updateTagName(), this.updateAccentInk(),
+            this.updateAccentSurface())
         }
         .width('100%')
         .padding({ left: SPACE_LG, right: SPACE_LG, top: 2, bottom: 6 })
       }
 
       // ===== 3. Inset live proxy bar (soft card, no harsh full-width band) =====
-      Column() {
-        Row() {
-          Circle()
-            .width(7)
-            .height(7)
-            .fill(this.proxyDotColor())
-            .accessibilityText('代理状态 ' + this.proxyStatusText())
-
-          Text(this.proxyStatusText())
-            // Status description tier (11fp caption).
-            .fontSize(FONT_CAPTION)
-            .fontWeight(WEIGHT_MEDIUM)
-            .fontColor(this.palette().textPrimary)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-            .margin({ left: SPACE_SM })
-
-          Toggle({ type: ToggleType.Switch, isOn: this.proxySnapshot.state === ProxyRuntimeState.RUNNING })
-            .selectedColor(this.palette().accent)
-            // Native Switch is 36x20vp; extend to the 36vp touch band.
-            .responseRegion({ x: 0, y: -8, width: 36, height: 36 })
-            // Programmatic state flips (STARTING/STOPPING) must not be
-            // re-fired as user toggles — that used to double-restart the
-            // kernel (fail-open) while a transition was already in flight.
-            .enabled(this.proxySnapshot.state !== ProxyRuntimeState.STARTING
-              && this.proxySnapshot.state !== ProxyRuntimeState.STOPPING)
-            .onChange((isOn: boolean) => {
-              const current: boolean =
-                this.proxySnapshot.state === ProxyRuntimeState.RUNNING;
-              if (isOn === current) {
-                return;
-              }
-              this.onToggleProxy(isOn);
-            })
-            .accessibilityText('代理开关，' + this.proxyStatusText()
-              + (this.proxySnapshot.state === ProxyRuntimeState.RUNNING
-                ? '，当前开启' : '，当前关闭'))
-        }
-        .width('100%')
-        .height(32)
-        .padding({ left: 12, right: 10 })
-        .borderRadius(10)
-        .backgroundColor(this.palette().bgCard)
-        .border({ width: 0.5, color: this.palette().border })
-        .alignItems(VerticalAlign.Center)
-      }
-      .width('100%')
-      .padding({ left: SPACE_LG, right: SPACE_LG, top: 0, bottom: 4 })
+      this.proxyBar(this.proxyStatusText(),
+        this.proxySnapshot.state === ProxyRuntimeState.RUNNING,
+        this.proxySnapshot.state !== ProxyRuntimeState.STARTING
+          && this.proxySnapshot.state !== ProxyRuntimeState.STOPPING)
 
       // ===== 4. Segmented tab switcher =====
       Column() {

@@ -48,22 +48,19 @@ import {
 import {
   PROXY_UI_DARK_KEY,
   ProxyUiColors,
-  NodeRegionBadge,
-  formatDelayText,
-  isProxyUiDark,
-  nodeRegionBadge,
-  regionBadgeText,
-  stripInvisibleTwFlag,
-  nodeSubTagText
+  isProxyUiDark
 } from './ProxyUiModels';
 import {
   activeNodeMatchKeys,
   buildNodeRowKey,
+  buildNodeRowVisualFor,
+  compareNodeNames,
   computeBucketCountsSinglePass,
   effectiveRegionCode,
   isNodeMatchingActive,
   NODE_REGION_MEMO_CAP,
   NodeRowPartition,
+  NodeRowVisual,
   nodeMatchesActiveKeys,
   nodeMatchesListFilter,
   partitionNodeRows
@@ -204,7 +201,7 @@ function sortDelayKey(node: ProxyNode): number {
  * FULL remainder (plus exact / ` | `-suffix boundaries), so the live row is
  * highlighted and the `当前` sort hoists it without prefix false positives.
  */
-export { isNodeMatchingActive } from './NodeListModel';
+export { isNodeMatchingActive, nodeBadgePrefix } from './NodeListModel';
 
 /**
  * Sorts in place following MainWindow.xaml.cs semantics:
@@ -217,7 +214,7 @@ export { isNodeMatchingActive } from './NodeListModel';
 function applyNodeSort(rows: Array<ProxyNode>, sortMode: NodeSortMode,
   purityByName: Map<string, number>, activeNodeName: string): void {
   if (sortMode === NodeSortMode.NAME) {
-    rows.sort((a: ProxyNode, b: ProxyNode) => a.name.localeCompare(b.name));
+    rows.sort((a: ProxyNode, b: ProxyNode) => compareNodeNames(a.name, b.name));
     return;
   }
   if (sortMode === NodeSortMode.DELAY) {
@@ -225,9 +222,10 @@ function applyNodeSort(rows: Array<ProxyNode>, sortMode: NodeSortMode,
     return;
   }
   if (sortMode === NodeSortMode.CURRENT) {
+    const activeKeys: Array<string> = activeNodeMatchKeys(activeNodeName);
     rows.sort((a: ProxyNode, b: ProxyNode) => {
-      const aActive: number = isNodeMatchingActive(a.name, activeNodeName) ? 1 : 0;
-      const bActive: number = isNodeMatchingActive(b.name, activeNodeName) ? 1 : 0;
+      const aActive: number = nodeMatchesActiveKeys(a.name, activeKeys) ? 1 : 0;
+      const bActive: number = nodeMatchesActiveKeys(b.name, activeKeys) ? 1 : 0;
       if (aActive !== bActive) {
         return bActive - aActive;
       }
@@ -242,7 +240,7 @@ function applyNodeSort(rows: Array<ProxyNode>, sortMode: NodeSortMode,
       if (diff !== 0) {
         return diff;
       }
-      return a.name.localeCompare(b.name);
+      return compareNodeNames(a.name, b.name);
     });
     return;
   }
@@ -252,7 +250,7 @@ function applyNodeSort(rows: Array<ProxyNode>, sortMode: NodeSortMode,
     if (diff !== 0) {
       return diff;
     }
-    return a.name.localeCompare(b.name);
+    return compareNodeNames(a.name, b.name);
   });
 }
 
@@ -474,6 +472,11 @@ export struct NodeExplorerView {
 
   /** O(1) purity lookup for row chips, rebuilt alongside the row snapshot. */
   private purityByName: Map<string, number> = new Map<string, number>();
+  /** Last purityEntries array the lookup was built from (identity reuse). */
+  private purityEntriesSource: Array<NodePurityEntry> | null = null;
+  /** O(1) chained-pool membership for row keys / badges. */
+  private chainedEligibleSet: Set<string> = new Set<string>();
+  private chainedEligibleSource: Array<string> | null = null;
   private searchDebounceTimer: number = -1;
   /** True while a coalesced rebuild is already queued for this microtask. */
   private rebuildScheduled: boolean = false;
@@ -557,9 +560,13 @@ export struct NodeExplorerView {
     // 6 calls per row) never re-splits the composite `|` label.
     this.refreshActiveSegments();
     this.refreshRegionMemoForPool();
-    // Build the purity lookup ONCE and reuse it for both the sort and the row
-    // chips (previously it was built twice per filter/refresh).
-    this.purityByName = buildPurityScoreMap(this.purityEntries);
+    // Build the purity lookup ONCE per purity snapshot and reuse it for both
+    // the sort and the row chips across filter/search rebuilds.
+    if (this.purityEntriesSource !== this.purityEntries) {
+      this.purityEntriesSource = this.purityEntries;
+      this.purityByName = buildPurityScoreMap(this.purityEntries);
+    }
+    this.ensureChainedEligibleSet();
     const rows: Array<ProxyNode> = filterAndSortNodes(this.nodes, this.purityEntries,
       this.countryKey, this.debouncedSearch, this.availableOnly, NodeSortMode.DELAY,
       this.activeNodeName, NODE_LIST_MAX_COUNT, this.purityByName);
@@ -623,7 +630,25 @@ export struct NodeExplorerView {
       buckets.push(new CountryBucket('DE', '德国', 'DE', deCount));
     }
     buckets.push(new CountryBucket('other', '其他', '', this.bucketCount(counts, 'other')));
-    this.bucketRows = buckets;
+    // Skip the @State write when every pill key/count is unchanged: a live
+    // delay refresh that does not move any bucket must not repaint the strip.
+    if (!this.bucketsEqual(this.bucketRows, buckets)) {
+      this.bucketRows = buckets;
+    }
+  }
+
+  /** True when two bucket arrays would render identical pills. */
+  private bucketsEqual(a: Array<CountryBucket>, b: Array<CountryBucket>): boolean {
+    if (a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if (a[i].key !== b[i].key || a[i].label !== b[i].label
+        || a[i].count !== b[i].count) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** Grows the rendered window by NODE_PAGE_STEP rows (capped at resultCount). */
@@ -748,9 +773,23 @@ export struct NodeExplorerView {
     return this.isChainedMode && this.chainedEligibleNames.length > 0;
   }
 
+  /** Refreshes the O(1) pool-membership Set when the host array changes. */
+  private ensureChainedEligibleSet(): void {
+    if (this.chainedEligibleSource === this.chainedEligibleNames) {
+      return;
+    }
+    this.chainedEligibleSource = this.chainedEligibleNames;
+    const next: Set<string> = new Set<string>();
+    for (let i = 0; i < this.chainedEligibleNames.length; i++) {
+      next.add(this.chainedEligibleNames[i]);
+    }
+    this.chainedEligibleSet = next;
+  }
+
   /** True when the node belongs to the live chained exit pool. */
   private isChainedEligible(nodeName: string): boolean {
-    return this.chainedEligibleNames.indexOf(nodeName) >= 0;
+    this.ensureChainedEligibleSet();
+    return this.chainedEligibleSet.has(nodeName);
   }
 
   /**
@@ -771,10 +810,13 @@ export struct NodeExplorerView {
    * generic 🌍. The badge now derives the region from the node name (flag
    * emoji, or a compact `TW` pill where the CN ROM font has no glyph).
    */
-  private regionBadgeFor(node: ProxyNode): NodeRegionBadge {
+  private rowVisualFor(node: ProxyNode): NodeRowVisual {
     // Effective code: raw subscription rows often carry '' before parsing /
     // merge enrichment, and a mis-bucketed row must never fall back to 🌍.
-    return nodeRegionBadge(effectiveRegionCode(node), node.name);
+    // The memo is shared with the bucket tally (cleared on pool shape change).
+    const regionCode: string = effectiveRegionCode(node, this.regionMemo);
+    return buildNodeRowVisualFor(node, this.isRowActive(node.name),
+      this.purityFor(node.name), this.poolMarkFor(node.name), regionCode);
   }
 
   @Builder
@@ -837,10 +879,18 @@ export struct NodeExplorerView {
     this.clearSearchDebounce();
     animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.searchText = '';
-        this.debouncedSearch = '';
-        this.countryKey = 'all';
-        this.availableOnly = false;
+        if (this.searchText.length > 0) {
+          this.searchText = '';
+        }
+        if (this.debouncedSearch.length > 0) {
+          this.debouncedSearch = '';
+        }
+        if (this.countryKey !== 'all') {
+          this.countryKey = 'all';
+        }
+        if (this.availableOnly) {
+          this.availableOnly = false;
+        }
       });
   }
 
@@ -913,7 +963,7 @@ export struct NodeExplorerView {
    * semantic latency pill (tinted, never a flat gray chip) + compact 测.
    */
   @Builder
-  nodeRow(node: ProxyNode, badge: NodeRegionBadge) {
+  nodeRow(node: ProxyNode, visual: NodeRowVisual) {
     Row({ space: 8 }) {
       // Left/centre: region badge + name + sub-tags + right-side chips.
       // This whole area is the "select node" target. It is a SEPARATE sibling
@@ -923,15 +973,15 @@ export struct NodeExplorerView {
           Row({ space: 6 }) {
             // A node name that already carries its flag (e.g. `🇯🇵AWS日本09`)
             // must not get a second, separate flag badge in front of it.
-            if (nodeBadgePrefix(node.name).length > 0) {
-              Text(nodeBadgePrefix(node.name))
+            if (visual.flagPrefix.length > 0) {
+              Text(visual.flagPrefix)
                 // Leading flag glyph rides with the 13fp node name.
                 .fontSize(FONT_BODY_SM)
-            } else if (badge.text.length > 0) {
+            } else if (visual.badge.text.length > 0) {
               // Known region: flag emoji. TW always renders as a compact pill
               // because the CN ROM font paints the raw 🇹🇼 pair as a blank.
-              if (badge.pill) {
-                Text(badge.text)
+              if (visual.badge.pill) {
+                Text(visual.badge.text)
                   .fontSize(FONT_CAPTION)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(ProxyUiColors.textSecondary(this.darkMode))
@@ -940,18 +990,18 @@ export struct NodeExplorerView {
                   .padding({ left: 5, right: 5, top: 1, bottom: 1 })
                   .maxLines(1)
               } else {
-                Text(badge.text)
+                Text(visual.badge.text)
                   // Flag emoji glyph rides with the 13fp node name.
                   .fontSize(FONT_BODY_SM)
                   .maxLines(1)
               }
             }
-            Text(stripInvisibleTwFlag(node.name))
+            Text(visual.displayName)
               // Node row primary name → body-sm tier (13fp).
               .fontSize(FONT_BODY_SM)
               // The active node reads bolder; its green frame carries the
               // selection so no checkmark glyph eats horizontal space.
-              .fontWeight(this.isRowActive(node.name) ? FontWeight.Bold : FontWeight.Medium)
+              .fontWeight(visual.active ? FontWeight.Bold : FontWeight.Medium)
               // Out-of-pool rows keep the SAME primary ink as pool members:
               // `池外` is informational only, never a disabled / warned state,
               // and every row stays fully selectable + speed-testable.
@@ -963,7 +1013,7 @@ export struct NodeExplorerView {
           .width('100%')
 
           Row({ space: 6 }) {
-            if (this.isRowActive(node.name)) {
+            if (visual.active) {
               Text('当前')
                 // Badge tier (11fp).
                 .fontSize(FONT_BADGE)
@@ -977,24 +1027,23 @@ export struct NodeExplorerView {
                 .maxLines(1)
                 .accessibilityText('当前出口节点')
             }
-            if (this.showPoolBadges()) {
-              Text(this.isChainedEligible(node.name) ? '池内' : '池外')
+            if (visual.showPoolBadges) {
+              Text(visual.eligible ? '池内' : '池外')
                 .fontSize(FONT_CAPTION)
                 .fontWeight(FontWeight.Medium)
-                .fontColor(this.isChainedEligible(node.name)
+                .fontColor(visual.eligible
                   ? ProxyUiColors.success(this.darkMode)
                   : ProxyUiColors.textTertiary(this.darkMode))
-                .backgroundColor(this.isChainedEligible(node.name)
+                .backgroundColor(visual.eligible
                   ? ProxyUiColors.successSoft(this.darkMode)
                   : ProxyUiColors.chipRest(this.darkMode))
                 .borderRadius(5)
                 .padding({ left: 5, right: 5, top: 1, bottom: 1 })
                 .maxLines(1)
-                .accessibilityText(this.isChainedEligible(node.name)
+                .accessibilityText(visual.eligible
                   ? '属于当前链式节点池' : '不在当前链式节点池')
             }
-            Text(nodeSubTagText(node.type, node.multiplier === undefined ? 0 : node.multiplier,
-              node.ispTag === undefined ? '' : node.ispTag, node.isNativeTag))
+            Text(visual.subTag)
               // Node secondary line tier (11fp caption).
               .fontSize(FONT_CAPTION)
               .fontColor(ProxyUiColors.textTertiary(this.darkMode))
@@ -1011,13 +1060,13 @@ export struct NodeExplorerView {
         // Right: purity chip + semantic latency pill. The active row is
         // marked by the green frame AND the `当前` badge (no checkmark glyph).
         Row({ space: 6 }) {
-          if (this.purityFor(node.name) >= 0) {
+          if (visual.purity >= 0) {
             // Honest label: this is the composite score, not a purity figure.
-            Text('评分 ' + this.purityFor(node.name).toString())
+            Text('评分 ' + visual.purity.toString())
               // Score badge tier (11fp).
               .fontSize(FONT_BADGE)
               .fontWeight(FontWeight.Medium)
-              .fontColor(this.purityFor(node.name) >= 70
+              .fontColor(visual.purity >= 70
                 ? ProxyUiColors.success(this.darkMode) : ProxyUiColors.warn(this.darkMode))
               .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
               .borderRadius(8)
@@ -1032,7 +1081,7 @@ export struct NodeExplorerView {
               .width(6)
               .height(6)
               .fill(latencyPillDot(node.delayMs, this.darkMode))
-            Text(formatDelayText(node.delayMs))
+            Text(visual.delayText)
               // Latency badge tier (11fp).
               .fontSize(FONT_BADGE)
               .fontWeight(FontWeight.Medium)
@@ -1043,7 +1092,7 @@ export struct NodeExplorerView {
           .borderRadius(8)
           .backgroundColor(latencyPillBackground(node.delayMs, this.darkMode))
           .alignItems(VerticalAlign.Center)
-          .accessibilityText('延迟 ' + formatDelayText(node.delayMs))
+          .accessibilityText('延迟 ' + visual.delayText)
         }
         .alignItems(VerticalAlign.Center)
       }
@@ -1053,8 +1102,8 @@ export struct NodeExplorerView {
       // same tap frame via the @State active-node rebuild.
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => this.selectNode(node.name))
-      .accessibilityText('节点 ' + node.name + '，延迟 ' + formatDelayText(node.delayMs)
-        + (this.isRowActive(node.name) ? '，当前出口，点按查看' : '，点按选择'))
+      .accessibilityText('节点 ' + node.name + '，延迟 ' + visual.delayText
+        + (visual.active ? '，当前出口，点按查看' : '，点按选择'))
 
       // Right-most: dedicated speed-test button. Always visible — including on
       // the active node — so the user can re-probe the current exit.
@@ -1085,11 +1134,11 @@ export struct NodeExplorerView {
     .borderRadius(12)
     // Active selection is a crisp green frame + soft green tint ONLY — the
     // old checkmark glyph was redundant and stole horizontal space.
-    .backgroundColor(this.isRowActive(node.name)
+    .backgroundColor(visual.active
       ? ProxyUiColors.successSoft(this.darkMode) : ProxyUiColors.field(this.darkMode))
     .border({
-      width: this.isRowActive(node.name) ? 1.5 : 0.5,
-      color: this.isRowActive(node.name)
+      width: visual.active ? 1.5 : 0.5,
+      color: visual.active
         ? ProxyUiColors.success(this.darkMode) : ProxyUiColors.divider(this.darkMode)
     })
   }
@@ -1249,8 +1298,12 @@ export struct NodeExplorerView {
             .onClick(() => {
               // Clear instantly — no debounce delay for an explicit reset.
               this.clearSearchDebounce();
-              this.searchText = '';
-              this.debouncedSearch = '';
+              if (this.searchText.length > 0) {
+                this.searchText = '';
+              }
+              if (this.debouncedSearch.length > 0) {
+                this.debouncedSearch = '';
+              }
             })
             .accessibilityText('清空搜索')
         }
@@ -1295,7 +1348,7 @@ export struct NodeExplorerView {
           }
 
           ForEach(this.visibleRows, (node: ProxyNode) => {
-            this.nodeRow(node, this.regionBadgeFor(node))
+            this.nodeRow(node, this.rowVisualFor(node))
           }, (node: ProxyNode) => buildNodeRowKey(node.name, node.delayMs, node.alive,
             this.isRowActive(node.name), this.pingingNodeName === node.name,
             // Purity chip value participates in the key so a fresh purity
@@ -1354,7 +1407,7 @@ export struct NodeExplorerView {
               Column({ space: 6 }) {
                 ForEach(this.visibleTimedOutRows,
                   (node: ProxyNode) => {
-                    this.nodeRow(node, this.regionBadgeFor(node))
+                    this.nodeRow(node, this.rowVisualFor(node))
                   }, (node: ProxyNode) => 't_' + buildNodeRowKey(node.name, node.delayMs,
                     node.alive, this.isRowActive(node.name),
                     this.pingingNodeName === node.name, this.purityFor(node.name),
@@ -1400,19 +1453,6 @@ export struct NodeExplorerView {
       expectedFrameRateRange: FRAME_RATE_120HZ
     }))
   }
-}
-
-/**
- * Leading flag badge for a node row. Returns '' when the node name already
- * contains the flag itself (e.g. `🇯🇵AWS日本09`), so the row never renders
- * the same flag twice.
- */
-export function nodeBadgePrefix(nodeName: string): string {
-  const badge: string = regionBadgeText(nodeName);
-  if (badge.length === 0 || nodeName.indexOf(badge) >= 0) {
-    return '';
-  }
-  return badge;
 }
 
 /**
