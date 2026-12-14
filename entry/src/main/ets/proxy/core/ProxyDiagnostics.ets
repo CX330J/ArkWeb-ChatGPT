@@ -29,6 +29,7 @@ const ALLOWED_EVENTS: Set<string> = new Set<string>([
   'hot_reload_ok',
   'hot_reload_rollback_ok',
   'hot_reload_fail',
+  'hot_reload_unsupported',
   'hot_reload_cooldown_skip',
   'control_fail',
   'auto_select_ok',

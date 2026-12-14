@@ -623,6 +623,53 @@ function cellular() {
     const flakyRecovered = ctrl.computeStats('JP-Flaky');
     assert.ok(flakyRecovered.score < flakyBefore.score, 'recovered node score should improve');
   });
+  await test('HTTP 405 unsupported PUT /configs preserves live proxy without error overlay and caches fast-skip', async () => {
+    const { fileIo: io } = require('@kit.CoreFileKit');
+    const oldIo = { ...io };
+    const oldBegin = WebEgressGate.beginHandoff;
+    let handoffs = 0;
+    WebEgressGate.beginHandoff = () => { handoffs++; return oldBegin.call(WebEgressGate); };
+    Object.assign(io, { openSync: () => ({ fd: 1 }), closeSync() {}, writeSync() {}, unlinkSync() {}, renameSync() {} });
+    try {
+      const m = await managerFixture();
+      m.filesDir = '/fixture';
+      m.snapshot.activeGroup = 'G'; m.snapshot.activeNode = 'A';
+      m.snapshot.controllerPort = 22; m.snapshot.mixedPort = 33;
+      let controlCalls = 0, proofs = 0;
+      m.control = async (reqPath) => {
+        controlCalls++;
+        assert.ok(reqPath.startsWith('/configs'));
+        return { ok: false, body: '405 method not allowed', error: 'controller request failed (405)', statusCode: 405 };
+      };
+      m.writeRoute = async () => { proofs++; return 55; };
+      const cfg = () => ({
+        candidateSettings: { chainAdvanced: {} }, candidateNodes: [],
+        candidateYaml: 'fixture', candidateRevision: m.selectionRevision,
+        controllerPort: 22, mixedPort: 33, exitGroup: 'G', signature: 'new'
+      });
+      // First 405: proves existing exit directly, keeps RUNNING + verifiedExitReady, zero rollback PUT retries.
+      const ok1 = await m.hotReloadConfig(cfg(), true);
+      assert.equal(ok1, false);
+      assert.equal(controlCalls, 1, 'must not retry PUT /configs 3 times after HTTP 405');
+      assert.equal(proofs, 1, 'must still prove original exit before resuming');
+      assert.equal(m.state, ProxyRuntimeState.RUNNING);
+      assert.equal(m.snapshot.verifiedExitReady, true);
+      assert.equal(m.snapshot.lastError, '');
+      assert.equal(m.hotReloadSupported, false);
+      assert.equal(handoffs, 1);
+
+      // Second call: fast-skips BEFORE WebEgressGate.beginHandoff() or any controller call.
+      const ok2 = await m.hotReloadConfig(cfg(), true);
+      assert.equal(ok2, false);
+      assert.equal(controlCalls, 1, 'subsequent call must skip controller entirely');
+      assert.equal(handoffs, 1, 'subsequent call must not pause WebEgressGate');
+      assert.equal(m.state, ProxyRuntimeState.RUNNING);
+      m.stopNetworkWatcher();
+    } finally {
+      WebEgressGate.beginHandoff = oldBegin;
+      Object.assign(io, oldIo);
+    }
+  });
   console.log('Network handoff: ' + count + ' behavior tests passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => {
   NetworkWatcher.stop();

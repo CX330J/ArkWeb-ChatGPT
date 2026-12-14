@@ -177,6 +177,7 @@ interface ControlResult {
   ok: boolean;
   body: string;
   error?: string;
+  statusCode?: number;
 }
 
 interface EnableResult {
@@ -2278,6 +2279,9 @@ export class ProxyManagerImpl implements IProxyManager {
   private manualSelectionRevision: number = 0;
   /** Suppresses speculative background hot reloads right after a reload failure. */
   private hotReloadCooldownUntil: number = 0;
+  /** False once embedded mihomo controller reports HTTP 405/501 on PUT /configs. */
+  private hotReloadSupported: boolean = true;
+  private lastApplyKernelStatusCode: number = 0;
   /** Network automation: last decision + manual override protection. */
   private lastDecision: AutomationDecision | null = null;
   private networkHandoffEpoch: number = 0;
@@ -8106,11 +8110,21 @@ export class ProxyManagerImpl implements IProxyManager {
   private async applyKernelConfig(path: string): Promise<boolean> {
     const result: ControlResult = await this.control('/configs?force=false', http.RequestMethod.PUT,
       JSON.stringify({ path: path }));
+    this.lastApplyKernelStatusCode = result.statusCode !== undefined ? result.statusCode : 0;
     return result.ok;
   }
 
   private async hotReloadConfig(cfg: ActiveConfigResult, background: boolean = false): Promise<boolean> {
     const startedAt: number = Date.now();
+    if (!this.hotReloadSupported) {
+      if (background && startedAt < this.hotReloadCooldownUntil) {
+        return false;
+      }
+      this.hotReloadCooldownUntil = startedAt + HOT_RELOAD_FAILURE_COOLDOWN_MS;
+      ProxyDiagnostics.record('hot_reload_unsupported', true, 405, 0,
+        background ? 'bg_skip' : 'fg_skip');
+      return false;
+    }
     if (background && startedAt < this.hotReloadCooldownUntil) {
       ProxyDiagnostics.record('hot_reload_cooldown_skip', true, 0, 0, 'cooldown');
       return false;
@@ -8133,6 +8147,7 @@ export class ProxyManagerImpl implements IProxyManager {
     ProxyDiagnostics.record('hot_reload_start', true, 0, 0, background ? 'bg' : 'fg');
     let submitted: boolean = false;
     let committed: boolean = false;
+    let reloadUnsupportedCode: number = 0;
     try {
       const f = fileIo.openSync(candidate, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
       try { fileIo.writeSync(f.fd, cfg.candidateYaml); } finally { fileIo.closeSync(f); }
@@ -8140,7 +8155,16 @@ export class ProxyManagerImpl implements IProxyManager {
       this.snapshot.verifiedExitReady = false;
       this.publish(this.state);
       submitted = true;
-      if (!await this.applyKernelConfig(candidate) || !this.routeCurrent(generation, epoch, id)) { return false; }
+      this.lastApplyKernelStatusCode = 0;
+      const applied: boolean = await this.applyKernelConfig(candidate);
+      if (!applied) {
+        if (this.lastApplyKernelStatusCode === 405 || this.lastApplyKernelStatusCode === 501) {
+          this.hotReloadSupported = false;
+          reloadUnsupportedCode = this.lastApplyKernelStatusCode;
+        }
+        return false;
+      }
+      if (!this.routeCurrent(generation, epoch, id)) { return false; }
       const membership: GroupMembersFetchResult = await this.fetchGroupMembersDetailed(group);
       if (!membership.ok || !this.routeCurrent(generation, epoch, id)) { return false; }
       let leaf: string = old;
@@ -8183,9 +8207,10 @@ export class ProxyManagerImpl implements IProxyManager {
         // last committed file and prove its complete route before resuming.
         if (submitted && !committed && generation === this.lifecycleGeneration && !this.poolTasksStopped) {
           this.hotReloadCooldownUntil = Date.now() + HOT_RELOAD_FAILURE_COOLDOWN_MS;
-          // A controller timeout is ambiguous. Keep ingress closed until both
-          // the committed file and the original exit have been confirmed.
-          let restored: boolean = false;
+          // HTTP 405/501 means embedded mihomo rejected PUT /configs before
+          // touching the active config; skip futile rollback PUT retries and
+          // prove the untouched route directly so a live proxy is never killed.
+          let restored: boolean = reloadUnsupportedCode > 0;
           for (let attempt = 0; attempt < 3; attempt++) {
             if (attempt > 0) {
               if (!this.routeCurrent(generation, epoch, id)) { break; }
@@ -8210,7 +8235,12 @@ export class ProxyManagerImpl implements IProxyManager {
             if (proof > 0) {
               this.snapshot.verifiedExitReady = true;
               this.updateActiveSnapshot(old, proof);
-              ProxyDiagnostics.record('hot_reload_rollback_ok', true, attempt + 1, Date.now() - startedAt, 'restored');
+              if (reloadUnsupportedCode > 0) {
+                ProxyDiagnostics.record('hot_reload_unsupported', true, reloadUnsupportedCode,
+                  Date.now() - startedAt, background ? 'bg_kept' : 'fg_kept');
+              } else {
+                ProxyDiagnostics.record('hot_reload_rollback_ok', true, attempt + 1, Date.now() - startedAt, 'restored');
+              }
               this.publish(ProxyRuntimeState.RUNNING);
               break;
             }
@@ -8626,14 +8656,15 @@ export class ProxyManagerImpl implements IProxyManager {
         ok: ok,
         body: text,
         error: ok ? undefined : 'controller request failed (' +
-          response.responseCode.toString() + ')'
+          response.responseCode.toString() + ')',
+        statusCode: response.responseCode
       };
     } catch (err) {
       if (!probe) {
         ProxyDiagnostics.record('control_fail', false, -1,
           Date.now() - startedAt, classifyControlRoute(path) + ':unreachable');
       }
-      return { ok: false, body: '', error: 'cannot reach proxy controller' };
+      return { ok: false, body: '', error: 'cannot reach proxy controller', statusCode: -1 };
     } finally {
       request.destroy();
     }
