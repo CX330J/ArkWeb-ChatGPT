@@ -2786,12 +2786,12 @@ struct WebComponent {
             // （build-profile.json5），以下属性全部可用（旧注释“兼容 API 23”已过时删除）。
             //   · optimizeParserBudget(@since 15)：按已解析 token 数分段解析，
             //     FCP 前更早进入渲染，长文档首屏更早出现；
-            //   · bypassVsyncCondition(@since 20)：scrollBy 从偏移 0 滚动时绕过 vsync 调度，
-            //     减少"刚开始滚动"的第一帧等待；
             //   · enableFollowSystemFontWeight(@since 18)：字重跟随系统，
             //     避免网页自行合成粗体带来的额外绘制。
+            // Keep the engine's default VSync scheduling. API 26 crashes in
+            // VizCompositorTh resolve to OnSetBypassVsyncCondition during
+            // frame-sink replacement, so do not send bypassVsyncCondition.
             .optimizeParserBudget(true)
-            .bypassVsyncCondition(WebBypassVsyncCondition.SCROLLBY_FROM_ZERO_OFFSET)
             .enableFollowSystemFontWeight(true)
             // ---- API 26：单一键盘避让（P0-1）----
             // RETURN_TO_UICONTEXT：ArkWeb 不做任何组件级避让，完全跟随 UIContext。
