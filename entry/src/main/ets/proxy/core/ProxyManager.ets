@@ -923,7 +923,7 @@ export function chainedPoolStartError(enabledSubscriptionCount: number): string 
  */
 export const SELECTION_BUSY_ERROR: string = '正在测速或切换中，请稍候再试';
 /** Cooperative wait before a tap gives up on a busy kernel (ms). */
-export const SELECTION_BUSY_WAIT_MS: number = 2500;
+export const SELECTION_BUSY_WAIT_MS: number = 10000;
 /** Busy-flag poll cadence during that wait (ms). */
 export const SELECTION_BUSY_POLL_MS: number = 150;
 
@@ -938,7 +938,15 @@ export const SELECTION_BUSY_POLL_MS: number = 150;
  */
 export function shouldWaitForSelectionIdle(busy: boolean, autoSelecting: boolean,
   maintenanceRunning: boolean): boolean {
-  return busy || autoSelecting || maintenanceRunning;
+  // Background probing and pool preparation are cancellable. A manual tap
+  // supersedes them, while a lifecycle owner remains serialized.
+  return busy;
+}
+
+/** Auto-select results are stale as soon as the user taps a specific node. */
+export function shouldCommitAutoSelection(initial: boolean, startedRevision: number,
+  currentRevision: number): boolean {
+  return initial || startedRevision === currentRevision;
 }
 
 /**
@@ -2263,6 +2271,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private shutDown: boolean = false;
   /** True while a probe-and-select pass is in flight (prevents overlap). */
   private autoSelecting: boolean = false;
+  /** Monotonic intent token: a user tap invalidates uncommitted auto-picks. */
+  private manualSelectionRevision: number = 0;
   /** Network automation: last decision + manual override protection. */
   private lastDecision: AutomationDecision | null = null;
   private networkHandoffEpoch: number = 0;
@@ -3437,15 +3447,20 @@ export class ProxyManagerImpl implements IProxyManager {
     // replenish / 30-minute silent refresh building + hot-reloading the config)
     // re-asserts the previous leaf after its reload, so a tap racing it could
     // be silently reverted — wait it out or refuse; never overwrite mid-reload.
+    // A direct tap wins over cancellable preparation work.
+    this.manualSelectionRevision++;
     if (shouldWaitForSelectionIdle(this.busy, this.autoSelecting,
-      this.isPoolMaintenanceRunning())) {
+      this.isPoolMaintenanceRunning()) || this.routeWriting) {
       const cleared: boolean = await this.waitForSelectionIdle();
       if (!cleared || shouldWaitForSelectionIdle(this.busy, this.autoSelecting,
-        this.isPoolMaintenanceRunning())) {
+        this.isPoolMaintenanceRunning()) || this.routeWriting) {
         return this.rejectSelection(SELECTION_BUSY_ERROR);
       }
     }
-    if (this.routeWriting || this.poolTasksStopped || this.snapshot.networkTransitionPending) { return false; }
+    if (this.poolTasksStopped || this.snapshot.networkTransitionPending) {
+      return this.rejectSelection(this.snapshot.networkTransitionPending
+        ? '网络切换中，完成后可重试节点切换' : '代理服务已停止');
+    }
     this.busy = true;
     this.selectionRevision++;
     const selectionEpoch: number = this.networkHandoffEpoch;
@@ -3925,7 +3940,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private async waitForSelectionIdle(): Promise<boolean> {
     const deadline: number = Date.now() + SELECTION_BUSY_WAIT_MS;
     while (shouldWaitForSelectionIdle(this.busy, this.autoSelecting,
-      this.isPoolMaintenanceRunning())) {
+      this.isPoolMaintenanceRunning()) || this.routeWriting) {
       const remaining: number = deadline - Date.now();
       if (remaining <= 0) {
         return false;
@@ -7061,7 +7076,8 @@ export class ProxyManagerImpl implements IProxyManager {
     if (generation !== this.lifecycleGeneration) {
       return false;
     }
-    if (!initial && this.isPoolMaintenanceRunning()) {
+    const manualRevision: number = this.manualSelectionRevision;
+    if (!initial && (this.busy || this.isPoolMaintenanceRunning())) {
       // Manual 自动选优 must not race a background pool rebuild + hot reload:
       // the reload re-asserts the previous leaf (silently reverting this race's
       // PUT) and the probe plan may be built from a pool being swapped. The
@@ -7173,6 +7189,11 @@ export class ProxyManagerImpl implements IProxyManager {
       // the next refreshProxyData()).
       for (let i = 0; i < pick.rows.length; i++) {
         this.recordMeasuredDelay(pick.rows[i].name, pick.rows[i].delayMs);
+      }
+      if ((!initial && this.busy) || !shouldCommitAutoSelection(initial, manualRevision,
+        this.manualSelectionRevision)) {
+        this.logInfo('auto-select superseded by manual node selection');
+        return false;
       }
       if (pick.selected === null || pick.selected.length === 0) {
         // P2-18: a verified pending preference alone is a valid initial pick

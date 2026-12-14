@@ -65,7 +65,7 @@ Module._load = function (name, parent, main) {
 const root = path.resolve(__dirname, '../entry/src/main/ets');
 const { WebEgressGate } = require(path.join(root, 'proxy/core/WebEgressGate.ets'));
 const { NetworkWatcher } = require(path.join(root, 'proxy/core/NetworkWatcher.ets'));
-const { ProxyManagerImpl } = require(path.join(root, 'proxy/core/ProxyManager.ets'));
+const { ProxyManagerImpl, shouldWaitForSelectionIdle, shouldCommitAutoSelection } = require(path.join(root, 'proxy/core/ProxyManager.ets'));
 const { ProxyRuntimeState, ProxyMode } = require(path.join(root, 'contracts/ProxyContracts.ets'));
 const flush = () => {
   const pending = [...timers.values()];
@@ -509,6 +509,47 @@ function cellular() {
     await manager.networkEvaluationTail;
     assert.equal(manager.snapshot.networkTransitionPending, false);
     manager.stopNetworkWatcher();
+  });
+  await test('manual tap supersedes auto-select and pool preparation, waits on route write, and reports handoff error', async () => {
+    assert.equal(shouldWaitForSelectionIdle(true, false, false), true);
+    assert.equal(shouldWaitForSelectionIdle(false, true, true), false);
+    assert.equal(shouldCommitAutoSelection(false, 2, 2), true);
+    assert.equal(shouldCommitAutoSelection(false, 2, 3), false);
+    assert.equal(shouldCommitAutoSelection(true, 2, 3), true);
+
+    const manager = await managerFixture();
+    const sleep = ProxyManagerImpl.sleep;
+    try {
+      ProxyManagerImpl.sleep = async () => { manager.routeWriting = false; };
+      manager.mode = ProxyMode.STANDARD;
+      manager.snapshot.mode = ProxyMode.STANDARD;
+      manager.snapshot.activeGroup = 'PROXY';
+      manager.snapshot.activeNode = 'old-node';
+      manager.autoSelecting = true;
+      manager.replenishingPool = true;
+      manager.routeWriting = true;
+      manager.fetchGroupMembers = async () => ['old-node', 'node-b', 'node-c'];
+      manager.probeDelay = async () => 85;
+      manager.selectVerifiedRoute = async (g, n) => (g === 'PROXY' && n === 'node-b' ? 85 : -1);
+      manager.persistStickyState = () => {};
+      manager.schedulePendingLifecycleDrain = () => {};
+      const revBefore = manager.manualSelectionRevision;
+      const ok = await manager.selectNode('PROXY', 'node-b');
+      assert.equal(ok, true);
+      assert.equal(manager.manualSelectionRevision, revBefore + 1);
+      assert.equal(manager.snapshot.activeNode, 'node-b');
+      assert.equal(manager.snapshot.activeDelayMs, 85);
+      assert.equal(shouldCommitAutoSelection(false, revBefore, manager.manualSelectionRevision), false);
+
+      // Network transition in progress returns concrete Chinese error instead of silent false.
+      manager.snapshot.networkTransitionPending = true;
+      const blocked = await manager.selectNode('PROXY', 'node-c');
+      assert.equal(blocked, false);
+      assert.equal(manager.snapshot.lastError, '网络切换中，完成后可重试节点切换');
+    } finally {
+      ProxyManagerImpl.sleep = sleep;
+      manager.stopNetworkWatcher();
+    }
   });
   console.log('Network handoff: ' + count + ' behavior tests passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => {
