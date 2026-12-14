@@ -340,9 +340,15 @@ function cellular() {
     m.stickyHealth.recordProbe = () => samples++;
     m.putSelection = async () => { puts++; return { ok: true }; };
     m.fetchGroupNow = async () => 'A';
-    m.probeWebRoute = async () => 40;
+    const clock = Date.now;
+    let now = clock();
+    m.probeWebRoute = async () => { now += 40; return 40; };
     m.schedulePostBootPoolReplenish = m.schedulePostBootSilentWarmup = () => {};
-    assert.equal(await m.tryPipelinedRememberedBoot(m.lifecycleGeneration), true);
+    try {
+      Date.now = () => now;
+      assert.equal(await m.tryPipelinedRememberedBoot(m.lifecycleGeneration), true);
+      assert.equal(m.snapshot.verifiedExitReady, false);
+    } finally { Date.now = clock; }
     flush(); await ticks();
     assert.equal(samples, 1);
     m.snapshot.verifiedExitReady = true;

@@ -6478,8 +6478,12 @@ export class ProxyManagerImpl implements IProxyManager {
     const netId: number = NetworkWatcher.currentNetId();
     const started: number = Date.now();
     const delay: number = await this.selectVerifiedRoute(plan.targetGroup, remembered, generation, epoch, netId);
-    this.lastBootProbeWallMs += Date.now() - started;
-    if (!this.routeCurrent(generation, epoch, netId) || delay <= 0) { return false; }
+    const wallMs: number = Date.now() - started;
+    this.lastBootProbeWallMs += Math.max(0, wallMs);
+    if (!this.routeCurrent(generation, epoch, netId) || !isPipelinedSlot0Healthy(delay, wallMs)) {
+      // A controller failure or a slow selection does not identify a bad node.
+      return false;
+    }
     // One live measurement is one sample. Let the regular heartbeat do the next check.
     this.stickyHealth.observeActive(remembered, this.tierForName(remembered));
     this.stickyHealth.recordProbe(remembered, delay);
