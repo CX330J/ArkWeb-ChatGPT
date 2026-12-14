@@ -53,6 +53,8 @@ export class BackgroundKeeper {
   private static renewTimer: number = 0;
   /** Continuous task id reported by the system (0 = not yet resolved). */
   private static continuousTaskId: number = 0;
+  /** Invalidates delayed system-task lookups after acquire/release/cancel. */
+  private static lifecycleEpoch: number = 0;
   /** Guards one-time registration of the system cancel listener. */
   private static cancelListenerBound: boolean = false;
   /** Serializes acquire/release: both await system calls; interleaving would
@@ -77,6 +79,7 @@ export class BackgroundKeeper {
       }
       BackgroundKeeper.active = false;
       BackgroundKeeper.continuousTaskId = 0;
+      BackgroundKeeper.lifecycleEpoch++;
       BackgroundKeeper.stopRenew();
       appLogger.info('BackgroundKeeper', 'continuous task canceled by system, reason='
         + info.reason.toString());
@@ -122,10 +125,16 @@ export class BackgroundKeeper {
       await backgroundTaskManager.startBackgroundRunning(ctx,
         backgroundTaskManager.BackgroundMode.DATA_TRANSFER, agent);
       BackgroundKeeper.active = true;
+      const acquisitionEpoch: number = ++BackgroundKeeper.lifecycleEpoch;
       // Resolve our task id so a system cancel of an unrelated task cannot
       // clear our state (and vice versa).
       const task: backgroundTaskManager.ContinuousTaskInfo | null =
         await BackgroundKeeper.findSystemTask(ctx);
+      // A cancel event can arrive while task discovery is awaiting the system.
+      // Do not resurrect the keeper or arm renewals after that cancellation.
+      if (!BackgroundKeeper.active || BackgroundKeeper.lifecycleEpoch !== acquisitionEpoch) {
+        return { ok: false, error: 'continuous task canceled during acquisition' };
+      }
       BackgroundKeeper.continuousTaskId = task !== null ? task.continuousTaskId : 0;
       BackgroundKeeper.startRenew(ctx);
       appLogger.info('BackgroundKeeper', 'continuous task started');
@@ -141,6 +150,7 @@ export class BackgroundKeeper {
         await BackgroundKeeper.findSystemTask(ctx);
       if (existing !== null) {
         BackgroundKeeper.active = true;
+        BackgroundKeeper.lifecycleEpoch++;
         BackgroundKeeper.continuousTaskId = existing.continuousTaskId;
         BackgroundKeeper.startRenew(ctx);
         appLogger.info('BackgroundKeeper', 'system-side task exists, treating as active');
@@ -209,6 +219,7 @@ export class BackgroundKeeper {
       await backgroundTaskManager.stopBackgroundRunning(ctx);
       BackgroundKeeper.active = false;
       BackgroundKeeper.continuousTaskId = 0;
+      BackgroundKeeper.lifecycleEpoch++;
       // Only stop renewing after a successful release: when the system call
       // fails the task may still exist and must keep being renewed.
       BackgroundKeeper.stopRenew();
@@ -235,16 +246,24 @@ export class BackgroundKeeper {
         BackgroundKeeper.stopRenew();
         return;
       }
+      const renewalEpoch: number = BackgroundKeeper.lifecycleEpoch;
       // The string form of the mode (module.json5 backgroundModes entry).
       backgroundTaskManager.updateBackgroundRunning(ctx, [DATA_TRANSFER_MODE])
         .catch((err: Object) => {
+          if (!BackgroundKeeper.active || BackgroundKeeper.lifecycleEpoch !== renewalEpoch) {
+            return;
+          }
           const text: string = BackgroundKeeper.errText(err);
           appLogger.warn('BackgroundKeeper', 'renew failed ' + text);
           BackgroundKeeper.findSystemTask(ctx).then((task:
             backgroundTaskManager.ContinuousTaskInfo | null) => {
+            if (!BackgroundKeeper.active || BackgroundKeeper.lifecycleEpoch !== renewalEpoch) {
+              return;
+            }
             if (task === null) {
               BackgroundKeeper.active = false;
               BackgroundKeeper.continuousTaskId = 0;
+              BackgroundKeeper.lifecycleEpoch++;
               BackgroundKeeper.stopRenew();
               appLogger.info('BackgroundKeeper', 'system task gone, waiting for next acquire');
             }
