@@ -22,6 +22,7 @@ import { promptAction } from '@kit.ArkUI';
 import lazy { abilityAccessCtrl } from '@kit.AbilityKit';
 import { appLogger } from '../core/logging/SafeLogger';
 import { describeCatchError } from './WebErrorText';
+import { isTrustedChatGptOrigin } from './WebSecurityPolicy';
 
 const TAG: string = 'WebPermissions';
 
@@ -78,6 +79,16 @@ export function filterGrantableWebResources(resources: Array<string>): Array<str
     }
   }
   return grantable;
+}
+
+/** True when every requested resource is explicitly supported by this gate. */
+export function containsUnknownWebResource(resources: Array<string>): boolean {
+  for (const resource of resources) {
+    if (resource !== WEB_RESOURCE_AUDIO_CAPTURE && resource !== WEB_RESOURCE_VIDEO_CAPTURE) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -189,11 +200,24 @@ export class WebPermissionCoordinator {
     try {
       const resources: Array<string> = event.request.getAccessibleResource();
       const origin: string = event.request.getOrigin();
+      // A system grant is not an origin grant. Reject navigated third-party
+      // pages before consulting the per-origin cache or showing consent.
+      if (!isTrustedChatGptOrigin(origin)) {
+        WebPermissionCoordinator.denyQuietly(event);
+        return;
+      }
       // P1-5: NEVER grant the raw accessible-resource list. Only the two
       // capture resources this coordinator gates may ride on a grant; a
       // mixed request carrying e.g. TYPE_PROTECTED_MEDIA_ID is reduced to
-      // its capture subset (or denied when nothing grantable remains).
+      // its capture subset. Mixed requests are denied below instead of
+      // silently granting only the known subset.
       const grantable: Array<string> = filterGrantableWebResources(resources);
+      // Fail closed for mixed/unknown requests rather than granting a known
+      // subset while silently dropping a resource the user did not approve.
+      if (containsUnknownWebResource(resources)) {
+        WebPermissionCoordinator.denyQuietly(event);
+        return;
+      }
       const wanted: Array<Permissions> = mapWebResourcesToOhosPermissions(resources);
       if (wanted.length === 0 || grantable.length === 0) {
         WebPermissionCoordinator.denyQuietly(event);

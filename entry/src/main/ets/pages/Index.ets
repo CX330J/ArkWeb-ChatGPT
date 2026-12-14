@@ -6,7 +6,7 @@ import { CAPSULE_SETTINGS_OPEN_KEY } from '../ui/hub/CapsuleBackupPanel';
 import { webview } from '@kit.ArkWeb';
 import { BusinessError, pasteboard, deviceInfo, emitter } from '@kit.BasicServicesKit';
 import { window, promptAction } from '@kit.ArkUI';
-import { abilityAccessCtrl, common, Permissions, Want } from '@kit.AbilityKit';
+import { common, Want } from '@kit.AbilityKit';
 import { resourceManager } from '@kit.LocalizationKit';
 import { DownloadConfirmDialog } from '../component/DownloadConfirmDialog'
 import { IAbstractDownloadHandler } from '../delegate/IWebDownloadFile'
@@ -68,6 +68,7 @@ import {
   shouldSchedulePostPaintPrewarm
 } from '../app/WebHostBridge';
 import { StartupPhase } from '../app/StartupTimingPolicy';
+import { buildChatGptBridgePermission, isTrustedChatGptOrigin } from '../app/WebSecurityPolicy';
 // 写 mihomo 配置文件用。**必须是普通 import，不能用 lazy**：
 // lazy 导入在 aboutToAppear 阶段可能尚未求值，调用会静默失败（实测踩过）。
 // 与文件后面 `import lazy { fileIo as fs }` 是两个不同的本地名，不冲突。
@@ -419,6 +420,7 @@ function resolveColdStartDark(): boolean {
 // 原生桥接对象：供网页 JS 调用（window.ohosBridge.xxx）
 class OhosBridge {
   private appContext: common.UIAbilityContext | undefined = undefined;
+  private webController: webview.WebviewController;
   private lastIsDark: boolean = false;
   private applied: boolean = false;
   /**
@@ -435,13 +437,26 @@ class OhosBridge {
   // 等于每次切换多付一次"查找窗口"的异步往返。缓存后只在首次真正去取。
   private cachedWindow: window.Window | null = null;
 
-  constructor(context: common.UIAbilityContext) {
+  constructor(context: common.UIAbilityContext, controller: webview.WebviewController) {
     this.appContext = context;
+    this.webController = controller;
+  }
+
+  /** Check the live document URL on every host-bridge invocation. */
+  private isTrustedPage(): boolean {
+    try {
+      return isTrustedChatGptOrigin(this.webController.getUrl());
+    } catch (err) {
+      return false;
+    }
   }
 
   // 网页主题上报：同步系统栏前景色与窗口背景色。
   // 同一深浅色重复上报会被吞掉——窗口属性重设是主线程上的重操作，网页多次上报会造成无谓抖动。
   onWebTheme(isDark: boolean): void {
+    if (!this.isTrustedPage()) {
+      return;
+    }
     if (this.applied && this.lastIsDark === isDark) {
       return;
     }
@@ -477,6 +492,9 @@ class OhosBridge {
    * 都留给页面里的回调 —— 桥对象不该知道页面生命周期。
    */
   onPullRefresh(): void {
+    if (!this.isTrustedPage()) {
+      return;
+    }
     try {
       this.onPullRefreshRequest();
     } catch (err) {
@@ -485,6 +503,9 @@ class OhosBridge {
   }
 
   onWebOverlayState(open: boolean): void {
+    if (!this.isTrustedPage()) {
+      return;
+    }
     this.onWebOverlayChanged(open);
   }
 
@@ -583,7 +604,6 @@ const TABLET_HUB_WIDTH_VP: number = 380;
 @Entry
 @Component
 struct WebComponent {
-  permissionsGranted: boolean = false;
   needReloadWhenVisible: boolean = false;
   webIsVisible: boolean = false;
   // Web 组件与 controller 绑定完成、且首帧导航已发起的标记
@@ -693,7 +713,7 @@ struct WebComponent {
   private popupController: webview.WebviewController | undefined = undefined;
   uiContext: UIContext = this.getUIContext();
   context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-  private jsBridge: OhosBridge = new OhosBridge(this.context);
+  private jsBridge: OhosBridge = new OhosBridge(this.context, this.controller);
   /** 下拉刷新冷却：避免用户连续下拉把页面反复重载（每次重载都会丢失当前流式输出）。 */
   private lastPullRefreshAt: number = 0;
   private readonly pullRefreshCooldownMs: number = 3000;
@@ -1400,11 +1420,10 @@ struct WebComponent {
     object: this.jsBridge,
     name: 'ohosBridge',
     methodList: ['onWebTheme', 'onPullRefresh', 'onWebOverlayState'],
-    controller: this.controller
+    controller: this.controller,
+    permission: buildChatGptBridgePermission()
   };
   private webBg: string = '#FFFFFF';
-  // 网页侧权限引导弹窗是否正在显示（互斥锁）：防止并发权限请求叠出多个对话框导致请求挂起
-  private permissionDialogShowing: boolean = false;
 
   // 性能埋点：hilog 自带毫秒时间戳，PERF 序列即可还原冷启动时间线
   private perfMark(stage: string, detail?: string): void {
@@ -1602,7 +1621,7 @@ struct WebComponent {
   // 也就是用户刚打开应用、还没打算用语音/拍照时，就先被两个系统权限框挡一下。
   // 这既打断首屏体验，也让用户在毫无语境的情况下作出授权决定。
   // 现在改为完全按需：网页真正请求麦克风/相机（onPermissionRequest）时才申请，
-  // 见 grantIfSystemAllowed -> requestSystemPermissionDirectly。
+  // 权限请求统一交给 AppCoordinator 的 WebPermissionCoordinator。
 
   // 冷启动/热启动深链：EntryAbility 写入 AppStorage 'coldStartUrl' 后触发
   onColdStartUrlChange(): void {
@@ -2029,144 +2048,6 @@ struct WebComponent {
     }
   }
 
-  // 系统权限已授予时静默放行网页权限请求；未授予才走引导弹窗（避免"未点本次允许后永不再弹"的死局）
-  private async grantIfSystemAllowed(event: OnPermissionRequestEvent, resources: Array<string>): Promise<void> {
-    let allGranted = true;
-    try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const tokenId: number = context.applicationInfo.accessTokenId;
-      const atManager = abilityAccessCtrl.createAtManager();
-      for (let i = 0; i < resources.length; i++) {
-        let perm: string = '';
-        if (resources[i] === 'TYPE_AUDIO_CAPTURE') {
-          perm = 'ohos.permission.MICROPHONE';
-        } else if (resources[i] === 'TYPE_VIDEO_CAPTURE') {
-          perm = 'ohos.permission.CAMERA';
-        }
-        if (perm === '') {
-          allGranted = false;
-          break;
-        }
-        const status = await atManager.checkAccessToken(tokenId, perm as Permissions);
-        if (status !== abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
-          allGranted = false;
-          break;
-        }
-      }
-      if (allGranted) {
-        event.request.grant(resources);
-        this.permissionsGranted = true;
-        console.info('系统权限已授予，自动放行网页权限请求');
-        return;
-      }
-    } catch (err) {
-      console.error('检查系统权限异常:', JSON.stringify(err));
-    }
-    // 走到这里说明网页要麦克风/相机、但系统权限还没给。
-    // 【改进】以前这里是先弹一个自制引导框，让用户再手动"前往设置"绕一圈；
-    // 现在直接调系统权限申请 —— 用户此刻正是想用语音/拍照，弹系统框的语境是对的，
-    // 一次授权到位，不用中途跳设置再回来。授权成功就直接放行网页请求。
-    const systemGranted: boolean = await this.requestSystemPermissionDirectly(resources);
-    if (systemGranted) {
-      event.request.grant(resources);
-      this.permissionsGranted = true;
-      console.info('系统权限申请通过，已放行网页请求');
-      return;
-    }
-    // 系统权限申请失败/被拒：给一次明确引导（此时不再有"点本次允许就绕过"的假选项）。
-    // 弹窗防重入：grantIfSystemAllowed 是 async，多个权限请求（语音+视频同时申请，或连点麦克风）
-    // 会各自走到这里、各自弹一个对话框，叠成一摞后只有一个能正常返回，其余请求一直挂起
-    // （网页侧表现为"点了没反应"）。用 permissionDialogShowing 做互斥，后来的请求直接拒绝，
-    // 让网页自己重试（比静默挂起安全，也不会让用户看到重复弹窗）。
-    if (this.permissionDialogShowing) {
-      this.denyQuietly(event);
-      return;
-    }
-    this.permissionDialogShowing = true;
-    promptAction.showDialog({
-      title: '麦克风、相机权限',
-      message: '为使用语音输入和音视频通话功能，应用需要访问麦克风、相机。\n请前往「设置」中为本应用开启对应权限后重新试一次。',
-      buttons: [
-        { text: '取消', color: '#666666' },
-        { text: '前往设置', color: '#0A59F7' }
-      ]
-    }).then((data) => {
-      this.permissionDialogShowing = false;
-      if (data.index === 1) {
-        this.toSysSettingPage();
-      } else {
-        console.info('用户拒绝授权');
-      }
-      this.denyQuietly(event);
-    }).catch((err: Error) => {
-      // 弹窗本身失败（例如页面已销毁）也必须解除互斥，否则后续权限请求会被永久拒绝
-      this.permissionDialogShowing = false;
-      console.error('弹窗异常:', err.message);
-      this.denyQuietly(event);
-    });
-  }
-
-  // 直接向系统申请网页所需的那几个权限（仅麦克风/相机），返回是否全部通过。
-  // 与"启动后就预申请"的区别：这里是在用户真的要用语音/拍照时才申请，语境正确、不乱弹框。
-  private async requestSystemPermissionDirectly(resources: Array<string>): Promise<boolean> {
-    const wanted: Array<Permissions> = [];
-    for (let i = 0; i < resources.length; i++) {
-      if (resources[i] === 'TYPE_AUDIO_CAPTURE') {
-        wanted.push('ohos.permission.MICROPHONE');
-      } else if (resources[i] === 'TYPE_VIDEO_CAPTURE') {
-        wanted.push('ohos.permission.CAMERA');
-      }
-    }
-    if (wanted.length === 0) {
-      return false;
-    }
-    try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const result = await abilityAccessCtrl.createAtManager().requestPermissionsFromUser(context, wanted);
-      const grantResults = result.authResults;
-      for (let i = 0; i < grantResults.length; i++) {
-        if (grantResults[i] !== 0) {
-          return false;
-        }
-      }
-      return true;
-    } catch (err) {
-      console.error('直接申请系统权限异常:', JSON.stringify(err));
-      return false;
-    }
-  }
-
-  // 明确拒绝未放行的权限请求，避免请求挂起导致后续权限请求不再触发
-  private denyQuietly(event: OnPermissionRequestEvent): void {
-    try {
-      event.request.deny();
-    } catch (err) {
-      console.error('deny异常:', JSON.stringify(err));
-    }
-  }
-
-  private toSysSettingPage() {
-    try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      context.startAbility({
-        bundleName: 'com.huawei.hmos.settings',
-        abilityName: 'com.huawei.hmos.settings.MainAbility',
-        uri: 'application_info_entry',
-        parameters: {
-          pushParams: context.abilityInfo.bundleName
-        }
-      }).then(() => {
-        console.info('跳转到设置页面成功');
-      }).catch((err: BusinessError) => {
-        console.error(`跳转到设置页面失败: ${err.code}, ${err.message}`);
-        promptAction.showToast({ message: '跳转失败，请手动前往设置' });
-      });
-    } catch (error) {
-      console.error('跳转到设置页面异常:', JSON.stringify(error));
-      promptAction.showToast({ message: '跳转失败，请手动前往设置' });
-    }
-  }
-
   // 加载本地错误页（Agent B 提供 rawfile/web_error.html）
   private loadErrorPage(failUrl: string, code: number): void {
     try {
@@ -2461,9 +2342,6 @@ struct WebComponent {
       this.coordinatorUnsub();
       this.coordinatorUnsub = null;
     }
-    // 释放权限弹窗互斥锁：页面销毁时挂起的 showDialog promise 可能不会再回来，
-    // 不显式复位的话，若本页被重新创建而复用了同一实例状态，后续权限请求会被一直拒绝。
-    this.permissionDialogShowing = false;
     EmitterUtil.off<number>('affffa', this.onDownloadEvent);
     if (this.downloadDialogOpen) {
       this.downloadDialogOpen = false;
@@ -2767,13 +2645,9 @@ struct WebComponent {
                 console.info('收到权限请求:', event.request.getOrigin());
                 const resources = event.request.getAccessibleResource();
                 console.info('请求的资源:', JSON.stringify(resources));
-
-                if (this.permissionsGranted) {
-                  event.request.grant(resources);
-                  console.info('自动授予权限');
-                  return;
-                }
-                this.grantIfSystemAllowed(event, resources);
+                // Every request is origin-checked and resource-filtered by the
+                // process-shared coordinator; never use a global grant flag.
+                this.coordinator.handlePermissionRequest(event);
               }
             })
             .backgroundColor(this.webBg)
