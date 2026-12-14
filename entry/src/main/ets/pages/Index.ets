@@ -2768,6 +2768,10 @@ struct WebComponent {
               : WebKeyboardAppearanceMode.LIGHT_IMMERSIVE)
             // ---- API 26：媒体（HLS）走 ArkWeb 网络栈，代理覆盖同样生效 ----
             .enableMediaNetworkProxy(true)
+            // Tap-latency audit: do not override zoomAccess here. The SDK default is
+            // true, which preserves pinch-zoom for images and other accessible content;
+            // TOUCH_RESPONSE_CSS removes the double-tap wait on controls without
+            // disabling the Web-level zoom recognizer for the whole page.
             // ---- API 26：ArkUI 内置拖拽不再和网页自身 pan/滚动竞争 ----
             // 侧栏 dnd-kit 的手势让路仍由上面的 judge 兜底（仅左侧栏起手时 REJECT）。
             .enableDrag(false)

@@ -27,16 +27,23 @@ export const WEB_OVERLAY_NAVIGATION_JS: string = '(function(){'
   + 'var pending=[],fullRescan=false,prunePending=false,scanQueued=false,deferTimer=0,busyUntil=0,observed=[];'
   + 'function nowMs(){return (window.performance&&performance.now)?performance.now():Date.now();}'
   + 'function markBusy(){busyUntil=nowMs()+ACTIVE_MS;}'
+  // Visibility is established by the hit test itself: display:none yields an empty
+  // rect, while visibility:hidden / pointer-events:none cannot win elementFromPoint.
+  // Avoiding getComputedStyle removes a synchronous style flush from every sidebar
+  // report. Most controls hit at the center and now need one hit test; the four edge
+  // probes remain only for a backdrop whose center is covered by the drawer.
   + 'function exposed(n){if(!n||!n.isConnected||n.closest("[hidden],[aria-hidden=true]"))return false;'
-  + 'var r=n.getBoundingClientRect(),s=getComputedStyle(n);'
-  + 'if(r.width<=0||r.height<=0||r.right<=0||r.bottom<=0||r.left>=innerWidth||r.top>=innerHeight'
-  + '||s.visibility==="hidden"||s.display==="none"||s.pointerEvents==="none")return false;'
+  + 'var r=n.getBoundingClientRect();'
+  + 'if(r.width<=0||r.height<=0||r.right<=0||r.bottom<=0||r.left>=innerWidth||r.top>=innerHeight)return false;'
   + 'var l=Math.max(0,r.left),t=Math.max(0,r.top),'
   + 'w=Math.min(innerWidth,r.right)-l,h=Math.min(innerHeight,r.bottom)-t;'
-  + 'var dx=Math.min(1,w/2),dy=Math.min(1,h/2),points=[[l+w/2,t+h/2],'
-  + '[l+dx,t+dy],[l+w-dx,t+dy],[l+dx,t+h-dy],[l+w-dx,t+h-dy]];'
+  + 'var points=[[l+w/2,t+h/2]];'
   + 'for(var i=0;i<points.length;i++){var hit=d.elementFromPoint(points[i][0],points[i][1]);'
-  + 'if(hit&&(hit===n||n.contains(hit)))return true;}return false;}'
+  + 'if(hit&&(hit===n||n.contains(hit)))return true;}'
+  + 'var dx=Math.min(1,w/2),dy=Math.min(1,h/2),edges=[[l+dx,t+dy],'
+  + '[l+w-dx,t+dy],[l+dx,t+h-dy],[l+w-dx,t+h-dy]];'
+  + 'for(var j=0;j<edges.length;j++){var edge=d.elementFromPoint(edges[j][0],edges[j][1]);'
+  + 'if(edge&&(edge===n||n.contains(edge)))return true;}return false;}'
   // 只检查已知的 [popover] 元素（boot 时收集一次，之后由 toggle 事件补登记），
   // 不再每次 report 都对整棵文档跑 :popover-open 的 querySelectorAll。
   + 'function popover(){for(var i=popovers.length-1;i>=0;i--){var n=popovers[i];'

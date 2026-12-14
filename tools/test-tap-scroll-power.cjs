@@ -14,6 +14,25 @@ require.extensions['.ets'] = (module, filename) => module._compile(ts.transpileM
 
 const root = path.join(__dirname, '../entry/src/main/ets');
 const indexSource = fs.readFileSync(path.join(root, 'pages/Index.ets'), 'utf8');
+const interaction = require(path.join(root, 'component/WebInteractionScripts.ets'));
+
+// Keep the single-tap path free of page-wide zoom/gesture overrides. The Web SDK
+// default zoom recognizer remains enabled for pinch-zoom; control-level CSS owns the
+// double-tap latency reduction instead.
+assert.equal(/\.zoomAccess\s*\(/.test(indexSource), false,
+  'Web leaves zoomAccess at the pinch-zoom-preserving SDK default');
+assert.equal(/\.bypassVsyncCondition\s*\(/.test(indexSource), false,
+  'Web keeps the API-26 bypass-vsync crash path disabled');
+assert.equal(/\.(?:PanGesture|TapGesture|LongPressGesture)\s*\(/.test(indexSource), false,
+  'Web has no competing high-level gesture recognizer on ordinary taps');
+assert.ok(indexSource.includes('.enableDrag(false)'),
+  'ArkUI drag recognizer is disabled on the Web host');
+assert.match(interaction.TOUCH_RESPONSE_CSS, /button/,
+  'interactive controls receive the touch-action fast path');
+assert.match(interaction.TOUCH_RESPONSE_CSS, /touch-action:manipulation/,
+  'control taps opt out of the double-tap delay');
+assert.equal(/(?:^|,)img(?:[,\[]|\s*\{)/.test(interaction.TOUCH_RESPONSE_CSS), false,
+  'image pinch-zoom is not disabled by the control CSS');
 
 function pageMethod(name, visibility) {
   const start = indexSource.indexOf('  ' + visibility + name + '(');
@@ -74,6 +93,10 @@ console.log('PASS tap does not arm frame boost; real scroll and background lifec
 
 const overlay = require(path.join(root, 'component/WebOverlayNavigation.ets'));
 const perf = require(path.join(root, 'component/WebPerformanceScripts.ets'));
+assert.equal(/getComputedStyle/.test(overlay.WEB_OVERLAY_NAVIGATION_JS), false,
+  'sidebar overlay reports do not force a synchronous computed-style flush');
+assert.equal(/backdrop-filter/.test(overlay.WEB_OVERLAY_NAVIGATION_JS), false,
+  'sidebar overlay navigation does not inject a full-screen blur on tap');
 const chrome = process.env.CHROME_EXECUTABLE || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const pageScript = `
 window.requestAnimationFrame = callback => {
@@ -114,11 +137,17 @@ window.addEventListener('load', async () => {
     const sidebar = document.querySelector('#sidebar-close');
     geometryReads = 0;
     styleReads = 0;
+    let hitTests = 0;
+    const elementFromPoint = document.elementFromPoint.bind(document);
+    document.elementFromPoint = function() {
+      hitTests++;
+      return elementFromPoint.apply(document, arguments);
+    };
     sidebar.setAttribute('aria-expanded', 'true');
     await tick();
     check(window.reports.at(-1) === true, 'sidebar state remains visible to native Back');
-    check(geometryReads === 1 && styleReads === 1,
-      'visible sidebar candidate reuses one geometry/style snapshot per report');
+    check(geometryReads === 1 && styleReads === 0 && hitTests === 1,
+      'visible sidebar candidate uses one geometry read and one center hit test without a style flush');
 
     const readyWrites = [];
     const styleWrites = [];
