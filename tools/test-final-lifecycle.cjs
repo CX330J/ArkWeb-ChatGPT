@@ -38,7 +38,7 @@ const Manager = build('ProxyManagerImpl', [
 ], {
   MihomoCore: { stop() { events.push('stop'); return { ok: true }; }, status: () => ({ ok: true, running: 0 }) },
   WebEgressGate: { block() { events.push('block'); }, initialize: async () => { events.push('initialize'); } },
-  NetworkWatcher: { start() { events.push('watcher'); }, currentNetId: () => 1, refreshNow: noop },
+  NetworkWatcher: { queryCurrentEnvironment: () => ({ online: true, networkKey: 'wifi-1' }), start() { events.push('watcher'); }, currentNetId: () => 1, refreshNow: noop },
   removeActiveConfigFile() { events.push('remove-config'); }, ACTIVE_CONFIG_FILENAME: '/active.yaml',
   ProxyRuntimeState: state, ProxyMode: modes, resetRouteProjection: noop,
   resolveEffectiveProxyMode: () => modes.STANDARD
@@ -179,18 +179,19 @@ function coordinatorFixture() {
       assert.ok(!events.includes('yaml-write') && !events.includes('file-write'));
     });
   }
-  for (const boundary of ['settings', 'manager-init', 'subscriptions', 'subscription-data', 'core-load']) {
+  for (const boundary of ['settings', 'manager-init', 'subscriptions', 'subscription-data', 'pool-data', 'core-load']) {
     await test('coordinator init stops after disposed await: ' + boundary, async () => {
       const page = coordinatorFixture(); const gate = deferred();
       const call = name => { events.push(name); return name === boundary ? gate.promise : Promise.resolve(); };
       page.proxyManager = {
         shutdown() { events.push('shutdown'); }, init: () => call('manager-init'), wireDependencies: () => events.push('wire'),
         setChainInjectionBuilder: noop,
-        getSubscriptions: () => ({ init: () => call('subscriptions'), getActiveData: () => call('subscription-data') }),
+        getSubscriptions: () => ({ init: () => call('subscriptions'), getActiveData: () => call('subscription-data'), getEnabledPooledData: () => call('pool-data') }),
         ensureCoreLoadedAsync: () => call('core-load')
       };
       page.startProxyEarlyIfReady = () => { events.push('early-start'); };
-      const pending = page.initRuntimeBranch({ filesDir: '/app', bundleCodeDir: '/bundle' }, { loadAll: () => call('settings') }, {}, {}, {});
+      const pending = page.initRuntimeBranch({ filesDir: '/app', bundleCodeDir: '/bundle' }, { loadAll: () => call('settings'),
+        getCached: () => ({ chainAdvanced: { enabled: boundary === 'pool-data' } }) }, {}, {}, {});
       for (let i = 0; i < 12 && !events.includes(boundary); i++) await Promise.resolve();
       assert.ok(events.includes(boundary)); page.dispose(); gate.resolve(); await pending;
       assert.ok(!events.includes('early-start'));
