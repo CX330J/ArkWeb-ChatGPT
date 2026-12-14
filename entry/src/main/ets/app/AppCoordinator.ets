@@ -2033,15 +2033,21 @@ export class AppCoordinator {
       return;
     }
     if (this.automationConfig.enabled) {
-      const decision = evaluateNetworkPolicy(this.automationConfig,
-        this.proxyManager.getCurrentNetwork(), '');
-      // Iter 51 last-exit memory: automation may override the remembered mode
-      // ONLY with an explicit matching Wi-Fi SSID rule on a DIFFERENT network.
-      // On the same network / automation off / a generic default action, the
-      // mode the user last exited in wins (no random STANDARD <-> CHAINED
-      // flipping on every launch).
-      if (decision.matched && decision.action === NetworkAutoAction.DISABLE_PROXY &&
-        !settings.chainAdvanced.enabled && this.subscriptions.length === 0) {
+      const currentEnv = this.proxyManager.getCurrentNetwork();
+      const decision = evaluateNetworkPolicy(this.automationConfig, currentEnv, '');
+      const liveDecision = this.proxyManager.getLastAutomationDecision();
+      const manualOverrideActive: boolean = liveDecision !== null &&
+        liveDecision.suppressedByManualOverride &&
+        liveDecision.networkKey === currentEnv.networkKey;
+      // When an explicit Wi-Fi -> DIRECT rule matches (or ProxyManager already
+      // applied an unsuppressed DISABLE_PROXY on this network), never let a
+      // stale lastExitMode lock `proxyRequired = true` against an IDLE runtime,
+      // which would otherwise deadlock WebView on `正在连接代理…` (403 Forbidden).
+      if (!manualOverrideActive &&
+        ((decision.matched && decision.action === NetworkAutoAction.DISABLE_PROXY) ||
+          (liveDecision !== null && liveDecision.action === NetworkAutoAction.DISABLE_PROXY &&
+            liveDecision.networkKey === currentEnv.networkKey &&
+            this.proxySnapshot.state === ProxyRuntimeState.IDLE))) {
         this.proxyRequired = false;
         this.targetMode = ProxyMode.DIRECT;
         return;
