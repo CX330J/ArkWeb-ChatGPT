@@ -7173,10 +7173,21 @@ export class ProxyManagerImpl implements IProxyManager {
       // 60-pool keeps exploring in Stage 2 via the sticky heartbeat. Every
       // probe result is mirrored into `measuredDelays` immediately, so the
       // node list lights up while the race is still running.
-      const probeFn: StickyProbeFn = (name: string, url: string, timeoutMs: number): Promise<number> =>
-        this.probeDelay(name, url, timeoutMs);
+      const probeFn: StickyProbeFn = async (name: string, url: string, timeoutMs: number): Promise<number> => {
+        if (!this.routeCurrent(generation, epoch, id)) {
+          return STICKY_PROBE_OFFLINE;
+        }
+        const delay: number = await this.probeDelay(name, url, timeoutMs);
+        if (!this.routeCurrent(generation, epoch, id)) {
+          return STICKY_PROBE_OFFLINE;
+        }
+        return delay;
+      };
       const onProbeResult: (nodeName: string, delayMs: number) => void =
         (nodeName: string, delayMs: number): void => {
+          if (delayMs === STICKY_PROBE_OFFLINE || !this.routeCurrent(generation, epoch, id)) {
+            return;
+          }
           this.recordMeasuredDelay(nodeName, delayMs);
         };
       const probeStartedAt: number = Date.now();
@@ -8305,7 +8316,8 @@ export class ProxyManagerImpl implements IProxyManager {
 
   private async maintainValidatedPool(generation: number): Promise<void> {
     const now: number = Date.now();
-    const gap: number = this.appForeground ? 60000 : 90000;
+    const gap: number = Math.max(this.appForeground ? 60000 : 90000,
+      this.autoProbeIntervalSec * 1000);
     if (this.poolTasksStopped || generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING ||
       this.busy || this.autoSelecting || this.replenishingPool || this.silentScreenRunning || this.probeAdmissionRunning ||
       this.timedRefreshRunning || now - this.poolMaintenanceAt < gap) { return; }
@@ -8324,7 +8336,8 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.poolTasksStopped || probeContext !== this.poolProbeContext() || this.state !== ProxyRuntimeState.RUNNING ||
       this.autoSelecting || this.busy || this.probeAdmissionRunning) { return; }
     const batch: Array<string> = [];
-    const count: number = Math.min(this.appForeground ? WARM_RESERVE_BATCH_SIZE : 1, plan.candidates.length);
+    const fgBatch: number = Math.min(4, WARM_RESERVE_BATCH_SIZE);
+    const count: number = Math.min(this.appForeground ? fgBatch : 1, plan.candidates.length);
     for (let i = 0; i < count; i++) {
       batch.push(plan.candidates[(this.poolMaintenanceCursor + i) % plan.candidates.length]);
     }
@@ -8336,7 +8349,7 @@ export class ProxyManagerImpl implements IProxyManager {
           return Promise.resolve(STICKY_PROBE_OFFLINE);
         }
         return this.probeDelay(name, FALLBACK_PROBE_URL, STARTUP_PROBE_TIMEOUT_MS);
-      }, this.appForeground ? 4 : 1);
+      }, this.appForeground ? 2 : 1);
     if (this.poolTasksStopped || probeContext !== this.poolProbeContext() || this.state !== ProxyRuntimeState.RUNNING) { return; }
     for (const outcome of outcomes) {
       this.recordMeasuredDelay(outcome.name, outcome.delay);

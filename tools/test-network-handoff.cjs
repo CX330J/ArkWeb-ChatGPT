@@ -580,6 +580,49 @@ function cellular() {
     const verifiedUnmeasured = { ...verified, activeDelayMs: 0 };
     assert.equal(uiModels.formatHubProxyStatusText(verifiedUnmeasured, true), '链式 · 已连接');
   });
+  await test('auto-select favors lower latency, demotes frequently failing nodes, ignores offline probes, and recovers', async () => {
+    const { StickyHealthController, PoolTier, STICKY_PROBE_OFFLINE } = require(path.join(root, 'proxy/chain/StickyHealthController.ets'));
+    let fakeSec = 1000;
+    const ctrl = new StickyHealthController(() => fakeSec);
+    ctrl.setTopology([
+      { name: 'JP-Fast', frontName: 'JP-Fast', frontHost: 'h1', provider: 'p1', tier: PoolTier.NEAR },
+      { name: 'JP-Slow', frontName: 'JP-Slow', frontHost: 'h2', provider: 'p2', tier: PoolTier.NEAR },
+      { name: 'JP-Flaky', frontName: 'JP-Flaky', frontHost: 'h3', provider: 'p3', tier: PoolTier.NEAR }
+    ], []);
+    // 1. Frequently failing node gets heavily demoted.
+    for (let i = 0; i < 4; i++) {
+      fakeSec += 5;
+      ctrl.recordProbe('JP-Flaky', -1);
+      ctrl.recordProbe('JP-Fast', 95);
+      ctrl.recordProbe('JP-Slow', 260);
+    }
+    const fastBefore = ctrl.computeStats('JP-Fast');
+    const slowBefore = ctrl.computeStats('JP-Slow');
+    const flakyBefore = ctrl.computeStats('JP-Flaky');
+    assert.ok(fastBefore.score < slowBefore.score, 'lower latency should beat higher latency');
+    assert.ok(slowBefore.score < flakyBefore.score, 'frequently failing node must be demoted behind clean slower node');
+
+    // 2. Offline probes (-2) must not penalize healthy node.
+    for (let i = 0; i < 5; i++) {
+      fakeSec += 5;
+      ctrl.recordProbe('JP-Fast', STICKY_PROBE_OFFLINE);
+    }
+    const fastAfterOffline = ctrl.computeStats('JP-Fast');
+    assert.equal(fastAfterOffline.score, fastBefore.score);
+
+    // 3. Race prefers clean low-latency node even if flaky node answers fast once.
+    const delays = { 'JP-Fast': 100, 'JP-Slow': 260, 'JP-Flaky': 80 };
+    const pick = await ctrl.selectInitialBestFast(async name => delays[name], 3, 3, 50, 1000, undefined, 3, 5000, 0);
+    assert.equal(pick.selected, 'JP-Fast');
+
+    // 4. Previously failing node recovers after sustained successes.
+    for (let i = 0; i < 10; i++) {
+      fakeSec += 60;
+      ctrl.recordProbe('JP-Flaky', 70);
+    }
+    const flakyRecovered = ctrl.computeStats('JP-Flaky');
+    assert.ok(flakyRecovered.score < flakyBefore.score, 'recovered node score should improve');
+  });
   console.log('Network handoff: ' + count + ' behavior tests passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => {
   NetworkWatcher.stop();
