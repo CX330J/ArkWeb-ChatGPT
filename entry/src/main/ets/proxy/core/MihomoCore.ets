@@ -162,6 +162,12 @@ export class MihomoCore {
       };
       result = failResult;
     }
+    // A synchronous caller may win the race with this earlier async load.
+    // Never let the late result (success or failure) replace the already-
+    // bound process-wide native handle or make concurrent callers disagree.
+    if (MihomoCore.loaded && MihomoCore.loadResult !== null) {
+      return MihomoCore.loadResult;
+    }
     MihomoCore.loaded = result.ok;
     MihomoCore.loadResult = result;
     return result;
@@ -378,6 +384,18 @@ export class MihomoCore {
     if (err instanceof Error) {
       return err.message;
     }
-    return JSON.stringify(err);
+    if (err === null || err === undefined) {
+      return 'unknown error';
+    }
+    try {
+      const serialized: string = JSON.stringify(err);
+      return serialized !== undefined && serialized.length > 0
+        ? serialized : 'unknown error';
+    } catch (serializeErr) {
+      // Native exception objects are not guaranteed to be plain JSON (some
+      // bridge failures expose cyclic graphs). Keep the in-band contract
+      // intact instead of letting error reporting reject the operation.
+      return 'unserializable error';
+    }
   }
 }
