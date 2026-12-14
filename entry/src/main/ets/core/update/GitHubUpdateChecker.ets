@@ -96,6 +96,16 @@ export const UPDATE_CHECK_COOLDOWN_MS: number = 24 * 60 * 60 * 1000;
 /** Default connect/read timeout for one update check. */
 export const UPDATE_CHECK_TIMEOUT_MS: number = 10000;
 
+/** Hard upper bound for one update-check connect/read timeout (ms). */
+export const UPDATE_CHECK_MAX_TIMEOUT_MS: number = 30000;
+
+/**
+ * Hard response body cap (bytes) passed to the HTTP stack as `maxLimit` and
+ * enforced again on the decoded text before parsing. Release manifests/feeds
+ * are a few KB; 256 KB leaves generous headroom while rejecting abuse.
+ */
+export const UPDATE_RESPONSE_MAX_BYTES: number = 256 * 1024;
+
 /** Only these HTTPS origins may reach the UI as release/download links. */
 const GITHUB_WEB_PREFIX: string = 'https://github.com/';
 const GITHUB_OBJECTS_PREFIX: string = 'https://objects.githubusercontent.com/';
@@ -900,12 +910,13 @@ export function parseGitHubReleasesAtom(rawXml: string,
 // Network fetcher
 // --------------------------------------------------------------------------
 
-/** Invalid/non-positive timeouts fall back to the 10 s default. */
-function sanitizeTimeoutMs(timeoutMs: number): number {
+/** Invalid/non-positive timeouts fall back to the 10 s default; values above
+ * the hard cap are clamped to UPDATE_CHECK_MAX_TIMEOUT_MS. */
+export function sanitizeTimeoutMs(timeoutMs: number): number {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     return UPDATE_CHECK_TIMEOUT_MS;
   }
-  return Math.max(1, Math.floor(timeoutMs));
+  return Math.min(UPDATE_CHECK_MAX_TIMEOUT_MS, Math.max(1, Math.floor(timeoutMs)));
 }
 
 /** ERROR state with a friendly, user-facing Chinese message. */
@@ -924,15 +935,19 @@ function buildUpToDateState(currentVersion: string, nowMs: number): AppUpdateSta
   return state;
 }
 
-/** Response body as text; non-string payloads are re-serialized safely. */
-function readResponseBody(result: string | Object | ArrayBuffer): string {
+/** Response body as text; non-string payloads are re-serialized safely.
+ * Oversized bodies are discarded (empty) so parsers never process them. */
+export function readResponseBody(result: string | Object | ArrayBuffer): string {
+  let body: string = '';
   if (typeof result === 'string') {
-    return result;
+    body = result;
+  } else if (typeof result === 'object' && result !== null) {
+    body = JSON.stringify(result);
   }
-  if (typeof result !== 'object' || result === null) {
+  if (body.length > UPDATE_RESPONSE_MAX_BYTES) {
     return '';
   }
-  return JSON.stringify(result);
+  return body;
 }
 
 /** Outcome of ONE HTTP text request (transport failure included, never thrown). */
@@ -962,6 +977,7 @@ async function requestText(url: string, accept: string,
       },
       connectTimeout: timeout,
       readTimeout: timeout,
+      maxLimit: UPDATE_RESPONSE_MAX_BYTES,
       expectDataType: http.HttpDataType.STRING,
       usingCache: false,
       usingProxy: proxySetting

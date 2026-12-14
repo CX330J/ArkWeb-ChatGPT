@@ -142,12 +142,6 @@ function progressOf(phase: ScreeningPhase, completed: number, total: number, qua
   return p;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise<void>((resolve: () => void) => {
-    setTimeout(resolve, ms);
-  });
-}
-
 /**
  * Smart screening orchestrator. Instantiate per run; `cancel()` stops the
  * next phase boundary.
@@ -173,8 +167,13 @@ export class ScreeningPipeline {
     this.fetchPurity = fetchPurity;
     this.onProgress = onProgress;
     this.token = token !== undefined ? token : new CancellationToken();
-    this.slots = slots !== undefined ? slots : 5;
-    this.concurrency = concurrency !== undefined ? concurrency : DEFAULT_CONCURRENCY;
+    const rawSlots: number = slots !== undefined ? slots : 5;
+    this.slots = Number.isFinite(rawSlots) && rawSlots >= 0 ? Math.floor(rawSlots) : 5;
+    const rawConcurrency: number = concurrency !== undefined ? concurrency : DEFAULT_CONCURRENCY;
+    // Guard against 0 / negative / NaN concurrency: the batched loop below
+    // would otherwise spin forever or silently skip every candidate.
+    this.concurrency = Number.isFinite(rawConcurrency) && rawConcurrency >= 1
+      ? Math.floor(rawConcurrency) : DEFAULT_CONCURRENCY;
     this.fallbackProbeUrl = fallbackProbeUrl !== undefined && fallbackProbeUrl.length > 0
       ? fallbackProbeUrl : PROBE_URL;
   }
@@ -225,19 +224,24 @@ export class ScreeningPipeline {
     this.emit(ScreeningPhase.SCREEN, candidates.length, nodes.length, 0, '静态筛选完成');
 
     // Phase: NETWORK — bounded-concurrency connectivity probes.
+    // Stream batches lazily instead of materializing one array per batch for
+    // the whole pool up front (200+ candidates allocated ~100 throwaway arrays
+    // even when the run is cancelled early).
     const alive: Array<ProxyNode> = [];
     let done = 0;
-    const batches: Array<Array<ProxyNode>> = [];
-    for (let i = 0; i < candidates.length; i += this.concurrency) {
-      batches.push(candidates.slice(i, i + this.concurrency));
-    }
     this.emit(ScreeningPhase.NETWORK, 0, candidates.length, 0, '连通性探测');
-    for (const batch of batches) {
+    let cursor: number = 0;
+    while (cursor < candidates.length) {
       if (this.isCancelled()) {
         return this.cancelledReport();
       }
-      const results = await Promise.all(batch.map((n: ProxyNode): Promise<number> =>
-        this.probeWithFallback(n.name)));
+      const end: number = Math.min(cursor + this.concurrency, candidates.length);
+      const batch: Array<ProxyNode> = candidates.slice(cursor, end);
+      const probes: Array<Promise<number>> = [];
+      for (let i = 0; i < batch.length; i++) {
+        probes.push(this.probeWithFallback(batch[i].name));
+      }
+      const results: Array<number> = await Promise.all(probes);
       for (let j = 0; j < batch.length; j++) {
         const delay = results[j];
         const node = batch[j];
@@ -251,6 +255,7 @@ export class ScreeningPipeline {
         done++;
       }
       this.emit(ScreeningPhase.NETWORK, done, candidates.length, alive.length, '连通性探测');
+      cursor = end;
     }
 
     // Phase: PLANNING — freeze the shortlist: max(6, 2 × slots).
@@ -300,12 +305,24 @@ export class ScreeningPipeline {
       const reliability: number = multiVerify ? oks / 3.0 : 1.0;
 
       let chatgptReachable = false;
-      if (this.probeChatGpt !== undefined) {
-        chatgptReachable = await this.probeChatGpt(node.name);
-      }
       let purity: NodePuritySnapshot | null = null;
-      if (this.fetchPurity !== undefined) {
-        purity = await this.fetchPurity(node.name);
+      // Start the independent ChatGPT + purity I/O together; the shortlist
+      // verification previously awaited them serially per node.
+      const chatgptTask: Promise<boolean> | null =
+        this.probeChatGpt !== undefined ? this.probeChatGpt(node.name) : null;
+      const purityTask: Promise<NodePuritySnapshot | null> | null =
+        this.fetchPurity !== undefined ? this.fetchPurity(node.name) : null;
+      if (chatgptTask !== null && purityTask !== null) {
+        // Observe the second task's rejection when the first await throws so
+        // it cannot surface as an unhandled rejection; a successful flow
+        // still re-observes it through the await below.
+        purityTask.catch((): void => {});
+      }
+      if (chatgptTask !== null) {
+        chatgptReachable = await chatgptTask;
+      }
+      if (purityTask !== null) {
+        purity = await purityTask;
       }
 
       const ipurePurity = purity !== null && purity.ipure !== undefined ? purity.ipure.purity : 0;

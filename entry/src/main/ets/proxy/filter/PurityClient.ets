@@ -30,6 +30,18 @@ export const BACKOFF_SEMANTIC_SEC = 60;
 export const BACKOFF_OTHER_SEC = 1800;
 /** Hard abuse score veto threshold. */
 export const ABUSE_HARD_VETO = 50;
+/**
+ * Maximum response body accepted by the purity parsers (chars).
+ *
+ * Both sources return a small JSON document; capping before JSON.parse keeps
+ * a hostile / misbehaving endpoint from forcing unbounded parse work or
+ * retaining a multi-megabyte body in the cache path.
+ */
+export const PURITY_MAX_BODY_CHARS = 64 * 1024;
+/** Parser reject reason: response body exceeds PURITY_MAX_BODY_CHARS. */
+export const REASON_PURITY_BODY_TOO_LARGE = 'body_too_large';
+/** Parser reject reason: response body is not a JSON object. */
+export const REASON_PURITY_INVALID_JSON = 'invalid_json';
 
 /** Parser outcome for one source sample. */
 export interface PurityParseOutcome {
@@ -116,6 +128,34 @@ function buildSample(source: string, ip: string, purity: number, complete: boole
   return s;
 }
 
+/** Fail-closed outcome for a malformed / oversized remote body. */
+function rejectedPurityOutcome(source: string, reason: string, nowSec: number): PurityParseOutcome {
+  const sample = buildSample(source, '', 0, false, true, false, false, 0, nowSec);
+  const outcome: PurityParseOutcome = {
+    sample: sample,
+    usableForRanking: false,
+    rejectReason: reason
+  };
+  return outcome;
+}
+
+/** Parse one remote JSON object with a hard size cap; null on any failure. */
+function parsePurityJson(jsonText: string): PurityJson | null {
+  if (jsonText.length === 0 || jsonText.length > PURITY_MAX_BODY_CHARS) {
+    return null;
+  }
+  let raw: Object | null = null;
+  try {
+    raw = JSON.parse(jsonText);
+  } catch (err) {
+    return null;
+  }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  return asPurityJson(raw);
+}
+
 /**
  * Parse an IPure.dev report.
  *
@@ -125,7 +165,13 @@ function buildSample(source: string, ip: string, purity: number, complete: boole
  * Hard veto: `isTor` / `isBogon` / abuse confidence ≥ 50.
  */
 export function parseIPureResponse(jsonText: string, expectedIp: string, nowSec: number): PurityParseOutcome {
-  const parsed = asPurityJson(JSON.parse(jsonText));
+  if (jsonText.length > PURITY_MAX_BODY_CHARS) {
+    return rejectedPurityOutcome('ipure', REASON_PURITY_BODY_TOO_LARGE, nowSec);
+  }
+  const parsed: PurityJson | null = parsePurityJson(jsonText);
+  if (parsed === null) {
+    return rejectedPurityOutcome('ipure', REASON_PURITY_INVALID_JSON, nowSec);
+  }
   const ip = strOr(parsed.ip, '');
   const purity = numOr(parsed.purity, 0);
   const checkedAt = numOr(parsed.checked_at, 0);
@@ -172,7 +218,13 @@ export function parseIPureResponse(jsonText: string, expectedIp: string, nowSec:
  * the sample incomplete ⇒ `estimated = true`.
  */
 export function parseIpceceResponse(jsonText: string, expectedIp: string, nowSec: number): PurityParseOutcome {
-  const parsed = asPurityJson(JSON.parse(jsonText));
+  if (jsonText.length > PURITY_MAX_BODY_CHARS) {
+    return rejectedPurityOutcome('ipcece', REASON_PURITY_BODY_TOO_LARGE, nowSec);
+  }
+  const parsed: PurityJson | null = parsePurityJson(jsonText);
+  if (parsed === null) {
+    return rejectedPurityOutcome('ipcece', REASON_PURITY_INVALID_JSON, nowSec);
+  }
   const ip = strOr(parsed.ip, '');
   const checkedAt = numOr(parsed.checked_at, 0);
   const flags = getFlags(parsed);

@@ -94,7 +94,7 @@ export function computeChainHealthScore(stats: ChainSampleStats, peerBestKb?: nu
   peerMinTlsMs?: number): number {
   const total = stats.total;
   const ok = stats.ok;
-  const adjustedSuccess = total > 0 || ok > 0 ? (ok + 2.0) / (total + 4.0) : (0 + 2.0) / (0 + 4.0);
+  const adjustedSuccess = (ok + 2.0) / (total + 4.0);
   const samplePenalty = Math.max(MIN_SAMPLES - total, 0) * 30;
   const failPenalty = (1.0 - adjustedSuccess) * 1200;
   const jitterPenalty = Math.min(Math.max(stats.jitterMs, 0), 400) * 0.6;
@@ -230,14 +230,6 @@ function clamp100(v: number): number {
   return v;
 }
 
-function weighted(values: Array<number>, weights: Array<number>): number {
-  let acc = 0;
-  for (let i = 0; i < values.length; i++) {
-    acc += clamp100(values[i]) * weights[i] / 100.0;
-  }
-  return acc;
-}
-
 /**
  * Composite score — HIGHER IS BETTER (§3.6.2).
  *
@@ -272,15 +264,18 @@ export function computeCompositeScore(input: CompositeScoreInput, weights: Score
     estimated = true;
   }
 
-  const values: Array<number> = [
-    input.ai, ipure, quality, ipcece, input.social,
-    input.streaming, input.gaming, input.ecommerce, input.email
-  ];
-  const w: Array<number> = [
-    norm.ai, norm.ipure, norm.quality, norm.ipcece, norm.social,
-    norm.streaming, norm.gaming, norm.ecommerce, norm.email
-  ];
-  const score = weighted(values, w);
+  // Inline the nine weighted terms (same left-to-right accumulation order as
+  // the old `weighted(values, weights)` helper) so each scored candidate no
+  // longer allocates two 9-element arrays per call.
+  const score = clamp100(input.ai) * norm.ai / 100.0
+    + clamp100(ipure) * norm.ipure / 100.0
+    + clamp100(quality) * norm.quality / 100.0
+    + clamp100(ipcece) * norm.ipcece / 100.0
+    + clamp100(input.social) * norm.social / 100.0
+    + clamp100(input.streaming) * norm.streaming / 100.0
+    + clamp100(input.gaming) * norm.gaming / 100.0
+    + clamp100(input.ecommerce) * norm.ecommerce / 100.0
+    + clamp100(input.email) * norm.email / 100.0;
   const riskBand = Math.floor((100.0 - score) / 5.0);
   const result: CompositeScoreResult = { score: score, estimated: estimated, riskBand: riskBand };
   return result;

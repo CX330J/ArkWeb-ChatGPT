@@ -167,24 +167,27 @@ const NATIVE_TAGS: Array<string> = ['家宽', '住宅', '原生', 'ISP', 'Reside
 
 /** Strip leading whitespace + decorative emoji (interleaved), then test info keywords. */
 function matchesMetadataName(name: string): boolean {
-  let rest = name;
-  // The source regex allows `[\s emoji]*` in any order before the keyword.
-  let changed = true;
+  // Index-based scan: the previous implementation allocated a fresh substring
+  // for every stripped space/emoji character.
+  let start: number = 0;
+  let changed: boolean = true;
   while (changed) {
     changed = false;
-    while (rest.length > 0 && rest.charAt(0) === ' ') {
-      rest = rest.substring(1);
+    while (start < name.length && name.charCodeAt(start) === 32) {
+      start++;
       changed = true;
     }
-    for (const emoji of METADATA_EMOJI) {
-      if (rest.startsWith(emoji)) {
-        rest = rest.substring(emoji.length);
+    for (let i = 0; i < METADATA_EMOJI.length; i++) {
+      const emoji: string = METADATA_EMOJI[i];
+      if (name.indexOf(emoji, start) === start) {
+        start += emoji.length;
         changed = true;
       }
     }
   }
-  for (const kw of METADATA_KEYWORDS) {
-    if (rest.startsWith(kw)) {
+  for (let i = 0; i < METADATA_KEYWORDS.length; i++) {
+    const kw: string = METADATA_KEYWORDS[i];
+    if (name.indexOf(kw, start) === start) {
       return true;
     }
   }
@@ -192,8 +195,8 @@ function matchesMetadataName(name: string): boolean {
 }
 
 function containsAny(name: string, keywords: Array<string>): boolean {
-  for (const kw of keywords) {
-    if (name.indexOf(kw) >= 0) {
+  for (let i = 0; i < keywords.length; i++) {
+    if (name.indexOf(keywords[i]) >= 0) {
       return true;
     }
   }
@@ -220,49 +223,60 @@ export function isProtocolAllowed(nodeType: string, allowedProtocols: Array<stri
   return allowedProtocols.indexOf(nodeType) >= 0;
 }
 
-function findLineValue(lines: Array<string>, key: string): string {
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith(key + ':')) {
-      const value = trimmed.substring(key.length + 1).trim();
-      // Strip surrounding quotes and inline comments.
-      let v = value;
-      if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
-        v = v.substring(1, v.length - 1);
-      } else if (v.startsWith("'") && v.endsWith("'") && v.length >= 2) {
-        v = v.substring(1, v.length - 1);
-      }
-      const hashIdx = v.indexOf(' #');
-      if (hashIdx >= 0) {
-        v = v.substring(0, hashIdx).trim();
-      }
-      return v;
+/** Parse the value of an already-trimmed `key: value` line. */
+function parseLineValue(trimmedLine: string, key: string): string {
+  const value: string = trimmedLine.substring(key.length + 1).trim();
+  // Strip surrounding quotes and inline comments.
+  let v: string = value;
+  if (v.length >= 2) {
+    if (v.startsWith('"') && v.endsWith('"')) {
+      v = v.substring(1, v.length - 1);
+    } else if (v.startsWith("'") && v.endsWith("'")) {
+      v = v.substring(1, v.length - 1);
     }
   }
-  return '';
+  const hashIdx: number = v.indexOf(' #');
+  if (hashIdx >= 0) {
+    v = v.substring(0, hashIdx).trim();
+  }
+  return v;
 }
 
 /**
  * Stage 1 (Stack A, transit compatibility): strict mihomo `dialer-proxy`
  * gate — VLESS+Reality, VLESS+WS+TLS, Trojan (bare or WS), VMess+WS.
  * Inspects the node's `lines` (verbatim YAML), port of `harmony_compatible?`.
+ * Single pass over the lines (previously scanned the block four times).
  */
 export function isHarmonyChainCompatible(node: ProxyNode): boolean {
-  const type = findLineValue(node.lines, 'type').toLowerCase();
+  let type: string = '';
+  let network: string = '';
+  let tls: string = '';
+  let foundType: boolean = false;
+  let foundNetwork: boolean = false;
+  let foundTls: boolean = false;
+  let hasReality: boolean = false;
+  for (let i = 0; i < node.lines.length; i++) {
+    const trimmed: string = node.lines[i].trim();
+    if (!foundType && trimmed.startsWith('type:')) {
+      type = parseLineValue(trimmed, 'type').toLowerCase();
+      foundType = true;
+    } else if (!foundNetwork && trimmed.startsWith('network:')) {
+      network = parseLineValue(trimmed, 'network').toLowerCase();
+      foundNetwork = true;
+    } else if (!foundTls && trimmed.startsWith('tls:')) {
+      tls = parseLineValue(trimmed, 'tls').toLowerCase();
+      foundTls = true;
+    }
+    if (!hasReality &&
+      (trimmed === 'reality-opts:' || trimmed.startsWith('reality-opts: {'))) {
+      hasReality = true;
+    }
+  }
   if (type.length === 0) {
     return false;
   }
-  const network = findLineValue(node.lines, 'network').toLowerCase();
-  const tls = findLineValue(node.lines, 'tls').toLowerCase();
-  const tlsOn = tls === 'true' || tls === 'yes';
-  // reality-opts present and non-empty?
-  let hasReality = false;
-  for (const line of node.lines) {
-    if (line.trim() === 'reality-opts:' || line.trim().startsWith('reality-opts: {')) {
-      hasReality = true;
-      break;
-    }
-  }
+  const tlsOn: boolean = tls === 'true' || tls === 'yes';
   if (type === 'vless') {
     if (hasReality) {
       return true;
@@ -433,24 +447,6 @@ export function enrichNodeMetadata(node: ProxyNode, config: NodeFilterConfig): P
   return enriched;
 }
 
-function makeNode(name: string, type: string, server: string, port: number, airport: string,
-  lines: Array<string>): ProxyNode {
-  return {
-    name: name,
-    type: type,
-    server: server,
-    port: port,
-    lines: lines,
-    airport: airport,
-    regionCode: '',
-    regionLabel: '',
-    regionTier: RegionTier.UNKNOWN,
-    isNativeTag: false,
-    delayMs: 0,
-    alive: false
-  };
-}
-
 /**
  * Static filter pipeline: Stage 0 metadata/junk → Stage 1 protocol →
  * Stage 2 region (blocked, ambiguity) → bonus gates (multiplier/ISP/native)
@@ -488,6 +484,7 @@ export function applyStaticFilters(nodes: Array<ProxyNode>, config: NodeFilterCo
   // still exclude untagged nodes).
   const ispFilter: string = config.ispFilter.trim();
   const ispNeutral: boolean = isNeutralIspFilter(ispFilter);
+  const dedupeByEndpoint: boolean = config.dedupeMode === 'server_port';
   for (const node of nodes) {
     if (config.excludeMetadataNodes && isMetadataNode(node.name)) {
       rejected.push({ node: node, reason: REASON_METADATA });
@@ -534,16 +531,18 @@ export function applyStaticFilters(nodes: Array<ProxyNode>, config: NodeFilterCo
       kept.push(enriched);
       continue;
     }
-    const dupName = seenNames.has(enriched.name);
-    const endpoint = enriched.server + ':' + enriched.port;
-    const dupEndpoint = seenEndpoints.has(endpoint);
-    const isDup = config.dedupeMode === 'server_port' ? dupEndpoint : dupName;
-    if (isDup) {
+    if (dedupeByEndpoint) {
+      const endpoint: string = enriched.server + ':' + enriched.port;
+      if (seenEndpoints.has(endpoint)) {
+        rejected.push({ node: enriched, reason: REASON_DUPLICATE });
+        continue;
+      }
+      seenEndpoints.add(endpoint);
+    } else if (seenNames.has(enriched.name)) {
       rejected.push({ node: enriched, reason: REASON_DUPLICATE });
       continue;
     }
     seenNames.add(enriched.name);
-    seenEndpoints.add(endpoint);
     kept.push(enriched);
   }
   const report: StaticFilterReport = { kept: kept, rejected: rejected };

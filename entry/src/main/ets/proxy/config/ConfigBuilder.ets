@@ -242,11 +242,26 @@ export function isInfoOrJunkNode(node: ProxyNode): boolean {
  * zero proxies.
  */
 export function filterRealProxyNodes(nodes: Array<ProxyNode>): Array<ProxyNode> {
-  const kept: Array<ProxyNode> = [];
+  // Allocation-free fast path: when nothing is junk, return the input array
+  // directly (200+ node subscriptions otherwise copy the whole list per build).
+  let kept: Array<ProxyNode> | null = null;
   for (let i = 0; i < nodes.length; i++) {
-    if (!isInfoOrJunkNode(nodes[i])) {
-      kept.push(nodes[i]);
+    const node: ProxyNode = nodes[i];
+    if (isInfoOrJunkNode(node)) {
+      if (kept === null) {
+        kept = [];
+        for (let k = 0; k < i; k++) {
+          kept.push(nodes[k]);
+        }
+      }
+      continue;
     }
+    if (kept !== null) {
+      kept.push(node);
+    }
+  }
+  if (kept === null) {
+    return nodes;
   }
   if (kept.length === 0 && nodes.length > 0) {
     // Safety fallback for a tiny hand-written subscription, but ONLY for
@@ -289,7 +304,17 @@ function collectPreRenderedProxyNames(entries: Array<string>): Set<string> {
   const names: Set<string> = new Set<string>();
   for (let i = 0; i < entries.length; i++) {
     const raw: string = entries[i];
-    const lines: Array<string> = raw.indexOf('\n') >= 0 ? raw.split('\n') : [raw];
+    if (raw.indexOf('\n') < 0) {
+      const trimmed: string = raw.trim();
+      if (trimmed.startsWith('- name:')) {
+        const value: string = yamlScalarOf([trimmed], 'name');
+        if (value.length > 0) {
+          names.add(decodeYamlUnicodeEscapes(value));
+        }
+      }
+      continue;
+    }
+    const lines: Array<string> = raw.split('\n');
     for (let k = 0; k < lines.length; k++) {
       const trimmed: string = lines[k].trim();
       if (!trimmed.startsWith('- name:')) {
@@ -313,22 +338,34 @@ function collectPreRenderedProxyNames(entries: Array<string>): Set<string> {
  */
 function sanitizeDanglingDialerProxy(lines: Array<string>,
   validTargets: Set<string>): Array<string> {
-  const out: Array<string> = [];
+  // Allocation-free fast path: most nodes have no dialer-proxy line at all.
+  // Only materialize a new array after the first dropped reference.
+  let out: Array<string> | null = null;
   for (let i = 0; i < lines.length; i++) {
     const line: string = lines[i];
-    let trimmed: string = line.trim();
-    if (trimmed.startsWith('- ')) {
-      trimmed = trimmed.substring(2).trim();
-    }
-    if (trimmed.startsWith('dialer-proxy:')) {
-      const target: string = yamlScalarOf([line], 'dialer-proxy');
-      if (target.length > 0 && !validTargets.has(target)) {
-        continue;
+    if (line.indexOf('dialer-proxy:') >= 0) {
+      let trimmed: string = line.trim();
+      if (trimmed.startsWith('- ')) {
+        trimmed = trimmed.substring(2).trim();
+      }
+      if (trimmed.startsWith('dialer-proxy:')) {
+        const target: string = yamlScalarOf([line], 'dialer-proxy');
+        if (target.length > 0 && !validTargets.has(target)) {
+          if (out === null) {
+            out = [];
+            for (let k = 0; k < i; k++) {
+              out.push(lines[k]);
+            }
+          }
+          continue;
+        }
       }
     }
-    out.push(line);
+    if (out !== null) {
+      out.push(line);
+    }
   }
-  return out;
+  return out !== null ? out : lines;
 }
 
 /** mihomo proxy-group types this builder is allowed to emit. */
@@ -345,9 +382,8 @@ function normalizeGroupType(type: string): string {
   return SAFE_GROUP_TYPES.indexOf(lower) >= 0 ? lower : 'select';
 }
 
-/** Read the `name` field out of a pre-rendered group chunk (first block only). */
-function groupNameOfPreRendered(chunk: string): string {
-  const lines: Array<string> = chunk.split('\n');
+/** Read the `name` field out of a pre-rendered group block's lines. */
+function groupNameOfLines(lines: Array<string>): string {
   for (let i = 0; i < lines.length; i++) {
     const trimmed: string = lines[i].trim();
     let value: string = '';
@@ -383,6 +419,20 @@ function groupNameOfPreRendered(chunk: string): string {
  * as YAML `\xXX` escapes.
  */
 export function q(s: string): string {
+  // Fast path: most scalars contain no byte that needs escaping. Scanning once
+  // avoids building a char-by-char rope for every node name / group member /
+  // rule on the config-build hot path.
+  let needsEscape: boolean = false;
+  for (let i = 0; i < s.length; i++) {
+    const code: number = s.charCodeAt(i);
+    if (code === 92 || code === 34 || code < 0x20 || code === 0x7F) {
+      needsEscape = true;
+      break;
+    }
+  }
+  if (!needsEscape) {
+    return '"' + s + '"';
+  }
   let out: string = '';
   for (let i = 0; i < s.length; i++) {
     const ch: string = s.charAt(i);
@@ -421,7 +471,19 @@ function unquoteYamlScalar(value: string): string {
   const first: string = v.charAt(0);
   const last: string = v.charAt(v.length - 1);
   if (first === "'" && last === "'") {
-    return v.substring(1, v.length - 1).replace(/''/g, "'");
+    const body: string = v.substring(1, v.length - 1);
+    if (body.indexOf("''") < 0) {
+      return body;
+    }
+    let out: string = '';
+    for (let i = 0; i < body.length; i++) {
+      const ch: string = body.charAt(i);
+      out += ch;
+      if (ch === "'" && i + 1 < body.length && body.charAt(i + 1) === "'") {
+        i++;
+      }
+    }
+    return out;
   }
   if (first !== '"' || last !== '"') {
     return v;
@@ -478,9 +540,59 @@ function isHexPair(text: string): boolean {
   return true;
 }
 
+/** True for the ECMAScript `\s` code points (matches `/^\s+/`). */
+function isWhitespaceCode(code: number): boolean {
+  if (code === 32 || (code >= 9 && code <= 13)) {
+    return true;
+  }
+  if (code === 0xA0 || code === 0x1680 || code === 0x2028 || code === 0x2029 ||
+    code === 0x202F || code === 0x205F || code === 0x3000 || code === 0xFEFF) {
+    return true;
+  }
+  return code >= 0x2000 && code <= 0x200A;
+}
+
 /** Count the leading spaces of a line (YAML indent). */
 function leadingSpacesOf(line: string): number {
-  return line.length - line.replace(/^\s+/, '').length;
+  let i: number = 0;
+  while (i < line.length && isWhitespaceCode(line.charCodeAt(i))) {
+    i++;
+  }
+  return i;
+}
+
+/** True when the string contains any ECMAScript whitespace code point. */
+function containsWhitespace(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (isWhitespaceCode(text.charCodeAt(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True for a dotted-quad IPv4 literal (same shape as `/^\d{1,3}(\.\d{1,3}){3}$/`). */
+function isIpv4Literal(value: string): boolean {
+  let partDigits: number = 0;
+  let parts: number = 1;
+  for (let i = 0; i < value.length; i++) {
+    const code: number = value.charCodeAt(i);
+    if (code >= 48 && code <= 57) {
+      partDigits++;
+      if (partDigits > 3) {
+        return false;
+      }
+    } else if (code === 46) {
+      if (partDigits === 0) {
+        return false;
+      }
+      parts++;
+      partDigits = 0;
+    } else {
+      return false;
+    }
+  }
+  return parts === 4 && partDigits > 0;
 }
 
 /**
@@ -489,7 +601,7 @@ function leadingSpacesOf(line: string): number {
  */
 function isIpLiteral(server: string): boolean {
   const value: string = server.trim();
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(value)) {
+  if (isIpv4Literal(value)) {
     return true;
   }
   // Hostnames cannot contain ':', so any colon means an IPv6 literal.
@@ -575,11 +687,36 @@ function splitInlineMembers(body: string): Array<string> {
 
 /** Join members as a quoted inline YAML flow list body: `"a", "b"`. */
 function quoteMembers(members: Array<string>): string {
-  const quoted: Array<string> = [];
+  let out: string = '';
   for (let i = 0; i < members.length; i++) {
-    quoted.push(q(members[i]));
+    if (i > 0) {
+      out += ', ';
+    }
+    out += q(members[i]);
   }
-  return quoted.join(', ');
+  return out;
+}
+
+/**
+ * Strip one leading and/or trailing quote character (mirrors the legacy
+ * `/^["']|["']$/g` normalization without compiling a regex per rule line).
+ */
+function stripEdgeQuotes(text: string): string {
+  let start: number = 0;
+  let end: number = text.length;
+  if (end > 0) {
+    const first: string = text.charAt(0);
+    if (first === '"' || first === "'") {
+      start = 1;
+    }
+  }
+  if (end > start) {
+    const last: string = text.charAt(end - 1);
+    if (last === '"' || last === "'") {
+      end -= 1;
+    }
+  }
+  return text.substring(start, end);
 }
 
 /**
@@ -601,10 +738,11 @@ function splitChainGroupBlocks(entries: Array<string>): Array<Array<string>> {
     const lines: Array<string> = raw.indexOf('\n') >= 0 ? raw.split('\n') : [raw];
     for (let j = 0; j < lines.length; j++) {
       const line: string = lines[j];
-      if (line.trim().length === 0) {
+      const trimmedLine: string = line.trim();
+      if (trimmedLine.length === 0) {
         continue;
       }
-      if (line.trim().startsWith('- name:')) {
+      if (trimmedLine.startsWith('- name:')) {
         if (current !== null) {
           blocks.push(current);
         }
@@ -665,15 +803,26 @@ function rewriteChainGroupBlock(block: Array<string>, selection: string): Array<
   }
   // Never preserve a DIRECT member: the chained exit group must not be able
   // to bypass the proxy chain (an old persisted block may still carry one).
-  let ordered: Array<string> = members.filter(
-    (m: string): boolean => m.trim().toUpperCase() !== 'DIRECT');
-  if (selection.length > 0 && ordered.indexOf(selection) >= 0) {
-    // Persisted user choice moves to the head so the kernel boots on it.
-    ordered = [selection].concat(ordered.filter((m: string): boolean => m !== selection));
+  // Single pass: filter DIRECT and hoist a persisted selection at the same time.
+  const hasSelection: boolean = selection.length > 0 && members.indexOf(selection) >= 0 &&
+    selection.trim().toUpperCase() !== 'DIRECT';
+  const ordered: Array<string> = [];
+  if (hasSelection) {
+    ordered.push(selection);
+  }
+  for (let i = 0; i < members.length; i++) {
+    const m: string = members[i];
+    if (m.trim().toUpperCase() === 'DIRECT') {
+      continue;
+    }
+    if (hasSelection && m === selection) {
+      continue;
+    }
+    ordered.push(m);
   }
   if (ordered.length === 0) {
     // Fail closed instead of silently routing direct.
-    ordered = ['REJECT'];
+    ordered.push('REJECT');
   }
   if (listIndex < 0) {
     // No proxies list at all: append one on the 2-space grid.
@@ -745,7 +894,7 @@ function emitPreRendered(chunk: string, prefix: string, out: Array<string>): voi
     if (ln.trim().length === 0) {
       continue;
     }
-    const ind: number = ln.length - ln.replace(/^\s+/, '').length;
+    const ind: number = leadingSpacesOf(ln);
     if (base < 0 || ind < base) {
       base = ind;
     }
@@ -794,22 +943,6 @@ function isUsNodeName(name: string): boolean {
     lower.indexOf('united states') >= 0 || lower.indexOf('🇺🇸') >= 0;
 }
 
-/** Replace a group block's name field value, preserving indentation. */
-function setGroupName(block: Array<string>, newName: string): void {
-  for (let i = 0; i < block.length; i++) {
-    const ln: string = block[i];
-    const trimmed: string = ln.trim();
-    const isNameLine: boolean = trimmed.startsWith('name:');
-    const isItemName: boolean = trimmed.startsWith('- name:');
-    if (isNameLine || isItemName) {
-      const ind: number = ln.length - ln.replace(/^\s+/, '').length;
-      const dash: string = isItemName ? '- ' : '';
-      block[i] = ' '.repeat(ind) + dash + 'name: ' + q(newName);
-      return;
-    }
-  }
-}
-
 /**
  * Replace a group block's `proxies:` list contents (other fields untouched);
  * when the block has no proxies list, append one at keyIndent.
@@ -822,14 +955,14 @@ function setGroupProxies(block: Array<string>, keyIndent: number,
   while (i < block.length) {
     const ln: string = block[i];
     const t: string = ln.trim();
-    const ind: number = ln.length - ln.replace(/^\s+/, '').length;
+    const ind: number = leadingSpacesOf(ln);
     if (t.startsWith('proxies:')) {
       out.push(' '.repeat(ind) + 'proxies:');
       let j: number = i + 1;
       while (j < block.length) {
         const l2: string = block[j];
         const t2: string = l2.trim();
-        const ind2: number = l2.length - l2.replace(/^\s+/, '').length;
+        const ind2: number = leadingSpacesOf(l2);
         if (t2.length === 0) {
           j++;
           continue;
@@ -1018,6 +1151,13 @@ export class ConfigBuilder {
       ? collectPreRenderedProxyNames(chain.extraProxiesYaml) : new Set<string>();
     const nodes: Array<ProxyNode> = [];
     const nodeNames: Set<string> = new Set<string>();
+    // Real nodes come FIRST in the exit-group target order; build the list in
+    // the same pass as de-duplication instead of re-reading every node block.
+    const allTargets: Array<string> = [];
+    // Every name a `dialer-proxy:` may legally reference. A reference outside
+    // this set (renamed node, filtered junk node, dropped group) is stripped
+    // from the plain node block by sanitizeDanglingDialerProxy below.
+    const dialerTargets: Set<string> = new Set<string>();
     for (let i = 0; i < realNodes.length; i++) {
       const node: ProxyNode = realNodes[i];
       // A node named after a mihomo builtin would shadow that outbound
@@ -1033,6 +1173,8 @@ export class ConfigBuilder {
         continue;
       }
       nodeNames.add(emittedName);
+      allTargets.push(emittedName);
+      dialerTargets.add(emittedName);
       nodes.push(node);
     }
 
@@ -1083,21 +1225,24 @@ export class ConfigBuilder {
     // silently drops the injected members / user selection).
     const chainGroupBlocks: Array<Array<string>> = chainActive && chain !== undefined
       ? splitChainGroupBlocks(chain.extraGroupsYaml) : [];
+    // Precompute each pre-rendered group's name once; the previous code joined
+    // and re-split every chain block on each of the four lookup passes.
+    const chainGroupNames: Array<string> = [];
     let chainDefinesExitGroup: boolean = false;
     for (let i = 0; i < chainGroupBlocks.length; i++) {
-      if (groupNameOfPreRendered(chainGroupBlocks[i].join('\n')) === exitGroup) {
+      const chainGroupName: string = groupNameOfLines(chainGroupBlocks[i]);
+      chainGroupNames.push(chainGroupName);
+      if (chainGroupName === exitGroup) {
         chainDefinesExitGroup = true;
-        break;
       }
     }
     const reservedGroupNames: Set<string> = new Set<string>();
     reservedGroupNames.add(exitGroup);
     if (chainActive) {
       reservedGroupNames.add(AUTO_GROUP);
-      for (let i = 0; i < chainGroupBlocks.length; i++) {
-        const chainGroupName: string = groupNameOfPreRendered(chainGroupBlocks[i].join('\n'));
-        if (chainGroupName.length > 0) {
-          reservedGroupNames.add(chainGroupName);
+      for (let i = 0; i < chainGroupNames.length; i++) {
+        if (chainGroupNames[i].length > 0) {
+          reservedGroupNames.add(chainGroupNames[i]);
         }
       }
     }
@@ -1111,36 +1256,18 @@ export class ConfigBuilder {
         continue;
       }
       emittedGroupNames.add(g.name);
+      allTargets.push(g.name);
+      dialerTargets.add(g.name);
       emittedGroups.push(g);
     }
-    // Real nodes FIRST, subscription groups after: even though every emitted
-    // group is DIRECT-free by construction, the exit group's default pick
-    // (first member) must be a concrete proxy, never a group whose wiring the
-    // airport controls.
-    const allTargets: Array<string> = [];
-    for (let i = 0; i < nodes.length; i++) {
-      allTargets.push(emittedProxyNameOf(nodes[i]));
-    }
-    for (let i = 0; i < emittedGroups.length; i++) {
-      allTargets.push(emittedGroups[i].name);
-    }
-    // Every name a `dialer-proxy:` may legally reference. A reference outside
-    // this set (renamed node, filtered junk node, dropped group) is stripped
-    // from the plain node block by sanitizeDanglingDialerProxy below.
-    const dialerTargets: Set<string> = new Set<string>();
-    nodeNames.forEach((name: string): void => {
-      dialerTargets.add(name);
-    });
-    emittedGroupNames.forEach((name: string): void => {
-      dialerTargets.add(name);
-    });
+    // Subscription groups are appended to the target list AFTER the concrete
+    // nodes above (real nodes first keeps the default pick on a real proxy).
     chainProxyNames.forEach((name: string): void => {
       dialerTargets.add(name);
     });
-    for (let i = 0; i < chainGroupBlocks.length; i++) {
-      const chainGroupName: string = groupNameOfPreRendered(chainGroupBlocks[i].join('\n'));
-      if (chainGroupName.length > 0) {
-        dialerTargets.add(chainGroupName);
+    for (let i = 0; i < chainGroupNames.length; i++) {
+      if (chainGroupNames[i].length > 0) {
+        dialerTargets.add(chainGroupNames[i]);
       }
     }
     dialerTargets.add(exitGroup);
@@ -1226,29 +1353,36 @@ export class ConfigBuilder {
       const block: Array<string> = gLines(g);
       // Keep only references that resolve in the emitted config.
       const sanitized: Array<string> = [];
+      const sanitizedSet: Set<string> = new Set<string>();
       for (let k = 0; k < g.members.length; k++) {
         const member: string = g.members[k];
         // A group listing ITSELF is a topology loop mihomo refuses; a
         // reference to a dropped node/group is equally fatal.
         if (member !== g.name && (nodeNames.has(member) || emittedGroupNames.has(member) ||
           isBuiltinTarget(member))) {
-          if (sanitized.indexOf(member) < 0) {
+          if (!sanitizedSet.has(member)) {
+            sanitizedSet.add(member);
             sanitized.push(member);
           }
         }
       }
       let members: Array<string> = sanitized;
       const selection: string | undefined = input.groupSelections.get(g.name);
-      if (selection !== undefined && selection.length > 0 && members.indexOf(selection) >= 0) {
+      if (selection !== undefined && selection.length > 0 && sanitizedSet.has(selection)) {
         // Persisted user choice moves to the head so the kernel boots on it.
-        members = [selection].concat(members.filter((m: string) => m !== selection));
+        const hoisted: Array<string> = [selection];
+        for (let k = 0; k < members.length; k++) {
+          if (members[k] !== selection) {
+            hoisted.push(members[k]);
+          }
+        }
+        members = hoisted;
       }
       if (members.length === 0) {
         // Fail closed: an empty subscription group must never route DIRECT
         // (real-IP leak) — REJECT keeps the traffic inside the shield.
         members = ['REJECT'];
       }
-      setGroupName(block, g.name);
       const rewritten: Array<string> = setGroupProxies(block, 2, members);
       // Same 2-space prefix as the exit/auto groups above: one sequence MUST
       // not mix indentation levels under `proxy-groups:`.
@@ -1261,7 +1395,7 @@ export class ConfigBuilder {
     // synthetic block would silently lose both behaviours.
     for (let i = 0; i < chainGroupBlocks.length; i++) {
       let block: Array<string> = chainGroupBlocks[i];
-      const chunkName: string = groupNameOfPreRendered(block.join('\n'));
+      const chunkName: string = chainGroupNames[i];
       if (chainDefinesExitGroup && chunkName === exitGroup) {
         const selection: string | undefined = input.groupSelections.get(exitGroup);
         // A persisted selection is honoured ONLY when it names one of the
@@ -1328,7 +1462,7 @@ export class ConfigBuilder {
       for (let i = 0; i < chain.airportBypassDomains.length; i++) {
         const domain: string = chain.airportBypassDomains[i].trim();
         if (domain.length === 0 || domain.indexOf(',') >= 0 ||
-          domain.indexOf('#') >= 0 || /\s/.test(domain)) {
+          domain.indexOf('#') >= 0 || containsWhitespace(domain)) {
           continue;
         }
         if (isIpLiteral(domain)) {
@@ -1375,8 +1509,8 @@ export class ConfigBuilder {
       if (parts.length < 3) {
         continue;
       }
-      if (head === 'RULE-SET' && parts.length >= 2) {
-        const providerName: string = parts[1].trim().replace(/^["']|["']$/g, '');
+      if (head === 'RULE-SET') {
+        const providerName: string = stripEdgeQuotes(parts[1].trim());
         if (!providerFilter.keptNames.has(providerName)) {
           continue;
         }
@@ -1385,8 +1519,9 @@ export class ConfigBuilder {
       if (parts[targetIndex].trim().toLowerCase() === 'no-resolve') {
         targetIndex--;
       }
+      let modified: boolean = false;
       if (targetIndex >= 0 && parts.length > 1) {
-        const target: string = parts[targetIndex].trim().replace(/^["']|["']$/g, '');
+        const target: string = stripEdgeQuotes(parts[targetIndex].trim());
         const targetUpper: string = target.toUpperCase();
         if (targetUpper === 'DIRECT' || targetUpper === 'PASS') {
           continue;
@@ -1394,9 +1529,10 @@ export class ConfigBuilder {
         if (targetUpper !== 'REJECT' && targetUpper !== 'REJECT-DROP' &&
           target !== exitGroup) {
           parts[targetIndex] = exitGroup;
+          modified = true;
         }
       }
-      L.push('  - ' + q(parts.join(',')));
+      L.push('  - ' + q(modified ? parts.join(',') : raw));
     }
     // 6. Guaranteed MATCH fallback — ALWAYS emitted (subscription MATCH/PASS
     //    rules can never short-circuit it).
@@ -1437,10 +1573,12 @@ function isProbeGroupType(type: string): boolean {
   return lower === 'url-test' || lower === 'fallback' || lower === 'load-balance';
 }
 
-/** Extract a group block's source lines (rebuilt from the strict model). */
+/**
+ * Build a group block skeleton from the strict model. Members are filled in
+ * by `setGroupProxies` after sanitization, so they are NOT materialized here
+ * (the previous version quoted every member twice and discarded the copy).
+ */
 function gLines(g: ProxyGroup): Array<string> {
-  // ProxyGroup carries members; rebuild a minimal block from the model to
-  // keep the group definition strictly typed (no dynamic access).
   const lines: Array<string> = [];
   const groupType: string = normalizeGroupType(g.type);
   lines.push('- name: ' + q(g.name));
@@ -1452,8 +1590,5 @@ function gLines(g: ProxyGroup): Array<string> {
     lines.push('  lazy: true');
   }
   lines.push('  proxies:');
-  for (let i = 0; i < g.members.length; i++) {
-    lines.push('    - ' + q(g.members[i]));
-  }
   return lines;
 }
