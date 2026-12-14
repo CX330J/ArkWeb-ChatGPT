@@ -93,6 +93,30 @@ export function invalidCapsule(): Error {
   return new Error('备份格式无效或版本暂不支持');
 }
 
+/** UTF-8 size without allocating an encoded copy; saturates above the archive limit. */
+export function capsuleTextByteLength(value: string): number {
+  let bytes: number = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code: number = value.charCodeAt(i);
+    if (code < 0x80) {
+      bytes++;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < value.length &&
+      value.charCodeAt(i + 1) >= 0xDC00 && value.charCodeAt(i + 1) <= 0xDFFF) {
+      bytes += 4;
+      i++;
+    } else {
+      // TextEncoder replaces unpaired surrogates with the three-byte U+FFFD.
+      bytes += 3;
+    }
+    if (bytes > MAX_CAPSULE_BYTES) {
+      return MAX_CAPSULE_BYTES + 1;
+    }
+  }
+  return bytes;
+}
+
 export function readCapsuleSnapshot(snapshot: CapsuleSnapshot | undefined, legacy: boolean): CapsuleSnapshot {
   if (!snapshot || typeof snapshot !== 'object' || !Array.isArray(snapshot.settings) ||
     !Array.isArray(snapshot.subscriptions) || typeof snapshot.activeSubscription !== 'string') {
@@ -100,6 +124,7 @@ export function readCapsuleSnapshot(snapshot: CapsuleSnapshot | undefined, legac
   }
   const settings: Array<CapsuleSetting> = [];
   const settingIds: Set<string> = new Set<string>();
+  let payloadBytes: number = capsuleTextByteLength(snapshot.activeSubscription);
   for (const setting of snapshot.settings) {
     if (!setting || typeof setting.id !== 'string') {
       throw invalidCapsule();
@@ -114,6 +139,12 @@ export function readCapsuleSnapshot(snapshot: CapsuleSnapshot | undefined, legac
       throw invalidCapsule();
     }
     settingIds.add(setting.id);
+    if (typeof setting.value === 'string') {
+      payloadBytes += capsuleTextByteLength(setting.value);
+    }
+    if (payloadBytes > MAX_CAPSULE_BYTES) {
+      throw invalidCapsule();
+    }
     settings.push({ id: setting.id, value: setting.value });
   }
   if (settings.length !== CAPSULE_FIELDS.length) {
@@ -130,6 +161,12 @@ export function readCapsuleSnapshot(snapshot: CapsuleSnapshot | undefined, legac
       throw invalidCapsule();
     }
     subscriptionIds.add(copy.record.id);
+    payloadBytes += capsuleTextByteLength(copy.record.id) + capsuleTextByteLength(copy.record.name) +
+      capsuleTextByteLength(copy.record.url) + capsuleTextByteLength(copy.record.urlEncrypted) +
+      (copy.yaml === null ? 0 : capsuleTextByteLength(copy.yaml));
+    if (payloadBytes > MAX_CAPSULE_BYTES) {
+      throw invalidCapsule();
+    }
   }
   if (snapshot.activeSubscription.length > 0 && !subscriptionIds.has(snapshot.activeSubscription)) {
     throw invalidCapsule();

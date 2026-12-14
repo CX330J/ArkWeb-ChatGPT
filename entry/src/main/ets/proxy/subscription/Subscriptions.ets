@@ -1642,9 +1642,8 @@ export class Subscriptions {
   private readParsedCache(id: string, rawYaml: string): ParsedSubscriptionData | null {
     const path: string = this.parsedCachePath(id);
     try {
-      if (!fileIo.accessSync(path)) {
-        return null;
-      }
+      // Read directly: a missing sibling throws and is handled as a cache
+      // miss below, avoiding an extra accessSync stat on the cold-start path.
       const cachedJson: string = fileIo.readTextSync(path);
       return tryDeserializeParsedSubscriptionCache(cachedJson, rawYaml);
     } catch (err) {
@@ -1834,8 +1833,12 @@ export class Subscriptions {
         };
         entries.push(entry);
       }
-      await prefs.putString(KEY_REGISTRY, JSON.stringify(entries));
-      await prefs.putString(KEY_ACTIVE_ID, this.activeId);
+      // Registry + active id are one logical snapshot; issue them together so
+      // the preferences facade performs a single coalesced flush.
+      await Promise.all([
+        prefs.putString(KEY_REGISTRY, JSON.stringify(entries)),
+        prefs.putString(KEY_ACTIVE_ID, this.activeId)
+      ]);
     } catch (err) {
       this.logWarn('persist failed: ' + JSON.stringify(err));
     }

@@ -73,17 +73,24 @@ export class SubscriptionUpdater {
       return Promise.resolve(null);
     }
     const task: Promise<UpdateOutcome | null> =
-      SubscriptionUpdater.run(subs, isBusy, onActiveUpdated, hooks)
-        .catch((err: Object) => {
-        // Redacted: exception text may embed the failing subscription URL.
-        console.warn(redactUrlSecrets(
-          'SubscriptionUpdater: round failed ' + JSON.stringify(err)));
-        return null;
-      })
-      .then((value: UpdateOutcome | null) => {
-        SubscriptionUpdater.inFlight = null;
-        return value;
-      });
+      SubscriptionUpdater.run(subs, isBusy, onActiveUpdated, hooks).then(
+        (value: UpdateOutcome | null): UpdateOutcome | null => {
+          SubscriptionUpdater.inFlight = null;
+          return value;
+        },
+        (err: Object): null => {
+          // Release the single-flight guard BEFORE logging: a throwing logger
+          // or a non-serialisable error must never wedge future rounds.
+          SubscriptionUpdater.inFlight = null;
+          try {
+            // Redacted: exception text may embed the failing subscription URL.
+            console.warn(redactUrlSecrets(
+              'SubscriptionUpdater: round failed ' + JSON.stringify(err)));
+          } catch (ignored) {
+            // Best-effort logging only.
+          }
+          return null;
+        });
     SubscriptionUpdater.inFlight = task;
     return task;
   }
@@ -92,8 +99,9 @@ export class SubscriptionUpdater {
     onActiveUpdated: () => Promise<boolean>, hooks?: UpdateHooks): Promise<UpdateOutcome | null> {
     await subs.init();
     const now: number = Date.now();
-    const signatureBefore: string = hooks !== undefined && hooks.computeSignature !== undefined
-      ? hooks.computeSignature() : '';
+    const signatureHook: (() => string) | undefined =
+      hooks !== undefined ? hooks.computeSignature : undefined;
+    const signatureBefore: string = signatureHook !== undefined ? signatureHook() : '';
     const records: Array<SubscriptionRecord> = subs.list();
     const due: Array<SubscriptionRecord> = [];
     for (let i = 0; i < records.length; i++) {
@@ -140,10 +148,8 @@ export class SubscriptionUpdater {
     // but ONLY when the real candidate pool actually changed. An identical
     // node list skips the reload entirely (zero disconnect).
     if (updatedAny) {
-      const signatureAfter: string = hooks !== undefined && hooks.computeSignature !== undefined
-        ? hooks.computeSignature() : '';
-      const unchanged: boolean = hooks !== undefined && hooks.computeSignature !== undefined &&
-        signatureBefore === signatureAfter;
+      const signatureAfter: string = signatureHook !== undefined ? signatureHook() : '';
+      const unchanged: boolean = signatureHook !== undefined && signatureBefore === signatureAfter;
       if (unchanged) {
         return {
           updated: true,

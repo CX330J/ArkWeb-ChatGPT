@@ -51,16 +51,19 @@ export class CoreServices {
    * repeated calls share one in-flight promise; a REJECTED attempt is not
    * cached, so the next call retries. Never throws synchronously — failures
    * are rethrown to the awaiting caller only.
+   *
+   * Preferences open and HUKS master-key ensure are independent, so both are
+   * started together: the TEE key probe overlaps preference-file open instead
+   * of waiting behind it. `Promise.all` observes either rejection while still
+   * attaching handlers to both promises (no unhandled rejection).
    */
   static init(context: common.Context): Promise<void> {
     return CoreServices.initGate.run((): Promise<void> => {
-      return CoreServices.prefsInstance.init(context)
-        .then((): Promise<void> => {
-          return CoreServices.vaultInstance.init();
-        })
-        .then((): void => {
-          CoreServices.loggerInstance.info('CoreServices', 'core services initialized');
-        });
+      const prefsReady: Promise<void> = CoreServices.prefsInstance.init(context);
+      const vaultReady: Promise<void> = CoreServices.vaultInstance.init();
+      return Promise.all([prefsReady, vaultReady]).then((): void => {
+        CoreServices.loggerInstance.info('CoreServices', 'core services initialized');
+      });
     });
   }
 }

@@ -124,6 +124,8 @@ export const AUTHENTICATED_VAULT_COOKIE_THRESHOLD: number = 20;
  */
 export const MAX_VAULT_COOKIES: number = 2000;
 export const MAX_VAULT_STORAGE_ENTRIES: number = 5000;
+/** Bound individual WebStorage keys/values before a restore script is built. */
+export const MAX_VAULT_STORAGE_FIELD_LENGTH: number = 64 * 1024;
 /** Longest cookie field kept; longer values are dropped, not truncated. */
 export const MAX_COOKIE_FIELD_LENGTH: number = 8192;
 
@@ -219,10 +221,12 @@ export function sanitizeStorageSnapshot(raw: StorageSnapshot | null | undefined)
         continue;
       }
       const key: string = safeString(entry.key, '');
-      if (key.length === 0) {
+      const value: string = safeString(entry.value, '');
+      if (key.length === 0 || key.length > MAX_VAULT_STORAGE_FIELD_LENGTH ||
+        value.length > MAX_VAULT_STORAGE_FIELD_LENGTH) {
         continue;
       }
-      const safeEntry: StorageEntry = { key: key, value: safeString(entry.value, '') };
+      const safeEntry: StorageEntry = { key: key, value: value };
       snapshot.localStorage.push(safeEntry);
     }
   }
@@ -234,10 +238,12 @@ export function sanitizeStorageSnapshot(raw: StorageSnapshot | null | undefined)
         continue;
       }
       const key: string = safeString(entry.key, '');
-      if (key.length === 0) {
+      const value: string = safeString(entry.value, '');
+      if (key.length === 0 || key.length > MAX_VAULT_STORAGE_FIELD_LENGTH ||
+        value.length > MAX_VAULT_STORAGE_FIELD_LENGTH) {
         continue;
       }
-      const safeEntry: StorageEntry = { key: key, value: safeString(entry.value, '') };
+      const safeEntry: StorageEntry = { key: key, value: value };
       snapshot.sessionStorage.push(safeEntry);
     }
   }
@@ -428,26 +434,32 @@ export function parseStorageCaptureJson(raw: string): StorageSnapshot {
     const entriesL: Array<StorageEntry> = [];
     const entriesS: Array<StorageEntry> = [];
     if (parsed.localStorage) {
-      for (let i = 0; i < parsed.localStorage.length; i++) {
+      for (let i = 0; i < parsed.localStorage.length && entriesL.length < MAX_VAULT_STORAGE_ENTRIES; i++) {
         const e: StorageEntry | undefined = parsed.localStorage[i];
         if (e !== undefined && typeof e.key === 'string') {
           const safe: StorageEntry = {
             key: e.key,
             value: typeof e.value === 'string' ? e.value : ''
           };
-          entriesL.push(safe);
+          if (safe.key.length <= MAX_VAULT_STORAGE_FIELD_LENGTH &&
+            safe.value.length <= MAX_VAULT_STORAGE_FIELD_LENGTH) {
+            entriesL.push(safe);
+          }
         }
       }
     }
     if (parsed.sessionStorage) {
-      for (let i = 0; i < parsed.sessionStorage.length; i++) {
+      for (let i = 0; i < parsed.sessionStorage.length && entriesS.length < MAX_VAULT_STORAGE_ENTRIES; i++) {
         const e: StorageEntry | undefined = parsed.sessionStorage[i];
         if (e !== undefined && typeof e.key === 'string') {
           const safe: StorageEntry = {
             key: e.key,
             value: typeof e.value === 'string' ? e.value : ''
           };
-          entriesS.push(safe);
+          if (safe.key.length <= MAX_VAULT_STORAGE_FIELD_LENGTH &&
+            safe.value.length <= MAX_VAULT_STORAGE_FIELD_LENGTH) {
+            entriesS.push(safe);
+          }
         }
       }
     }

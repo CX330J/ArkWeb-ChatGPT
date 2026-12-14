@@ -14,7 +14,7 @@ import {
   CAPSULE_EXTENSION,
   CHAIN_SETTING, MAX_CAPSULE_BYTES,
   CapsuleValue, CapsuleSetting, CapsuleEnvelope, CapsuleSnapshot, CapsuleSubscription, CapsuleSubscriptionCopy,
-  isCapsuleSubscriptionId, invalidCapsule, readCapsuleSnapshot
+  isCapsuleSubscriptionId, invalidCapsule, readCapsuleSnapshot, capsuleTextByteLength
 } from './CapsuleBackupCodec';
 
 const PENDING_RESTORE: string = '/arkweb-capsule-restore-v1.json';
@@ -22,6 +22,7 @@ const KDF_ROUNDS: number = 600000;
 const TAG_BYTES: number = 16;
 const SALT_BYTES: number = 16;
 const IV_BYTES: number = 12;
+const FILE_CHUNK_BYTES: number = 256 * 1024;
 export interface CapsuleImportFile {
   snapshot: CapsuleSnapshot | null;
   encryptedArchive: string;
@@ -40,61 +41,88 @@ function getStore(context: common.Context): preferences.Preferences {
   return preferences.getPreferencesSync(context, options);
 }
 
-async function readText(path: string): Promise<string> {
+async function readText(path: string, maxBytes: number = MAX_CAPSULE_BYTES): Promise<string> {
   const file: fileIo.File = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
   try {
     const stats: fileIo.Stat = await fileIo.stat(file.fd);
-    if (stats.size < 1 || stats.size > MAX_CAPSULE_BYTES) {
+    if (stats.size < 1 || stats.size > maxBytes) {
       throw new Error('备份或订阅文件为空，或超过 64 MB');
     }
     const buffer: ArrayBuffer = new ArrayBuffer(stats.size);
-    const chunkSize: number = Math.min(stats.size, 256 * 1024);
+    const chunkSize: number = Math.min(stats.size, FILE_CHUNK_BYTES);
     const chunk: ArrayBuffer = new ArrayBuffer(chunkSize);
     const target: Uint8Array = new Uint8Array(buffer);
-    let offset: number = 0;
-    while (offset < stats.size) {
-      const length: number = await fileIo.read(file.fd, chunk, { length: Math.min(chunkSize, stats.size - offset) });
-      if (length <= 0) {
-        throw new Error('文件读取未完成，请重新选择');
+    const chunkBytes: Uint8Array = new Uint8Array(chunk);
+    try {
+      let offset: number = 0;
+      while (offset < stats.size) {
+        const length: number = await fileIo.read(file.fd, chunk, { length: Math.min(chunkSize, stats.size - offset) });
+        if (length <= 0) {
+          throw new Error('文件读取未完成，请重新选择');
+        }
+        target.set(chunkBytes.subarray(0, length), offset);
+        offset += length;
       }
-      target.set(new Uint8Array(chunk, 0, length), offset);
-      offset += length;
+      return decode(target);
+    } finally {
+      target.fill(0);
+      chunkBytes.fill(0);
     }
-    return decode(target);
   } finally {
     await fileIo.close(file);
   }
 }
 
 async function writeText(path: string, value: string, sync: boolean): Promise<void> {
-  const bytes: Uint8Array = encode(value);
-  if (bytes.byteLength > MAX_CAPSULE_BYTES) {
+  if (capsuleTextByteLength(value) > MAX_CAPSULE_BYTES) {
     throw new Error('备份超过 64 MB');
   }
-  const mode: number = fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC | (sync ? fileIo.OpenMode.CREATE : 0);
-  const file: fileIo.File = await fileIo.open(path, mode);
+  const bytes: Uint8Array = encode(value);
+  const chunk: Uint8Array = new Uint8Array(Math.min(bytes.byteLength, FILE_CHUNK_BYTES));
   try {
-    let offset: number = 0;
-    while (offset < bytes.byteLength) {
-      const remaining: Uint8Array = bytes.slice(offset, offset + 256 * 1024);
-      const written: number = await fileIo.write(file.fd, remaining.buffer, { length: remaining.byteLength });
-      if (written <= 0) {
-        throw new Error('文件写入未完成');
+    const mode: number = fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC | (sync ? fileIo.OpenMode.CREATE : 0);
+    const file: fileIo.File = await fileIo.open(path, mode);
+    try {
+      let offset: number = 0;
+      while (offset < bytes.byteLength) {
+        const length: number = Math.min(chunk.byteLength, bytes.byteLength - offset);
+        chunk.set(bytes.subarray(offset, offset + length));
+        const written: number = await fileIo.write(file.fd, chunk.buffer, { length: length });
+        if (written <= 0) {
+          throw new Error('文件写入未完成');
+        }
+        offset += written;
       }
-      offset += written;
-    }
-    if (sync) {
-      await fileIo.fsync(file.fd);
+      if (sync) {
+        await fileIo.fsync(file.fd);
+      }
+    } finally {
+      await fileIo.close(file);
     }
   } finally {
-    await fileIo.close(file);
+    bytes.fill(0);
+    chunk.fill(0);
   }
 }
 
 async function writeAtomic(path: string, value: string): Promise<void> {
   const temporary: string = path + '.tmp';
-  await writeText(temporary, value, true);
-  await fileIo.rename(temporary, path);
+  let committed: boolean = false;
+  try {
+    await writeText(temporary, value, true);
+    await fileIo.rename(temporary, path);
+    committed = true;
+  } finally {
+    if (!committed) {
+      try {
+        if (await fileIo.access(temporary)) {
+          await fileIo.unlink(temporary);
+        }
+      } catch (err) {
+        CoreServices.logger.warn('CapsuleBackup', 'temporary file cleanup failed');
+      }
+    }
+  }
 }
 
 async function deriveKey(password: string, salt: Uint8Array): Promise<cryptoFramework.SymKey> {
@@ -122,10 +150,13 @@ function gcmParams(iv: Uint8Array, tag: Uint8Array): cryptoFramework.GcmParamsSp
 }
 
 export async function decryptCapsuleSnapshot(raw: string, password: string): Promise<CapsuleSnapshot> {
+  if (capsuleTextByteLength(raw) > MAX_CAPSULE_BYTES) {
+    throw invalidCapsule();
+  }
   const envelope: CapsuleEnvelope = JSON.parse(raw);
   if (!envelope || envelope.format !== CAPSULE_FORMAT || envelope.version !== ENCRYPTED_CAPSULE_VERSION ||
     typeof envelope.salt !== 'string' || typeof envelope.iv !== 'string' || typeof envelope.contents !== 'string' ||
-    raw.length > MAX_CAPSULE_BYTES) {
+    envelope.salt.length > 64 || envelope.iv.length > 64) {
     throw invalidCapsule();
   }
   const base64: util.Base64Helper = new util.Base64Helper();
@@ -140,10 +171,16 @@ export async function decryptCapsuleSnapshot(raw: string, password: string): Pro
   const cipher: cryptoFramework.Cipher = cryptoFramework.createCipher('AES256|GCM|NoPadding');
   let clear: cryptoFramework.DataBlob;
   try {
-    await cipher.init(cryptoFramework.CryptoMode.DECRYPT_MODE, key, gcmParams(iv, contents.slice(split)));
-    clear = await cipher.doFinal({ data: contents.slice(0, split) });
+    await cipher.init(cryptoFramework.CryptoMode.DECRYPT_MODE, key, gcmParams(iv, contents.subarray(split)));
+    clear = await cipher.doFinal({ data: contents.subarray(0, split) });
   } catch (err) {
     throw new Error('备份密码不正确或文件已损坏');
+  } finally {
+    // Cipher inputs can be archive-sized; release their native backing stores
+    // before parsing the clear snapshot so only the bounded JSON remains.
+    salt.fill(0);
+    iv.fill(0);
+    contents.fill(0);
   }
   try {
     const snapshot: CapsuleSnapshot = JSON.parse(decode(clear.data));
@@ -200,12 +237,16 @@ async function capture(context: common.Context): Promise<CapsuleSnapshot> {
   if (typeof registryJson !== 'string' || typeof active !== 'string') {
     throw invalidCapsule();
   }
+  if (capsuleTextByteLength(registryJson) > MAX_CAPSULE_BYTES) {
+    throw invalidCapsule();
+  }
   const registry: Array<CapsuleSubscription> = JSON.parse(registryJson);
   if (!Array.isArray(registry)) {
     throw invalidCapsule();
   }
   // The preference snapshot is collected before any yielding decryption or file IO.
   const copied: Array<CapsuleSubscriptionCopy> = [];
+  let remainingBytes: number = MAX_CAPSULE_BYTES - capsuleTextByteLength(JSON.stringify(settings));
   for (const record of registry) {
     if (!record || !isCapsuleSubscriptionId(record.id)) {
       throw invalidCapsule();
@@ -215,8 +256,15 @@ async function capture(context: common.Context): Promise<CapsuleSnapshot> {
       record.url = await CoreServices.vault.decryptString(source);
     }
     record.urlEncrypted = '';
+    remainingBytes -= capsuleTextByteLength(JSON.stringify(record));
+    if (remainingBytes < 0) {
+      throw new Error('备份超过 64 MB');
+    }
     const file: string = context.filesDir + '/' + SUB_DIR + '/' + record.id + '.yaml';
-    const yaml: string | null = await fileIo.access(file) ? await readText(file) : null;
+    const yaml: string | null = await fileIo.access(file) ? await readText(file, remainingBytes) : null;
+    if (yaml !== null) {
+      remainingBytes -= capsuleTextByteLength(yaml);
+    }
     if (yaml === null && !/^https?:\/\//i.test(record.url)) {
       throw new Error('有本地导入的订阅缺少原始配置，请检查后重试');
     }

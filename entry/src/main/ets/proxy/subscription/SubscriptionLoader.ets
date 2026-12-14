@@ -329,10 +329,10 @@ function base64Value(ch: string): number {
 }
 
 /** Pure UTF-8 byte decode ('' on invalid sequences). */
-function utf8DecodeBytes(bytes: Array<number>): string {
+function utf8DecodeBytes(bytes: Uint8Array, byteLength: number): string {
   let out: string = '';
   let i: number = 0;
-  while (i < bytes.length) {
+  while (i < byteLength) {
     const b0: number = bytes[i];
     if (b0 < 0x80) {
       out += String.fromCharCode(b0);
@@ -353,7 +353,7 @@ function utf8DecodeBytes(bytes: Array<number>): string {
     } else {
       return '';
     }
-    if (i + extra >= bytes.length) {
+    if (i + extra >= byteLength) {
       return '';
     }
     for (let k = 1; k <= extra; k++) {
@@ -406,7 +406,10 @@ function base64DecodeText(input: string): string {
       return '';
     }
   }
-  const bytes: Array<number> = [];
+  // Pre-sized byte buffer: at most 3 bytes per 4 base64 characters. A typed
+  // array avoids the ~8x overhead of a boxed Array<number> on an 8 MB payload.
+  const bytes: Uint8Array = new Uint8Array(Math.floor(text.length / 4) * 3);
+  let byteLength: number = 0;
   for (let i = 0; i < text.length; i += 4) {
     const ch2: string = text.charAt(i + 2);
     const ch3: string = text.charAt(i + 3);
@@ -417,15 +420,18 @@ function base64DecodeText(input: string): string {
     if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) {
       return '';
     }
-    bytes.push(((c0 << 2) | (c1 >> 4)) & 0xFF);
+    bytes[byteLength] = ((c0 << 2) | (c1 >> 4)) & 0xFF;
+    byteLength++;
     if (ch2 !== '=') {
-      bytes.push((((c1 & 15) << 4) | (c2 >> 2)) & 0xFF);
+      bytes[byteLength] = (((c1 & 15) << 4) | (c2 >> 2)) & 0xFF;
+      byteLength++;
     }
     if (ch3 !== '=') {
-      bytes.push((((c2 & 3) << 6) | c3) & 0xFF);
+      bytes[byteLength] = (((c2 & 3) << 6) | c3) & 0xFF;
+      byteLength++;
     }
   }
-  return utf8DecodeBytes(bytes);
+  return utf8DecodeBytes(bytes, byteLength);
 }
 
 /**
@@ -1023,8 +1029,7 @@ function isHttpProxyUriLine(line: string): boolean {
 }
 
 /** True when the text carries at least one supported proxy URI line. */
-function hasProxyUriLine(text: string): boolean {
-  const lines: Array<string> = text.split('\n');
+function hasProxyUriLineInLines(lines: Array<string>): boolean {
   for (let i = 0; i < lines.length; i++) {
     const line: string = lines[i].trim();
     const lower: string = line.toLowerCase();
@@ -1044,8 +1049,7 @@ function hasProxyUriLine(text: string): boolean {
 }
 
 /** True when a top-level `proxies:` key exists (Clash / mihomo YAML). */
-function hasTopLevelProxiesKey(text: string): boolean {
-  const lines: Array<string> = text.split('\n');
+function hasTopLevelProxiesKeyInLines(lines: Array<string>): boolean {
   for (let i = 0; i < lines.length; i++) {
     const line: string = lines[i];
     if (line.length > 0 && line.charAt(0) !== ' ' &&
@@ -1057,9 +1061,8 @@ function hasTopLevelProxiesKey(text: string): boolean {
 }
 
 /** Synthesize canonical mihomo YAML from a V2Ray URI list ('' when none). */
-function buildYamlFromUriList(text: string): string {
+function buildYamlFromUriListLines(lines: Array<string>): string {
   const out: Array<string> = ['proxies:'];
-  const lines: Array<string> = text.split('\n');
   let nodeCount: number = 0;
   for (let i = 0; i < lines.length; i++) {
     const line: string = lines[i].trim();
@@ -1119,12 +1122,15 @@ function normalizeFallbackText(text: string, depth: number): FallbackNormalizati
     };
     return empty;
   }
-  if (hasTopLevelProxiesKey(body)) {
+  // Split ONCE per dispatch: the YAML-key probe, URI probe and URI emitter all
+  // scan the same line array (previously each call re-split the full body).
+  const lines: Array<string> = body.split('\n');
+  if (hasTopLevelProxiesKeyInLines(lines)) {
     const yaml: FallbackNormalizationResult = { ok: true, yaml: body, error: '' };
     return yaml;
   }
-  if (hasProxyUriLine(body)) {
-    const synthesized: string = buildYamlFromUriList(body);
+  if (hasProxyUriLineInLines(lines)) {
+    const synthesized: string = buildYamlFromUriListLines(lines);
     if (synthesized.length > 0) {
       const ok: FallbackNormalizationResult = { ok: true, yaml: synthesized, error: '' };
       return ok;
@@ -1598,8 +1604,8 @@ export class SubscriptionLoader {
     }
     let yamlText: string = '';
     let nativeError: string = '';
+    const input: NormalizeInput = { body: body, providers: [] };
     try {
-      const input: NormalizeInput = { body: body, providers: [] };
       let normalized: NormalizeResult =
         JSON.parse(MihomoCore.normalizeSubscription(JSON.stringify(input))) as NormalizeResult;
       if (normalized === undefined || normalized === null) {
@@ -1656,6 +1662,10 @@ export class SubscriptionLoader {
       nativeError = 'normalize failed: ' +
         (err instanceof Error ? err.message : JSON.stringify(err));
     }
+    // Provider bodies are no longer needed once normalization settled; drop
+    // the up-to-16 buffered payloads before parsing/fallback allocates more.
+    input.providers = [];
+    input.body = '';
     if (yamlText.length === 0) {
       const fallback: SubscriptionParseResult = parseSubscriptionTextFallback(body);
       if (fallback.ok) {

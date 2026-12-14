@@ -31,16 +31,44 @@ export class PreferencesStore implements IPreferencesStore {
    * forever; RetryableInit allows the next caller to retry.
    */
   private readonly initGate: RetryableInit = new RetryableInit();
+  /**
+   * Single-flight flush pump for the non-durable writers. Synchronous bursts
+   * of putString/putNumber/putBoolean/remove coalesce into ONE disk flush
+   * (the first request defers one microtask so same-tick siblings join it),
+   * and a write that lands while a flush is in flight marks the loop dirty so
+   * one follow-up flush covers it. This prevents overlapping native flush
+   * calls and cuts cold-start / settings-save disk I/O without changing the
+   * awaited contract (every non-durable put still resolves after its write
+   * has been flushed, or after the flush failure has been logged).
+   */
+  private flushInFlight: Promise<void> | null = null;
+  private flushDirty: boolean = false;
 
   /**
    * Idempotent async init. Accepts the broad `common.Context` contract type
    * (BaseContext) exactly as the SDK's `getPreferencesSync` expects.
+   *
+   * The native `getPreferencesSync` is synchronous, so the store is assigned
+   * BEFORE the returned promise settles: callers that run immediately after
+   * the first init() invocation (EntryAbility's locale guard, first-frame
+   * prefs reads) observe `isReady() === true` without waiting a microtask.
    */
   init(context: Object): Promise<void> {
     return this.initGate.run((): Promise<void> => {
-      return this.openStore(context).then((store: preferences.Preferences): void => {
-        this.store = store;
-      });
+      try {
+        // common.Context is the SDK-documented parameter type for
+        // getPreferencesSync; `Object` here only satisfies the contract.
+        const ctx: common.Context = context as common.Context;
+        const options: preferences.Options = {
+          name: PREFS_FILE_NAME
+        };
+        this.store = preferences.getPreferencesSync(ctx, options);
+        return Promise.resolve();
+      } catch (err) {
+        const businessError: BusinessError = err as BusinessError;
+        appLogger.error(TAG, 'openStore failed: ' + businessError.message);
+        return Promise.reject(businessError);
+      }
     });
   }
 
@@ -55,7 +83,7 @@ export class PreferencesStore implements IPreferencesStore {
     if (store === null) { throw new Error('存储尚未就绪，已中止操作，请重试'); }
     try {
       store.putSync(key, value);
-      await store.flush();
+      await this.flushDurable(store);
     } catch (err) {
       appLogger.error(TAG, 'durable string write failed; key=' + key);
       throw new Error('关键状态保存失败，已中止操作，请重试');
@@ -88,7 +116,7 @@ export class PreferencesStore implements IPreferencesStore {
       appLogger.errorObject(TAG, 'putString failed for ' + key, err as Object);
       return;
     }
-    await this.flush();
+    await this.scheduleFlush();
   }
 
   getNumber(key: string, fallback: number): number {
@@ -117,7 +145,7 @@ export class PreferencesStore implements IPreferencesStore {
       appLogger.errorObject(TAG, 'putNumber failed for ' + key, err as Object);
       return;
     }
-    await this.flush();
+    await this.scheduleFlush();
   }
 
   getBoolean(key: string, fallback: boolean): boolean {
@@ -146,7 +174,7 @@ export class PreferencesStore implements IPreferencesStore {
       appLogger.errorObject(TAG, 'putBoolean failed for ' + key, err as Object);
       return;
     }
-    await this.flush();
+    await this.scheduleFlush();
   }
 
   async remove(key: string): Promise<void> {
@@ -161,37 +189,64 @@ export class PreferencesStore implements IPreferencesStore {
       appLogger.errorObject(TAG, 'remove failed for ' + key, err as Object);
       return;
     }
-    await this.flush();
+    await this.scheduleFlush();
   }
 
-  /** Opens the preferences instance synchronously (called inside init). */
-  private openStore(context: Object): Promise<preferences.Preferences> {
+  /**
+   * Queue a non-durable flush. The first caller owns the pump; concurrent
+   * callers join the same promise and mark it dirty so their write is
+   * covered by the next pass. Failures are logged, never thrown.
+   */
+  private scheduleFlush(): Promise<void> {
+    if (this.flushInFlight !== null) {
+      this.flushDirty = true;
+      return this.flushInFlight;
+    }
+    const loop: Promise<void> = this.drainFlush();
+    this.flushInFlight = loop;
+    return loop;
+  }
+
+  /** Serialized flush pump: coalesces a microtask burst and dirty follow-ups. */
+  private async drainFlush(): Promise<void> {
+    // Defer one microtask so synchronous putX bursts join the same flush.
+    await Promise.resolve();
     try {
-      // common.Context is the SDK-documented parameter type for
-      // getPreferencesSync; `Object` here only satisfies the contract.
-      const ctx: common.Context = context as common.Context;
-      const options: preferences.Options = {
-        name: PREFS_FILE_NAME
-      };
-      const store: preferences.Preferences = preferences.getPreferencesSync(ctx, options);
-      return Promise.resolve(store);
-    } catch (err) {
-      const businessError: BusinessError = err as BusinessError;
-      appLogger.error(TAG, 'openStore failed: ' + businessError.message);
-      return Promise.reject(businessError);
+      while (true) {
+        this.flushDirty = false;
+        const store: preferences.Preferences | null = this.store;
+        if (store === null) {
+          return;
+        }
+        try {
+          await store.flush();
+        } catch (err) {
+          appLogger.errorObject(TAG, 'flush failed', err as Object);
+        }
+        if (!this.flushDirty) {
+          return;
+        }
+      }
+    } finally {
+      this.flushInFlight = null;
     }
   }
 
-  /** Persists pending writes to disk; failures are logged, never thrown. */
-  private async flush(): Promise<void> {
-    const store: preferences.Preferences | null = this.store;
-    if (store === null) {
-      return;
+  /**
+   * Durable write flush: wait out any in-flight coalesced pump first so two
+   * native flushes never overlap, then flush directly so the caller observes
+   * the failure (putStringDurable aborts on rejection).
+   */
+  private async flushDurable(store: preferences.Preferences): Promise<void> {
+    const pending: Promise<void> | null = this.flushInFlight;
+    if (pending !== null) {
+      await pending;
     }
     try {
       await store.flush();
     } catch (err) {
-      appLogger.errorObject(TAG, 'flush failed', err as Object);
+      // Propagate as a rejection; the durable caller maps it to the abort error.
+      throw new Error('flush failed');
     }
   }
 

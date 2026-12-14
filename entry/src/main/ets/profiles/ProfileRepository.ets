@@ -293,6 +293,10 @@ export class ProfileRepository implements IProfileRepository {
   }
 
   async init(filesDir: string): Promise<void> {
+    // Re-initialization can target a new app sandbox in tests/recovery; never
+    // retain synthesized fingerprints from the previous repository lifetime.
+    this.fallbackFingerprints.clear();
+    this.emptyIndexFallbackId = '';
     this.profilesDir = filesDir + '/profiles';
     this.indexPath = this.profilesDir + '/index.json';
     this.ensureDir(this.profilesDir);
@@ -785,6 +789,9 @@ export class ProfileRepository implements IProfileRepository {
       }
     }
     this.index.profiles = remaining;
+    // A deleted profile must not keep its synthesized fingerprint alive in the
+    // repository-wide fallback cache.
+    this.fallbackFingerprints.delete(id);
     if (this.index.activeProfileId === id) {
       // Iter 51: the remaining list is non-empty here (the last-profile guard
       // above returned early), but never index [0] blind — a concurrent
