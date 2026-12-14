@@ -214,7 +214,9 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 最新 3 条消息本来就被 CSS 强制 visible，写变量对它们没有任何收益，
   // 而流式输出恰恰只在这几条里高频改变高度 —— 跳过可省掉每帧的样式失效。
   + 'if(!el.matches(NEVER_SKIP))el.style.setProperty("--ohos-block-size",h+"px");'
-  + 'el.setAttribute(mark,"ready");}});'
+  // Writing the same state marker again invalidates the data-attribute style selector.
+  // Streaming size changes only need to update the intrinsic size, not rewrite this marker.
+  + 'if(el.getAttribute(mark)!=="ready")el.setAttribute(mark,"ready");}});'
   // 通用块判定：匹配 genSel，但不是消息块（它们走原逻辑，不按高度过滤）。
   // 侧栏子树在 enroll/scan 入口就已经被 SIDEBAR_SEL 排除，这里不必再判。
   + 'function isGeneralEl(el){'

@@ -33,7 +33,7 @@ import { SVG_EVENODD_FIX_JS } from '../component/WebRenderingFixes';
 import { WEB_OVERLAY_NAVIGATION_JS, DISMISS_WEB_OVERLAY_JS } from '../component/WebOverlayNavigation';
 // 120Hz 交互窗口：onTouch 采样驱动的 displaySync 泵（零 onScroll IPC）。
 // 该模块只依赖 displaySync 与 UIContext 两个类型，直接 import 不会拉长冷启动。
-import { DisplaySync120HzBooster, FRAME_BOOST_FLING_MS, isFrameBoostReleaseTouch, shouldRearmFrameBoost, TOUCH_KIND_DOWN } from '../core/performance/FrameRateHelper';
+import { DisplaySync120HzBooster, FRAME_BOOST_FLING_MS, isFrameBoostReleaseTouch, shouldRearmFrameBoost, TOUCH_KIND_DOWN, TOUCH_KIND_MOVE } from '../core/performance/FrameRateHelper';
 // 渲染进程 ANR 策略：宽限期后终止一次卡死的渲染进程，由既有 onRenderExited 负责重载。
 import { ANR_GRACE_PERIOD_MS, RenderAnrPolicy } from '../web/RenderAnrPolicy';
 // 设备门控的 API 26 Web 属性（2in1 上不应用）+ benchMode 专用 onConsole。
@@ -614,8 +614,8 @@ struct WebComponent {
   renderReloadCountForOthers: number = 0;
   controller: webview.WebviewController = new webview.WebviewController();
   // ===== 120Hz 交互窗口（Stage 2 / P1-7）=====
-  // onTouch Down/Move 锁 120Hz 600ms，Up/Cancel 锁 1600ms（覆盖惯性滑动减速）。
-  // Move 采样由 shouldRearmFrameBoost 合并为 250ms 一次，快速拖动也只有个位数定时器操作。
+  // Down 只记录起点；超过 8vp 的真实移动才锁 120Hz 600ms，Up/Cancel 锁 1600ms。
+  // 因此点按不创建 displaySync 泵/定时器；Move 重臂由纯函数合并为最多每 250ms 一次。
   // 刻意不接 onScroll：OnScrollEvent 每帧跨 ArkWeb→ArkTS 桥，正是要避免的 IPC。
   private frameBooster: DisplaySync120HzBooster | null = null;
   private frameBoostUnavailable: boolean = false;
@@ -626,6 +626,8 @@ struct WebComponent {
   private lastTouchDownYvp: number = -1;
   private readonly sidebarMaxVp: number = 360;
   private readonly frameBoostIdleMs: number = 600;
+  private readonly frameBoostStartDistanceVp: number = 8;
+  private frameBoostGestureActive: boolean = false;
   // ===== 渲染进程 ANR（Stage 2 / B.9.4）=====
   // onRenderProcessNotResponding -> 3s 宽限期 -> 仍无响应才终止一次；
   // 重载仍由既有 onRenderExited 退避逻辑负责。
@@ -2205,6 +2207,9 @@ struct WebComponent {
   onPageHide(): void {
     this.perfMark('pageHide');
     this.pageVisible = false;
+    this.frameBoostGestureActive = false;
+    this.lastTouchDownXvp = -1;
+    this.lastTouchDownYvp = -1;
     this.setWebActive(false);
     // 页面不可见后不再需要 120Hz：立即停泵，不等 1.6s 空闲超时（省电）。
     this.frameBooster?.stop();
@@ -2257,7 +2262,7 @@ struct WebComponent {
   /**
    * 零 IPC 的 120Hz 交互窗口。
    *
-   * Down 锁 600ms（拖动起步 / 弹层打开），Up/Cancel 锁 1600ms（惯性滑动）。
+   * 只有超过移动阈值才锁 600ms，Up/Cancel 延长至 1600ms（惯性滑动）。
    * Move 由纯函数 shouldRearmFrameBoost 合并到 250ms 一次 —— 120Hz 采样下
    * 快速拖动也只产生约 4 次定时器操作/秒，而不是 120 次。
    *
@@ -2293,18 +2298,43 @@ struct WebComponent {
   }
 
   /**
-   * <Web> 触摸采样：记录 Down 坐标（供侧栏手势判定）+ 驱动 120Hz 窗口。
-   * 只做常数级工作：一次属性写入 + 一次纯函数判断，无 DOM/无 IPC。
+   * <Web> 触摸采样：记录 Down 坐标供手势裁判，仅实际滑动启动 120Hz 窗口。
+   * 触点起始与轻微抖动不创建 displaySync 泵；达到阈值后按现有节流策略续期。
    */
   private onWebTouch(event: TouchEvent): void {
     const kind: number = event.type;
-    if (kind === TOUCH_KIND_DOWN && event.touches.length > 0) {
-      const t: TouchObject = event.touches[0];
-      // TouchObject.x/y 已经是相对组件左上角的 vp 坐标（SDK common.d.ts）。
-      this.lastTouchDownXvp = t.x;
-      this.lastTouchDownYvp = t.y;
+    if (kind === TOUCH_KIND_DOWN) {
+      this.frameBoostGestureActive = false;
+      this.lastTouchDownXvp = -1;
+      this.lastTouchDownYvp = -1;
+      if (event.touches.length > 0) {
+        const t: TouchObject = event.touches[0];
+        // TouchObject.x/y 已经是相对组件左上角的 vp 坐标（SDK common.d.ts）。
+        this.lastTouchDownXvp = t.x;
+        this.lastTouchDownYvp = t.y;
+      }
+      return;
     }
-    this.armFrameRateBoost(kind);
+    if (kind === TOUCH_KIND_MOVE) {
+      if (!this.frameBoostGestureActive) {
+        if (event.touches.length === 0 || this.lastTouchDownXvp < 0 || this.lastTouchDownYvp < 0) {
+          return;
+        }
+        const t: TouchObject = event.touches[0];
+        const deltaX: number = Math.abs(t.x - this.lastTouchDownXvp);
+        const deltaY: number = Math.abs(t.y - this.lastTouchDownYvp);
+        if (deltaX < this.frameBoostStartDistanceVp && deltaY < this.frameBoostStartDistanceVp) {
+          return;
+        }
+        this.frameBoostGestureActive = true;
+      }
+      this.armFrameRateBoost(kind);
+      return;
+    }
+    if (isFrameBoostReleaseTouch(kind) && this.frameBoostGestureActive) {
+      this.frameBoostGestureActive = false;
+      this.armFrameRateBoost(kind);
+    }
   }
 
   /**
@@ -2415,7 +2445,7 @@ struct WebComponent {
             // --- 120Hz 交互窗口（Stage 2 / P1-7，零 IPC、触摸驱动）---
             // 刻意不接 .onScroll：OnScrollEvent 每滚动帧跨 ArkWeb→ArkTS 桥，
             // 正是 ArkWeb-Muse 已经移除的那类 IPC。窗口完全由 onTouch 采样推导：
-            // Down/Move 锁 600ms、Up/Cancel 锁 1600ms（惯性滑动）。
+            // Down 只记录；真实移动锁 600ms、Up/Cancel 锁 1600ms（惯性滑动）。
             .onTouch((event: TouchEvent): void => {
               this.onWebTouch(event);
             })
@@ -2831,6 +2861,9 @@ struct WebComponent {
               this.webIsVisible = isVisible;
               // 滚出可视区域/页面被遮挡后不需要 120Hz：立即停泵。
               if (!isVisible) {
+                this.frameBoostGestureActive = false;
+                this.lastTouchDownXvp = -1;
+                this.lastTouchDownYvp = -1;
                 this.frameBooster?.stop();
               }
               // 可见性变化回调里不能保证 controller 已绑定：未绑定就 loadUrl 会抛 17100001
