@@ -328,6 +328,35 @@ function cellular() {
     assert.equal(await prove(), -1);
     m.stopNetworkWatcher();
   });
+  await test('settled handoff verifies a remembered candidate on the new route before release', async () => {
+    const m = await managerFixture();
+    m.mode = ProxyMode.STANDARD;
+    m.snapshot.activeGroup = 'G';
+    m.snapshot.activeNode = '';
+    m.snapshot.networkTransitionPending = true;
+    m.snapshot.verifiedExitReady = false;
+    m.bootPlanCache = { candidates: ['A'], targetGroup: 'G' };
+    m.preferredBootPlainNode = () => '';
+    m.stickyHealth.getLastGoodNode = () => 'A';
+    const events = [];
+    m.putSelection = async () => { events.push('select'); return { ok: true }; };
+    m.fetchGroupNow = async () => { events.push('read'); return 'A'; };
+    m.schedulePostBootPoolReplenish = m.schedulePostBootSilentWarmup = () => {};
+    const clock = Date.now;
+    let now = clock();
+    m.probeWebRoute = async () => { events.push('web'); now += 150; return 150; };
+    try {
+      Date.now = () => now;
+      m.networkObservationSettled = false;
+      assert.equal(await m.tryPipelinedRememberedBoot(m.lifecycleGeneration), false);
+      assert.deepEqual(events, []);
+      m.networkObservationSettled = true;
+      assert.equal(await m.tryPipelinedRememberedBoot(m.lifecycleGeneration), true);
+      assert.deepEqual(events, ['select', 'read', 'web', 'read']);
+      assert.equal(m.snapshot.verifiedExitReady, false);
+      assert.equal(m.snapshot.networkTransitionPending, true);
+    } finally { Date.now = clock; m.stopNetworkWatcher(); }
+  });
   await test('remembered boot consumes one fresh sample and a failed manual choice leaves the old route alone', async () => {
     const m = await managerFixture();
     m.mode = ProxyMode.STANDARD;

@@ -6433,9 +6433,11 @@ export class ProxyManagerImpl implements IProxyManager {
    * After release a gentle background check protects the initial page load.
    */
   private async tryPipelinedRememberedBoot(generation: number): Promise<boolean> {
-    // A route remembered on Wi-Fi is not proof of a usable cellular exit.
-    // Network handoffs require the foreground verified race before release.
-    if (this.snapshot.networkTransitionPending === true) {
+    // A settled handoff may reuse the candidate name only. writeRoute still
+    // checks both selections around a fresh web request on the new network.
+    // An existing live route is handled by verifyAndSelectInitialExit.
+    if (this.snapshot.networkTransitionPending === true &&
+      (!this.networkObservationSettled || this.snapshot.activeNode.length > 0)) {
       return false;
     }
     // Reuse the plan `prepareStickyRuntime()` just built (zero duplicate
@@ -6480,7 +6482,8 @@ export class ProxyManagerImpl implements IProxyManager {
     const delay: number = await this.selectVerifiedRoute(plan.targetGroup, remembered, generation, epoch, netId);
     const wallMs: number = Date.now() - started;
     this.lastBootProbeWallMs += Math.max(0, wallMs);
-    if (!this.routeCurrent(generation, epoch, netId) || !isPipelinedSlot0Healthy(delay, wallMs)) {
+    if (!this.routeCurrent(generation, epoch, netId) || !this.networkObservationSettled ||
+      !isPipelinedSlot0Healthy(delay, wallMs)) {
       // A controller failure or a slow selection does not identify a bad node.
       return false;
     }
