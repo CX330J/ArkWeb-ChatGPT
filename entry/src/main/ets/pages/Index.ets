@@ -68,7 +68,12 @@ import {
   shouldSchedulePostPaintPrewarm
 } from '../app/WebHostBridge';
 import { StartupPhase } from '../app/StartupTimingPolicy';
-import { buildChatGptBridgePermission, isTrustedChatGptOrigin } from '../app/WebSecurityPolicy';
+import {
+  buildChatGptBridgePermission,
+  isTrustedChatGptOrigin,
+  shouldBlockUnsafeTopLevelNavigation,
+  SCHEME_MAILTO, SCHEME_QQ_LOGIN, SCHEME_SMS, SCHEME_TEL, SCHEME_WEIXIN
+} from '../app/WebSecurityPolicy';
 // 写 mihomo 配置文件用。**必须是普通 import，不能用 lazy**：
 // lazy 导入在 aboutToAppear 阶段可能尚未求值，调用会静默失败（实测踩过）。
 // 与文件后面 `import lazy { fileIo as fs }` 是两个不同的本地名，不冲突。
@@ -377,14 +382,6 @@ function resolveUserAgent(widthVp: number): string {
   // 分屏、悬浮窗、折叠态等窄窗口继续用移动版，避免加载重得多的桌面页面。
   return widthVp >= DESKTOP_MIN_WIDTH_VP ? pcUserAgent : mobileUserAgent;
 }
-
-// ====== URL scheme 前缀表：onLoadIntercept 每次导航都会调用，用最短匹配表替代一长串 indexOf 链 ======
-// 命中即返回 true（表示"已被外部应用处理，拦截本次导航"），未命中返回 false（正常加载）。
-const SCHEME_MAILTO: string = 'mailto:';
-const SCHEME_TEL: string = 'tel:';
-const SCHEME_SMS: string = 'sms:';
-const SCHEME_WEIXIN: string = 'weixin://';
-const SCHEME_QQ_LOGIN: string = 'https://xui.ptlogin2.qq.com/';
 
 // 用首字母做一层预判：ChatGPT 的绝大多数导航都以 h(H)、r、b 等开头，直接在第一步就被挡掉，
 // 不再对每个 URL 逐条跑 6 次 indexOf（每次 indexOf 命中失败都要扫一遍字符串）。
@@ -739,6 +736,8 @@ struct WebComponent {
   private lastGateReady: boolean = false;
   /** 延迟到首屏绘制后的 post-gate CDN 预连接定时器。 */
   private postGatePrewarmTimerId: number = -1;
+  /** Foreground resume auth preconnect timer; cancelled when the page hides. */
+  private warmConnectionsTimerId: number = -1;
   /** 已排程预连接的 gate epoch（每个 epoch 最多一次）。 */
   private postGatePrewarmArmedEpoch: number = -1;
   /** 首屏是否已经绘制（FCP / onPageEnd）——预连接绝早于它。 */
@@ -1088,7 +1087,7 @@ struct WebComponent {
    * `proxyGateReady && gateOpenEpoch === epoch`，门禁关闭/页面销毁时零 socket。
    */
   private schedulePostPaintPrewarm(): void {
-    if (this.pageDisposed || !this.firstPaintSeen) {
+    if (this.pageDisposed || !this.pageVisible || !this.firstPaintSeen) {
       return;
     }
     const epoch: number = this.gateOpenEpoch;
@@ -1101,7 +1100,7 @@ struct WebComponent {
     this.clearPostGatePrewarmTimer();
     this.postGatePrewarmTimerId = setTimeout((): void => {
       this.postGatePrewarmTimerId = -1;
-      if (this.pageDisposed) {
+      if (this.pageDisposed || !this.pageVisible) {
         return;
       }
       if (!shouldRunDeferredPostGatePrewarm(this.ui.proxyGateReady,
@@ -2207,6 +2206,21 @@ struct WebComponent {
   onPageHide(): void {
     this.perfMark('pageHide');
     this.pageVisible = false;
+    if (this.postGatePrewarmTimerId >= 0) {
+      clearTimeout(this.postGatePrewarmTimerId);
+      this.postGatePrewarmTimerId = -1;
+    }
+    if (this.warmConnectionsTimerId >= 0) {
+      clearTimeout(this.warmConnectionsTimerId);
+      this.warmConnectionsTimerId = -1;
+    }
+    if (this.anrTimerId >= 0) {
+      clearTimeout(this.anrTimerId);
+      this.anrTimerId = -1;
+      // A hidden renderer is intentionally paused; discard any in-flight ANR
+      // episode so the next visible report can arm a fresh grace window.
+      this.anrPolicy.onResponding();
+    }
     this.frameBoostGestureActive = false;
     this.lastTouchDownXvp = -1;
     this.lastTouchDownYvp = -1;
@@ -2225,6 +2239,10 @@ struct WebComponent {
    * 回到前台是低频事件，这点延迟无感；失败只记日志，预连接本身只是优化。
    */
   private warmConnections(): void {
+    this.clearWarmConnectionsTimer();
+    if (this.pageDisposed || !this.pageVisible) {
+      return;
+    }
     const epoch: number = WebEgressGate.generation();
     try {
       webview.WebviewController.prepareForPageLoad(HOME_ORIGIN, true, 1);
@@ -2232,14 +2250,23 @@ struct WebComponent {
     } catch (error) {
       console.warn('回到前台预连接失败: ' + JSON.stringify(error));
     }
-    setTimeout(() => {
-      if (this.pageDisposed || !this.ui.proxyGateReady || !WebEgressGate.isOpen() || epoch !== WebEgressGate.generation()) {
+    this.warmConnectionsTimerId = setTimeout(() => {
+      this.warmConnectionsTimerId = -1;
+      if (this.pageDisposed || !this.pageVisible || !this.ui.proxyGateReady ||
+        !WebEgressGate.isOpen() || epoch !== WebEgressGate.generation()) {
         return;
       }
       try {
         webview.WebviewController.prepareForPageLoad(AUTH_ORIGIN, true, 1);
       } catch (error) { /* 预热失败不影响功能 */ }
     }, 200);
+  }
+
+  private clearWarmConnectionsTimer(): void {
+    if (this.warmConnectionsTimerId >= 0) {
+      clearTimeout(this.warmConnectionsTimerId);
+      this.warmConnectionsTimerId = -1;
+    }
   }
 
   // active=true → onActive()（恢复出帧与 JS 定时器）；false → onInactive()（挂起渲染，省电且不抢 CPU）。
@@ -2354,6 +2381,7 @@ struct WebComponent {
     // 冷启动加速：销毁后绝不能再打开预连接 socket；迟到的 Blankless commit
     // 也必须在 generation 上失效（不需要清全局缓存——销毁不是隐私边界）。
     this.clearPostGatePrewarmTimer();
+    this.clearWarmConnectionsTimer();
     this.invalidateBlankless('unmount', false);
     // ANR 宽限定时器必须随页面销毁取消：否则定时器到期会对已销毁页面调用 terminate。
     if (this.anrTimerId >= 0) {
@@ -2467,14 +2495,23 @@ struct WebComponent {
                 return false;
               }
               const requestUrl: string = event.data.getRequestUrl();
+              const mainFrame: boolean = event.data.isMainFrame();
+              // Top-level navigation is fail-closed. Keep HTTPS auth/ChatGPT,
+              // resource/about/blob pages and known external hand-offs; block
+              // javascript:, file:, data: and every unknown scheme. Subresources
+              // are not intercepted so legitimate downloads keep working.
+              if (mainFrame && shouldBlockUnsafeTopLevelNavigation(requestUrl)) {
+                console.warn('blocked unsafe top-level navigation: ' + requestUrl);
+                return true;
+              }
               // 首字母预判：绝大多数导航(https 开头的 h、r 等)在这里直接短路，不再跑 6 次 indexOf。
               // 注意 'h' 仍要放行，因为 QQ 登录链接是 https 前缀，需要往下走一次比较。
               if (!mayBeExternalScheme(requestUrl)) {
                 // 放行的导航：主框架 http(s) 记入切换归属（当前 epoch）。
-                return this.allowHandoffNavigation(requestUrl, event.data.isMainFrame(), event.data);
+                return this.allowHandoffNavigation(requestUrl, mainFrame, event.data);
               }
               // 只取一次子串做前缀比较，避免对整条 URL 反复做 indexOf(0)
-              const head: string = requestUrl.length > 32 ? requestUrl.substring(0, 32) : requestUrl;
+              const head: string = (requestUrl.length > 32 ? requestUrl.substring(0, 32) : requestUrl).toLowerCase();
               // tel:// 必须先判，否则会被 tel: 分支吞掉（原实现用两次 indexOf 做排除，语义等价的表驱动写法）
               let scheme: string = '';
               if (head.indexOf(SCHEME_MAILTO) === 0) {
@@ -2492,7 +2529,7 @@ struct WebComponent {
               }
               if (scheme.length === 0) {
                 // 命中首字母但不在 scheme 表里：放行，不做任何分配（主框架 http(s) 记入切换归属）。
-                return this.allowHandoffNavigation(requestUrl, event.data.isMainFrame(), event.data);
+                return this.allowHandoffNavigation(requestUrl, mainFrame, event.data);
               }
               this.dispatchExternalScheme(scheme, requestUrl);
               return true;
@@ -2925,7 +2962,7 @@ struct WebComponent {
                 }
                 this.anrTimerId = setTimeout(() => {
                   this.anrTimerId = -1;
-                  if (this.pageDisposed) {
+                  if (this.pageDisposed || !this.pageVisible) {
                     return;
                   }
                   if (!this.anrPolicy.onGraceElapsed()) {

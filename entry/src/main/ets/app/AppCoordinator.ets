@@ -1926,8 +1926,8 @@ export class AppCoordinator {
   /**
    * Keep the DATA_TRANSFER continuous task in sync with the proxy runtime:
    * acquire while running (mihomo's 127.0.0.1 listener must survive
-   * backgrounding); release when the user turns the proxy off in the
-   * foreground. Backgrounding itself is handled by onPageHide().
+   * backgrounding); release as soon as neither a running tunnel nor a file
+   * transfer needs it. Backgrounding itself is handled by onPageHide().
    */
   private syncBackgroundKeeper(state: ProxyRuntimeState): void {
     if (this.disposed) {
@@ -1937,15 +1937,16 @@ export class AppCoordinator {
     if (context === null) {
       return;
     }
-    if (state === ProxyRuntimeState.RUNNING) {
+    if (state === ProxyRuntimeState.RUNNING || this.downloadState.isDownloading) {
       BackgroundKeeper.acquire(context).catch((): void => {
       });
       return;
     }
-    if (state === ProxyRuntimeState.IDLE && this.pageVisible) {
-      BackgroundKeeper.release(context).catch((): void => {
-      });
-    }
+    // Release in every non-transfer state, including background. Waiting for
+    // a foreground callback here would leave an idle DATA_TRANSFER task and
+    // its renewal timer alive indefinitely after a background stop/error.
+    BackgroundKeeper.release(context).catch((): void => {
+    });
   }
 
   private withActiveSubscription(snap: ProxySnapshot): ProxySnapshot {
@@ -2213,7 +2214,7 @@ export class AppCoordinator {
     }
     this.updateCheckTimerId = setTimeout((): void => {
       this.updateCheckTimerId = -1;
-      if (this.disposed || this.updateChecking) {
+      if (this.disposed || this.updateChecking || !this.isAppForeground()) {
         return;
       }
       this.checkForAppUpdate(false);
@@ -5729,7 +5730,7 @@ export class AppCoordinator {
     if (!ENABLE_IDLE_TAB_PREFETCH_PAGE) {
       return;
     }
-    if (this.disposed || this.idlePrefetchDone || this.idlePrefetchTimerId !== -1) {
+    if (this.disposed || !this.isAppForeground() || this.idlePrefetchDone || this.idlePrefetchTimerId !== -1) {
       return;
     }
     if (state.isLoading || state.hasError || state.progress < 100) {
@@ -5763,7 +5764,7 @@ export class AppCoordinator {
     if (!ENABLE_IDLE_TAB_PREFETCH_PAGE) {
       return;
     }
-    if (this.disposed || !this.proxyGateReady) {
+    if (this.disposed || !this.isAppForeground() || !this.proxyGateReady) {
       return;
     }
     const controller: webview.WebviewController | null = this.controller;
@@ -6493,6 +6494,11 @@ export class AppCoordinator {
     }
     const repeated: boolean = this.pageVisible && this.lastNetworkResumeAt > 0 && Date.now() - this.lastNetworkResumeAt < 500;
     this.pageVisible = true;
+    // Background transitions cancel deferred update work; re-arm only while
+    // the page is visible and the daily cooldown still allows it.
+    if (this.initialized) {
+      this.scheduleSilentUpdateCheck();
+    }
     if (this.initialized) { this.proxyManager.reconcileNetwork(); }
     // Foreground cadence: 20 s sticky heartbeat (snappy failover).
     this.proxyManager.setAppForeground(true);
@@ -6557,6 +6563,9 @@ export class AppCoordinator {
       return;
     }
     this.pageVisible = false;
+    this.clearUpdateCheckTimer();
+    this.clearBfCacheRelax();
+    this.clearIdlePrefetch();
     // Iter 54: a backgrounded app stops the DIRECT standby pre-warm at once
     // (no probe traffic while hidden; the 60 s standby idle timer then tears
     // the probe-only kernel down).
@@ -6573,7 +6582,7 @@ export class AppCoordinator {
       return;
     }
     if (this.proxySnapshot.state === ProxyRuntimeState.RUNNING
-      || this.downloadState.visible) {
+      || this.downloadState.isDownloading) {
       BackgroundKeeper.acquire(context).catch((): void => {
       });
     }
@@ -6638,9 +6647,15 @@ export class AppCoordinator {
   /** (Re-)arms the one-shot BFCache relaxation back to defaults. */
   private armBfCacheRelax(): void {
     this.clearBfCacheRelax();
+    // Do not keep a wakeup solely for an invisible WebView. Memory pressure
+    // still applies the compact policy immediately; visible work can re-arm
+    // the relaxation after the next foreground pressure cycle.
+    if (this.disposed || !this.isAppForeground()) {
+      return;
+    }
     this.bfCacheRelaxTimerId = setTimeout((): void => {
       this.bfCacheRelaxTimerId = -1;
-      if (this.disposed) {
+      if (this.disposed || !this.isAppForeground()) {
         return;
       }
       const controller: webview.WebviewController | null = this.controller;

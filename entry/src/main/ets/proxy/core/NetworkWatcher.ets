@@ -32,9 +32,8 @@
  * retry is scheduled (SSID_RETRY_MS) before `wifi:<unknown>` is published, so
  * dorm Wi-Fi (`out world`) is identified before automation runs.
  *
- * Synchronization note: system event callbacks run on the same JS thread as
- * the timer callback, so scheduleFire dedupes naturally by clearing the
- * previous timer id before setting a new one.
+ * Debounce and SSID stabilization share one timer. A cancelled callback may
+ * already be queued, so only its owning generation can consume the slot.
  */
 
 import { connection } from '@kit.NetworkKit';
@@ -82,15 +81,17 @@ export class NetworkWatcher {
   private static netConnection: connection.NetConnection | null = null;
   private static wifiRegistered: boolean = false;
   private static listener: NetworkEnvironmentListener | null = null;
+  private static pendingTimer: number = -1;
+  // Compatibility alias for diagnostics/tests that used the old timer name;
+  // both fields always reference the same single timer, never two timers.
   private static debounceTimer: number = 0;
   /** Last environment handed to listeners; used for change detection. */
   private static lastEnv: NetworkEnvironmentSnapshot | null = null;
   /** Serialized monotonic counter so late timers cannot fire stale snapshots. */
   private static pendingGeneration: number = 0;
-  /** Pending bounded SSID retry timer (0 = none). */
-  private static ssidRetryTimer: number = 0;
-  /** Set once the one allowed SSID retry was spent for the current transition. */
-  private static ssidRetryUsed: boolean = false;
+  private static retryPending: boolean = false;
+  private static evaluating: boolean = false;
+  private static started: boolean = false;
   private static transitionListener: (() => void) | null = null;
   private static transitionPending: boolean = false;
   private static lastNetId: number = 0;
@@ -101,10 +102,11 @@ export class NetworkWatcher {
   static start(listener: NetworkEnvironmentListener, onTransition?: () => void): void {
     NetworkWatcher.listener = listener;
     NetworkWatcher.transitionListener = onTransition !== undefined ? onTransition : null;
-    if (NetworkWatcher.netConnection !== null) {
+    if (NetworkWatcher.started) {
       return;
     }
-    NetworkWatcher.registration++;
+    NetworkWatcher.started = true;
+    const registration: number = ++NetworkWatcher.registration;
     NetworkWatcher.lastEnv = NetworkWatcher.queryCurrentEnvironment();
     NetworkWatcher.lastNetId = NetworkWatcher.currentNetId();
     try {
@@ -113,15 +115,15 @@ export class NetworkWatcher {
       // this reference blocks a second start() from double-registering.
       NetworkWatcher.netConnection = net;
       net.on('netAvailable', (handle: connection.NetHandle) => {
-        if (NetworkWatcher.netConnection !== net) { return; }
+        if (registration !== NetworkWatcher.registration || NetworkWatcher.netConnection !== net) { return; }
         NetworkWatcher.handleSystemEvent();
       });
       net.on('netCapabilitiesChange', (info: connection.NetCapabilityInfo) => {
-        if (NetworkWatcher.netConnection !== net) { return; }
+        if (registration !== NetworkWatcher.registration || NetworkWatcher.netConnection !== net) { return; }
         NetworkWatcher.handleSystemEvent();
       });
       net.on('netLost', (handle: connection.NetHandle) => {
-        if (NetworkWatcher.netConnection !== net) { return; }
+        if (registration !== NetworkWatcher.registration || NetworkWatcher.netConnection !== net) { return; }
         const id: number = NetworkWatcher.currentNetId();
         if (handle && handle.netId > 0 && id > 0 && handle.netId !== id && id === NetworkWatcher.lastNetId &&
           !NetworkWatcher.transitionPending && NetworkWatcher.lastEnv !== null &&
@@ -129,11 +131,20 @@ export class NetworkWatcher {
         NetworkWatcher.handleSystemEvent(true);
       });
       net.on('netUnavailable', () => {
-        if (NetworkWatcher.netConnection !== net) { return; }
+        if (registration !== NetworkWatcher.registration || NetworkWatcher.netConnection !== net) { return; }
         NetworkWatcher.handleSystemEvent(true);
       });
       net.register((err: Object) => {
         if (!err) {
+          return;
+        }
+        if (registration !== NetworkWatcher.registration) {
+          try {
+            net.unregister(() => {});
+          } catch (staleUnregisterError) {
+            appLogger.warn('NetworkWatcher', 'stale netConnection unregister failed ' +
+              JSON.stringify(staleUnregisterError));
+          }
           return;
         }
         appLogger.warn('NetworkWatcher',
@@ -154,7 +165,7 @@ export class NetworkWatcher {
         'netConnection init failed ' + JSON.stringify(err));
       NetworkWatcher.netConnection = null;
     }
-    NetworkWatcher.registerWifiChannel();
+    if (registration === NetworkWatcher.registration) { NetworkWatcher.registerWifiChannel(); }
   }
 
   /** Swap the change listener without touching system registrations. */
@@ -165,18 +176,14 @@ export class NetworkWatcher {
   /** Stop all listeners and release system registrations. */
   static stop(): void {
     NetworkWatcher.registration++;
-    NetworkWatcher.burstAt = 0;
+    NetworkWatcher.started = false;
+    NetworkWatcher.evaluating = false;
+    NetworkWatcher.cancelPending();
     NetworkWatcher.listener = null;
     NetworkWatcher.transitionListener = null;
     NetworkWatcher.transitionPending = false;
     NetworkWatcher.lastNetId = 0;
     NetworkWatcher.lastEnv = null;
-    if (NetworkWatcher.debounceTimer !== 0) {
-      clearTimeout(NetworkWatcher.debounceTimer);
-      NetworkWatcher.debounceTimer = 0;
-    }
-    NetworkWatcher.cancelSsidRetry();
-    NetworkWatcher.pendingGeneration++;
     const net: connection.NetConnection | null = NetworkWatcher.netConnection;
     NetworkWatcher.netConnection = null;
     if (net !== null) {
@@ -225,16 +232,9 @@ export class NetworkWatcher {
    * Used right after start() and by applyAutomationNow().
    */
   static refreshNow(): void {
-    // A manual refresh publishes immediately; a pending SSID stabilization
-    // retry would only duplicate that, so drop it.
-    NetworkWatcher.cancelSsidRetry();
-    if (NetworkWatcher.debounceTimer !== 0) {
-      clearTimeout(NetworkWatcher.debounceTimer);
-      NetworkWatcher.debounceTimer = 0;
-    }
-    NetworkWatcher.pendingGeneration++;
-    NetworkWatcher.burstAt = 0;
-    NetworkWatcher.evaluateAndNotify(true);
+    if (!NetworkWatcher.started || NetworkWatcher.evaluating) { return; }
+    NetworkWatcher.cancelPending();
+    NetworkWatcher.evaluateAndNotify(true, false);
   }
 
   // --------------------------------------------------------------------------
@@ -250,6 +250,7 @@ export class NetworkWatcher {
   }
 
   private static handleSystemEvent(forceBarrier: boolean = false): void {
+    const generation: number = NetworkWatcher.pendingGeneration;
     const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
     const previous: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
     const changed: boolean = forceBarrier || previous === null ||
@@ -264,7 +265,11 @@ export class NetworkWatcher {
         suspend();
       }
     }
-    NetworkWatcher.scheduleFire();
+    // The synchronous barrier can stop, restart or force-refresh the watcher.
+    if (!NetworkWatcher.started || generation !== NetworkWatcher.pendingGeneration) { return; }
+    if (NetworkWatcher.retryPending && env.transport === NetworkTransportType.WIFI &&
+      isUnknownWifiSsid(env.ssid)) { return; }
+    NetworkWatcher.scheduleFire(env.online);
   }
 
   /**
@@ -273,90 +278,56 @@ export class NetworkWatcher {
    * classifyTransitionDebounceMs — so a handoff's offline gap is absorbed
    * while genuine online arrivals are confirmed fast.
    */
-  private static scheduleFire(): void {
-    // Any raw event supersedes a pending SSID retry and starts a fresh
-    // transition, re-arming the one-retry budget.
-    if (NetworkWatcher.ssidRetryTimer !== 0) { return; }
-    if (NetworkWatcher.burstAt === 0) { NetworkWatcher.burstAt = Date.now(); }
-    NetworkWatcher.ssidRetryUsed = false;
-    if (NetworkWatcher.debounceTimer !== 0) {
-      clearTimeout(NetworkWatcher.debounceTimer);
-    }
-    NetworkWatcher.pendingGeneration++;
-    const generation: number = NetworkWatcher.pendingGeneration;
-    NetworkWatcher.debounceTimer = setTimeout(() => {
-      NetworkWatcher.debounceTimer = 0;
-      if (generation !== NetworkWatcher.pendingGeneration) {
-        // A newer schedule replaced this one; nothing to do.
-        return;
-      }
-      NetworkWatcher.burstAt = 0;
-      NetworkWatcher.evaluateAndNotify(false);
-    }, Math.min(NetworkWatcher.currentDebounceMs(), Math.max(0, 1200 - (Date.now() - NetworkWatcher.burstAt))));
-  }
-
-  /**
-   * Window for the NEXT evaluation, derived from the transition direction:
-   * `lastEnv.online -> probed.online`. Probing here costs one cheap sync call
-   * and keeps the timing decision identical to what the fired snapshot sees.
-   */
-  private static currentDebounceMs(): number {
+  private static scheduleFire(nextOnline: boolean): void {
+    const now: number = Date.now();
+    if (NetworkWatcher.burstAt === 0) { NetworkWatcher.burstAt = now; }
     const prevOnline: boolean = NetworkWatcher.lastEnv !== null
       ? NetworkWatcher.lastEnv.online : true;
-    let nextOnline: boolean = true;
-    try {
-      nextOnline = NetworkWatcher.probeBearer().online;
-    } catch (err) {
-      // Probe failures degrade to "assume online" (fast window).
-      nextOnline = true;
-    }
-    return classifyTransitionDebounceMs(prevOnline, nextOnline,
+    const delay: number = classifyTransitionDebounceMs(prevOnline, nextOnline,
       ONLINE_DEBOUNCE_MS, OFFLINE_DEBOUNCE_MS);
+    const remaining: number = OFFLINE_DEBOUNCE_MS - (now - NetworkWatcher.burstAt);
+    NetworkWatcher.armTimer(Math.min(delay, Math.max(0, remaining)), false);
   }
 
-  private static evaluateAndNotify(forced: boolean): void {
-    const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
-    // Wi-Fi arrived but the OS has not exposed the SSID yet: give it ONE
-    // bounded retry before publishing `wifi:<unknown>`.
-    if (!forced && NetworkWatcher.shouldRetrySsid(env)) {
-      NetworkWatcher.scheduleSsidRetry();
-      return;
-    }
-    NetworkWatcher.publish(env, forced);
-  }
-
-  /** One retry per transition, and only for a Wi-Fi snapshot with no SSID. */
-  private static shouldRetrySsid(env: NetworkEnvironmentSnapshot): boolean {
-    if (NetworkWatcher.ssidRetryUsed) {
-      return false;
-    }
-    if (env.transport !== NetworkTransportType.WIFI) {
-      return false;
-    }
-    return isUnknownWifiSsid(env.ssid);
-  }
-
-  private static scheduleSsidRetry(): void {
-    NetworkWatcher.cancelSsidRetry();
-    NetworkWatcher.ssidRetryUsed = true;
-    NetworkWatcher.pendingGeneration++;
-    const generation: number = NetworkWatcher.pendingGeneration;
-    NetworkWatcher.ssidRetryTimer = setTimeout(() => {
-      NetworkWatcher.ssidRetryTimer = 0;
-      if (generation !== NetworkWatcher.pendingGeneration) {
+  private static evaluateAndNotify(forced: boolean, retried: boolean): void {
+    if (!NetworkWatcher.started || NetworkWatcher.evaluating) { return; }
+    const registration: number = NetworkWatcher.registration;
+    NetworkWatcher.evaluating = true;
+    try {
+      const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+      if (!forced && !retried && env.transport === NetworkTransportType.WIFI && isUnknownWifiSsid(env.ssid)) {
+        NetworkWatcher.armTimer(SSID_RETRY_MS, true);
         return;
       }
-      // ssidRetryUsed stays true, so this evaluation publishes even if the
-      // SSID is still unreadable — the retry budget is spent.
-      NetworkWatcher.evaluateAndNotify(false);
-    }, SSID_RETRY_MS);
+      NetworkWatcher.publish(env, forced);
+    } finally {
+      if (registration === NetworkWatcher.registration) { NetworkWatcher.evaluating = false; }
+    }
   }
 
-  private static cancelSsidRetry(): void {
-    if (NetworkWatcher.ssidRetryTimer !== 0) {
-      clearTimeout(NetworkWatcher.ssidRetryTimer);
-      NetworkWatcher.ssidRetryTimer = 0;
-    }
+  private static armTimer(delay: number, retry: boolean): void {
+    const generation: number = ++NetworkWatcher.pendingGeneration;
+    if (NetworkWatcher.debounceTimer !== 0) { clearTimeout(NetworkWatcher.debounceTimer); }
+    NetworkWatcher.retryPending = retry;
+    NetworkWatcher.pendingTimer = setTimeout(() => {
+      if (generation !== NetworkWatcher.pendingGeneration || !NetworkWatcher.started) { return; }
+      NetworkWatcher.pendingGeneration++;
+      NetworkWatcher.pendingTimer = -1;
+      NetworkWatcher.debounceTimer = 0;
+      NetworkWatcher.retryPending = false;
+      NetworkWatcher.burstAt = 0;
+      NetworkWatcher.evaluateAndNotify(false, retry);
+    }, delay);
+    NetworkWatcher.debounceTimer = NetworkWatcher.pendingTimer;
+  }
+
+  private static cancelPending(): void {
+    NetworkWatcher.pendingGeneration++;
+    if (NetworkWatcher.debounceTimer !== 0) { clearTimeout(NetworkWatcher.debounceTimer); }
+    NetworkWatcher.pendingTimer = -1;
+    NetworkWatcher.debounceTimer = 0;
+    NetworkWatcher.retryPending = false;
+    NetworkWatcher.burstAt = 0;
   }
 
   /** Emit the snapshot to the listener when it represents a real change. */
@@ -530,9 +501,10 @@ export class NetworkWatcher {
     }
     try {
       wifiManager.off('wifiConnectionChange');
-      NetworkWatcher.wifiRegistered = false;
     } catch (err) {
       appLogger.warn('NetworkWatcher', 'wifi channel off failed ' + JSON.stringify(err));
+    } finally {
+      NetworkWatcher.wifiRegistered = false;
     }
   }
 }

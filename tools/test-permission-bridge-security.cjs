@@ -49,6 +49,27 @@ async function main() {
   assert.equal(policy.isTrustedChatGptOrigin('https://chatgpt.com.attacker.example'), false);
   assert.equal(policy.isTrustedChatGptOrigin('https://attacker.example'), false);
 
+  // Top-level WebView routing is fail-closed for executable/local/unknown
+  // schemes, while normal ChatGPT auth, blob downloads and known hand-offs
+  // remain valid.
+  for (const unsafe of [
+    'javascript:alert(1)', '  javascript:alert(1)', 'file:///etc/passwd',
+    'data:text/html,<script>alert(1)</script>', 'vbscript:msgbox(1)',
+    'custom-protocol://host/path', 'httpsx://chatgpt.com'
+  ]) {
+    assert.equal(policy.shouldBlockUnsafeTopLevelNavigation(unsafe), true,
+      'unsafe top-level scheme must be blocked: ' + unsafe);
+  }
+  for (const safe of [
+    'https://chatgpt.com/', 'https://auth.openai.com/login',
+    'resource://rawfile/web_error.html', 'about:blank',
+    'blob:https://chatgpt.com/fixture', 'mailto:user@example.com',
+    'tel:123456789', 'sms:123456789'
+  ]) {
+    assert.equal(policy.shouldBlockUnsafeTopLevelNavigation(safe), false,
+      'legitimate navigation must remain allowed: ' + safe);
+  }
+
   const permissionJson = JSON.parse(policy.buildChatGptBridgePermission());
   const rules = permissionJson.javascriptProxyPermission.urlPermissionList;
   assert.ok(rules.some(rule => rule.scheme === 'https' && rule.host === 'chatgpt.com'));
@@ -79,6 +100,8 @@ async function main() {
   assert.ok(indexSource.includes('this.coordinator.handlePermissionRequest(event)'));
   assert.ok((indexSource.match(/if \(!this\.isTrustedPage\(\)\)/g) || []).length >= 3);
   assert.ok(indexSource.includes('permission: buildChatGptBridgePermission()'));
+  assert.ok(indexSource.includes('shouldBlockUnsafeTopLevelNavigation(requestUrl)'));
+  assert.ok(indexSource.includes('const mainFrame: boolean = event.data.isMainFrame()'));
   console.log('PASS web permission origin/resource filtering and ohosBridge origin guard');
 }
 
