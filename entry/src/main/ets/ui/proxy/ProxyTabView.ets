@@ -29,8 +29,11 @@ import {
   formatByteSize,
   formatDelayText,
   delayStatusFill,
+  hasVerifiedProxyRoute,
+  isProxyStatusTransitional,
   isProxyUiDark,
   readableForegroundOn,
+  resolveHeroProxyStateText,
   stripInvisibleTwFlag,
   toUserFacingProxyError,
   UiNetworkAutomationState,
@@ -153,52 +156,39 @@ export function heroModePillBackground(mode: ProxyMode, state: ProxyRuntimeState
   return ProxyUiColors.chipRest(dark);
 }
 
-/** Runtime state to status dot color. */
-function stateColor(state: ProxyRuntimeState, dark: boolean): string {
-  if (state === ProxyRuntimeState.RUNNING) {
-    return ProxyUiColors.success(dark);
+/** Runtime snapshot to hero status dot color (green only on verified exit). */
+function heroStateColor(snapshot: ProxySnapshot, dark: boolean): string {
+  if (snapshot.state === ProxyRuntimeState.ERROR) {
+    return ProxyUiColors.danger(dark);
   }
-  if (state === ProxyRuntimeState.STARTING || state === ProxyRuntimeState.STOPPING) {
+  if (isProxyStatusTransitional(snapshot)) {
     return ProxyUiColors.warn(dark);
   }
-  if (state === ProxyRuntimeState.ERROR) {
-    return ProxyUiColors.danger(dark);
+  if (hasVerifiedProxyRoute(snapshot)) {
+    return ProxyUiColors.success(dark);
   }
   return ProxyUiColors.textTertiary(dark);
 }
 
-/** Runtime state to status text. */
-function stateText(state: ProxyRuntimeState): string {
-  if (state === ProxyRuntimeState.RUNNING) {
-    return '运行中';
-  }
-  if (state === ProxyRuntimeState.STARTING) {
-    return '启动中';
-  }
-  if (state === ProxyRuntimeState.STOPPING) {
-    return '停止中';
-  }
-  if (state === ProxyRuntimeState.ERROR) {
-    return '异常';
-  }
-  return '已停止';
-}
-
 /**
  * Hero delay badge text. A stopped proxy — or a snapshot without a positive
- * measured delay — never renders the scary red `超时` pill; it shows a calm
- * neutral `未测速` instead.
+ * measured delay — never renders the scary red `超时` pill; an unverified
+ * running route shows `待验证` instead of stale latency or `未测速`.
  */
 function heroDelayText(snapshot: ProxySnapshot): string {
-  if (snapshot.state !== ProxyRuntimeState.RUNNING || snapshot.activeDelayMs <= 0) {
+  if (snapshot.state === ProxyRuntimeState.RUNNING && snapshot.mode !== ProxyMode.DIRECT &&
+    !hasVerifiedProxyRoute(snapshot)) {
+    return '待验证';
+  }
+  if (!hasVerifiedProxyRoute(snapshot) || snapshot.activeDelayMs <= 0) {
     return '未测速';
   }
   return formatDelayText(snapshot.activeDelayMs);
 }
 
-/** Hero delay badge background: neutral slate unless a real delay exists. */
+/** Hero delay badge background: neutral slate unless a verified live delay exists. */
 function heroDelayBackground(snapshot: ProxySnapshot, dark: boolean): string {
-  if (snapshot.state !== ProxyRuntimeState.RUNNING || snapshot.activeDelayMs <= 0) {
+  if (!hasVerifiedProxyRoute(snapshot) || snapshot.activeDelayMs <= 0) {
     return ProxyUiColors.neutralSurfaceAlt(dark);
   }
   // Theme-aware fill: deepened light-mode bands (white ink >= 4.5:1) vs the
@@ -213,7 +203,7 @@ function heroDelayBackground(snapshot: ProxySnapshot, dark: boolean): string {
  * on `269 ms`), while the bright dark-mode pastels keep near-black ink.
  */
 function heroDelayForeground(snapshot: ProxySnapshot, dark: boolean): string {
-  if (snapshot.state !== ProxyRuntimeState.RUNNING || snapshot.activeDelayMs <= 0) {
+  if (!hasVerifiedProxyRoute(snapshot) || snapshot.activeDelayMs <= 0) {
     return ProxyUiColors.neutralText(dark);
   }
   return readableForegroundOn(delayStatusFill(snapshot.activeDelayMs, dark));
@@ -519,9 +509,9 @@ export struct ProxyTabView {
       Row({ space: 8 }) {
         if (this.snapshot.state !== ProxyRuntimeState.IDLE || this.snapshot.mode !== ProxyMode.DIRECT) {
           StatusPill({
-            text: stateText(this.snapshot.state),
-            dotColor: stateColor(this.snapshot.state, this.darkMode),
-            solid: this.snapshot.state === ProxyRuntimeState.RUNNING
+            text: resolveHeroProxyStateText(this.snapshot),
+            dotColor: heroStateColor(this.snapshot, this.darkMode),
+            solid: hasVerifiedProxyRoute(this.snapshot)
           })
         }
         Text(heroModeLabel(this.snapshot.mode, this.snapshot.state,
@@ -584,8 +574,11 @@ export struct ProxyTabView {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      // Error banner — raw English engine errors never reach the user.
-      if (this.snapshot.lastError.length > 0) {
+      // Error banner — raw English engine errors never reach the user, and a
+      // transient busy notice does not stack a red banner onto the active spinner.
+      if (this.snapshot.lastError.length > 0 &&
+        !((this.autoSelecting || this.batchTesting) &&
+          this.snapshot.lastError === '正在测速或切换中，请稍候再试')) {
         ErrorBanner({ message: toUserFacingProxyError(this.snapshot.lastError) })
       }
 
@@ -718,7 +711,7 @@ export struct ProxyTabView {
     .borderRadius(CARD_RADIUS)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
     .accessibilityText('代理主控卡片' + (this.snapshot.state === ProxyRuntimeState.IDLE &&
-      this.snapshot.mode === ProxyMode.DIRECT ? '' : '，状态' + stateText(this.snapshot.state))
+      this.snapshot.mode === ProxyMode.DIRECT ? '' : '，状态' + resolveHeroProxyStateText(this.snapshot))
       + '，模式' + heroModeLabel(this.snapshot.mode, this.snapshot.state,
         this.heroChainedConfigured(), this.landingDisplayName))
   }

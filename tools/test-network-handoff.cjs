@@ -551,6 +551,35 @@ function cellular() {
       manager.stopNetworkWatcher();
     }
   });
+  await test('proxy status projection never reports connected before verified exit and clears stale busy error', async () => {
+    const uiModels = require(path.join(root, 'ui/proxy/ProxyUiModels.ets'));
+    const base = {
+      state: ProxyRuntimeState.RUNNING,
+      mode: ProxyMode.CHAINED,
+      activeNode: '',
+      activeDelayMs: 0,
+      verifiedExitReady: false,
+      networkTransitionPending: false
+    };
+    assert.equal(uiModels.hasVerifiedProxyRoute(base), false);
+    assert.equal(uiModels.isProxyStatusTransitional(base), true);
+    assert.equal(uiModels.formatHubProxyStatusText(base, true), '链式 · 验证出口中');
+    assert.equal(uiModels.resolveHeroProxyStateText(base), '验证中');
+
+    const handoff = { ...base, activeNode: 'exit | sub | JP 01', activeDelayMs: 120, verifiedExitReady: true, networkTransitionPending: true };
+    assert.equal(uiModels.hasVerifiedProxyRoute(handoff), false);
+    assert.equal(uiModels.formatHubProxyStatusText(handoff, true), '链式 · 切网验证中');
+    assert.equal(uiModels.resolveHeroProxyStateText(handoff), '切网中');
+
+    const verified = { ...handoff, networkTransitionPending: false };
+    assert.equal(uiModels.hasVerifiedProxyRoute(verified), true);
+    assert.equal(uiModels.isProxyStatusTransitional(verified), false);
+    assert.equal(uiModels.formatHubProxyStatusText(verified, true), '链式 · 120ms');
+    assert.equal(uiModels.resolveHeroProxyStateText(verified), '运行中');
+
+    const verifiedUnmeasured = { ...verified, activeDelayMs: 0 };
+    assert.equal(uiModels.formatHubProxyStatusText(verifiedUnmeasured, true), '链式 · 已连接');
+  });
   console.log('Network handoff: ' + count + ' behavior tests passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => {
   NetworkWatcher.stop();

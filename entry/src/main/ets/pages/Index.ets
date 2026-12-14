@@ -1,5 +1,5 @@
 import { StartupLoadingView } from '../ui/shell/StartupLoadingView';
-import { ScreeningPhase, ProxyRuntimeState as CapsuleProxyState } from '../contracts/ProxyContracts';
+import { ProxyMode, ScreeningPhase, ProxyRuntimeState as CapsuleProxyState } from '../contracts/ProxyContracts';
 //这个框架是github框架的上载版本
 
 import { CAPSULE_SETTINGS_OPEN_KEY } from '../ui/hub/CapsuleBackupPanel';
@@ -3196,13 +3196,21 @@ struct WebComponent {
           isIncognito: this.ui.activeProfile.isIncognito,
           proxyState: this.ui.proxySnapshot.state,
           proxyMode: this.ui.proxySnapshot.mode,
-          operationText: this.ui.autoSelecting ? '正在选优' :
+          verifiedExitReady: this.ui.proxySnapshot.verifiedExitReady === true &&
+            this.ui.proxySnapshot.activeNode.trim().length > 0,
+          networkTransitionPending: this.ui.proxySnapshot.networkTransitionPending === true,
+          operationText: this.ui.proxySnapshot.networkTransitionPending ? '切网验证' :
+            this.ui.autoSelecting ? '正在选优' :
             this.ui.batchTesting ? '正在测速' :
             (this.ui.screeningProgress.phase === ScreeningPhase.NETWORK ||
               this.ui.screeningProgress.phase === ScreeningPhase.SCREEN ||
               this.ui.screeningProgress.phase === ScreeningPhase.PLANNING ||
               this.ui.screeningProgress.phase === ScreeningPhase.VERIFY) ? '正在筛查' :
-            this.ui.proxySnapshot.state === CapsuleProxyState.STARTING ? '正在连接' : '',
+            this.ui.proxySnapshot.state === CapsuleProxyState.STARTING ? '正在连接' :
+            (this.ui.proxySnapshot.state === CapsuleProxyState.RUNNING &&
+              this.ui.proxySnapshot.mode !== ProxyMode.DIRECT &&
+              (!this.ui.proxySnapshot.verifiedExitReady ||
+                this.ui.proxySnapshot.activeNode.trim().length === 0)) ? '验证出口' : '',
           // Crisp 8vp accent dot whenever a non-dismissed release is waiting.
           hasAppUpdate: shouldShowUpdateBadge(this.ui.updateState),
           isDark: this.sysIsDark,

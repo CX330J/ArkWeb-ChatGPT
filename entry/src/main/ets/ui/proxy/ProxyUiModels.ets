@@ -16,6 +16,9 @@ import {
   HopAttributionResult,
   HopAttributionStatus,
   LandingProtocol,
+  ProxyMode,
+  ProxyRuntimeState,
+  ProxySnapshot,
   RegionMatch,
   ScoreWeights
 } from '../../contracts/ProxyContracts';
@@ -1089,4 +1092,96 @@ export function shouldReplaceCandidate(
     ratio = 1;
   }
   return newScore >= oldScore + delta && newScore >= oldScore * ratio;
+}
+
+/** True when a non-direct proxy mode currently has an explicit selected exit. */
+export function hasSelectedProxyExit(mode: ProxyMode, activeNode: string): boolean {
+  const trimmed: string = activeNode.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (mode === ProxyMode.CHAINED && (trimmed === '直连' || trimmed === 'DIRECT')) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * True only when the proxy runtime is RUNNING on a non-direct mode with a
+ * verified exit and no active network handoff barrier.
+ */
+export function hasVerifiedProxyRoute(snapshot: ProxySnapshot): boolean {
+  return snapshot.state === ProxyRuntimeState.RUNNING &&
+    snapshot.mode !== ProxyMode.DIRECT &&
+    !snapshot.networkTransitionPending &&
+    snapshot.verifiedExitReady === true &&
+    hasSelectedProxyExit(snapshot.mode, snapshot.activeNode);
+}
+
+/** True when the proxy is starting, stopping, switching networks, or awaiting exit proof. */
+export function isProxyStatusTransitional(snapshot: ProxySnapshot): boolean {
+  if (snapshot.state === ProxyRuntimeState.STARTING ||
+    snapshot.state === ProxyRuntimeState.STOPPING) {
+    return true;
+  }
+  return snapshot.state === ProxyRuntimeState.RUNNING &&
+    snapshot.mode !== ProxyMode.DIRECT &&
+    !hasVerifiedProxyRoute(snapshot);
+}
+
+/** Single-source status summary for the Control Hub top proxy bar. */
+export function formatHubProxyStatusText(snapshot: ProxySnapshot, chainConfigured: boolean): string {
+  if (snapshot.state === ProxyRuntimeState.STARTING) {
+    return '启动中...';
+  }
+  if (snapshot.state === ProxyRuntimeState.STOPPING) {
+    return '停止中...';
+  }
+  if (snapshot.state === ProxyRuntimeState.ERROR) {
+    return '异常';
+  }
+  const chainedConfigured: boolean = snapshot.mode === ProxyMode.CHAINED || chainConfigured;
+  if (snapshot.state !== ProxyRuntimeState.RUNNING) {
+    return chainedConfigured ? '未开启 · 链式出口' : '直连';
+  }
+  if (snapshot.mode === ProxyMode.DIRECT) {
+    return '直连';
+  }
+  const prefix: string = snapshot.mode === ProxyMode.CHAINED ? '链式' : '普通';
+  if (snapshot.networkTransitionPending) {
+    return prefix + ' · 切网验证中';
+  }
+  if (!hasVerifiedProxyRoute(snapshot)) {
+    return prefix + ' · 验证出口中';
+  }
+  if (snapshot.activeDelayMs <= 0) {
+    return prefix + ' · 已连接';
+  }
+  return prefix + ' · ' + Math.round(snapshot.activeDelayMs).toString() + 'ms';
+}
+
+/** Single-source badge label for the ProxyTab hero status pill. */
+export function resolveHeroProxyStateText(snapshot: ProxySnapshot): string {
+  if (snapshot.state === ProxyRuntimeState.STARTING) {
+    return '启动中';
+  }
+  if (snapshot.state === ProxyRuntimeState.STOPPING) {
+    return '停止中';
+  }
+  if (snapshot.state === ProxyRuntimeState.ERROR) {
+    return '异常';
+  }
+  if (snapshot.state !== ProxyRuntimeState.RUNNING) {
+    return '已停止';
+  }
+  if (snapshot.mode === ProxyMode.DIRECT) {
+    return '直连';
+  }
+  if (snapshot.networkTransitionPending) {
+    return '切网中';
+  }
+  if (!hasVerifiedProxyRoute(snapshot)) {
+    return '验证中';
+  }
+  return '运行中';
 }

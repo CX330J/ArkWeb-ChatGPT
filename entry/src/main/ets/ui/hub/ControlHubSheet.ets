@@ -30,7 +30,11 @@ import {
   GITHUB_RELEASES_PAGE_URL,
   shouldShowUpdateBadge
 } from '../../core/update/GitHubUpdateChecker';
-import { readableForegroundOn } from '../proxy/ProxyUiModels';
+import {
+  formatHubProxyStatusText,
+  isProxyStatusTransitional,
+  readableForegroundOn
+} from '../proxy/ProxyUiModels';
 import {
   Palette,
   SPACE_XS,
@@ -397,32 +401,14 @@ export struct ControlHubSheet {
    * pill + state text) is intentionally gone.
    */
   private proxyStatusText(): string {
-    if (this.proxySnapshot.state === ProxyRuntimeState.STARTING) {
-      return '启动中...';
+    return formatHubProxyStatusText(this.proxySnapshot, this.chainConfigured);
+  }
+
+  private proxyDotColor(): string {
+    if (isProxyStatusTransitional(this.proxySnapshot)) {
+      return this.palette().warning;
     }
-    if (this.proxySnapshot.state === ProxyRuntimeState.STOPPING) {
-      return '停止中...';
-    }
-    if (this.proxySnapshot.state === ProxyRuntimeState.ERROR) {
-      return '异常';
-    }
-    const chainedConfigured: boolean = this.proxySnapshot.mode === ProxyMode.CHAINED
-      || this.chainConfigured;
-    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
-      return chainedConfigured ? '未开启 · 链式出口' : '直连';
-    }
-    if (this.proxySnapshot.mode === ProxyMode.DIRECT) {
-      return '直连';
-    }
-    // An unmeasured delay must never render a meaningless `0ms`.
-    if (this.proxySnapshot.activeDelayMs <= 0) {
-      return this.proxySnapshot.mode === ProxyMode.CHAINED ? '链式 · 已连接' : '普通 · 已连接';
-    }
-    const delayText: string = Math.round(this.proxySnapshot.activeDelayMs).toString() + 'ms';
-    if (this.proxySnapshot.mode === ProxyMode.CHAINED) {
-      return '链式 · ' + delayText;
-    }
-    return '普通 · ' + delayText;
+    return proxyStateColor(this.proxySnapshot.state, this.isDark);
   }
 
   // --------------------------------------------------------------------------
@@ -994,7 +980,7 @@ export struct ControlHubSheet {
           Circle()
             .width(7)
             .height(7)
-            .fill(proxyStateColor(this.proxySnapshot.state, this.isDark))
+            .fill(this.proxyDotColor())
             .accessibilityText('代理状态 ' + this.proxyStatusText())
 
           Text(this.proxyStatusText())

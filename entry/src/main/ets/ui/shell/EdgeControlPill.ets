@@ -417,7 +417,8 @@ export function clampEdgePillTopForIme(screenHeightVp: number, imeHeightVp: numb
  * An unmeasured / non-positive delay never renders `0ms` / `-1ms`; it reads
  * `链式 · 已连接` / `代理 · 已连接` instead.
  */
-export function pillRouteSummary(state: ProxyRuntimeState, mode: ProxyMode, activeDelayMs: number): string {
+export function pillRouteSummary(state: ProxyRuntimeState, mode: ProxyMode, activeDelayMs: number,
+  verifiedExitReady: boolean = true, networkTransitionPending: boolean = false): string {
   if (state === ProxyRuntimeState.ERROR) {
     return '异常';
   }
@@ -427,25 +428,30 @@ export function pillRouteSummary(state: ProxyRuntimeState, mode: ProxyMode, acti
   if (state !== ProxyRuntimeState.RUNNING) {
     return '直连';
   }
+  if (mode === ProxyMode.DIRECT) {
+    return '直连';
+  }
+  const prefix: string = mode === ProxyMode.CHAINED ? '链式' : '代理';
+  if (networkTransitionPending) {
+    return prefix + ' · 切网中';
+  }
+  if (!verifiedExitReady) {
+    return prefix + ' · 验证中';
+  }
   const hasDelay: boolean = activeDelayMs > 0;
-  if (mode === ProxyMode.CHAINED) {
-    return hasDelay ? '链式 · ' + Math.round(activeDelayMs).toString() + 'ms' : '链式 · 已连接';
-  }
-  if (mode === ProxyMode.STANDARD) {
-    return hasDelay ? '代理 · ' + Math.round(activeDelayMs).toString() + 'ms' : '代理 · 已连接';
-  }
-  return '直连';
+  return hasDelay ? prefix + ' · ' + Math.round(activeDelayMs).toString() + 'ms' : prefix + ' · 已连接';
 }
 
 /**
  * Status ring color for the account badge:
  * - ERROR                         → red     (异常)
- * - STARTING                      → amber   (启动中)
- * - RUNNING + CHAINED             → cyan    (链式两跳代理)
- * - RUNNING + STANDARD            → green   (普通代理已连接)
+ * - STARTING / unverified RUNNING → amber   (启动/切网/验证中)
+ * - RUNNING + CHAINED (verified)  → cyan    (链式两跳代理)
+ * - RUNNING + STANDARD (verified) → green   (普通代理已连接)
  * - RUNNING + DIRECT / IDLE       → slate   (直连 — never green)
  */
-export function pillRingColor(state: ProxyRuntimeState, mode: ProxyMode): string {
+export function pillRingColor(state: ProxyRuntimeState, mode: ProxyMode,
+  verifiedExitReady: boolean = true, networkTransitionPending: boolean = false): string {
   if (state === ProxyRuntimeState.ERROR) {
     return '#EF4444';
   }
@@ -453,6 +459,9 @@ export function pillRingColor(state: ProxyRuntimeState, mode: ProxyMode): string
     return '#F59E0B';
   }
   if (state === ProxyRuntimeState.RUNNING) {
+    if (mode !== ProxyMode.DIRECT && (networkTransitionPending || !verifiedExitReady)) {
+      return '#F59E0B';
+    }
     if (mode === ProxyMode.CHAINED) {
       return '#38BDF8';
     }
@@ -478,6 +487,10 @@ export struct EdgeControlPill {
   @Prop operationText: string = '';
   /** Live proxy routing mode. */
   @Prop proxyMode: ProxyMode = ProxyMode.DIRECT;
+  /** True only after a non-direct route has passed exit verification. */
+  @Prop verifiedExitReady: boolean = true;
+  /** True while a network switch handoff barrier is active. */
+  @Prop networkTransitionPending: boolean = false;
   /** True for the ephemeral incognito session (localized `无痕` label). */
   @Prop isIncognito: boolean = false;
   /**
@@ -789,7 +802,8 @@ export struct EdgeControlPill {
     .backgroundColor(this.activeProfileAccent)
     .border({
       width: BADGE_RING_WIDTH_VP,
-      color: pillRingColor(this.proxyState, this.proxyMode)
+      color: pillRingColor(this.proxyState, this.proxyMode,
+        this.verifiedExitReady, this.networkTransitionPending)
     })
     .accessibilityText('当前账号徽标 ' + this.activeProfileBadge +
       '，代理状态 ' + proxyStateLabel(this.proxyState))
@@ -851,7 +865,8 @@ export struct EdgeControlPill {
         Circle()
           .width(PILL_SUBTITLE_DOT_VP)
           .height(PILL_SUBTITLE_DOT_VP)
-          .fill(pillRingColor(this.proxyState, this.proxyMode))
+          .fill(pillRingColor(this.proxyState, this.proxyMode,
+            this.verifiedExitReady, this.networkTransitionPending))
         Text(pillModeSubtitle(this.proxyMode))
           .fontSize(FONT_CAPTION)
           .lineHeight(14)
