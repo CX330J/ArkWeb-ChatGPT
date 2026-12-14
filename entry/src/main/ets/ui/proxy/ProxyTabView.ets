@@ -13,6 +13,12 @@
  */
 
 import { curves } from '@kit.ArkUI';
+import { pasteboard } from '@kit.BasicServicesKit';
+import {
+  ProxyDiagnostics,
+  ProxyDiagEntry,
+  formatDiagEntryLine
+} from '../../proxy/core/ProxyDiagnostics';
 import {
   ProxyMode,
   ProxyRuntimeState,
@@ -443,6 +449,11 @@ export struct ProxyTabView {
   // ---- local state --------------------------------------------------------
   /** 自动优选巡检 expanded? Collapsed by default (one calm line). */
   @State private scheduleExpanded: boolean = false;
+  /** 本地诊断日志 expanded? Collapsed by default, loaded on demand. */
+  @State private diagExpanded: boolean = false;
+  @State private diagLines: Array<string> = [];
+  @State private diagCount: number = 0;
+  @State private diagCopied: boolean = false;
 
   /**
    * Holds the vsync pump at 120 Hz while the tab scrolls; the idle timeout
@@ -455,6 +466,42 @@ export struct ProxyTabView {
     if (this.scrollBooster.isDisposed()) {
       this.scrollBooster = new DisplaySync120HzBooster();
     }
+    this.diagCount = ProxyDiagnostics.count();
+  }
+
+  private refreshDiagnostics(): void {
+    const entries: Array<ProxyDiagEntry> = ProxyDiagnostics.list(30);
+    const lines: Array<string> = [];
+    for (let i = 0; i < entries.length; i++) {
+      lines.push(formatDiagEntryLine(entries[i]));
+    }
+    this.diagLines = lines;
+    this.diagCount = ProxyDiagnostics.count();
+    this.diagCopied = false;
+  }
+
+  private copyDiagnostics(): void {
+    const text: string = ProxyDiagnostics.exportText(80);
+    if (text.length === 0) {
+      return;
+    }
+    try {
+      const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      pasteboard.getSystemPasteboard().setData(data).then((): void => {
+        this.diagCopied = true;
+      }).catch((): void => {
+        this.diagCopied = false;
+      });
+    } catch (err) {
+      this.diagCopied = false;
+    }
+  }
+
+  private clearDiagnostics(): void {
+    ProxyDiagnostics.clear();
+    this.diagLines = [];
+    this.diagCount = 0;
+    this.diagCopied = false;
   }
 
   aboutToDisappear(): void {
@@ -937,6 +984,105 @@ export struct ProxyTabView {
     .backgroundColor(ProxyUiColors.card(this.darkMode))
   }
 
+  /**
+   * 本地诊断日志 — collapsed by default; expands on demand to inspect, copy or
+   * clear sanitized local proxy diagnostic events (never uploaded).
+   */
+  @Builder
+  diagnosticsCard() {
+    Column({ space: 0 }) {
+      Row({ space: 8 }) {
+        Text('本地诊断日志')
+          .fontSize(FONT_SECTION)
+          .fontWeight(WEIGHT_SEMI)
+          .fontColor(ProxyUiColors.text(this.darkMode))
+          .maxLines(1)
+        Text(this.diagCount > 0 ? this.diagCount.toString() + ' 条记录' : '暂无记录')
+          .fontSize(FONT_CAPTION)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          .maxLines(1)
+          .textAlign(TextAlign.End)
+          .layoutWeight(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.diagExpanded ? '收起 ▴' : '查看 ▾')
+          .fontSize(FONT_CONTROL)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(ProxyUiColors.primary(this.darkMode))
+      }
+      .width('100%')
+      .height(40)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.diagExpanded = !this.diagExpanded;
+        if (this.diagExpanded) {
+          this.refreshDiagnostics();
+        }
+      })
+
+      if (this.diagExpanded) {
+        Column({ space: 6 }) {
+          Row({ space: 8 }) {
+            Text('仅本地记录脱敏事件与耗时，不含节点/地址/聊天')
+              .fontSize(FONT_CAPTION)
+              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+              .layoutWeight(1)
+              .maxLines(2)
+            Text('刷新')
+              .fontSize(FONT_CONTROL)
+              .fontColor(ProxyUiColors.primary(this.darkMode))
+              .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+              .onClick(() => this.refreshDiagnostics())
+            Text(this.diagCopied ? '已复制' : '复制')
+              .fontSize(FONT_CONTROL)
+              .fontColor(ProxyUiColors.primary(this.darkMode))
+              .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+              .onClick(() => this.copyDiagnostics())
+            Text('清空')
+              .fontSize(FONT_CONTROL)
+              .fontColor(ProxyUiColors.danger(this.darkMode))
+              .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+              .onClick(() => this.clearDiagnostics())
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          if (this.diagLines.length === 0) {
+            Text('暂无代理诊断事件')
+              .fontSize(FONT_CAPTION)
+              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+              .width('100%')
+              .padding({ top: 4, bottom: 4 })
+          } else {
+            Column({ space: 3 }) {
+              ForEach(this.diagLines, (line: string, idx: number) => {
+                Text(line)
+                  .fontSize(10)
+                  .lineHeight(14)
+                  .fontColor(line.indexOf('[ERR]') >= 0
+                    ? ProxyUiColors.danger(this.darkMode)
+                    : ProxyUiColors.textSecondary(this.darkMode))
+                  .width('100%')
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }, (line: string, idx: number) => idx.toString() + ':' + line)
+            }
+            .width('100%')
+            .padding(8)
+            .borderRadius(8)
+            .backgroundColor(ProxyUiColors.neutralSurfaceAlt(this.darkMode))
+          }
+        }
+        .width('100%')
+        .padding({ top: 2, bottom: 10 })
+        .alignItems(HorizontalAlign.Start)
+      }
+    }
+    .width('100%')
+    .padding({ left: 12, right: 12, top: 2, bottom: 2 })
+    .borderRadius(CARD_RADIUS)
+    .backgroundColor(ProxyUiColors.card(this.darkMode))
+  }
+
   build() {
     Column() {
       // ONE vertical scroll container for the whole tab. A single ListItem
@@ -972,6 +1118,9 @@ export struct ProxyTabView {
           // 自动优选巡检 sits between network automation and the node list:
           // collapsed to one line by default, live-tuning when expanded.
           this.autoScheduleCard()
+
+          // 本地诊断日志: collapsed by default, on-demand sanitized events.
+          this.diagnosticsCard()
 
           // NodeExplorerView owns its compact `节点列表` + `仅看可用` top
           // row, so this wrapper deliberately renders no duplicate title.
