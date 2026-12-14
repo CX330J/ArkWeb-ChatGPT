@@ -2518,13 +2518,15 @@ struct WebComponent {
             //   侧边栏滚动依旧不生效，说明它解决的不是这条链路。
             .onGestureRecognizerJudgeBegin((event: BaseGestureEvent, current: GestureRecognizer) => {
               try {
-                const t: number = current.getType();
-                if (t !== GestureControl.GestureType.PAN_GESTURE &&
-                    t !== GestureControl.GestureType.DRAG &&
-                    t !== GestureControl.GestureType.LONG_PRESS_GESTURE) {
+                // 先做零 IPC 的起手区域判断：非左侧栏起手直接放行，
+                // 不必为每次普通点击/顶栏点击调用 current.getType()。
+                if (!this.isSidebarGesture()) {
                   return GestureJudgeResult.CONTINUE;
                 }
-                if (this.isSidebarGesture()) {
+                const t: number = current.getType();
+                if (t === GestureControl.GestureType.PAN_GESTURE ||
+                    t === GestureControl.GestureType.DRAG ||
+                    t === GestureControl.GestureType.LONG_PRESS_GESTURE) {
                   return GestureJudgeResult.REJECT;
                 }
               } catch (err) {

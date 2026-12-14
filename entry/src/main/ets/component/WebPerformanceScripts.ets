@@ -116,11 +116,14 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + '[data-testid*=composer],[id=composer-plus-btn]";'
   // 交互闸门：pointerdown 之后这段时间内不跑 flush（由 CHAT_INPUT_FOCUS_JS
   // 写入 window.__ohosInteractionAt）。
+  // 同时自己被动跟踪触摸/滚动/输入/组合输入：这些期间既不扫描 DOM，
+  // 也不做整文档节点计数（isLarge）。
   + 'var INTERACT_GATE=300;'
-  + 'var typingUntil=0;'
-  + 'function markTyping(){typingUntil=now()+INTERACT_GATE;}'
-  + 'if(d.addEventListener){["beforeinput","input","compositionstart","compositionupdate","compositionend"].forEach(function(type){'
-  + 'd.addEventListener(type,markTyping,{capture:true,passive:true});});}'
+  + 'var busyUntil=0;'
+  + 'function markBusy(){busyUntil=now()+INTERACT_GATE;}'
+  + 'if(d.addEventListener){["beforeinput","input","compositionstart","compositionupdate","compositionend",'
+  + '"touchstart","touchmove","pointerdown","scroll","wheel"].forEach(function(type){'
+  + 'd.addEventListener(type,markBusy,{capture:true,passive:true});});}'
   + 'var host=d.head||d.documentElement;if(!host)return;window.__ohosMeasuredRender=1;'
   + 'var style=d.createElement("style");style.id="ohos-measured-render";'
   // contain-intrinsic-size 用 auto，浏览器会记住上次真实高度，回滚时不会跳。
@@ -171,9 +174,12 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'var sizes=new WeakMap();'
   // 常量集中声明：4ms 是每帧给 DOM 扫描的预算；通用模式的两个触发阈值
   // （高度 10000px 约 12 屏手机 / 节点数 6000）与小块过滤阈值（160px）。
-  + 'var BUDGET=4,GENERAL_MIN_HEIGHT=10000,GENERAL_MIN_NODES=6000,GENERAL_MIN_BLOCK=160;'
+  // GENERAL_MIN_TURNS 是轻量结构提示（main 子节点数 / article 回合数），
+  // GENERAL_FULL_INTERVAL 是轻量提示未命中时整文档节点计数的最小间隔。
+  + 'var BUDGET=4,GENERAL_MIN_HEIGHT=10000,GENERAL_MIN_NODES=6000,GENERAL_MIN_BLOCK=160,'
+  + 'GENERAL_MIN_TURNS=24,GENERAL_FULL_INTERVAL=20000;'
   + 'var queue=[],removed=[],scheduled=0,fullScan=0,budgetStart=0;'
-  + 'var general=false,lastGeneralCheck=-1;'
+  + 'var general=false,lastGeneralCheck=-1,lastFullCount=-1;'
   + 'function now(){return window.performance&&window.performance.now?window.performance.now():Date.now();}'
   // 高度只有在真正变化时才写变量：ResizeObserver 在滚动中也会触发，
   // 无条件写 style 会让每帧都有一次样式失效。
@@ -242,11 +248,24 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(root.hasAttribute(mark))drop(root);'
   + 'var list=root.querySelectorAll("[data-ohos-render-skip]");'
   + 'for(var i=0;i<list.length;i++)drop(list[i]);}'
-  // 大页面判定：节点数不触发布局，随时可查；高度只在 documentEnd 首次检查时读，
-  // 避免在滚动/流式输出期间反复强制布局（那本身就会造成掉帧）。
+  // 大页面判定：
+  //   · 先做轻量结构探测（main 子节点数 / article 回合数），长会话通常直接
+  //     命中，根本不触碰 getElementsByTagName("*")；
+  //   · 高度只在 documentEnd 首次检查时读，避免在滚动/流式输出期间强制布局；
+  //   · 轻量探测未命中时，整文档节点计数也至少间隔 GENERAL_FULL_INTERVAL，
+  //     且调用方（maybeEnableGeneral）保证不在触摸/滚动/输入期间执行。
+  //   · general 一旦开启就短路，不再做任何探测。
+  + 'function cheapLarge(){try{var main=d.querySelector("main");if(!main)return false;'
+  + 'if(main.children&&main.children.length>=GENERAL_MIN_TURNS)return true;'
+  + 'var arts=main.getElementsByTagName("article");'
+  + 'return !!(arts&&arts.length>=GENERAL_MIN_TURNS);}catch(e){return false;}}'
   + 'function isLarge(checkHeight){try{'
-  + 'if(d.getElementsByTagName("*").length>=GENERAL_MIN_NODES)return true;'
-  + 'return checkHeight&&d.documentElement.scrollHeight>=GENERAL_MIN_HEIGHT;}catch(e){return false;}}'
+  + 'if(general)return true;'
+  + 'if(cheapLarge())return true;'
+  + 'if(checkHeight&&d.documentElement.scrollHeight>=GENERAL_MIN_HEIGHT)return true;'
+  + 'var t=now();if(lastFullCount>=0&&t-lastFullCount<GENERAL_FULL_INTERVAL)return false;'
+  + 'lastFullCount=t;'
+  + 'return d.getElementsByTagName("*").length>=GENERAL_MIN_NODES;}catch(e){return false;}}'
   // 【P0-3 / B.5】只扫真正需要减负的容器，不再对整棵文档跑 14 条选择器的
   // querySelectorAll —— 后者在 200 条消息的长会话上是注入时最大的一笔同步开销。
   // 【侧栏已移除】旧实现还扫 nav/aside/[role=navigation]，这正是侧栏行被
@@ -261,9 +280,13 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'var prev=budgetStart;budgetStart=now();scanRoots();budgetStart=prev;'
   + 'if(queue.length)schedule();}'
   + 'function maybeEnableGeneral(checkHeight){if(general)return;'
+  // 触摸/滚动/输入/组合输入期间直接返回（不推进 lastGeneralCheck，
+  // 下次空闲时的 flush 或 boot 再检查）。
+  + 'var t=now();'
+  + 'if(t<busyUntil||window.__ohosInteractionAt&&t-window.__ohosInteractionAt<INTERACT_GATE)return;'
   // -1 是"还没检查过"的哨兵：performance.now() 在快页面上可能小于 2000，
   // 用 0 当哨兵会把首次检查也节流掉，导致通用大页面模式永远不启用。
-  + 'var t=now();if(lastGeneralCheck>=0&&t-lastGeneralCheck<2000)return;lastGeneralCheck=t;'
+  + 'if(lastGeneralCheck>=0&&t-lastGeneralCheck<2000)return;lastGeneralCheck=t;'
   + 'if(isLarge(checkHeight))enableGeneral();}'
   // 【滚动期暂停已移除】旧实现依赖 SCROLL_PERF_JS 在 <html> 上切换
   // data-ohos-scrolling 来推迟 flush。该属性切换本身会让 Blink 重算整棵
@@ -279,7 +302,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 若这里只看 queue/removed，全量扫描会被永久跳过。
   + 'if(!queue.length&&!removed.length&&!fullScan){budgetStart=0;return;}'
   + 'var t=now();'
-  + 'if(t<typingUntil||window.__ohosInteractionAt&&t-window.__ohosInteractionAt<INTERACT_GATE){'
+  + 'if(t<busyUntil||window.__ohosInteractionAt&&t-window.__ohosInteractionAt<INTERACT_GATE){'
   + 'scheduled=1;setTimeout(function(){scheduled=0;schedule();},INTERACT_GATE);return;}'
   + 'budgetStart=now();'
   + 'if(removed.length){var gone=removed;removed=[];'
