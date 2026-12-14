@@ -413,6 +413,27 @@ function cellular() {
     assert.equal(issued, 1);
     assert.equal(samples, 0);
   });
+  await test('only a confirmed automatic stop clears the previous proxy failure', async () => {
+    const { MihomoCore } = require(path.join(root, 'proxy/core/MihomoCore.ets'));
+    const stop = MihomoCore.stop;
+    try {
+      for (const ok of [false, true]) {
+        const m = await managerFixture();
+        m.fail('无法确认代理配置，请重试');
+        MihomoCore.stop = () => ({ ok });
+        let removed = false;
+        m.removeWebProxy = async () => { removed = true; };
+        await m.disableInternal(false);
+        assert.equal(removed, ok);
+        assert.equal(m.state, ok ? ProxyRuntimeState.IDLE : ProxyRuntimeState.ERROR);
+        assert.equal(m.snapshot.mode, ok ? ProxyMode.DIRECT : ProxyMode.CHAINED);
+        assert.equal(m.snapshot.lastError, ok ? '' : 'kernel stop failed');
+        assert.equal(m.lastError, m.snapshot.lastError);
+        assert.equal(m.snapshot.verifiedExitReady, false);
+        m.stopNetworkWatcher();
+      }
+    } finally { MihomoCore.stop = stop; }
+  });
   await test('candidate files and selected route commit together or roll back under rejection, timeout and stop', async () => {
     const io = kit['@kit.CoreFileKit'].fileIo;
     const oldIo = { ...io };

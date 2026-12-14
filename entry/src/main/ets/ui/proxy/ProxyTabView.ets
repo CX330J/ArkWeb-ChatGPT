@@ -517,11 +517,13 @@ export struct ProxyTabView {
     Column({ space: 6 }) {
       // Status line: status pill + mode pill
       Row({ space: 8 }) {
-        StatusPill({
-          text: stateText(this.snapshot.state),
-          dotColor: stateColor(this.snapshot.state, this.darkMode),
-          solid: this.snapshot.state === ProxyRuntimeState.RUNNING
-        })
+        if (this.snapshot.state !== ProxyRuntimeState.IDLE || this.snapshot.mode !== ProxyMode.DIRECT) {
+          StatusPill({
+            text: stateText(this.snapshot.state),
+            dotColor: stateColor(this.snapshot.state, this.darkMode),
+            solid: this.snapshot.state === ProxyRuntimeState.RUNNING
+          })
+        }
         Text(heroModeLabel(this.snapshot.mode, this.snapshot.state,
           this.heroChainedConfigured(), this.landingDisplayName))
           .layoutWeight(1)
@@ -715,7 +717,8 @@ export struct ProxyTabView {
     .padding(10)
     .borderRadius(CARD_RADIUS)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
-    .accessibilityText('代理主控卡片，状态' + stateText(this.snapshot.state)
+    .accessibilityText('代理主控卡片' + (this.snapshot.state === ProxyRuntimeState.IDLE &&
+      this.snapshot.mode === ProxyMode.DIRECT ? '' : '，状态' + stateText(this.snapshot.state))
       + '，模式' + heroModeLabel(this.snapshot.mode, this.snapshot.state,
         this.heroChainedConfigured(), this.landingDisplayName))
   }

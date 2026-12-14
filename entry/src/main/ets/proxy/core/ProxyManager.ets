@@ -2910,6 +2910,9 @@ export class ProxyManagerImpl implements IProxyManager {
       // session — unlink it so the controller secret + node credentials do
       // not linger at rest in the app sandbox.
       removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+      // Only a confirmed teardown supersedes errors from the previous route.
+      this.lastError = '';
+      this.snapshot.lastError = '';
       this.publish(ProxyRuntimeState.IDLE, true);
     } catch (err) {
       if (this.shutDown) {
