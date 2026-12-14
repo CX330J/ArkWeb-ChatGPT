@@ -38,13 +38,163 @@ function decode(bytes: Uint8Array): string {
 
 function getStore(context: common.Context): preferences.Preferences {
   const options: preferences.Options = { name: PREFS_FILE_NAME };
-  return preferences.getPreferencesSync(context, options);
+  try {
+    return preferences.getPreferencesSync(context, options);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+function prefsHas(prefs: preferences.Preferences, key: string): boolean {
+  try {
+    return prefs.hasSync(key);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+function prefsGet(prefs: preferences.Preferences, key: string, defValue: preferences.ValueType): preferences.ValueType {
+  try {
+    return prefs.getSync(key, defValue);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+function prefsPut(prefs: preferences.Preferences, key: string, value: preferences.ValueType): void {
+  try {
+    prefs.putSync(key, value);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+function prefsDelete(prefs: preferences.Preferences, key: string): void {
+  try {
+    prefs.deleteSync(key);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+async function prefsFlush(prefs: preferences.Preferences): Promise<void> {
+  try {
+    await prefs.flush();
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+async function openFile(path: string, mode: number): Promise<fileIo.File> {
+  try {
+    return await fileIo.open(path, mode);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+async function closeFile(file: fileIo.File): Promise<void> {
+  try {
+    await fileIo.close(file);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+async function statFile(fd: number): Promise<fileIo.Stat> {
+  try {
+    return await fileIo.stat(fd);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+async function readFileChunk(fd: number, buffer: ArrayBuffer, length: number): Promise<number> {
+  try {
+    return await fileIo.read(fd, buffer, { length: length });
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+async function writeFileChunk(fd: number, bytes: Uint8Array, length: number): Promise<number> {
+  try {
+    return await fileIo.write(fd, bytes.buffer, { length: length });
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+async function fsyncFile(fd: number): Promise<void> {
+  try {
+    await fileIo.fsync(fd);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+async function renameFile(from: string, to: string): Promise<void> {
+  try {
+    await fileIo.rename(from, to);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    return await fileIo.access(path);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+async function makeDir(path: string): Promise<void> {
+  try {
+    await fileIo.mkdir(path);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+async function removeFile(path: string): Promise<void> {
+  try {
+    await fileIo.unlink(path);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+async function saveDocument(context: common.Context,
+  options: picker.DocumentSaveOptions): Promise<Array<string>> {
+  try {
+    return await new picker.DocumentViewPicker(context).save(options);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+async function selectDocument(context: common.Context,
+  options: picker.DocumentSelectOptions): Promise<Array<string>> {
+  try {
+    return await new picker.DocumentViewPicker(context).select(options);
+  } catch (err) {
+    throw err as Error;
+  }
+}
+
+function createAesGcmCipher(): cryptoFramework.Cipher {
+  try {
+    return cryptoFramework.createCipher('AES256|GCM|NoPadding');
+  } catch (err) {
+    throw err as Error;
+  }
 }
 
 async function readText(path: string, maxBytes: number = MAX_CAPSULE_BYTES): Promise<string> {
-  const file: fileIo.File = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
+  const file: fileIo.File = await openFile(path, fileIo.OpenMode.READ_ONLY);
   try {
-    const stats: fileIo.Stat = await fileIo.stat(file.fd);
+    const stats: fileIo.Stat = await statFile(file.fd);
     if (stats.size < 1 || stats.size > maxBytes) {
       throw new Error('备份或订阅文件为空，或超过 64 MB');
     }
@@ -56,7 +206,7 @@ async function readText(path: string, maxBytes: number = MAX_CAPSULE_BYTES): Pro
     try {
       let offset: number = 0;
       while (offset < stats.size) {
-        const length: number = await fileIo.read(file.fd, chunk, { length: Math.min(chunkSize, stats.size - offset) });
+        const length: number = await readFileChunk(file.fd, chunk, Math.min(chunkSize, stats.size - offset));
         if (length <= 0) {
           throw new Error('文件读取未完成，请重新选择');
         }
@@ -69,7 +219,7 @@ async function readText(path: string, maxBytes: number = MAX_CAPSULE_BYTES): Pro
       chunkBytes.fill(0);
     }
   } finally {
-    await fileIo.close(file);
+    await closeFile(file);
   }
 }
 
@@ -81,23 +231,23 @@ async function writeText(path: string, value: string, sync: boolean): Promise<vo
   const chunk: Uint8Array = new Uint8Array(Math.min(bytes.byteLength, FILE_CHUNK_BYTES));
   try {
     const mode: number = fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC | (sync ? fileIo.OpenMode.CREATE : 0);
-    const file: fileIo.File = await fileIo.open(path, mode);
+    const file: fileIo.File = await openFile(path, mode);
     try {
       let offset: number = 0;
       while (offset < bytes.byteLength) {
         const length: number = Math.min(chunk.byteLength, bytes.byteLength - offset);
         chunk.set(bytes.subarray(offset, offset + length));
-        const written: number = await fileIo.write(file.fd, chunk.buffer, { length: length });
+        const written: number = await writeFileChunk(file.fd, chunk, length);
         if (written <= 0) {
           throw new Error('文件写入未完成');
         }
         offset += written;
       }
       if (sync) {
-        await fileIo.fsync(file.fd);
+        await fsyncFile(file.fd);
       }
     } finally {
-      await fileIo.close(file);
+      await closeFile(file);
     }
   } finally {
     bytes.fill(0);
@@ -110,7 +260,7 @@ async function writeAtomic(path: string, value: string): Promise<void> {
   let committed: boolean = false;
   try {
     await writeText(temporary, value, true);
-    await fileIo.rename(temporary, path);
+    await renameFile(temporary, path);
     committed = true;
   } finally {
     if (!committed) {
@@ -134,9 +284,13 @@ async function deriveKey(password: string, salt: Uint8Array): Promise<cryptoFram
     const key: cryptoFramework.DataBlob = await cryptoFramework.createKdf('PBKDF2|SHA256').generateSecret(params);
     try {
       return await cryptoFramework.createSymKeyGenerator('AES256').convertKey(key);
+    } catch (err) {
+      throw err as Error;
     } finally {
       key.data.fill(0);
     }
+  } catch (err) {
+    throw err as Error;
   } finally {
     bytes.fill(0);
   }
@@ -168,7 +322,7 @@ export async function decryptCapsuleSnapshot(raw: string, password: string): Pro
   }
   const split: number = contents.byteLength - TAG_BYTES;
   const key: cryptoFramework.SymKey = await deriveKey(password, salt);
-  const cipher: cryptoFramework.Cipher = cryptoFramework.createCipher('AES256|GCM|NoPadding');
+  const cipher: cryptoFramework.Cipher = createAesGcmCipher();
   let clear: cryptoFramework.DataBlob;
   try {
     await cipher.init(cryptoFramework.CryptoMode.DECRYPT_MODE, key, gcmParams(iv, contents.subarray(split)));
@@ -222,8 +376,8 @@ async function capture(context: common.Context): Promise<CapsuleSnapshot> {
   const settings: Array<CapsuleSetting> = [];
   for (const field of CAPSULE_FIELDS) {
     let value: CapsuleValue = null;
-    if (prefs.hasSync(field.key)) {
-      const saved: preferences.ValueType = prefs.getSync(field.key, '');
+    if (prefsHas(prefs, field.key)) {
+      const saved: preferences.ValueType = prefsGet(prefs, field.key, '');
       if (typeof saved === 'string' || typeof saved === 'number' || typeof saved === 'boolean') {
         value = saved;
       } else {
@@ -232,8 +386,8 @@ async function capture(context: common.Context): Promise<CapsuleSnapshot> {
     }
     settings.push({ id: field.id, value: value });
   }
-  const registryJson: preferences.ValueType = prefs.getSync(KEY_REGISTRY, '[]');
-  const active: preferences.ValueType = prefs.getSync(KEY_ACTIVE_ID, '');
+  const registryJson: preferences.ValueType = prefsGet(prefs, KEY_REGISTRY, '[]');
+  const active: preferences.ValueType = prefsGet(prefs, KEY_ACTIVE_ID, '');
   if (typeof registryJson !== 'string' || typeof active !== 'string') {
     throw invalidCapsule();
   }
@@ -261,7 +415,7 @@ async function capture(context: common.Context): Promise<CapsuleSnapshot> {
       throw new Error('备份超过 64 MB');
     }
     const file: string = context.filesDir + '/' + SUB_DIR + '/' + record.id + '.yaml';
-    const yaml: string | null = await fileIo.access(file) ? await readText(file, remainingBytes) : null;
+    const yaml: string | null = await fileExists(file) ? await readText(file, remainingBytes) : null;
     if (yaml !== null) {
       remainingBytes -= capsuleTextByteLength(yaml);
     }
@@ -282,7 +436,7 @@ export async function exportCapsule(context: common.Context): Promise<boolean> {
   const exportFile: CapsuleEnvelope = { format: CAPSULE_FORMAT, version: CAPSULE_VERSION, snapshot: snapshot };
   const options: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
   options.newFileNames = ['ArkWeb-代理-' + new Date().toISOString().slice(0, 10) + CAPSULE_EXTENSION];
-  const files: Array<string> = await new picker.DocumentViewPicker(context).save(options);
+  const files: Array<string> = await saveDocument(context, options);
   if (files.length === 0) {
     return false;
   }
@@ -294,7 +448,7 @@ export async function openCapsule(context: common.Context): Promise<CapsuleImpor
   const options: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
   options.maxSelectNumber = 1;
   options.fileSuffixFilters = ['ArkWeb 备份|' + CAPSULE_EXTENSION];
-  const files: Array<string> = await new picker.DocumentViewPicker(context).select(options);
+  const files: Array<string> = await selectDocument(context, options);
   if (files.length === 0) {
     return null;
   }
@@ -344,14 +498,14 @@ export async function scheduleCapsuleRestore(context: common.Context, snapshot: 
 
 export async function applyPendingCapsuleRestore(context: common.Context): Promise<void> {
   const journal: string = context.filesDir + PENDING_RESTORE;
-  if (!await fileIo.access(journal)) {
+  if (!await fileExists(journal)) {
     return;
   }
   const archived: CapsuleSnapshot = JSON.parse(await readText(journal));
   const snapshot: CapsuleSnapshot = readCapsuleSnapshot(archived, true);
   const dir: string = context.filesDir + '/' + SUB_DIR;
-  if (snapshot.subscriptions.length > 0 && !await fileIo.access(dir)) {
-    await fileIo.mkdir(dir);
+  if (snapshot.subscriptions.length > 0 && !await fileExists(dir)) {
+    await makeDir(dir);
   }
   const registry: Array<CapsuleSubscription> = [];
   for (const copy of snapshot.subscriptions) {
@@ -360,11 +514,11 @@ export async function applyPendingCapsuleRestore(context: common.Context): Promi
     const parsed: string = base + '.parsed.json';
     if (copy.yaml !== null) {
       await writeAtomic(yaml, copy.yaml);
-    } else if (await fileIo.access(yaml)) {
-      await fileIo.unlink(yaml);
+    } else if (await fileExists(yaml)) {
+      await removeFile(yaml);
     }
-    if (await fileIo.access(parsed)) {
-      await fileIo.unlink(parsed);
+    if (await fileExists(parsed)) {
+      await removeFile(parsed);
     }
     registry.push(copy.record);
   }
@@ -373,13 +527,13 @@ export async function applyPendingCapsuleRestore(context: common.Context): Promi
     const setting: CapsuleSetting | undefined =
       snapshot.settings.find((item: CapsuleSetting): boolean => item.id === field.id);
     if (setting && setting.value !== null) {
-      prefs.putSync(field.key, setting.value);
+      prefsPut(prefs, field.key, setting.value);
     } else {
-      prefs.deleteSync(field.key);
+      prefsDelete(prefs, field.key);
     }
   }
-  prefs.putSync(KEY_REGISTRY, JSON.stringify(registry));
-  prefs.putSync(KEY_ACTIVE_ID, snapshot.activeSubscription);
-  await prefs.flush();
-  await fileIo.unlink(journal);
+  prefsPut(prefs, KEY_REGISTRY, JSON.stringify(registry));
+  prefsPut(prefs, KEY_ACTIVE_ID, snapshot.activeSubscription);
+  await prefsFlush(prefs);
+  await removeFile(journal);
 }

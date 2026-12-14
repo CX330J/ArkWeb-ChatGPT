@@ -5,7 +5,7 @@ import { ProxyMode, ScreeningPhase, ProxyRuntimeState as CapsuleProxyState } fro
 import { CAPSULE_SETTINGS_OPEN_KEY } from '../ui/hub/CapsuleBackupPanel';
 import { webview } from '@kit.ArkWeb';
 import { BusinessError, pasteboard, deviceInfo, emitter } from '@kit.BasicServicesKit';
-import { window, promptAction } from '@kit.ArkUI';
+import { window } from '@kit.ArkUI';
 import { common, Want } from '@kit.AbilityKit';
 import { resourceManager } from '@kit.LocalizationKit';
 import { DownloadConfirmDialog } from '../component/DownloadConfirmDialog'
@@ -1304,6 +1304,14 @@ struct WebComponent {
     return getPalette(this.sysIsDark);
   }
 
+  private showToast(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message });
+    } catch (err) {
+      console.error('showToast异常:', JSON.stringify(err));
+    }
+  }
+
   /** 网页加载状态统一入口：更新本页投影并同步给 coordinator（捕获/通知用）。 */
   private refreshWebLoadState(isLoading: boolean, hasError: boolean, description?: string): void {
     let canGoBack: boolean = false;
@@ -1782,12 +1790,12 @@ struct WebComponent {
           if (result === SaveButtonOnClickResult.SUCCESS) {
             const success = await this.saveNetworkImageToGallery(this.menuState.imageUrl);
             if (success) {
-              promptAction.showToast({ message: '已保存至相册！' });
+              this.showToast('已保存至相册！');
             } else {
-              promptAction.showToast({ message: '保存失败，请重试' });
+              this.showToast('保存失败，请重试');
             }
           } else {
-            promptAction.showToast({ message: '授权失败' });
+            this.showToast('授权失败');
           }
         })
     }
@@ -1855,11 +1863,11 @@ struct WebComponent {
         console.info('系统浏览器打开成功: ' + JSON.stringify(data));
       }).catch((err: BusinessError) => {
         console.error('系统浏览器打开失败: ' + err.code + ', ' + err.message);
-        promptAction.showToast({ message: '打开系统浏览器失败' });
+        this.showToast('打开系统浏览器失败');
       });
     } catch (error) {
       console.error('系统浏览器打开异常:', JSON.stringify(error));
-      promptAction.showToast({ message: '打开系统浏览器失败' });
+      this.showToast('打开系统浏览器失败');
     }
   }
 
@@ -1875,12 +1883,12 @@ struct WebComponent {
             console.info('拉起拨号界面成功');
           } else {
             console.error('拉起拨号界面失败: ' + JSON.stringify(err));
-            promptAction.showToast({ message: '拉起拨号界面失败' });
+            this.showToast('拉起拨号界面失败');
           }
         });
       } catch (error) {
         console.error('拨号异常:', JSON.stringify(error));
-        promptAction.showToast({ message: '拉起拨号界面失败' });
+        this.showToast('拉起拨号界面失败');
       }
       return;
     }
@@ -1901,11 +1909,11 @@ struct WebComponent {
         console.info('外链拉起成功: ' + scheme);
       }).catch((err: BusinessError) => {
         console.error('外链拉起失败: ' + scheme + ' ' + err.code + ', ' + err.message);
-        promptAction.showToast({ message: scheme === SCHEME_MAILTO ? '拉起邮件应用失败，请检查是否安装邮件应用' : '拉起外部应用失败' });
+        this.showToast(scheme === SCHEME_MAILTO ? '拉起邮件应用失败，请检查是否安装邮件应用' : '拉起外部应用失败');
       });
     } catch (error) {
       console.error('外链拉起异常:', JSON.stringify(error));
-      promptAction.showToast({ message: '拉起外部应用失败' });
+      this.showToast('拉起外部应用失败');
     }
   }
 
@@ -2034,19 +2042,35 @@ struct WebComponent {
     if (this.dismissCapsuleSettings()) { return true; }
     if (this.hubVisible) { this.hubVisible = false; return true; }
     if (this.oauthVisible) {
-      if (this.popupController !== undefined && this.popupController.accessBackward()) {
-        this.popupController.backward();
-      } else { this.oauthVisible = false; }
+      let wentBack: boolean = false;
+      if (this.popupController !== undefined) {
+        try {
+          if (this.popupController.accessBackward()) {
+            this.popupController.backward();
+            wentBack = true;
+          }
+        } catch (err) {
+          console.error('OAuth 返回失败:', JSON.stringify(err));
+        }
+      }
+      if (!wentBack) {
+        this.oauthVisible = false;
+      }
       return true;
     }
     if (this.showMenu) { this.hideMenu(); return true; }
     if (this.dismissWebOverlay()) { return true; }
-    if (this.webAttached && this.controller.accessStep(-1)) {
-      this.controller.backward();
-      return true
-    } else {
-      return false
+    if (this.webAttached) {
+      try {
+        if (this.controller.accessStep(-1)) {
+          this.controller.backward();
+          return true
+        }
+      } catch (err) {
+        console.error('网页返回失败:', JSON.stringify(err));
+      }
     }
+    return false
   }
 
   // 加载本地错误页（Agent B 提供 rawfile/web_error.html）
