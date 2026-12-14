@@ -28,10 +28,10 @@ interface MigratedSubscription {
 /** Copy the old registry without downloading, deleting caches or exposing URLs. */
 export async function migrateLegacySubscriptions(context: common.Context,
   vault: ISecureVault): Promise<number> {
-  const target: preferences.Preferences = preferences.getPreferencesSync(context, { name: 'arkweb_chatgpt_prefs' });
-  const existing = target.getSync('chatgpt.subs.registry', '[]');
-  if (typeof existing !== 'string') { return 0; }
   try {
+    const target: preferences.Preferences = preferences.getPreferencesSync(context, { name: 'arkweb_chatgpt_prefs' });
+    const existing = target.getSync('chatgpt.subs.registry', '[]');
+    if (typeof existing !== 'string') { return 0; }
     const current: Array<MigratedSubscription> = JSON.parse(existing);
     if (!Array.isArray(current) || current.length > 0) { return 0; }
     if (target.getSync('chatgpt.subs.legacy_migrated_v1', false) === true) { return 0; }

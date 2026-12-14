@@ -512,6 +512,33 @@ export abstract class IAbstractDownloadHandler {
     }
   }
 
+  /** 打开文件，异常统一抛出 Error（满足 ArkTS 异常检查，调用方负责清理 fd） */
+  private async openFile(path: string, mode: number): Promise<fileIo.File> {
+    try {
+      return await fileIo.open(path, mode)
+    } catch (err) {
+      throw err as Error
+    }
+  }
+
+  /** 读取分块，异常统一抛出 Error */
+  private async readChunk(fd: number, buffer: ArrayBuffer): Promise<number> {
+    try {
+      return await fileIo.read(fd, buffer)
+    } catch (err) {
+      throw err as Error
+    }
+  }
+
+  /** 写入分块，异常统一抛出 Error */
+  private async writeChunk(fd: number, buffer: ArrayBuffer): Promise<number> {
+    try {
+      return await fileIo.write(fd, buffer)
+    } catch (err) {
+      throw err as Error
+    }
+  }
+
   /**
    * 复制文件内容
    *
@@ -526,22 +553,22 @@ export abstract class IAbstractDownloadHandler {
     let sourceFd: fileIo.File | null = null
     let destFd: fileIo.File | null = null
     try {
-      sourceFd = await fileIo.open(sourcePath, fileIo.OpenMode.READ_ONLY)
-      destFd = await fileIo.open(destPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC)
+      sourceFd = await this.openFile(sourcePath, fileIo.OpenMode.READ_ONLY)
+      destFd = await this.openFile(destPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC)
 
       let finished: boolean = false
       while (!finished) {
         const chunk: ArrayBuffer = new ArrayBuffer(COPY_CHUNK_SIZE)
-        const readLen: number = await fileIo.read(sourceFd.fd, chunk)
+        const readLen: number = await this.readChunk(sourceFd.fd, chunk)
         if (readLen <= 0) {
           finished = true
           break
         }
         // 只写实际读到的字节，避免把 buffer 尾部零字节写进目标文件
         if (readLen >= COPY_CHUNK_SIZE) {
-          await fileIo.write(destFd.fd, chunk)
+          await this.writeChunk(destFd.fd, chunk)
         } else {
-          await fileIo.write(destFd.fd, chunk.slice(0, readLen))
+          await this.writeChunk(destFd.fd, chunk.slice(0, readLen))
         }
       }
     } finally {

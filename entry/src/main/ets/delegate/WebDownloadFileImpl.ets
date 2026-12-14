@@ -46,6 +46,15 @@ export class WebDownloadFileHelper extends IAbstractDownloadHandler {
     WebDownloadFileHelper.dialogVisible = visible
   }
 
+  /** Toast 兜底：showToast 可能抛异常，失败仅记录日志，不影响下载状态流转 */
+  private static showToast(message: string): void {
+    try {
+      promptAction.showToast({ message: message })
+    } catch (err) {
+      console.error(`WebDownloadFileHelper showToast 异常: ${JSON.stringify(err)}`)
+    }
+  }
+
   /**
    * 静态下载启动方法（保持旧调用方式可用）
    *
@@ -105,7 +114,7 @@ export class WebDownloadFileHelper extends IAbstractDownloadHandler {
     this.postState(DownloadState.SUCCESS)
     this.cleanupDownloadSession()
     WebDownloadFileHelper.closeDownloadPopUpWindow()
-    promptAction.showToast({ message: '文件保存成功' })
+    WebDownloadFileHelper.showToast('文件保存成功')
   }
 
   protected handleDownloadFailure(message: string): void {
@@ -114,7 +123,7 @@ export class WebDownloadFileHelper extends IAbstractDownloadHandler {
     WebDownloadFileHelper.closeDownloadPopUpWindow()
     // 用户主动取消保存时已经把提示交给 cancel 流程，避免连续两条 toast
     if (message !== '已取消保存') {
-      promptAction.showToast({ message })
+      WebDownloadFileHelper.showToast(message)
     }
   }
 
@@ -134,7 +143,7 @@ export class WebDownloadFileHelper extends IAbstractDownloadHandler {
     // 取消后状态回落到 IDLE，避免 UI 停在"下载中"
     EmitterUtil.post<number>(EventIdConstants.DOWNLOAD_STATE_EVENT_ID, DownloadState.IDLE as number)
     WebDownloadFileHelper.closeDownloadPopUpWindow()
-    promptAction.showToast({ message: cancelled ? '下载已取消' : '已关闭下载' })
+    WebDownloadFileHelper.showToast(cancelled ? '下载已取消' : '已关闭下载')
   }
 
   /** 供外部查询是否有待确认的下载项（弹窗据此决定按钮是否可点） */
