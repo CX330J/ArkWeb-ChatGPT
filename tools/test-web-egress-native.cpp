@@ -1,11 +1,16 @@
 // Loopback-only integration tests. No account, internet or proxy credentials.
 #include "web_egress_gate.h"
+#include "web_egress_gate_test.h"
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <atomic>
+#include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -51,11 +56,45 @@ bool Send(int fd, const std::string &text)
     return send(fd, text.data(), text.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(text.size());
 }
 
+bool SendAll(int fd, const char *data, size_t length)
+{
+    size_t sent = 0;
+    while (sent < length) {
+        const ssize_t count = send(fd, data + sent, length - sent, MSG_NOSIGNAL);
+        if (count > 0) {
+            sent += static_cast<size_t>(count);
+        } else if (count < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ReceiveExact(int fd, char *data, size_t length)
+{
+    size_t received = 0;
+    while (received < length) {
+        const ssize_t count = recv(fd, data + received, length - received, 0);
+        if (count > 0) {
+            received += static_cast<size_t>(count);
+        } else if (count < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct FixtureServer {
     int port = 0;
     std::atomic<int> accepted{0};
+    std::atomic<bool> releaseReset{false};
+    std::atomic<bool> resetIssued{false};
     // Lives until test process exits, like the production gate owner.
-    explicit FixtureServer(bool proxy)
+    explicit FixtureServer(bool proxy, bool resetAfterHandshake = false)
     {
         const int listener = socket(AF_INET, SOCK_STREAM, 0);
         sockaddr_in addr{};
@@ -67,14 +106,14 @@ struct FixtureServer {
             getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &size) == 0,
             "fixture listener");
         port = ntohs(addr.sin_port);
-        std::thread([this, listener, proxy]() {
+        std::thread([this, listener, proxy, resetAfterHandshake]() {
             while (true) {
                 const int client = accept(listener, nullptr, nullptr);
                 if (client < 0) {
                     continue;
                 }
                 accepted++;
-                std::thread([client, proxy]() {
+                std::thread([this, client, proxy, resetAfterHandshake]() {
                     if (proxy) {
                         std::string header;
                         while (header.find("\r\n\r\n") == std::string::npos) {
@@ -86,6 +125,19 @@ struct FixtureServer {
                             header += part;
                         }
                         if (!Send(client, "HTTP/1.1 200 Connection Established\r\n\r\n")) {
+                            close(client);
+                            return;
+                        }
+                        if (resetAfterHandshake) {
+                            const int receiveBuffer = 4096;
+                            setsockopt(client, SOL_SOCKET, SO_RCVBUF, &receiveBuffer,
+                                sizeof(receiveBuffer));
+                            while (!releaseReset.load()) {
+                                usleep(1000);
+                            }
+                            linger reset{1, 0};
+                            resetIssued = setsockopt(client, SOL_SOCKET, SO_LINGER, &reset,
+                                sizeof(reset)) == 0;
                             close(client);
                             return;
                         }
@@ -120,6 +172,19 @@ int Tunnel(int gate, const std::string &authority)
 
 int main()
 {
+    const int optionProbe = socket(AF_INET, SOCK_STREAM, 0);
+    Require(optionProbe >= 0 && muse::testing::ConfigureGateSocketForTest(optionProbe),
+        "shared gate socket configuration succeeds");
+    int noDelay = 0;
+    socklen_t noDelaySize = sizeof(noDelay);
+    const int statusFlags = fcntl(optionProbe, F_GETFL, 0);
+    const int descriptorFlags = fcntl(optionProbe, F_GETFD, 0);
+    Require(getsockopt(optionProbe, IPPROTO_TCP, TCP_NODELAY, &noDelay, &noDelaySize) == 0 &&
+        noDelay == 1 && (statusFlags & O_NONBLOCK) != 0 &&
+        (descriptorFlags & FD_CLOEXEC) != 0,
+        "gate sockets enable TCP_NODELAY and nonblocking close-on-exec");
+    close(optionProbe);
+
     FixtureServer *echo = new FixtureServer(false);
     FixtureServer *proxy = new FixtureServer(true);
     const int gate = muse::EnsureWebEgressGate();
@@ -128,8 +193,55 @@ int main()
     Require(Tunnel(gate, authority) < 0 && echo->accepted == 0, "starts blocked");
     Require(!muse::OpenWebEgressGate(0, 0), "unknown direct network fails closed");
     Require(muse::OpenWebEgressGate(0, 1), "open intentional direct");
+    int constrained[2] = {-1, -1};
+    Require(socketpair(AF_UNIX, SOCK_STREAM, 0, constrained) == 0,
+        "create constrained send-loop test sockets");
+    const int smallSendBuffer = 4096;
+    const int senderFlags = fcntl(constrained[0], F_GETFL, 0);
+    Require(setsockopt(constrained[0], SOL_SOCKET, SO_SNDBUF, &smallSendBuffer,
+        sizeof(smallSendBuffer)) == 0 && senderFlags >= 0 &&
+        fcntl(constrained[0], F_SETFL, senderFlags | O_NONBLOCK) == 0,
+        "constrain nonblocking sender buffer");
+    std::string pressuredPayload(2 * 1024 * 1024, 'p');
+    std::string pressuredReceived(pressuredPayload.size(), '\0');
+    std::thread pressuredReader([&] {
+        size_t received = 0;
+        while (received < pressuredReceived.size()) {
+            const size_t chunk = std::min<size_t>(16384, pressuredReceived.size() - received);
+            if (!ReceiveExact(constrained[1], pressuredReceived.data() + received, chunk)) {
+                return;
+            }
+            received += chunk;
+            usleep(500);
+        }
+    });
+    const bool pressuredSent = muse::testing::SendAllForTest(constrained[0],
+        pressuredPayload.data(), pressuredPayload.size());
+    pressuredReader.join();
+    close(constrained[0]);
+    close(constrained[1]);
+    Require(pressuredSent && pressuredReceived == pressuredPayload,
+        "production send loop completes a large write through constrained socket backpressure");
     int client = Tunnel(gate, authority);
     Require(client >= 0 && Send(client, "direct") && Read(client) == "direct", "direct CONNECT relay");
+    close(client);
+    client = Tunnel(gate, authority);
+    std::string payload(4 * 1024 * 1024, 'x');
+    std::string received(payload.size(), '\0');
+    std::atomic<bool> payloadSent{false};
+    std::thread sender([&] {
+        payloadSent = SendAll(client, payload.data(), payload.size());
+    });
+    const bool payloadReceived = ReceiveExact(client, received.data(), received.size());
+    if (!payloadReceived) {
+        shutdown(client, SHUT_RDWR);
+    }
+    sender.join();
+    Require(payloadReceived && payloadSent.load() && received == payload,
+        "large stream survives partial socket writes without truncation");
+    close(client);
+    client = Tunnel(gate, authority);
+    Require(client >= 0, "reopen direct tunnel for handoff verification");
     muse::BlockWebEgressGate(true);
     Require(Read(client).empty(), "handoff cuts the previously established stream");
     close(client);
@@ -190,6 +302,30 @@ int main()
     Require(Tunnel(gate, "127.0.0.1:bad") < 0 && Tunnel(gate, "user@127.0.0.1:443") < 0,
         "malformed authority rejected");
 
+    FixtureServer *resetProxy = new FixtureServer(true, true);
+    muse::BlockWebEgressGate();
+    Require(muse::OpenWebEgressGate(resetProxy->port, 0), "open reset-test proxy");
+    const int resetClient = Tunnel(gate, "reset-target.invalid:443");
+    Require(resetClient >= 0, "reset-test proxy establishes a tunnel before closing");
+    std::string resetPayload(8 * 1024 * 1024, 'r');
+    std::thread resetSender([&] { SendAll(resetClient, resetPayload.data(), resetPayload.size()); });
+    usleep(100000);
+    resetProxy->releaseReset = true;
+    resetSender.join();
+    pollfd resetPoll{resetClient, POLLIN, 0};
+    const int resetResult = poll(&resetPoll, 1, 5000);
+    char resetByte = 0;
+    const ssize_t resetRead = resetResult > 0 ? recv(resetClient, &resetByte, sizeof(resetByte), 0) : -1;
+    Require(resetProxy->resetIssued.load() && resetResult > 0 && resetRead == 0,
+        "upstream peer reset is observed as a closed relay client socket");
+    close(resetClient);
+    muse::BlockWebEgressGate();
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct route after upstream reset");
+    client = Tunnel(gate, authority);
+    Require(client >= 0 && Send(client, "alive") && Read(client) == "alive",
+        "upstream reset does not SIGPIPE the native process");
+    close(client);
+
     // Bounded-stack relay workers: all 64 concurrent tunnels must run
     // independently, the cap must reject overflow, and capacity must recover.
     muse::BlockWebEgressGate();
@@ -235,6 +371,19 @@ int main()
         }
     }
     Require(recovered, "relay capacity recovers after concurrent tunnels close");
+
+#ifdef MUSE_WEB_EGRESS_IDLE_TIMEOUT_MS
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct for idle timeout check");
+    const int idle = Tunnel(gate, authority);
+    Require(idle >= 0, "idle timeout test tunnel opens");
+    pollfd idlePoll{idle, POLLIN, 0};
+    const int idleResult = poll(&idlePoll, 1, MUSE_WEB_EGRESS_IDLE_TIMEOUT_MS + 3000);
+    char eofByte = 0;
+    Require(idleResult > 0 && recv(idle, &eofByte, sizeof(eofByte), 0) == 0,
+        "inactive relay tunnel closes at its configured idle deadline");
+    close(idle);
+#endif
+
     std::cout << "Native loopback gate tests passed." << std::endl;
     return 0;
 }

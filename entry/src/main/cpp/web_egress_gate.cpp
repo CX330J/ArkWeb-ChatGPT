@@ -1,9 +1,13 @@
 #include "web_egress_gate.h"
+#ifndef MUSE_OHOS_NETWORK_BINDING
+#include "web_egress_gate_test.h"
+#endif
 
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -38,6 +42,12 @@ constexpr int IO_SLICE_MS = 1000;
 constexpr int CONNECT_TIMEOUT_MS = 10000;
 constexpr int HANDOFF_WAIT_MS = 12000;
 constexpr int SEND_TIMEOUT_MS = 30000;
+#ifndef MUSE_WEB_EGRESS_IDLE_TIMEOUT_MS
+// Keep quiet streams alive while bounding black-holed tunnel resources.
+#define MUSE_WEB_EGRESS_IDLE_TIMEOUT_MS 300000
+#endif
+constexpr int RELAY_IDLE_TIMEOUT_MS = MUSE_WEB_EGRESS_IDLE_TIMEOUT_MS;
+static_assert(RELAY_IDLE_TIMEOUT_MS > 0, "relay idle timeout must be positive");
 
 struct Route {
     uint64_t epoch = 0;
@@ -139,8 +149,10 @@ void TraceIo(const Route &route, IoStage stage, int code)
 
 bool ConfigureSocket(int fd)
 {
+    const int noDelay = 1;
     const int flags = fcntl(fd, F_GETFL, 0);
-    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 &&
+    return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay)) == 0 &&
+        flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 &&
         fcntl(fd, F_SETFD, FD_CLOEXEC) == 0;
 }
 
@@ -168,7 +180,12 @@ bool Wait(int fd, short events, const Route &route, int64_t deadline)
             return false;
         }
         if (result > 0) {
-            return (pending.revents & events) != 0;
+            if ((pending.revents & events) != 0) {
+                return true;
+            }
+            if ((pending.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                return false;
+            }
         }
     }
     return false;
@@ -433,17 +450,32 @@ void Relay(int client, int upstream, const Route &route)
 {
     char buffer[16384];
     bool observedReply = false;
+    int64_t idleDeadline = NowMs() + RELAY_IDLE_TIMEOUT_MS;
     while (Current(route)) {
+        const int64_t remaining = idleDeadline - NowMs();
+        if (remaining <= 0) {
+            return;
+        }
         pollfd pending[2] = {{client, POLLIN, 0}, {upstream, POLLIN, 0}};
-        const int count = poll(pending, 2, -1);
+        const int timeout = static_cast<int>(remaining < INT_MAX ? remaining : INT_MAX);
+        const int count = poll(pending, 2, timeout);
         if (count < 0 && errno != EINTR) {
+            return;
+        }
+        if (count == 0) {
             return;
         }
         for (size_t i = 0; i < 2 && count > 0; i++) {
             if ((pending[i].revents & POLLIN) != 0) {
                 const ssize_t read = recv(pending[i].fd, buffer, sizeof(buffer), 0);
-                if (read <= 0 || !SendAll(pending[1 - i].fd, buffer,
-                    static_cast<size_t>(read), route)) {
+                if (read < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                    continue;
+                }
+                if (read <= 0) {
+                    return;
+                }
+                idleDeadline = NowMs() + RELAY_IDLE_TIMEOUT_MS;
+                if (!SendAll(pending[1 - i].fd, buffer, static_cast<size_t>(read), route)) {
                     return;
                 }
                 if (i == 1 && !observedReply) {
@@ -624,6 +656,27 @@ void PauseWatchdog()
     }
 }
 } // namespace
+
+#ifndef MUSE_OHOS_NETWORK_BINDING
+bool testing::ConfigureGateSocketForTest(int fd)
+{
+    return ConfigureSocket(fd);
+}
+
+bool testing::SendAllForTest(int fd, const char *bytes, size_t length)
+{
+    Gate &gate = State();
+    Route route;
+    {
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        route = gate.route;
+        if (!CurrentLocked(gate, route)) {
+            return false;
+        }
+    }
+    return SendAll(fd, bytes, length, route);
+}
+#endif
 
 int EnsureWebEgressGate()
 {
