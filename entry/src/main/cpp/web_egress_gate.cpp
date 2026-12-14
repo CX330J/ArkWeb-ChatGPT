@@ -414,7 +414,7 @@ void Relay(int client, int upstream, const Route &route)
     bool observedReply = false;
     while (Current(route)) {
         pollfd pending[2] = {{client, POLLIN, 0}, {upstream, POLLIN, 0}};
-        const int count = poll(pending, 2, IO_SLICE_MS);
+        const int count = poll(pending, 2, -1);
         if (count < 0 && errno != EINTR) {
             return;
         }
@@ -489,7 +489,7 @@ void AcceptLoop(int listener)
 {
     while (true) {
         pollfd pending{listener, POLLIN, 0};
-        if (poll(&pending, 1, 1000) <= 0) {
+        if (poll(&pending, 1, -1) <= 0) {
             continue;
         }
         Gate &gate = State();
