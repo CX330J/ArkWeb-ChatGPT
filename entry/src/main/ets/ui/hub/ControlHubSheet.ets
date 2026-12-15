@@ -297,7 +297,7 @@ export struct ControlHubSheet {
    * tab stays mounted under `Visibility.None`, so scroll state and unsaved
    * drafts survive every later switch.
    */
-  @State private visitedAccounts: boolean = true;
+  @State private visitedAccounts: boolean = false;
   @State private visitedProxy: boolean = false;
   @State private visitedAdvanced: boolean = false;
 
@@ -426,9 +426,13 @@ export struct ControlHubSheet {
     return this.isDark ? SEGMENT_SHADOW_DARK : SEGMENT_SHADOW_LIGHT;
   }
 
+  private measuredReady(): boolean {
+    return this.segmentTrackInnerWidthVp > 0;
+  }
+
   /** Exact thumb width: one third of the measured inner track. */
   private segmentThumbWidth(): Length {
-    if (this.segmentTrackInnerWidthVp > 0) {
+    if (this.measuredReady()) {
       return this.segmentTrackInnerWidthVp / HUB_TAB_COUNT;
     }
     return SEGMENT_THUMB_FALLBACK_WIDTH;
@@ -441,7 +445,7 @@ export struct ControlHubSheet {
    * the switch is visually seamless.
    */
   private segmentThumbPosition(): Position {
-    if (this.segmentTrackInnerWidthVp > 0) {
+    if (this.measuredReady()) {
       return SEGMENT_THUMB_ORIGIN;
     }
     const fallback: Position = {
@@ -453,7 +457,7 @@ export struct ControlHubSheet {
 
   /** Exact vp glide distance: activeIndex * (innerWidth / 3). */
   private segmentThumbTranslateX(): number {
-    if (this.segmentTrackInnerWidthVp > 0) {
+    if (this.measuredReady()) {
       return hubTabIndex(this.currentTab) * (this.segmentTrackInnerWidthVp / HUB_TAB_COUNT);
     }
     return 0;
@@ -806,6 +810,22 @@ export struct ControlHubSheet {
     .accessibilityText(labelText)
   }
 
+  private selectTab(tab: HubTab): void {
+    if (tab === this.currentTab) {
+      return;
+    }
+    // Before measurement the percent anchor already targets the selected
+    // cell. Only animate a glide between two measured vp offsets.
+    if (!this.measuredReady()) {
+      this.currentTab = tab;
+      return;
+    }
+    animateAt120Hz(this.getUIContext(), TAB_SWITCH_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.currentTab = tab;
+      });
+  }
+
   /**
    * One fully transparent label cell. It carries NO background, NO shadow,
    * NO clickEffect and NO responseRegion, so a press can never paint a second
@@ -827,16 +847,7 @@ export struct ControlHubSheet {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .onClick(() => {
-      if (tab === this.currentTab) {
-        return;
-      }
-      // The @Link flips synchronously inside animateTo, so the new tab body
-      // repaints on the tap frame; the 120 Hz range only smooths the ONE
-      // thumb's translate glide (no per-cell background/shadow interpolation).
-      animateAt120Hz(this.getUIContext(), TAB_SWITCH_ANIM_MS,
-        curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-          this.currentTab = tab;
-        });
+      this.selectTab(tab);
     })
     .accessibilityText('切换到' + labelText)
   }

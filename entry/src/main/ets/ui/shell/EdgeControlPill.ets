@@ -556,12 +556,20 @@ export struct EdgeControlPill {
   private autoCollapseTimer: number = -1;
   private imeBooster: DisplaySync120HzBooster | null = null;
   private imeWasVisible: boolean = false;
+  private disposed: boolean = true;
+  private lifecycleEpoch: number = 0;
 
   aboutToAppear(): void {
+    this.disposed = false;
+    this.lifecycleEpoch++;
+    this.imeWasVisible = this.imeHeightVp() > 0;
     this.restorePersistedPosition();
   }
 
   aboutToDisappear(): void {
+    this.disposed = true;
+    this.lifecycleEpoch++;
+    this.imeWasVisible = false;
     this.clearAutoCollapse();
     this.imeBooster?.dispose();
     this.imeBooster = null;
@@ -625,6 +633,10 @@ export struct EdgeControlPill {
    * and the persisted yRatio are never touched here.
    */
   private onImeHeightChanged(): void {
+    if (this.disposed) {
+      return;
+    }
+    const epoch: number = this.lifecycleEpoch;
     const visible: boolean = this.imeHeightVp() > 0;
     if (visible !== this.imeWasVisible) {
       this.imeWasVisible = visible;
@@ -642,7 +654,13 @@ export struct EdgeControlPill {
       curve: Curve.EaseOut,
       expectedFrameRateRange: FRAME_RATE_120HZ
     }, () => {
-      this.displayTopVp = this.renderedTop(this.fabTopVp);
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
+        return;
+      }
+      const nextDisplayTop: number = this.renderedTop(this.fabTopVp);
+      if (nextDisplayTop !== this.displayTopVp) {
+        this.displayTopVp = nextDisplayTop;
+      }
     });
   }
 
