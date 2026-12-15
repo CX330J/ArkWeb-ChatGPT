@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -174,10 +175,18 @@ void CloseSocket(int fd)
 
 bool Wait(int fd, short events, const Route &route, int64_t deadline)
 {
-    while (Current(route) && NowMs() < deadline) {
+    while (Current(route)) {
+        const int64_t remaining = deadline - NowMs();
+        if (remaining <= 0) {
+            return false;
+        }
         pollfd pending{fd, events, 0};
-        const int result = poll(&pending, 1, IO_SLICE_MS);
-        if (result < 0 && errno != EINTR) {
+        const int timeout = static_cast<int>(std::min<int64_t>(remaining, IO_SLICE_MS));
+        const int result = poll(&pending, 1, timeout);
+        if (result < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             return false;
         }
         if (result > 0) {
@@ -221,11 +230,79 @@ bool SendAll(int fd, const char *bytes, size_t length, const Route &route)
     return true;
 }
 
+int ConnectAddress(const sockaddr *address, socklen_t length, const Route &route, int64_t deadline,
+    int protocol = IPPROTO_TCP)
+{
+    const int fd = socket(address->sa_family, SOCK_STREAM, protocol);
+    if (fd < 0) {
+        return -1;
+    }
+    if (!ConfigureSocket(fd)) {
+        close(fd);
+        return -1;
+    }
+#ifdef MUSE_OHOS_NETWORK_BINDING
+    if (route.upstreamPort == 0) {
+        NetConn_NetHandle network{route.directNetworkId};
+        // A failed/disappeared approved Wi-Fi network never falls back
+        // to the new default cellular route, even before the JS callback.
+        const int bindResult = OH_NetConn_BindSocket(fd, &network);
+        if (bindResult != 0) {
+            TraceIo(route, IoStage::BIND, bindResult);
+            close(fd);
+            return -1;
+        }
+    }
+#endif
+    int result = -1;
+    int error = 0;
+    {
+        Gate &gate = State();
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        if (CurrentLocked(gate, route)) {
+            gate.sockets.insert(fd);
+            // Nonblocking connect cannot cross a completed barrier.
+            result = connect(fd, address, length);
+            error = errno;
+        }
+    }
+    if (result < 0 && error == EINPROGRESS && Wait(fd, POLLOUT, route, deadline)) {
+        socklen_t size = sizeof(error);
+        result = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size);
+        if (result == 0 && error != 0) {
+            result = -1;
+        }
+    }
+    if (result == 0 && Current(route)) {
+        return fd;
+    }
+    TraceIo(route, IoStage::CONNECT, error == EINPROGRESS ? ETIMEDOUT : error);
+    CloseSocket(fd);
+    return -1;
+}
+
 int Connect(const std::string &host, int port, const Route &route)
 {
     if (!Current(route)) {
         return -1;
     }
+    sockaddr_in ipv4{};
+    if (inet_pton(AF_INET, host.c_str(), &ipv4.sin_addr) == 1) {
+        ipv4.sin_family = AF_INET;
+        ipv4.sin_port = htons(port);
+        return ConnectAddress(reinterpret_cast<const sockaddr *>(&ipv4), sizeof(ipv4), route,
+            NowMs() + CONNECT_TIMEOUT_MS);
+    }
+    sockaddr_in6 ipv6{};
+    const bool bracketed = host.size() >= 2 && host.front() == '[' && host.back() == ']';
+    const std::string unbracketed = bracketed ? host.substr(1, host.size() - 2) : std::string();
+    if (inet_pton(AF_INET6, bracketed ? unbracketed.c_str() : host.c_str(), &ipv6.sin6_addr) == 1) {
+        ipv6.sin6_family = AF_INET6;
+        ipv6.sin6_port = htons(port);
+        return ConnectAddress(reinterpret_cast<const sockaddr *>(&ipv6), sizeof(ipv6), route,
+            NowMs() + CONNECT_TIMEOUT_MS);
+    }
+
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -252,56 +329,15 @@ int Connect(const std::string &host, int port, const Route &route)
         return -1;
     }
     int connected = -1;
-    const int64_t deadline = NowMs() + CONNECT_TIMEOUT_MS;
-    for (addrinfo *address = addresses; address != nullptr && Current(route) &&
-        NowMs() < deadline; address = address->ai_next) {
-        const int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
-        if (fd < 0) {
-            continue;
-        }
-        if (!ConfigureSocket(fd)) {
-            close(fd);
-            continue;
-        }
-#ifdef MUSE_OHOS_NETWORK_BINDING
-        if (route.upstreamPort == 0) {
-            NetConn_NetHandle network{route.directNetworkId};
-            // A failed/disappeared approved Wi-Fi network never falls back
-            // to the new default cellular route, even before the JS callback.
-            const int bindResult = OH_NetConn_BindSocket(fd, &network);
-            if (bindResult != 0) {
-                TraceIo(route, IoStage::BIND, bindResult);
-                close(fd);
-                continue;
+    // DNS can outlive its route. Discard stale results before opening any socket.
+    if (Current(route)) {
+        const int64_t deadline = NowMs() + CONNECT_TIMEOUT_MS;
+        for (const addrinfo *address = addresses; address && NowMs() < deadline; address = address->ai_next) {
+            connected = ConnectAddress(address->ai_addr, address->ai_addrlen, route, deadline, address->ai_protocol);
+            if (connected >= 0 || !Current(route)) {
+                break;
             }
         }
-#endif
-        int result = -1;
-        int error = 0;
-        {
-            Gate &gate = State();
-            std::lock_guard<std::mutex> lock(gate.mutex);
-            if (CurrentLocked(gate, route)) {
-                gate.sockets.insert(fd);
-                // Nonblocking connect cannot cross a completed barrier.
-                result = connect(fd, address->ai_addr, address->ai_addrlen);
-                error = errno;
-            }
-        }
-        if (result < 0 && error == EINPROGRESS &&
-            Wait(fd, POLLOUT, route, deadline)) {
-            socklen_t size = sizeof(error);
-            result = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size);
-            if (result == 0 && error != 0) {
-                result = -1;
-            }
-        }
-        if (result == 0 && Current(route)) {
-            connected = fd;
-            break;
-        }
-        TraceIo(route, IoStage::CONNECT, error == EINPROGRESS ? ETIMEDOUT : error);
-        CloseSocket(fd);
     }
 #ifdef MUSE_OHOS_NETWORK_BINDING
     if (route.upstreamPort == 0) {
@@ -763,24 +799,37 @@ void *PauseWatchdogThreadMain(void *)
 } // namespace
 
 #ifndef MUSE_OHOS_NETWORK_BINDING
-bool testing::ConfigureGateSocketForTest(int fd)
+namespace testing {
+bool ConfigureGateSocketForTest(int fd)
 {
     return ConfigureSocket(fd);
 }
 
-bool testing::SendAllForTest(int fd, const char *bytes, size_t length)
+static Route SnapshotRoute()
 {
     Gate &gate = State();
-    Route route;
-    {
-        std::lock_guard<std::mutex> lock(gate.mutex);
-        route = gate.route;
-        if (!CurrentLocked(gate, route)) {
-            return false;
-        }
-    }
-    return SendAll(fd, bytes, length, route);
+    std::lock_guard<std::mutex> lock(gate.mutex);
+    return gate.route;
 }
+
+bool SendAllForTest(int fd, const char *bytes, size_t length)
+{
+    const Route route = SnapshotRoute();
+    return route.upstreamPort >= 0 && SendAll(fd, bytes, length, route);
+}
+
+bool WaitForTest(int fd, int timeoutMs)
+{
+    return Wait(fd, POLLIN, SnapshotRoute(), NowMs() + timeoutMs);
+}
+
+bool ConnectForTest(const std::string &host, int port)
+{
+    const int fd = Connect(host, port, SnapshotRoute());
+    CloseSocket(fd);
+    return fd >= 0;
+}
+} // namespace testing
 #endif
 
 int EnsureWebEgressGate()

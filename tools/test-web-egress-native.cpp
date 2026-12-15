@@ -3,6 +3,7 @@
 #include "web_egress_gate_test.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
@@ -19,11 +20,54 @@
 #include <thread>
 #include <vector>
 
+namespace muse::testing {
+bool WaitForTest(int fd, int timeoutMs);
+bool ConnectForTest(const std::string &host, int port);
+}
+
+#ifdef MUSE_WEB_EGRESS_TEST_DNS
+// Link with -Wl,--wrap=getaddrinfo,--wrap=freeaddrinfo,--wrap=socket. Keep all lookups local.
+std::atomic<int> lookups{0};
+std::atomic<int> freedResults{0};
+thread_local int socketsCreated = 0;
+extern "C" int __real_socket(int, int, int);
+extern "C" int __wrap_socket(int family, int type, int protocol)
+{
+    ++socketsCreated;
+    return __real_socket(family, type, protocol);
+}
+
+extern "C" int __real_getaddrinfo(const char *, const char *, const addrinfo *, addrinfo **);
+extern "C" int __wrap_getaddrinfo(const char *host, const char *service, const addrinfo *hints, addrinfo **result)
+{
+    ++lookups;
+    const std::string name(host);
+    if (name != "echo.test" && name != "stale.test") {
+        return EAI_NONAME;
+    }
+    const int status = __real_getaddrinfo("127.0.0.1", service, hints, result);
+    if (name == "stale.test") {
+        muse::BlockWebEgressGate();
+    }
+    return status;
+}
+
+extern "C" void __real_freeaddrinfo(addrinfo *);
+extern "C" void __wrap_freeaddrinfo(addrinfo *result)
+{
+    ++freedResults;
+    __real_freeaddrinfo(result);
+}
+#endif
+
 #ifdef MUSE_WEB_EGRESS_TEST_FAULTS
 // Linux-only fault injection. Link with -Wl,--wrap=pthread_create,--wrap=poll,--wrap=accept.
 std::atomic<int> failCreateAt{0};
 std::atomic<int> pollFailure{0};
 std::atomic<bool> exhaustDescriptors{false};
+thread_local int interruptedFd = -1;
+thread_local int firstTimeout = -1;
+thread_local int retryTimeout = -1;
 extern "C" int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 extern "C" int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
     void *(*entry)(void *), void *arg)
@@ -37,6 +81,16 @@ extern "C" int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *at
 extern "C" int __real_poll(pollfd *, nfds_t, int);
 extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout)
 {
+    if (count == 1 && interruptedFd >= 0 && fds[0].fd == interruptedFd) {
+        if (firstTimeout < 0) {
+            firstTimeout = timeout;
+            usleep(40000);
+            errno = EINTR;
+            return -1;
+        }
+        retryTimeout = timeout;
+        interruptedFd = -1;
+    }
     if (count == 1 && timeout == -1 && pollFailure != 0) {
         fds[0].revents = static_cast<short>(pollFailure.exchange(0));
         return 1;
@@ -224,6 +278,78 @@ int Tunnel(int gate, const std::string &authority)
     }
     return client;
 }
+
+void TestWaitDeadline()
+{
+    int pair[2];
+    Require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "create quiet wait sockets");
+#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
+    interruptedFd = pair[0];
+#endif
+    const auto start = std::chrono::steady_clock::now();
+    const bool ready = muse::testing::WaitForTest(pair[0], 150);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    Require(!ready && elapsed >= std::chrono::milliseconds(140) && elapsed < std::chrono::milliseconds(450),
+        "150 ms wait expires without a one-second poll overshoot");
+#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
+    Require(firstTimeout > 0 && firstTimeout <= 150 && retryTimeout > 0 && retryTimeout <= firstTimeout - 35,
+        "EINTR retries with only the remaining poll budget");
+#endif
+    Require(Send(pair[1], "x") && !muse::testing::WaitForTest(pair[0], 0) &&
+        muse::testing::WaitForTest(pair[0], 150), "expired wait skips even a ready socket");
+    close(pair[0]);
+    close(pair[1]);
+}
+
+int ListenLoopback(sockaddr *address, socklen_t size)
+{
+    const int listener = socket(address->sa_family, SOCK_STREAM, 0);
+    Require(listener >= 0 && bind(listener, address, size) == 0 && listen(listener, 4) == 0 &&
+        getsockname(listener, address, &size) == 0, "numeric loopback listener");
+    return listener;
+}
+
+void TestNumericAddresses(int gate, int echoPort, int proxyPort)
+{
+    sockaddr_in alternative{};
+    alternative.sin_family = AF_INET;
+    alternative.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
+    const int ipv4 = ListenLoopback(reinterpret_cast<sockaddr *>(&alternative), sizeof(alternative));
+    Require(muse::testing::ConnectForTest("127.0.0.2", ntohs(alternative.sin_port)),
+        "numeric IPv4 fast path is independent of the proxy address");
+    close(ipv4);
+
+    sockaddr_in6 address{};
+    address.sin6_family = AF_INET6;
+    address.sin6_addr = in6addr_loopback;
+    const int listener = ListenLoopback(reinterpret_cast<sockaddr *>(&address), sizeof(address));
+    const int port = ntohs(address.sin6_port);
+    Require(muse::testing::ConnectForTest("127.0.0.1", echoPort) &&
+        muse::testing::ConnectForTest("::1", port) && muse::testing::ConnectForTest("[::1]", port),
+        "numeric IPv4, bare IPv6 and bracketed IPv6 connect directly");
+    const int direct = Tunnel(gate, "[::1]:" + std::to_string(port));
+    Require(direct >= 0, "IPv6 CONNECT reaches the loopback listener");
+    close(direct);
+    close(listener);
+
+    Require(muse::OpenWebEgressGate(proxyPort, 0), "open loopback proxy for numeric upstream");
+    const int proxied = Tunnel(gate, "origin.invalid:443");
+    Require(proxied >= 0 && Send(proxied, "proxy") && Read(proxied) == "proxy",
+        "loopback proxy relays without resolving the origin");
+    close(proxied);
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct after numeric upstream");
+#ifdef MUSE_WEB_EGRESS_TEST_DNS
+    Require(lookups == 0 && freedResults == 0, "numeric targets and proxy upstream bypass getaddrinfo");
+    const int before = socketsCreated;
+    Require(muse::testing::ConnectForTest("echo.test", echoPort) && lookups == 1 && freedResults == 1 &&
+        socketsCreated == before + 1,
+        "hostname lookup still connects and releases its result");
+    Require(!muse::testing::ConnectForTest("stale.test", echoPort) && lookups == 2 && freedResults == 2 &&
+        socketsCreated == before + 1,
+        "route cut during DNS frees the stale result without opening a socket");
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct after stale DNS result");
+#endif
+}
 }
 
 int main()
@@ -265,6 +391,8 @@ int main()
     Require(Tunnel(gate, authority) < 0 && echo->accepted == 0, "starts blocked");
     Require(!muse::OpenWebEgressGate(0, 0), "unknown direct network fails closed");
     Require(muse::OpenWebEgressGate(0, 1), "open intentional direct");
+    TestWaitDeadline();
+    TestNumericAddresses(gate, echo->port, proxy->port);
 #ifdef MUSE_WEB_EGRESS_TEST_FAULTS
     const auto start = std::chrono::steady_clock::now();
     exhaustDescriptors = true;
