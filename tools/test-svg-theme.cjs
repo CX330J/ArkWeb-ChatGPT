@@ -78,7 +78,7 @@ async function main() {
 
   const checks = async function () {
     const results = [];
-    const tick = () => new Promise(resolve => setTimeout(resolve, 20));
+    const tick = () => new Promise(resolve => setTimeout(resolve, 80));
     const check = (pass, name, actual, expected) => {
       results.push({ name, pass: !!pass, ...(actual === undefined ? {} : { actual, expected }) });
     };
@@ -127,17 +127,17 @@ async function main() {
     const added = holder.querySelector('use');
     equal(added.nextElementSibling?.getAttribute('data-ohos-inline'), 'two',
       'original / newly inserted nested icon renders');
-    equal(fullScans, 1, 'original / own SVG repair causes no extra document scan');
+    equal(fullScans, 0, 'original / added SVG repair never scans the document');
     const icon = document.querySelector('#icon');
     icon.setAttribute('href', './icons.svg#two');
     await tick();
     await tick();
     equal(copy('icon')?.getAttribute('data-ohos-inline'), 'two', 'original / href change updates icon');
     equal(originalQuery('#initial [data-ohos-inline]').length, 1, 'original / href replaces old copy');
-    equal(fullScans, 2, 'original / href change scans once');
+    equal(fullScans, 0, 'original / href change re-materializes without scanning');
     added.remove();
     await tick();
-    equal(fullScans, 2, 'original / removing an icon does not rescan');
+    equal(fullScans, 0, 'original / removing an icon does not rescan');
     window.eval(window.productionScript);
     equal(originalQuery('#ohos-svg-evenodd').length, 1, 'original / reinjection remains idempotent');
 
@@ -223,6 +223,7 @@ async function main() {
   };
 
   const setup = `
+window.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 16);
 window.fixtureFetchCalls = [];
 window.fetch = async function(url) {
   window.fixtureFetchCalls.push(String(url));

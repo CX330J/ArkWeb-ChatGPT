@@ -18,7 +18,7 @@ vm.runInNewContext(ts.transpileModule(source, {
 const script = mod.exports.SVG_EVENODD_FIX_JS;
 new vm.Script(script);
 const checks = async function () {
-  const tick = () => new Promise(resolve => setTimeout(resolve, 20));
+  const tick = () => new Promise(resolve => setTimeout(resolve, 80));
   const check = (condition, label) => {
     if (!condition) throw Error(label);
     passed.push(label);
@@ -57,20 +57,21 @@ const checks = async function () {
   await tick(); await tick();
   const added = holder.querySelector('use');
   check(added.nextElementSibling?.getAttribute('data-ohos-inline') === 'two', 'new nested external icon renders');
-  check(fullScans === 1, 'repairing its own SVG does not schedule another document scan');
+  check(fullScans === 0, 'repairing an added icon never schedules a document scan');
   icon.setAttribute('href', '/icons.svg#two');
   await tick(); await tick();
   check(inline()?.getAttribute('data-ohos-inline') === 'two', 'href change updates the icon');
   check(document.querySelectorAll('#initial [data-ohos-inline]').length === 1, 'href change replaces the old copy');
-  check(fullScans === 2, 'href change scans once');
+  check(fullScans === 0, 'href change re-materializes without rescanning the document');
   added.remove();
   await tick();
-  check(fullScans === 2, 'removing an icon does not rescan remaining icons');
+  check(fullScans === 0, 'removing an icon does not rescan remaining icons');
   window.eval(window.productionScript);
   check(document.querySelectorAll('#ohos-svg-evenodd').length === 1, 'reinjection remains idempotent');
   return { passed, fullScans, streamedParagraphs: 2000 };
 };
 const setup = `
+window.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 16);
 window.fetch = async () => ({ text: async () => '<svg><symbol id="one" viewBox="0 0 10 10"><path fill-rule="evenodd" d="M0 0h10v10z"/></symbol><symbol id="two" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M0 0h20v20z"/></symbol></svg>' });
 window.productionScript = ${JSON.stringify(script)};
 window.eval(window.productionScript);

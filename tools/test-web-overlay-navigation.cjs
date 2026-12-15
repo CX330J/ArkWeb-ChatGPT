@@ -77,7 +77,7 @@ assert.equal(page.dismissWebOverlay(), false); assert.deepEqual(page.calls, []);
 console.log('PASS native Back priorities, normal history/exit and stale/error/disposed guards');
 
 const checks = async function () {
-  const tick = () => new Promise(resolve => setTimeout(resolve, 100));
+  const tick = () => new Promise(resolve => setTimeout(resolve, 200));
   const passed = [];
   const check = (condition, label) => {
     if (!condition) throw Error(label);
@@ -163,6 +163,16 @@ const checks = async function () {
     'production native Back closes the signed-in sidebar without navigating webpage history');
   check(window.reports.at(-1) === false && window.__ohosDismissWebOverlay() === false,
     'signed-in dismissal clears state and the next Back has no webpage overlay');
+  trigger.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+  trigger.setAttribute('aria-label', 'Hide Sidebar');
+  trigger.setAttribute('aria-expanded', 'true');
+  document.body.appendChild(panel);
+  await Promise.resolve();
+  check(window.nativePage.onBackPress() === true && panelClicks === 2 && headerClicks === 0 &&
+    window.nativeHistorySteps === historySteps && !panel.isConnected,
+    'native Back reaches the newly mounted drawer before deferred scans or geometry reports');
+  await tick();
+  check(!window.nativePage.webOverlayOpen, 'early native dismissal cancels stale opening state');
   trigger.setAttribute('aria-label', 'Hide Sidebar');
   trigger.setAttribute('aria-expanded', 'true'); await tick();
   check(window.reports.at(-1) === true, 'English signed-in hide label is recognized on the same tracked button');
@@ -189,7 +199,7 @@ const checks = async function () {
   composer.onclick = () => { composerClicks++; setComposer('false', 'closed'); };
   check(window.reports.at(-1) === false && window.__ohosDismissWebOverlay() === false,
     'closed resident composer and unrelated expanded controls never consume Back');
-  setComposer('true', 'open'); await tick();
+  setComposer('true', 'open'); await Promise.resolve();
   check(window.reports.at(-1) === true && !composer.matches(':popover-open'),
     'resident signed-in add-context trigger reports opening without a popover or DOM mount');
   const attachmentUrl = location.href, attachmentHistory = window.nativeHistorySteps;
@@ -295,6 +305,6 @@ const found = run.stdout.match(/<pre id="result">([^<]+)<\/pre>/);
 assert.ok(found, 'browser returned a result');
 const result = JSON.parse(found[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
 assert.ok(!result.error, JSON.stringify(result));
-assert.equal(result.passed.length, 44, 'all browser checks completed');
+assert.equal(result.passed.length, 46, 'all browser checks completed');
 console.log(JSON.stringify(result));
 console.log('PASS production overlay discovery, actual Popover API and incremental streaming filter');

@@ -109,7 +109,7 @@ window.ohosBridge = { onWebOverlayState(open) { window.reports.push(open); } };
 window.eval(${JSON.stringify(overlay.WEB_OVERLAY_NAVIGATION_JS)});
 window.addEventListener('load', async () => {
   const check = (condition, label) => { if (!condition) throw Error(label); };
-  const tick = () => new Promise(resolve => setTimeout(resolve, 45));
+  const tick = () => new Promise(resolve => setTimeout(resolve, 200));
   try {
     await tick();
     let geometryReads = 0;

@@ -98,7 +98,7 @@ const fixture = `<!doctype html><html><head></head><body>
         await wait(60);
         check(window.reports.at(-1) === true, 'message-area popover is observed while open');
         nestedPopover.remove();
-        await wait(60);
+        await wait(200);
         check(window.reports.at(-1) === false,
           'removing an active popover inside a skipped message subtree clears retained overlay state');
 
