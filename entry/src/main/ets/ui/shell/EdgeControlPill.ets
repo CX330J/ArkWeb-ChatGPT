@@ -32,12 +32,10 @@ import { ProxyMode, ProxyRuntimeState } from '../../contracts/ProxyContracts';
 import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
   Palette,
-  FONT_BADGE,
-  FONT_CAPTION,
-  FONT_CONTROL,
-  WEIGHT_BOLD,
-  WEIGHT_SEMI,
   getPalette,
+  BUTTON_COMPACT,
+  BADGE,
+  WEIGHT_MEDIUM,
   proxyStateLabel
 } from '../theme/DesignTokens';
 
@@ -70,13 +68,13 @@ const PILL_TEXT_COL_MIN_VP: number = 34;
 const PILL_TEXT_COL_MAX_VP: number = 72;
 /** Safety slack added to the measured label width (vp). */
 const PILL_LABEL_SLACK_VP: number = 4;
-/** Glyph advance for CJK / full-width characters at FONT_CONTROL (12fp) (vp). */
+/** Glyph advance for CJK / full-width characters at 12fp (vp). */
 const PILL_CJK_ADVANCE_VP: number = 12.5;
-/** Glyph advance for CJK / full-width characters at FONT_CAPTION (11fp) (vp). */
+/** Glyph advance for CJK / full-width characters at 11fp (vp). */
 const PILL_CJK_ADVANCE_SMALL_VP: number = 11.5;
 /** Glyph advance for narrow ASCII (space, '.', '·', '-', i, l, 1, I) (vp). */
 const PILL_NARROW_ADVANCE_VP: number = 4.5;
-/** Glyph advance for the remaining ASCII / digits at FONT_CONTROL (12fp) (vp). */
+/** Glyph advance for the remaining ASCII / digits at 12fp (vp). */
 const PILL_ASCII_ADVANCE_VP: number = 7.5;
 /** Mode subtitle row: state dot + gap before the subtitle text (vp). */
 const PILL_SUBTITLE_DOT_VP: number = 5;
@@ -225,8 +223,8 @@ function measurePillLineWidthVp(text: string, cjkAdvanceVp: number): number {
 /**
  * Content-fitted width of the name/mode text column (vp).
  *
- * The column must fit BOTH the FONT_CONTROL (12fp) name line and the
- * FONT_CAPTION (11fp) subtitle row (`dot + gap + mode`); the wider of the two
+ * The column must fit BOTH the 12fp name line and the
+ * 11fp subtitle row (`dot + gap + mode`); the wider of the two
  * wins, clamped to a legible minimum and a bounded maximum so a long custom
  * rename can never bloat the capsule. This is what removes the old hardcoded 84vp slot: "GPT 1" +
  * "链式" only needs ~43vp, so the capsule hugs its label instead of leaving
@@ -823,9 +821,8 @@ export struct EdgeControlPill {
   private badgeCircle() {
     Stack({ alignContent: Alignment.Center }) {
       Text(this.activeProfileBadge)
-        // Badge glyph tier: 11fp stays cleanly proportional to the 26vp circle.
-        .fontSize(FONT_BADGE)
-        .fontWeight(WEIGHT_BOLD)
+        .fontSize(BADGE)
+        .fontWeight(WEIGHT_MEDIUM)
         // Ink follows the badge fill so ANY accent stays AA.
         .fontColor(readableForegroundOn(this.activeProfileAccent))
         .maxLines(1)
@@ -880,9 +877,8 @@ export struct EdgeControlPill {
   @Builder
   private wallChevron() {
     Text(this.dockSide === PILL_SIDE_LEFT ? '❮' : '❯')
-      // Compact control tier — matches the name line it sits beside.
-      .fontSize(FONT_CONTROL)
-      .fontWeight(WEIGHT_BOLD)
+      .fontSize(BUTTON_COMPACT)
+      .fontWeight(WEIGHT_MEDIUM)
       .fontColor(this.palette().textMuted)
       .maxLines(1)
   }
@@ -897,9 +893,8 @@ export struct EdgeControlPill {
     Column() {
       Text(formatPillLabel(this.activeProfileBadge, this.activeProfileName,
         this.isIncognito))
-        // Expanded capsule primary name = compact control tier (12fp).
-        .fontSize(FONT_CONTROL)
-        .fontWeight(WEIGHT_SEMI)
+        .fontSize(BUTTON_COMPACT)
+        .fontWeight(WEIGHT_MEDIUM)
         .lineHeight(16)
         .fontColor(this.palette().textPrimary)
         .maxLines(1)
@@ -914,7 +909,8 @@ export struct EdgeControlPill {
           .fill(pillRingColor(this.proxyState, this.proxyMode,
             this.verifiedExitReady, this.networkTransitionPending))
         Text(pillModeSubtitle(this.proxyMode))
-          .fontSize(FONT_CAPTION)
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
           .lineHeight(14)
           .fontColor(this.palette().textSecondary)
           .maxLines(1)
@@ -1006,7 +1002,7 @@ export struct EdgeControlPill {
       color: this.palette().border
     })
     .shadow({
-      radius: 10,
+      radius: 8,
       color: this.isDark ? '#66000000' : '#1F000000',
       offsetX: this.dockSide === PILL_SIDE_LEFT ? 2 : -2,
       offsetY: 2

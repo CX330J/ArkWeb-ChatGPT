@@ -41,13 +41,27 @@ import {
   UiWifiSsidRule
 } from './ProxyUiModels';
 import {
+  SPACE_XS,
+  SPACE_SM,
+  SPACE_MD,
+  SPACE_LG,
   CARD_RADIUS,
-  FONT_BADGE,
-  FONT_BODY_SM,
-  FONT_CAPTION,
-  FONT_CONTROL,
-  FONT_SECTION,
-  FONT_TITLE,
+  CARD_BORDER,
+  CARD_PADDING,
+  CARD_GAP,
+  TITLE_SECTION,
+  TITLE_ROW,
+  BUTTON_PRIMARY,
+  BUTTON_COMPACT,
+  CAPTION,
+  BADGE,
+  BUTTON_PRIMARY_HEIGHT,
+  BUTTON_PRIMARY_RADIUS,
+  BUTTON_COMPACT_HEIGHT,
+  BUTTON_COMPACT_RADIUS,
+  PRIMARY_INSETS,
+  COMPACT_INSETS,
+  WEIGHT_REGULAR,
   WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
@@ -312,6 +326,7 @@ interface HeroCardModel {
   running: boolean;
   canToggle: boolean;
   toggleLabel: string;
+  toggleInk: string;
   autoSelectLabel: string;
   autoSelectAccessibility: string;
   batchLabel: string;
@@ -541,6 +556,7 @@ export struct ProxyTabView {
       canToggle: snapshot.state !== ProxyRuntimeState.STARTING
         && snapshot.state !== ProxyRuntimeState.STOPPING,
       toggleLabel: running ? '关闭代理' : '开启代理',
+      toggleInk: running ? readableForegroundOn(ProxyUiColors.danger(dark)) : '#FFFFFF',
       autoSelectLabel: this.autoSelecting ? '选优中' : '自动选优',
       autoSelectAccessibility: this.autoSelecting ? '正在自动选优' : '自动选优',
       batchLabel: this.batchTesting ? '测速中' : '测速',
@@ -571,8 +587,8 @@ export struct ProxyTabView {
         Text(model.modeText)
           .layoutWeight(1)
           .textAlign(TextAlign.End)
-          .fontSize(FONT_CONTROL)
-          .fontWeight(FontWeight.Medium)
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .borderRadius(8)
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
@@ -587,10 +603,8 @@ export struct ProxyTabView {
       // strip: the CN ROM paints a raw 🇹🇼 pair as a blank gap, so composite
       // names like `203.0.113.7 | example-airport | 🇹🇼 V-TW 01` must not leave one.
       Text(model.nodeText)
-        // Hero card primary title tier (16fp semibold).
-        .fontSize(FONT_TITLE)
+        .fontSize(TITLE_SECTION)
         .fontWeight(WEIGHT_SEMI)
-        .lineHeight(21)
         .fontColor(ProxyUiColors.text(this.darkMode))
         .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -599,26 +613,25 @@ export struct ProxyTabView {
       // Latency + traffic counters
       Row({ space: 8 }) {
         Text(model.delayText)
-          // Delay badge tier (11fp).
-          .fontSize(FONT_BADGE)
-          .fontWeight(FontWeight.Medium)
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(model.delayInk)
           .backgroundColor(model.delayBackground)
           .borderRadius(8)
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
           .maxLines(1)
 
-        Blank()
-
         Text(model.trafficText)
-          // Traffic counter tier (11fp caption).
-          .fontSize(FONT_CAPTION)
+          .layoutWeight(1)
+          .textAlign(TextAlign.End)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(model.connectionsText)
-          // Connection counter tier (11fp caption).
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textTertiary(this.darkMode))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -632,18 +645,17 @@ export struct ProxyTabView {
         ErrorBanner({ message: model.errorMessage })
       }
 
-      // Actions: three equal-width buttons, zero clipping on narrow phones
-      Row({ space: 8 }) {
+      // Reserve more width for the power label and its larger insets.
+      Row({ space: SPACE_XS }) {
         Button({ type: ButtonType.Normal, stateEffect: true }) {
-          Row({ space: 4 }) {
+          Row({ space: 3 }) {
             SymbolGlyph($r('sys.symbol.power'))
-              .fontSize(FONT_CONTROL)
-              .fontColor(['#FFFFFF'])
+              .fontSize(BUTTON_PRIMARY)
+              .fontColor([model.toggleInk])
             Text(model.toggleLabel)
-              // Control CTA tier (12fp) — balanced single-line at 320-360vp.
-              .fontSize(FONT_CONTROL)
-              .fontWeight(WEIGHT_SEMI)
-              .fontColor('#FFFFFF')
+              .fontSize(BUTTON_PRIMARY)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(model.toggleInk)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
@@ -653,27 +665,22 @@ export struct ProxyTabView {
         .backgroundColor(model.running
           ? ProxyUiColors.danger(this.darkMode)
           : ProxyUiColors.chipSelected(this.darkMode))
-        .borderRadius(8)
-        .height(34)
-        .layoutWeight(1)
-        // Zero horizontal padding: the three labels must never clip on a
-        // 320-360vp phone.
-        .padding({ left: 0, right: 0 })
+        .layoutWeight(10)
         .enabled(model.canToggle)
-        // 34vp visual, 36vp minimum touch band; press feedback on touch-down.
-        .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+        .height(BUTTON_PRIMARY_HEIGHT)
+        .borderRadius(BUTTON_PRIMARY_RADIUS)
+        .padding(PRIMARY_INSETS)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .accessibilityText(model.toggleLabel)
         .onClick(() => this.onToggleProxy())
 
         Button({ type: ButtonType.Normal, stateEffect: true }) {
-          Row({ space: 4 }) {
+          Row({ space: 3 }) {
             SymbolGlyph($r('sys.symbol.wand_and_stars'))
-              .fontSize(FONT_CONTROL)
+              .fontSize(BUTTON_COMPACT)
               .fontColor([ProxyUiColors.primary(this.darkMode)])
             Text(model.autoSelectLabel)
-              // Control CTA tier (12fp).
-              .fontSize(FONT_CONTROL)
+              .fontSize(BUTTON_COMPACT)
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(ProxyUiColors.primary(this.darkMode))
               .maxLines(1)
@@ -683,26 +690,25 @@ export struct ProxyTabView {
           .justifyContent(FlexAlign.Center)
         }
         .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-        .borderRadius(8)
-        .height(34)
-        .layoutWeight(1)
-        .padding({ left: 0, right: 0 })
+        .layoutWeight(8)
         // Never run two selection passes at once.
         .enabled(model.canAutoSelect)
         .stateEffect(true)
-        .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+        .height(BUTTON_COMPACT_HEIGHT)
+        .borderRadius(BUTTON_COMPACT_RADIUS)
+        .padding(COMPACT_INSETS)
+        .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .accessibilityText(model.autoSelectAccessibility)
         .onClick(() => this.onSmartSelect())
 
         Button({ type: ButtonType.Normal, stateEffect: true }) {
-          Row({ space: 4 }) {
+          Row({ space: 3 }) {
             SymbolGlyph($r('sys.symbol.stopwatch'))
-              .fontSize(FONT_CONTROL)
+              .fontSize(BUTTON_COMPACT)
               .fontColor([ProxyUiColors.primary(this.darkMode)])
             Text(model.batchLabel)
-              // Control CTA tier (12fp).
-              .fontSize(FONT_CONTROL)
+              .fontSize(BUTTON_COMPACT)
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(ProxyUiColors.primary(this.darkMode))
               .maxLines(1)
@@ -712,13 +718,13 @@ export struct ProxyTabView {
           .justifyContent(FlexAlign.Center)
         }
         .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-        .borderRadius(8)
-        .height(34)
-        .layoutWeight(1)
-        .padding({ left: 0, right: 0 })
+        .layoutWeight(7)
         .enabled(model.canBatchTest)
         .stateEffect(true)
-        .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+        .height(BUTTON_COMPACT_HEIGHT)
+        .borderRadius(BUTTON_COMPACT_RADIUS)
+        .padding(COMPACT_INSETS)
+        .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .accessibilityText(model.batchAccessibility)
         .onClick(() => this.onBatchTest())
@@ -733,8 +739,8 @@ export struct ProxyTabView {
             .height(14)
             .color(ProxyUiColors.primary(this.darkMode))
           Text(model.progressText)
-            // Live progress line tier (11fp caption).
-            .fontSize(FONT_CAPTION)
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(ProxyUiColors.textSecondary(this.darkMode))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -746,8 +752,8 @@ export struct ProxyTabView {
       // Idle summary of the last batch test (e.g. `测速完成：38 / 60 可用`).
       if (model.showIdleSummary) {
         Text(this.batchTestStatusText)
-          // Idle summary tier (11fp caption).
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -755,9 +761,10 @@ export struct ProxyTabView {
       }
     }
     .width('100%')
-    .padding(10)
-    .borderRadius(CARD_RADIUS)
+    .padding(CARD_PADDING)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
+    .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+    .borderRadius(CARD_RADIUS)
     .accessibilityText(model.rootAccessibility)
   }
 
@@ -784,9 +791,8 @@ export struct ProxyTabView {
     // `当前订阅` eyebrow line was redundant and cost a full caption row.
     Row({ space: 8 }) {
       Text(model.title)
-        // Subscription bar primary line → body-sm tier (13fp semibold).
-        .fontSize(FONT_BODY_SM)
-        .fontWeight(WEIGHT_SEMI)
+        .fontSize(TITLE_ROW)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(ProxyUiColors.text(this.darkMode))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -805,9 +811,10 @@ export struct ProxyTabView {
       }
     }
     .width('100%')
-    .padding({ left: 12, right: 10, top: 7, bottom: 7 })
-    .borderRadius(10)
+    .padding(CARD_PADDING)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
+    .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+    .borderRadius(CARD_RADIUS)
     .alignItems(VerticalAlign.Center)
     .accessibilityText(model.accessibility)
   }
@@ -815,20 +822,19 @@ export struct ProxyTabView {
   @Builder
   probePresetChip(seconds: number, label: string) {
     Text(label)
-      // Preset chip tier (12fp control).
-      .fontSize(FONT_CONTROL)
-      .fontWeight(this.autoProbeIntervalSec === seconds ? FontWeight.Medium : FontWeight.Normal)
+      .fontSize(BUTTON_COMPACT)
+      .fontWeight(WEIGHT_MEDIUM)
       .fontColor(this.autoProbeIntervalSec === seconds ? '#FFFFFF'
         : ProxyUiColors.chipRestText(this.darkMode))
       .backgroundColor(this.autoProbeIntervalSec === seconds
         ? ProxyUiColors.chipSelected(this.darkMode) : ProxyUiColors.chipRest(this.darkMode))
-      .borderRadius(7)
-      .height(30)
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
       .maxLines(1)
-      // 30vp visual, 36vp minimum touch band; instant press feedback.
-      .responseRegion({ x: 0, y: -3, width: '100%', height: 36 })
+      .height(BUTTON_COMPACT_HEIGHT)
+      .borderRadius(BUTTON_COMPACT_RADIUS)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .onClick(() => {
         this.onAutoScheduleChange(seconds, this.autoSwitchCooldownSec,
@@ -841,21 +847,19 @@ export struct ProxyTabView {
   @Builder
   cooldownPresetChip(seconds: number, label: string) {
     Text(label)
-      // Preset chip tier (12fp control).
-      .fontSize(FONT_CONTROL)
-      .fontWeight(this.autoSwitchCooldownSec === seconds
-        ? FontWeight.Medium : FontWeight.Normal)
+      .fontSize(BUTTON_COMPACT)
+      .fontWeight(WEIGHT_MEDIUM)
       .fontColor(this.autoSwitchCooldownSec === seconds ? '#FFFFFF'
         : ProxyUiColors.chipRestText(this.darkMode))
       .backgroundColor(this.autoSwitchCooldownSec === seconds
         ? ProxyUiColors.chipSelected(this.darkMode) : ProxyUiColors.chipRest(this.darkMode))
-      .borderRadius(7)
-      .height(30)
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
       .maxLines(1)
-      // 30vp visual, 36vp minimum touch band; instant press feedback.
-      .responseRegion({ x: 0, y: -3, width: '100%', height: 36 })
+      .height(BUTTON_COMPACT_HEIGHT)
+      .borderRadius(BUTTON_COMPACT_RADIUS)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .onClick(() => {
         this.onAutoScheduleChange(this.autoProbeIntervalSec, seconds,
@@ -885,27 +889,31 @@ export struct ProxyTabView {
     Column({ space: 0 }) {
       Row({ space: 8 }) {
         Text('自动优选巡检')
-          // Card title tier (14fp semibold).
-          .fontSize(FONT_SECTION)
+          .fontSize(TITLE_SECTION)
           .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
           .maxLines(1)
         Text(model.statusText)
-          // Status description tier (11fp caption).
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .maxLines(1)
           .textAlign(TextAlign.End)
           .layoutWeight(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(this.scheduleExpanded ? '收起 ▴' : '调整 ▾')
-          // Compact inline action tier (12fp control).
-          .fontSize(FONT_CONTROL)
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .maxLines(1)
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .textAlign(TextAlign.Center)
       }
       .width('100%')
-      .height(38)
+      .constraintSize({ minHeight: BUTTON_COMPACT_HEIGHT })
       .alignItems(VerticalAlign.Center)
       // Press feedback lands on touch-down; the drawer flips on the same
       // tap frame inside the 120 Hz animator.
@@ -936,8 +944,8 @@ export struct ProxyTabView {
           // Reassurance caption: OFF = strict fixed node/IP (no proactive
           // upgrade, no failover jump); ON = automatic preferred switching.
           Text(model.caption)
-            // Status description tier (11fp caption).
-            .fontSize(FONT_CAPTION)
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(ProxyUiColors.textTertiary(this.darkMode))
             .maxLines(2)
             .width('100%')
@@ -945,8 +953,8 @@ export struct ProxyTabView {
 
           Column({ space: 5 }) {
             Text('自动测速间隔')
-              // Form field label tier (13fp body-sm).
-              .fontSize(FONT_BODY_SM)
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
               .fontColor(ProxyUiColors.textSecondary(this.darkMode))
               .width('100%')
             Row({ space: 6 }) {
@@ -962,8 +970,8 @@ export struct ProxyTabView {
 
           Column({ space: 5 }) {
             Text('切换冷却时间')
-              // Form field label tier (13fp body-sm).
-              .fontSize(FONT_BODY_SM)
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
               .fontColor(ProxyUiColors.textSecondary(this.darkMode))
               .width('100%')
             Row({ space: 6 }) {
@@ -978,7 +986,7 @@ export struct ProxyTabView {
           .alignItems(HorizontalAlign.Start)
         }
         .width('100%')
-        .padding({ top: 2, bottom: 10 })
+        .padding({ top: SPACE_SM })
         .alignItems(HorizontalAlign.Start)
         .transition(TransitionEffect.OPACITY.animation({
           duration: DRAWER_ANIM_MS,
@@ -988,9 +996,10 @@ export struct ProxyTabView {
       }
     }
     .width('100%')
-    .padding({ left: 12, right: 12, top: 2, bottom: 2 })
-    .borderRadius(CARD_RADIUS)
+    .padding(CARD_PADDING)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
+    .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+    .borderRadius(CARD_RADIUS)
   }
 
   build() {
@@ -1005,7 +1014,7 @@ export struct ProxyTabView {
       // `.height('100%')` — an unbounded Scroll resolves it against the
       // viewport, stretching each node row to ~2113px on HarmonyOS 7.
       Scroll() {
-        Column({ space: 6 }) {
+        Column({ space: CARD_GAP }) {
           this.heroCard(this.heroCardModel())
 
           this.subscriptionBar(this.subscriptionBarModel())
@@ -1050,15 +1059,16 @@ export struct ProxyTabView {
             })
           }
           .width('100%')
-          .padding({ left: 12, right: 12, top: 8, bottom: 10 })
-          .borderRadius(CARD_RADIUS)
+          .padding(CARD_PADDING)
           .backgroundColor(ProxyUiColors.card(this.darkMode))
+          .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+          .borderRadius(CARD_RADIUS)
           .alignItems(HorizontalAlign.Start)
 
           Blank().height(12).width('100%')
         }
         .width('100%')
-        .padding({ left: 12, right: 12, top: 6, bottom: 14 })
+        .padding({ left: SPACE_LG, right: SPACE_LG, top: 6, bottom: SPACE_MD })
       }
       .align(Alignment.Top)
       .scrollBar(BarState.Off)

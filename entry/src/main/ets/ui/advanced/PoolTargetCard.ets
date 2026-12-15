@@ -5,7 +5,21 @@ import {
   isProxyUiDark
 } from '../proxy/ProxyUiModels';
 import { NumberFieldRow, ErrorBanner } from '../proxy/ProxyUiWidgets';
-import { CARD_RADIUS, FONT_CAPTION, FONT_CONTROL, FONT_SECTION, WEIGHT_SEMI } from '../theme/DesignTokens';
+import {
+  CARD_RADIUS,
+  CARD_BORDER,
+  CARD_PADDING,
+  CARD_GAP,
+  TITLE_SECTION,
+  BUTTON_COMPACT,
+  CAPTION,
+  BUTTON_COMPACT_HEIGHT,
+  BUTTON_COMPACT_RADIUS,
+  COMPACT_INSETS,
+  WEIGHT_REGULAR,
+  WEIGHT_MEDIUM,
+  WEIGHT_SEMI
+} from '../theme/DesignTokens';
 
 /** Compact, collapsible pool settings owned by the smart-filter tab. */
 @Component
@@ -35,20 +49,28 @@ export struct PoolTargetCard {
   }
 
   build() {
-    Column({ space: 10 }) {
+    Column({ space: CARD_GAP }) {
       Row({ space: 8 }) {
         Text('节点池')
-          .fontSize(FONT_SECTION)
+          .fontSize(TITLE_SECTION)
           .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
         Text('目标 ' + normalizePoolTargetCount(this.targetCount).toString() + ' 个')
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .layoutWeight(1)
           .textAlign(TextAlign.End)
         Text(this.expanded ? '收起 ▴' : '展开 ▾')
-          .fontSize(FONT_CONTROL)
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.primary(this.darkMode))
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .textAlign(TextAlign.Center)
       }
         .width('100%')
         .height(40)
@@ -66,7 +88,8 @@ export struct PoolTargetCard {
         Text(this.autoScreenEnabled
           ? '低于目标时自动补充，已有可用节点继续保留。'
           : '开启后台自动补池后，按此数量补充可用节点。')
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .width('100%')
 
@@ -75,14 +98,17 @@ export struct PoolTargetCard {
         }
 
         Row() {
-          Button(this.saving ? '保存中…' : '保存')
-            .fontSize(FONT_CONTROL)
-            .height(32)
-            .padding({ left: 16, right: 16 })
-            .borderRadius(8)
+          Button(this.saving ? '保存中…' : '保存', { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_COMPACT)
+            .fontWeight(WEIGHT_MEDIUM)
             .fontColor(ProxyUiColors.primary(this.darkMode))
             .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
             .enabled(!this.saving)
+            .height(BUTTON_COMPACT_HEIGHT)
+            .borderRadius(BUTTON_COMPACT_RADIUS)
+            .padding(COMPACT_INSETS)
+            .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
             .onClick(() => this.onSave(this.draftCount))
             .accessibilityText('保存节点池数量')
         }
@@ -91,9 +117,10 @@ export struct PoolTargetCard {
       }
     }
     .width('100%')
-    .padding(14)
-    .borderRadius(CARD_RADIUS)
+    .padding(CARD_PADDING)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
+    .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+    .borderRadius(CARD_RADIUS)
     .alignItems(HorizontalAlign.Start)
   }
 }

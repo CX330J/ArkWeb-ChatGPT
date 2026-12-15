@@ -66,11 +66,24 @@ import {
   partitionNodeRows
 } from './NodeListModel';
 import {
-  FONT_BADGE,
-  FONT_BODY_SM,
-  FONT_CAPTION,
-  FONT_CONTROL,
-  FONT_SECTION,
+  SPACE_MD,
+  RADIUS_SM,
+  CARD_BORDER,
+  CARD_GAP,
+  CONTROL_RADIUS,
+  FIELD_HEIGHT,
+  FIELD_PLACEHOLDER,
+  TITLE_SECTION,
+  TITLE_ROW,
+  BODY,
+  BUTTON_COMPACT,
+  CAPTION,
+  BADGE,
+  BUTTON_COMPACT_HEIGHT,
+  BUTTON_COMPACT_RADIUS,
+  COMPACT_INSETS,
+  WEIGHT_REGULAR,
+  WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
 import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
@@ -1096,20 +1109,20 @@ export struct NodeExplorerView {
   @Builder
   regionPill(bucket: CountryBucket) {
     Text(bucket.label + ' ' + bucket.count.toString())
-      // Region pill tier (12fp control).
-      .fontSize(FONT_CONTROL)
-      .fontWeight(this.countryKey === bucket.key ? FontWeight.Medium : FontWeight.Normal)
+      .fontSize(BUTTON_COMPACT)
+      .fontWeight(WEIGHT_MEDIUM)
       .fontColor(this.countryKey === bucket.key ? '#FFFFFF'
         : ProxyUiColors.chipRestText(this.darkMode))
       .backgroundColor(this.countryKey === bucket.key
         ? ProxyUiColors.chipSelected(this.darkMode) : ProxyUiColors.chipRest(this.darkMode))
-      .borderRadius(9)
-      .height(32)
-      .padding({ left: 12, right: 12 })
       .maxLines(1)
       .textAlign(TextAlign.Center)
       // 32vp visual, 38vp vertical touch band (the strip below is 38vp).
-      .responseRegion({ x: 0, y: 0, width: '100%', height: 38 })
+      .height(BUTTON_COMPACT_HEIGHT)
+      .borderRadius(BUTTON_COMPACT_RADIUS)
+      .padding(COMPACT_INSETS)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .responseRegion({ x: 0, y: -3, width: '100%', height: 38 })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .accessibilityText('地区筛选 ' + bucket.label
         + (this.countryKey === bucket.key ? '，已选中' : '，未选中'))
@@ -1177,47 +1190,46 @@ export struct NodeExplorerView {
   emptyRecovery() {
     Column({ space: 8 }) {
       Text(this.emptyStateTitle())
-        // Empty-state title → body-sm tier (13fp).
-        .fontSize(FONT_BODY_SM)
+        .fontSize(TITLE_ROW)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(ProxyUiColors.textSecondary(this.darkMode))
         .width('100%')
         .textAlign(TextAlign.Center)
       Text(this.emptyStateHint())
-        .fontSize(FONT_CAPTION)
+        .fontSize(CAPTION)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(ProxyUiColors.textTertiary(this.darkMode))
         .maxLines(2)
         .width('100%')
         .textAlign(TextAlign.Center)
       Row({ space: 8 }) {
-        Button('显示全部节点')
-          // Secondary CTA tier (12fp control).
-          .fontSize(FONT_CONTROL)
-          .fontWeight(FontWeight.Medium)
+        Button('显示全部节点', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-          .borderRadius(8)
-          .height(34)
           .layoutWeight(1)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .stateEffect(true)
-          .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
           .onClick(() => this.showAllNodes())
           .accessibilityText('显示全部节点，清除筛选')
-        Button(this.batchTesting ? '筛查测速中…' : '立即筛查测速')
-          // Secondary CTA tier (12fp control).
-          .fontSize(FONT_CONTROL)
-          .fontWeight(FontWeight.Medium)
+        Button(this.batchTesting ? '筛查测速中…' : '立即筛查测速', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-          .borderRadius(8)
-          .height(34)
           .layoutWeight(1)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(!this.batchTesting)
           .stateEffect(true)
-          .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
           .onClick(() => this.onRequestAutoScreen())
           .accessibilityText(this.batchTesting ? '正在筛查测速' : '立即筛查测速')
       }
@@ -1233,7 +1245,7 @@ export struct NodeExplorerView {
    * a `.height('100%')` anywhere inside would resolve against the unbounded
    * parent Scroll viewport and inflate every row to full-screen height.
    *
-   * Visual hierarchy: node name (13fp) → subtitle badges/tags (11fp) →
+   * Visual hierarchy: node name (14fp) → subtitle badges/tags (11fp) →
    * semantic latency pill (tinted, never a flat gray chip) + compact 测.
    */
   @Builder
@@ -1249,33 +1261,32 @@ export struct NodeExplorerView {
             // must not get a second, separate flag badge in front of it.
             if (visual.flagPrefix.length > 0) {
               Text(visual.flagPrefix)
-                // Leading flag glyph rides with the 13fp node name.
-                .fontSize(FONT_BODY_SM)
+                .fontSize(TITLE_ROW)
+                .fontWeight(WEIGHT_MEDIUM)
             } else if (visual.badge.text.length > 0) {
               // Known region: flag emoji. TW always renders as a compact pill
               // because the CN ROM font paints the raw 🇹🇼 pair as a blank.
               if (visual.badge.pill) {
                 Text(visual.badge.text)
-                  .fontSize(FONT_CAPTION)
-                  .fontWeight(FontWeight.Bold)
+                  .fontSize(BADGE)
+                  .fontWeight(WEIGHT_MEDIUM)
                   .fontColor(ProxyUiColors.textSecondary(this.darkMode))
                   .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
-                  .borderRadius(5)
+                  .borderRadius(RADIUS_SM)
                   .padding({ left: 5, right: 5, top: 1, bottom: 1 })
                   .maxLines(1)
               } else {
                 Text(visual.badge.text)
-                  // Flag emoji glyph rides with the 13fp node name.
-                  .fontSize(FONT_BODY_SM)
+                  .fontSize(TITLE_ROW)
+                  .fontWeight(WEIGHT_MEDIUM)
                   .maxLines(1)
               }
             }
             Text(visual.displayName)
-              // Node row primary name → body-sm tier (13fp).
-              .fontSize(FONT_BODY_SM)
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
               // The active node reads bolder; its green frame carries the
               // selection so no checkmark glyph eats horizontal space.
-              .fontWeight(visual.active ? FontWeight.Bold : FontWeight.Medium)
               // Out-of-pool rows keep the SAME primary ink as pool members:
               // `池外` is informational only, never a disabled / warned state,
               // and every row stays fully selectable + speed-testable.
@@ -1289,37 +1300,36 @@ export struct NodeExplorerView {
           Row({ space: 6 }) {
             if (visual.active) {
               Text('当前')
-                // Badge tier (11fp).
-                .fontSize(FONT_BADGE)
-                .fontWeight(FontWeight.Medium)
+                .fontSize(BADGE)
+                .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(ProxyUiColors.success(this.darkMode))
                 // The active row itself is successSoft; the badge uses the
                 // card surface so it still reads as a distinct chip.
                 .backgroundColor(ProxyUiColors.card(this.darkMode))
-                .borderRadius(5)
+                .borderRadius(RADIUS_SM)
                 .padding({ left: 5, right: 5, top: 1, bottom: 1 })
                 .maxLines(1)
                 .accessibilityText('当前出口节点')
             }
             if (visual.showPoolBadges) {
               Text(visual.eligible ? '池内' : '池外')
-                .fontSize(FONT_CAPTION)
-                .fontWeight(FontWeight.Medium)
+                .fontSize(BADGE)
+                .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(visual.eligible
                   ? ProxyUiColors.success(this.darkMode)
                   : ProxyUiColors.textTertiary(this.darkMode))
                 .backgroundColor(visual.eligible
                   ? ProxyUiColors.successSoft(this.darkMode)
                   : ProxyUiColors.chipRest(this.darkMode))
-                .borderRadius(5)
+                .borderRadius(RADIUS_SM)
                 .padding({ left: 5, right: 5, top: 1, bottom: 1 })
                 .maxLines(1)
                 .accessibilityText(visual.eligible
                   ? '属于当前链式节点池' : '不在当前链式节点池')
             }
             Text(visual.subTag)
-              // Node secondary line tier (11fp caption).
-              .fontSize(FONT_CAPTION)
+              .fontSize(CAPTION)
+              .fontWeight(WEIGHT_REGULAR)
               .fontColor(ProxyUiColors.textTertiary(this.darkMode))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1333,13 +1343,13 @@ export struct NodeExplorerView {
 
         // Right: purity chip + semantic latency pill. The active row is
         // marked by the green frame AND the `当前` badge (no checkmark glyph).
-        Row({ space: 6 }) {
+        Column({ space: 3 }) {
           if (visual.purity >= 0) {
             // Honest label: this is the composite score, not a purity figure.
             Text('评分 ' + visual.purity.toString())
-              // Score badge tier (11fp).
-              .fontSize(FONT_BADGE)
-              .fontWeight(FontWeight.Medium)
+              .fontSize(BADGE)
+              .fontWeight(WEIGHT_MEDIUM)
+              .maxLines(1)
               .fontColor(visual.purity >= 70
                 ? ProxyUiColors.success(this.darkMode) : ProxyUiColors.warn(this.darkMode))
               .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
@@ -1356,9 +1366,8 @@ export struct NodeExplorerView {
               .height(6)
               .fill(latencyPillDot(node.delayMs, this.darkMode))
             Text(visual.delayText)
-              // Latency badge tier (11fp).
-              .fontSize(FONT_BADGE)
-              .fontWeight(FontWeight.Medium)
+              .fontSize(BADGE)
+              .fontWeight(WEIGHT_MEDIUM)
               .fontColor(latencyPillInk(node.delayMs, this.darkMode))
               .maxLines(1)
           }
@@ -1368,7 +1377,7 @@ export struct NodeExplorerView {
           .alignItems(VerticalAlign.Center)
           .accessibilityText('延迟 ' + visual.delayText)
         }
-        .alignItems(VerticalAlign.Center)
+        .alignItems(HorizontalAlign.End)
       }
       .layoutWeight(1)
       .alignItems(VerticalAlign.Center)
@@ -1381,20 +1390,19 @@ export struct NodeExplorerView {
 
       // Right-most: dedicated speed-test button. Always visible — including on
       // the active node — so the user can re-probe the current exit.
-      Button(this.pingingNodeName === node.name ? '…' : '测')
-        // Compact inline action tier (12fp control).
-        .fontSize(FONT_CONTROL)
-        .fontWeight(FontWeight.Medium)
+      Button(this.pingingNodeName === node.name ? '…' : '测', { type: ButtonType.Normal })
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+        .fontSize(BUTTON_COMPACT)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(ProxyUiColors.primary(this.darkMode))
         .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-        .borderRadius(9)
         .width(40)
-        .height(30)
-        .padding({ left: 0, right: 0 })
         .constraintSize({ minWidth: 40 })
         // Keep the row compact while the tap target reaches 44vp.
-        .responseRegion({ x: -2, y: -7, width: 44, height: 44 })
-        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+        .height(BUTTON_COMPACT_HEIGHT)
+        .borderRadius(BUTTON_COMPACT_RADIUS)
+        .padding(COMPACT_INSETS)
+        .responseRegion({ x: -2, y: -6, width: 44, height: 44 })
         .enabled(this.pingingNodeName !== node.name)
         .stateEffect(true)
         .onClick(() => this.onPingNode(node.name))
@@ -1405,30 +1413,29 @@ export struct NodeExplorerView {
     .constraintSize({ minHeight: 54 })
     .padding({ left: 12, right: 8, top: 9, bottom: 9 })
     .alignItems(VerticalAlign.Center)
-    .borderRadius(12)
     // Active selection is a crisp green frame + soft green tint ONLY — the
     // old checkmark glyph was redundant and stole horizontal space.
     .backgroundColor(visual.active
       ? ProxyUiColors.successSoft(this.darkMode) : ProxyUiColors.field(this.darkMode))
     .border({
-      width: visual.active ? 1.5 : 0.5,
+      width: visual.active ? 1 : CARD_BORDER,
       color: visual.active
         ? ProxyUiColors.success(this.darkMode) : ProxyUiColors.divider(this.darkMode)
     })
+    .borderRadius(CONTROL_RADIUS)
   }
 
   build() {
     Column({ space: 0 }) {
       Row({ space: 8 }) {
         Text('节点列表')
-          .fontSize(FONT_SECTION)
+          .fontSize(TITLE_SECTION)
           .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
           .maxLines(1)
         Text(this.nodes.length.toString())
-          // Count badge tier (11fp).
-          .fontSize(FONT_BADGE)
-          .fontWeight(FontWeight.Medium)
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
           .borderRadius(8)
@@ -1437,22 +1444,26 @@ export struct NodeExplorerView {
         Text(this.isChainedMode && this.chainedEligibleNames.length > 0
           ? '池内 ' + this.chainedEligibleNames.length.toString()
           : '筛选后 ' + this.resultCount.toString())
-          // Status description tier (11fp caption).
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textTertiary(this.darkMode))
           .maxLines(1)
           .textAlign(TextAlign.End)
           .layoutWeight(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(this.expanded ? '收起 ▴' : '展开 ▾')
-          // Compact inline action tier (12fp control).
-          .fontSize(FONT_CONTROL)
-          .fontWeight(FontWeight.Medium)
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .maxLines(1)
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .textAlign(TextAlign.Center)
       }
       .width('100%')
-      .constraintSize({ minHeight: 44 })
+      .constraintSize({ minHeight: 36 })
       .alignItems(VerticalAlign.Center)
       // Press feedback lands on touch-down; the drawer flips on the same tap
       // frame inside the 120 Hz animator (same recipe as 自动优选巡检).
@@ -1472,21 +1483,20 @@ export struct NodeExplorerView {
 
   @Builder
   explorerContent() {
-    Column({ space: 10 }) {
+    Column({ space: CARD_GAP }) {
       // Subtle hairline separating the always-visible header from the
       // expanded toolbar/list body.
       Divider()
         .color(ProxyUiColors.divider(this.darkMode))
-        .strokeWidth(0.5)
+        .strokeWidth(CARD_BORDER)
         .width('100%')
 
       Row({ space: 8 }) {
         Text(this.isChainedMode
           ? '池内 ' + this.chainedEligibleNames.length.toString() + ' · 按延迟排序'
           : '按延迟排序')
-          // Toolbar title tier (12fp control).
-          .fontSize(FONT_CONTROL)
-          .fontWeight(FontWeight.Medium)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .maxLines(1)
           .layoutWeight(1)
@@ -1496,15 +1506,19 @@ export struct NodeExplorerView {
         // toolbar keeps a clean, breathable right edge.
         Row({ space: 2 }) {
           Text('仅看可用')
-            // Toggle label tier (12fp control).
-            .fontSize(FONT_CONTROL)
-            .fontWeight(this.availableOnly ? FontWeight.Medium : FontWeight.Normal)
+            .fontSize(BUTTON_COMPACT)
+            .fontWeight(WEIGHT_MEDIUM)
             .fontColor(this.availableOnly ? ProxyUiColors.primary(this.darkMode)
               : ProxyUiColors.textSecondary(this.darkMode))
             // Generous tap target: the whole label toggles, not just the switch.
-            .padding({ top: 5, bottom: 5, left: 6, right: 2 })
             // Label-only control: guarantee the 36vp minimum touch band.
-            .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
+            .height(BUTTON_COMPACT_HEIGHT)
+            .borderRadius(BUTTON_COMPACT_RADIUS)
+            .padding(COMPACT_INSETS)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .textAlign(TextAlign.Center)
+            .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
             .onClick(() => {
               this.animateGuarded(CHIP_ANIM_MS, (): void => {
@@ -1527,9 +1541,9 @@ export struct NodeExplorerView {
               }
             })
         }
-        .constraintSize({ minHeight: 34 })
+        .constraintSize({ minHeight: BUTTON_COMPACT_HEIGHT })
         .padding({ left: 4, right: 3 })
-        .borderRadius(17)
+        .borderRadius(BUTTON_COMPACT_RADIUS)
         .backgroundColor(this.availableOnly ? ProxyUiColors.primarySoft(this.darkMode)
           : ProxyUiColors.chipRest(this.darkMode))
         .alignItems(VerticalAlign.Center)
@@ -1542,31 +1556,33 @@ export struct NodeExplorerView {
       // immediately; filtering follows the debounce via debouncedSearch.
       Row({ space: 6 }) {
         TextInput({ placeholder: '搜索节点名 / 地区 / 协议...', text: this.searchText })
-          // Search input text tier (13fp body-sm).
-          .fontSize(FONT_BODY_SM)
-          .height(38)
+          .fontSize(BODY)
+          .fontWeight(WEIGHT_REGULAR)
           .layoutWeight(1)
           .backgroundColor(ProxyUiColors.field(this.darkMode))
           .fontColor(ProxyUiColors.text(this.darkMode))
+          .placeholderFont(FIELD_PLACEHOLDER)
           .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
-          .borderRadius(10)
+          .borderRadius(CONTROL_RADIUS)
+          .height(FIELD_HEIGHT)
+          .padding({ left: SPACE_MD, right: SPACE_MD })
           .accessibilityText('搜索节点')
           .onChange((value: string) => {
             this.searchText = value;
             this.scheduleSearchDebounce(value);
           })
         if (this.searchText.length > 0) {
-          Button('✕')
-            // Compact inline action tier (12fp control).
-            .fontSize(FONT_CONTROL)
+          Button('✕', { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_COMPACT)
+            .fontWeight(WEIGHT_MEDIUM)
             .fontColor(ProxyUiColors.textSecondary(this.darkMode))
             .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
-            .borderRadius(10)
-            .width(38)
-            .height(38)
-            .padding(0)
-            // 38vp visual, 44vp minimum touch target.
-            .responseRegion({ x: -3, y: -3, width: 44, height: 44 })
+            .width(BUTTON_COMPACT_HEIGHT)
+            .height(BUTTON_COMPACT_HEIGHT)
+            .borderRadius(BUTTON_COMPACT_RADIUS)
+            .padding(COMPACT_INSETS)
+            .responseRegion({ x: -6, y: -6, width: 44, height: 44 })
             .stateEffect(true)
             .onClick(() => {
               // Clear instantly — no debounce delay for an explicit reset.
@@ -1630,17 +1646,18 @@ export struct NodeExplorerView {
 
           if (this.visibleCount < this.resultCount) {
             Button('展开更多节点 (' + this.visibleCount.toString() + ' / '
-              + this.resultCount.toString() + ')')
-              // Compact inline action tier (12fp control).
-              .fontSize(FONT_CONTROL)
-              .fontWeight(FontWeight.Medium)
+              + this.resultCount.toString() + ')', { type: ButtonType.Normal })
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+              .fontSize(BUTTON_COMPACT)
+              .fontWeight(WEIGHT_MEDIUM)
               .fontColor(ProxyUiColors.primary(this.darkMode))
               .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-              .borderRadius(8)
-              .height(36)
               .width('100%')
-              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
               .stateEffect(true)
+              .height(BUTTON_COMPACT_HEIGHT)
+              .borderRadius(BUTTON_COMPACT_RADIUS)
+              .padding(COMPACT_INSETS)
+              .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
               .onClick(() => this.expandVisibleRows())
               .accessibilityText('展开更多节点，已显示 ' + this.visibleCount.toString()
                 + ' 个，共 ' + this.resultCount.toString() + ' 个')
@@ -1653,17 +1670,17 @@ export struct NodeExplorerView {
               Text(this.showTimedOut
                 ? '收起超时节点 ▴'
                 : '已收起 ' + this.timedOutRows.length.toString() + ' 个超时节点 ▾')
-                // Timed-out drawer header tier (12fp control).
-                .fontSize(FONT_CONTROL)
-                .fontWeight(FontWeight.Medium)
+                .fontSize(TITLE_ROW)
+                .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(ProxyUiColors.textSecondary(this.darkMode))
                 .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .layoutWeight(1)
             }
             .width('100%')
             .height(36)
-            .padding({ left: 10, right: 10 })
-            .borderRadius(8)
+            .padding({ left: SPACE_MD, right: SPACE_MD })
+            .borderRadius(CONTROL_RADIUS)
             .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
             .alignItems(VerticalAlign.Center)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
@@ -1687,17 +1704,18 @@ export struct NodeExplorerView {
 
                 if (this.timedOutVisibleCount < this.timedOutRows.length) {
                   Button('展开更多超时节点 (' + this.timedOutVisibleCount.toString() + ' / '
-                    + this.timedOutRows.length.toString() + ')')
-                    // Compact inline action tier (12fp control).
-                    .fontSize(FONT_CONTROL)
-                    .fontWeight(FontWeight.Medium)
+                    + this.timedOutRows.length.toString() + ')', { type: ButtonType.Normal })
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .fontSize(BUTTON_COMPACT)
+                    .fontWeight(WEIGHT_MEDIUM)
                     .fontColor(ProxyUiColors.textSecondary(this.darkMode))
                     .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
-                    .borderRadius(8)
-                    .height(36)
                     .width('100%')
-                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                     .stateEffect(true)
+                    .height(BUTTON_COMPACT_HEIGHT)
+                    .borderRadius(BUTTON_COMPACT_RADIUS)
+                    .padding(COMPACT_INSETS)
+                    .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
                     .onClick(() => this.expandTimedOutRows())
                     .accessibilityText('展开更多超时节点，已显示 '
                       + this.timedOutVisibleCount.toString() + ' 个，共 '

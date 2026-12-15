@@ -59,19 +59,38 @@ import {
 } from '../proxy/ProxyUiWidgets';
 import {
   Palette,
+  getPalette,
   SPACE_XS,
   SPACE_SM,
   SPACE_MD,
   SPACE_LG,
-  RADIUS_SM,
   RADIUS_MD,
   RADIUS_PILL,
-  FONT_BODY_SM,
-  FONT_BODY,
+  CARD_RADIUS,
+  CARD_BORDER,
+  CARD_PADDING,
+  CARD_GAP,
+  CONTROL_RADIUS,
+  FIELD_HEIGHT,
+  FIELD_PLACEHOLDER,
+  TITLE_SHEET,
+  TITLE_SECTION,
+  TITLE_ROW,
+  BODY,
+  BUTTON_PRIMARY,
+  BUTTON_COMPACT,
+  CAPTION,
+  BADGE,
+  BUTTON_PRIMARY_HEIGHT,
+  BUTTON_PRIMARY_RADIUS,
+  BUTTON_COMPACT_HEIGHT,
+  BUTTON_COMPACT_RADIUS,
+  PRIMARY_INSETS,
+  COMPACT_INSETS,
+  WEIGHT_REGULAR,
   WEIGHT_MEDIUM,
   WEIGHT_SEMI,
-  WEIGHT_BOLD,
-  getPalette
+  WEIGHT_BOLD
 } from '../theme/DesignTokens';
 
 /** Result of validating a Mobile US fingerprint draft. */
@@ -120,17 +139,6 @@ const TOUCH_MAX: number = 10;
  * brands verbatim.
  */
 const CHROME_FULL_VERSION_PATTERN: RegExp = new RegExp('^\\d+(\\.\\d+){1,3}$');
-
-/** Compact layout constants for the sheet. */
-const CARD_RADIUS: number = 16;
-const CARD_PADDING: number = 14;
-const SECTION_GAP: number = 10;
-const FIELD_HEIGHT: number = 36;
-const SEGMENT_HEIGHT: number = 30;
-const ACTION_HEIGHT: number = 38;
-/** Label size for key/value rows — 12fp keeps every caption crisp. */
-const FONT_LABEL: number = 12;
-const PRIMARY_ACTION_BLUE: string = '#2563EB';
 
 /** 120 Hz interpolation windows for chips and the advanced drawer. */
 const CHIP_ANIM_MS: number = 140;
@@ -880,7 +888,7 @@ export struct FingerprintDetailSheet {
       },
       secondaryButton: {
         value: '随机换机',
-        fontColor: PRIMARY_ACTION_BLUE,
+        fontColor: this.palette().accentSolid,
         action: (): void => {
           this.onRandomize();
         }
@@ -921,13 +929,16 @@ export struct FingerprintDetailSheet {
   private cardHeader(titleText: string, hintText: string) {
     Row() {
       Text(titleText)
-        .fontSize(FONT_BODY_SM)
+        .fontSize(TITLE_SECTION)
         .fontWeight(WEIGHT_SEMI)
         .fontColor(this.palette().textPrimary)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
       if (hintText !== '') {
         Text(hintText)
-          .fontSize(FONT_LABEL)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(this.palette().textTertiary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -941,7 +952,8 @@ export struct FingerprintDetailSheet {
   @Builder
   private fieldLabel(labelText: string) {
     Text(labelText)
-      .fontSize(FONT_LABEL)
+      .fontSize(TITLE_ROW)
+      .fontWeight(WEIGHT_MEDIUM)
       .fontColor(this.palette().textSecondary)
       .maxLines(1)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -956,9 +968,9 @@ export struct FingerprintDetailSheet {
       // line is drawn here.
       Row() {
         Text(this.profile.badgeText)
-          .fontSize(13)
-          .fontWeight(WEIGHT_BOLD)
-          .fontColor('#FFFFFF')
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(readableForegroundOn(this.profile.accentColor))
           .textAlign(TextAlign.Center)
           .width(32)
           .height(32)
@@ -968,13 +980,14 @@ export struct FingerprintDetailSheet {
 
         Column() {
           Text(this.profile.name)
-            .fontSize(FONT_BODY)
-            .fontWeight(WEIGHT_SEMI)
+            .fontSize(TITLE_SHEET)
+            .fontWeight(WEIGHT_BOLD)
             .fontColor(this.palette().textPrimary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(this.summaryLine())
-            .fontSize(FONT_LABEL)
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(this.palette().textSecondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -989,11 +1002,12 @@ export struct FingerprintDetailSheet {
 
       Row() {
         Text('FP #' + this.hashPreview())
-          .fontSize(FONT_LABEL)
+          .fontSize(BADGE)
           .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textSecondary)
         Text(fingerprintSheetBadge(this.draftLocale, this.draftTimezone))
-          .fontSize(FONT_LABEL)
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textTertiary)
           .margin({ left: SPACE_SM })
           .layoutWeight(1)
@@ -1004,14 +1018,14 @@ export struct FingerprintDetailSheet {
       .padding({ left: 10, right: 10, top: 5, bottom: 5 })
       .borderRadius(RADIUS_PILL)
       .backgroundColor(this.palette().bgElevated)
-      .margin({ top: SECTION_GAP })
+      .margin({ top: CARD_GAP })
       .alignItems(VerticalAlign.Center)
     }
     .width('100%')
     .padding(CARD_PADDING)
-    .borderRadius(CARD_RADIUS)
     .backgroundColor(this.palette().bgCard)
-    .border({ width: 0.5, color: this.palette().border })
+    .border({ width: CARD_BORDER, color: this.palette().border })
+    .borderRadius(CARD_RADIUS)
   }
 
   @Builder
@@ -1023,20 +1037,21 @@ export struct FingerprintDetailSheet {
           ForEach(this.presets, (preset: MobileDevicePreset) => {
             Row() {
               Text(preset.displayName)
-                .fontSize(12)
-                .fontWeight(this.draftPresetId === preset.id ? WEIGHT_SEMI : WEIGHT_MEDIUM)
+                .fontSize(BUTTON_COMPACT)
+                .fontWeight(WEIGHT_MEDIUM)
                 // Ink follows the selected fill so the chip stays AA.
                 .fontColor(this.draftPresetId === preset.id
                   ? readableForegroundOn(this.palette().accentSolid) : this.palette().textSecondary)
                 .maxLines(1)
             }
-            .height(32)
-            .padding({ left: 12, right: 12 })
-            .borderRadius(16)
+            .height(BUTTON_COMPACT_HEIGHT)
+            .padding(COMPACT_INSETS)
+            .borderRadius(BUTTON_COMPACT_RADIUS)
             .backgroundColor(this.draftPresetId === preset.id
               ? this.palette().accentSolid : this.palette().bgElevated)
             .border({
-              width: 0.5,
+              width: CARD_BORDER,
+              radius: BUTTON_COMPACT_RADIUS,
               color: this.draftPresetId === preset.id
                 ? this.palette().accent : this.palette().border
             })
@@ -1045,9 +1060,9 @@ export struct FingerprintDetailSheet {
             // Dense 32vp chip keeps its look; the tap band reaches 36vp.
             .responseRegion({
               x: 0,
-              y: touchBandOffsetY(32),
+              y: touchBandOffsetY(BUTTON_COMPACT_HEIGHT),
               width: '100%',
-              height: touchBandHeight(32)
+              height: touchBandHeight(BUTTON_COMPACT_HEIGHT)
             })
             .onClick((): void => {
               this.animateGuarded(CHIP_ANIM_MS, (): void => {
@@ -1064,14 +1079,14 @@ export struct FingerprintDetailSheet {
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Off)
       .width('100%')
-      .margin({ top: SECTION_GAP })
+      .margin({ top: CARD_GAP })
       .align(Alignment.Start)
     }
     .width('100%')
     .padding(CARD_PADDING)
-    .borderRadius(CARD_RADIUS)
     .backgroundColor(this.palette().bgCard)
-    .border({ width: 0.5, color: this.palette().border })
+    .border({ width: CARD_BORDER, color: this.palette().border })
+    .borderRadius(CARD_RADIUS)
   }
 
   @Builder
@@ -1084,13 +1099,16 @@ export struct FingerprintDetailSheet {
         Column() {
           this.fieldLabel('机型名称')
           TextInput({ text: this.draftDeviceModel, placeholder: '例如 Pixel 9 Pro' })
-            .fontSize(FONT_BODY_SM)
+            .fontSize(BODY)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(this.palette().textPrimary)
+            .placeholderFont(FIELD_PLACEHOLDER)
             .placeholderColor(this.palette().textMuted)
             .backgroundColor(this.palette().bgElevated)
-            .borderRadius(RADIUS_SM)
-            .border({ width: 0.5, color: this.palette().border })
+            .border({ width: CARD_BORDER, color: this.palette().border })
+            .borderRadius(CONTROL_RADIUS)
             .height(FIELD_HEIGHT)
+            .padding({ left: SPACE_MD, right: SPACE_MD })
             .onChange((value: string): void => {
               // Manual edit → the draft no longer matches the preset chip.
               this.setDraftPresetId('');
@@ -1106,13 +1124,16 @@ export struct FingerprintDetailSheet {
         Column() {
           this.fieldLabel('Android 版本')
           TextInput({ text: this.draftAndroidVersion, placeholder: '例如 15' })
-            .fontSize(FONT_BODY_SM)
+            .fontSize(BODY)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(this.palette().textPrimary)
+            .placeholderFont(FIELD_PLACEHOLDER)
             .placeholderColor(this.palette().textMuted)
             .backgroundColor(this.palette().bgElevated)
-            .borderRadius(RADIUS_SM)
-            .border({ width: 0.5, color: this.palette().border })
+            .border({ width: CARD_BORDER, color: this.palette().border })
+            .borderRadius(CONTROL_RADIUS)
             .height(FIELD_HEIGHT)
+            .padding({ left: SPACE_MD, right: SPACE_MD })
             .onChange((value: string): void => {
               this.setDraftPresetId('');
               this.setDraftAndroidVersion(value);
@@ -1125,7 +1146,7 @@ export struct FingerprintDetailSheet {
         .layoutWeight(1)
       }
       .width('100%')
-      .margin({ top: SECTION_GAP })
+      .margin({ top: CARD_GAP })
       .alignItems(VerticalAlign.Bottom)
 
       // --- Timezone: horizontal scrollable chip strip (never overflows) ---
@@ -1136,29 +1157,30 @@ export struct FingerprintDetailSheet {
             ForEach(TIMEZONE_OPTIONS, (tz: UsTimezoneId) => {
               Row() {
                 Text(timezoneCityLabel(tz) + ' · ' + timezoneUtcLabel(tz))
-                  .fontSize(12)
-                  .fontWeight(this.draftTimezone === tz ? WEIGHT_SEMI : WEIGHT_MEDIUM)
+                  .fontSize(BUTTON_COMPACT)
+                  .fontWeight(WEIGHT_MEDIUM)
                   // Ink follows the selected fill so the chip stays AA.
                   .fontColor(this.draftTimezone === tz
                     ? readableForegroundOn(this.palette().accentSolid) : this.palette().textSecondary)
                   .maxLines(1)
               }
-              .height(32)
-              .padding({ left: 12, right: 12 })
-              .borderRadius(16)
+              .height(BUTTON_COMPACT_HEIGHT)
+              .padding(COMPACT_INSETS)
+              .borderRadius(BUTTON_COMPACT_RADIUS)
               .backgroundColor(this.draftTimezone === tz
                 ? this.palette().accentSolid : this.palette().bgElevated)
               .border({
-                width: 0.5,
+                width: CARD_BORDER,
+                radius: BUTTON_COMPACT_RADIUS,
                 color: this.draftTimezone === tz ? this.palette().accent : this.palette().border
               })
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               // Dense 32vp chip keeps its look; the tap band reaches 36vp.
               .responseRegion({
                 x: 0,
-                y: touchBandOffsetY(32),
+                y: touchBandOffsetY(BUTTON_COMPACT_HEIGHT),
                 width: '100%',
-                height: touchBandHeight(32)
+                height: touchBandHeight(BUTTON_COMPACT_HEIGHT)
               })
               .onClick((): void => {
                 this.animateGuarded(CHIP_ANIM_MS, (): void => {
@@ -1179,13 +1201,14 @@ export struct FingerprintDetailSheet {
       }
       .alignItems(HorizontalAlign.Start)
       .width('100%')
-      .margin({ top: SECTION_GAP })
+      .margin({ top: CARD_GAP })
 
       // --- Runtime proof: standard offset + Intl zone stay in lockstep ---
       Text('标准偏移 ' + getUsTimezoneInfo(this.draftTimezone).standardOffsetMinutes.toString() +
         ' 分钟（' + (getUsTimezoneInfo(this.draftTimezone).observesDst ? '夏令时自动切换' : '无夏令时') +
         '）· Intl = ' + this.draftTimezone)
-        .fontSize(FONT_LABEL)
+        .fontSize(CAPTION)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(this.palette().textTertiary)
         .maxLines(2)
         .width('100%')
@@ -1204,20 +1227,21 @@ export struct FingerprintDetailSheet {
             ForEach(FINGERPRINT_LOCALE_PRESETS, (localeInfo: FingerprintLocaleInfo) => {
               Row() {
                 Text(fingerprintLocaleChipLabel(localeInfo.id))
-                  .fontSize(12)
-                  .fontWeight(this.draftLocale === localeInfo.id ? WEIGHT_SEMI : WEIGHT_MEDIUM)
+                  .fontSize(BUTTON_COMPACT)
+                  .fontWeight(WEIGHT_MEDIUM)
                   // Ink follows the selected fill so the chip stays AA.
                   .fontColor(this.draftLocale === localeInfo.id
                     ? readableForegroundOn(this.palette().accentSolid) : this.palette().textSecondary)
                   .maxLines(1)
               }
-              .height(32)
-              .padding({ left: 10, right: 10 })
-              .borderRadius(16)
+              .height(BUTTON_COMPACT_HEIGHT)
+              .padding(COMPACT_INSETS)
+              .borderRadius(BUTTON_COMPACT_RADIUS)
               .backgroundColor(this.draftLocale === localeInfo.id
                 ? this.palette().accentSolid : this.palette().bgElevated)
               .border({
-                width: 0.5,
+                width: CARD_BORDER,
+                radius: BUTTON_COMPACT_RADIUS,
                 color: this.draftLocale === localeInfo.id
                   ? this.palette().accent : this.palette().border
               })
@@ -1225,9 +1249,9 @@ export struct FingerprintDetailSheet {
               // Dense 32vp chip keeps its look; the tap band reaches 36vp.
               .responseRegion({
                 x: 0,
-                y: touchBandOffsetY(32),
+                y: touchBandOffsetY(BUTTON_COMPACT_HEIGHT),
                 width: '100%',
-                height: touchBandHeight(32)
+                height: touchBandHeight(BUTTON_COMPACT_HEIGHT)
               })
               .onClick((): void => {
                 this.animateGuarded(CHIP_ANIM_MS, (): void => {
@@ -1248,7 +1272,8 @@ export struct FingerprintDetailSheet {
 
         Text('navigator.language = ' + getFingerprintLocaleInfo(this.draftLocale).id +
           ' · Accept-Language = ' + getFingerprintLocaleInfo(this.draftLocale).acceptLanguage)
-          .fontSize(FONT_LABEL)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(this.palette().textTertiary)
           .maxLines(2)
           .width('100%')
@@ -1256,13 +1281,13 @@ export struct FingerprintDetailSheet {
       }
       .alignItems(HorizontalAlign.Start)
       .width('100%')
-      .margin({ top: SECTION_GAP })
+      .margin({ top: CARD_GAP })
     }
     .width('100%')
     .padding(CARD_PADDING)
-    .borderRadius(CARD_RADIUS)
     .backgroundColor(this.palette().bgCard)
-    .border({ width: 0.5, color: this.palette().border })
+    .border({ width: CARD_BORDER, color: this.palette().border })
+    .borderRadius(CARD_RADIUS)
   }
 
   @Builder
@@ -1273,32 +1298,32 @@ export struct FingerprintDetailSheet {
       // --- CPU 核心 ---
       Row() {
         Text('CPU 核心')
-          .fontSize(FONT_LABEL)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textSecondary)
           .maxLines(1)
-          .width(76)
+          .width(84)
         Row({ space: 6 }) {
           ForEach(CORES_OPTIONS, (option: number) => {
             Row() {
               Text(option.toString())
-                .fontSize(12)
-                .fontWeight(this.draftHardwareConcurrency === option ? WEIGHT_SEMI : WEIGHT_MEDIUM)
+                .fontSize(BUTTON_COMPACT)
+                .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(this.draftHardwareConcurrency === option
                   ? '#FFFFFF' : this.palette().textSecondary)
             }
             .justifyContent(FlexAlign.Center)
             .layoutWeight(1)
-            .height(SEGMENT_HEIGHT)
-            .borderRadius(RADIUS_SM)
+            .height(BUTTON_COMPACT_HEIGHT)
+            .borderRadius(BUTTON_COMPACT_RADIUS)
             .backgroundColor(this.draftHardwareConcurrency === option
               ? this.palette().accentSolid : this.palette().bgElevated)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            // 30vp segment visual, 36vp tap band.
             .responseRegion({
               x: 0,
-              y: touchBandOffsetY(SEGMENT_HEIGHT),
+              y: touchBandOffsetY(BUTTON_COMPACT_HEIGHT),
               width: '100%',
-              height: touchBandHeight(SEGMENT_HEIGHT)
+              height: touchBandHeight(BUTTON_COMPACT_HEIGHT)
             })
             .onClick((): void => {
               this.animateGuarded(CHIP_ANIM_MS, (): void => {
@@ -1313,38 +1338,38 @@ export struct FingerprintDetailSheet {
         .layoutWeight(1)
       }
       .width('100%')
-      .margin({ top: SECTION_GAP })
+      .margin({ top: CARD_GAP })
       .alignItems(VerticalAlign.Center)
 
       // --- 设备内存 ---
       Row() {
         Text('设备内存')
-          .fontSize(FONT_LABEL)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textSecondary)
           .maxLines(1)
-          .width(76)
+          .width(84)
         Row({ space: 6 }) {
           ForEach(MEMORY_OPTIONS, (option: number) => {
             Row() {
               Text(option.toString() + 'G')
-                .fontSize(12)
-                .fontWeight(this.draftDeviceMemory === option ? WEIGHT_SEMI : WEIGHT_MEDIUM)
+                .fontSize(BUTTON_COMPACT)
+                .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(this.draftDeviceMemory === option
                   ? '#FFFFFF' : this.palette().textSecondary)
             }
             .justifyContent(FlexAlign.Center)
             .layoutWeight(1)
-            .height(SEGMENT_HEIGHT)
-            .borderRadius(RADIUS_SM)
+            .height(BUTTON_COMPACT_HEIGHT)
+            .borderRadius(BUTTON_COMPACT_RADIUS)
             .backgroundColor(this.draftDeviceMemory === option
               ? this.palette().accentSolid : this.palette().bgElevated)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            // 30vp segment visual, 36vp tap band.
             .responseRegion({
               x: 0,
-              y: touchBandOffsetY(SEGMENT_HEIGHT),
+              y: touchBandOffsetY(BUTTON_COMPACT_HEIGHT),
               width: '100%',
-              height: touchBandHeight(SEGMENT_HEIGHT)
+              height: touchBandHeight(BUTTON_COMPACT_HEIGHT)
             })
             .onClick((): void => {
               this.animateGuarded(CHIP_ANIM_MS, (): void => {
@@ -1365,32 +1390,32 @@ export struct FingerprintDetailSheet {
       // --- 触控点数 ---
       Row() {
         Text('触控点数')
-          .fontSize(FONT_LABEL)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textSecondary)
           .maxLines(1)
-          .width(76)
+          .width(84)
         Row({ space: 6 }) {
           ForEach(TOUCH_OPTIONS, (option: number) => {
             Row() {
               Text(option.toString())
-                .fontSize(12)
-                .fontWeight(this.draftMaxTouchPoints === option ? WEIGHT_SEMI : WEIGHT_MEDIUM)
+                .fontSize(BUTTON_COMPACT)
+                .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(this.draftMaxTouchPoints === option
                   ? '#FFFFFF' : this.palette().textSecondary)
             }
             .justifyContent(FlexAlign.Center)
             .layoutWeight(1)
-            .height(SEGMENT_HEIGHT)
-            .borderRadius(RADIUS_SM)
+            .height(BUTTON_COMPACT_HEIGHT)
+            .borderRadius(BUTTON_COMPACT_RADIUS)
             .backgroundColor(this.draftMaxTouchPoints === option
               ? this.palette().accentSolid : this.palette().bgElevated)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            // 30vp segment visual, 36vp tap band.
             .responseRegion({
               x: 0,
-              y: touchBandOffsetY(SEGMENT_HEIGHT),
+              y: touchBandOffsetY(BUTTON_COMPACT_HEIGHT),
               width: '100%',
-              height: touchBandHeight(SEGMENT_HEIGHT)
+              height: touchBandHeight(BUTTON_COMPACT_HEIGHT)
             })
             .onClick((): void => {
               this.animateGuarded(CHIP_ANIM_MS, (): void => {
@@ -1410,13 +1435,14 @@ export struct FingerprintDetailSheet {
 
       Divider()
         .color(this.palette().border)
-        .strokeWidth(0.5)
-        .margin({ top: SECTION_GAP, bottom: SPACE_XS })
+        .strokeWidth(CARD_BORDER)
+        .margin({ top: CARD_GAP, bottom: SPACE_XS })
 
       // --- Real JS-enforced protection switches ---
       Row() {
         Text('Canvas 噪声')
-          .fontSize(FONT_BODY_SM)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textPrimary)
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.draftCanvasNoise })
@@ -1438,11 +1464,12 @@ export struct FingerprintDetailSheet {
       .height(36)
       .alignItems(VerticalAlign.Center)
 
-      Divider().color(this.palette().border).strokeWidth(0.5)
+      Divider().color(this.palette().border).strokeWidth(CARD_BORDER)
 
       Row() {
         Text('WebGL 噪声')
-          .fontSize(FONT_BODY_SM)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textPrimary)
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.draftWebglNoise })
@@ -1464,11 +1491,12 @@ export struct FingerprintDetailSheet {
       .height(36)
       .alignItems(VerticalAlign.Center)
 
-      Divider().color(this.palette().border).strokeWidth(0.5)
+      Divider().color(this.palette().border).strokeWidth(CARD_BORDER)
 
       Row() {
         Text('Audio 噪声')
-          .fontSize(FONT_BODY_SM)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textPrimary)
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.draftAudioNoise })
@@ -1490,11 +1518,12 @@ export struct FingerprintDetailSheet {
       .height(36)
       .alignItems(VerticalAlign.Center)
 
-      Divider().color(this.palette().border).strokeWidth(0.5)
+      Divider().color(this.palette().border).strokeWidth(CARD_BORDER)
 
       Row() {
         Text('ClientRects 噪声')
-          .fontSize(FONT_BODY_SM)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textPrimary)
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.draftClientRectsNoise })
@@ -1516,11 +1545,12 @@ export struct FingerprintDetailSheet {
       .height(36)
       .alignItems(VerticalAlign.Center)
 
-      Divider().color(this.palette().border).strokeWidth(0.5)
+      Divider().color(this.palette().border).strokeWidth(CARD_BORDER)
 
       Row() {
         Text('WebRTC 防泄漏')
-          .fontSize(FONT_BODY_SM)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textPrimary)
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.draftWebrtcProtection })
@@ -1542,11 +1572,12 @@ export struct FingerprintDetailSheet {
       .height(36)
       .alignItems(VerticalAlign.Center)
 
-      Divider().color(this.palette().border).strokeWidth(0.5)
+      Divider().color(this.palette().border).strokeWidth(CARD_BORDER)
 
       Row() {
         Text('隐藏 WebView 特征')
-          .fontSize(FONT_BODY_SM)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textPrimary)
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.draftHideWebView })
@@ -1569,16 +1600,17 @@ export struct FingerprintDetailSheet {
       .alignItems(VerticalAlign.Center)
 
       Text('以上开关均由 document-start 脚本注入生效；WebGL 噪声同时控制 GPU 厂商/渲染器伪装。')
-        .fontSize(FONT_LABEL)
+        .fontSize(CAPTION)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(this.palette().textTertiary)
         .width('100%')
         .margin({ top: SPACE_SM })
     }
     .width('100%')
     .padding(CARD_PADDING)
-    .borderRadius(CARD_RADIUS)
     .backgroundColor(this.palette().bgCard)
-    .border({ width: 0.5, color: this.palette().border })
+    .border({ width: CARD_BORDER, color: this.palette().border })
+    .borderRadius(CARD_RADIUS)
   }
 
   @Builder
@@ -1586,13 +1618,20 @@ export struct FingerprintDetailSheet {
     Column() {
       Row() {
         Text('高级参数')
-          .fontSize(FONT_BODY_SM)
+          .fontSize(TITLE_SECTION)
           .fontWeight(WEIGHT_SEMI)
           .fontColor(this.palette().textPrimary)
           .layoutWeight(1)
         Text(this.advancedExpanded ? '收起 ▴' : '展开 ▾')
-          .fontSize(FONT_LABEL)
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textSecondary)
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .textAlign(TextAlign.Center)
       }
       .width('100%')
       .height(36)
@@ -1606,7 +1645,7 @@ export struct FingerprintDetailSheet {
       .accessibilityText(this.advancedExpanded ? '收起高级参数' : '展开高级参数')
 
       if (this.advancedExpanded) {
-        Divider().color(this.palette().border).strokeWidth(0.5)
+        Divider().color(this.palette().border).strokeWidth(CARD_BORDER)
 
         // --- Screen resolution + DPR ---
         Column() {
@@ -1614,14 +1653,17 @@ export struct FingerprintDetailSheet {
           Row({ space: SPACE_SM }) {
             Column() {
               TextInput({ text: this.draftScreenWidthText, placeholder: '宽 412' })
-                .fontSize(FONT_BODY_SM)
+                .fontSize(BODY)
+                .fontWeight(WEIGHT_REGULAR)
                 .fontColor(this.palette().textPrimary)
+                .placeholderFont(FIELD_PLACEHOLDER)
                 .placeholderColor(this.palette().textMuted)
                 .backgroundColor(this.palette().bgElevated)
-                .borderRadius(RADIUS_SM)
-                .border({ width: 0.5, color: this.palette().border })
-                .height(FIELD_HEIGHT)
+                .border({ width: CARD_BORDER, color: this.palette().border })
+                .borderRadius(CONTROL_RADIUS)
                 .type(InputType.Number)
+                .height(FIELD_HEIGHT)
+                .padding({ left: SPACE_MD, right: SPACE_MD })
                 .onChange((value: string): void => {
                   this.setDraftScreenWidthText(value);
                 })
@@ -1631,14 +1673,17 @@ export struct FingerprintDetailSheet {
 
             Column() {
               TextInput({ text: this.draftScreenHeightText, placeholder: '高 915' })
-                .fontSize(FONT_BODY_SM)
+                .fontSize(BODY)
+                .fontWeight(WEIGHT_REGULAR)
                 .fontColor(this.palette().textPrimary)
+                .placeholderFont(FIELD_PLACEHOLDER)
                 .placeholderColor(this.palette().textMuted)
                 .backgroundColor(this.palette().bgElevated)
-                .borderRadius(RADIUS_SM)
-                .border({ width: 0.5, color: this.palette().border })
-                .height(FIELD_HEIGHT)
+                .border({ width: CARD_BORDER, color: this.palette().border })
+                .borderRadius(CONTROL_RADIUS)
                 .type(InputType.Number)
+                .height(FIELD_HEIGHT)
+                .padding({ left: SPACE_MD, right: SPACE_MD })
                 .onChange((value: string): void => {
                   this.setDraftScreenHeightText(value);
                 })
@@ -1648,14 +1693,17 @@ export struct FingerprintDetailSheet {
 
             Column() {
               TextInput({ text: this.draftDprText, placeholder: 'DPR 2.625' })
-                .fontSize(FONT_BODY_SM)
+                .fontSize(BODY)
+                .fontWeight(WEIGHT_REGULAR)
                 .fontColor(this.palette().textPrimary)
+                .placeholderFont(FIELD_PLACEHOLDER)
                 .placeholderColor(this.palette().textMuted)
                 .backgroundColor(this.palette().bgElevated)
-                .borderRadius(RADIUS_SM)
-                .border({ width: 0.5, color: this.palette().border })
-                .height(FIELD_HEIGHT)
+                .border({ width: CARD_BORDER, color: this.palette().border })
+                .borderRadius(CONTROL_RADIUS)
                 .type(InputType.NUMBER_DECIMAL)
+                .height(FIELD_HEIGHT)
+                .padding({ left: SPACE_MD, right: SPACE_MD })
                 .onChange((value: string): void => {
                   this.setDraftDprText(value);
                 })
@@ -1668,20 +1716,23 @@ export struct FingerprintDetailSheet {
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')
-        .margin({ top: SECTION_GAP })
+        .margin({ top: CARD_GAP })
         .transition(this.drawerTransition())
 
         // --- Chrome version (drives UA + Sec-CH-UA brands) ---
         Column() {
           this.fieldLabel('Chrome 完整版本')
           TextInput({ text: this.draftChromeFullVersion, placeholder: '例如 131.0.6778.81' })
-            .fontSize(FONT_BODY_SM)
+            .fontSize(BODY)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(this.palette().textPrimary)
+            .placeholderFont(FIELD_PLACEHOLDER)
             .placeholderColor(this.palette().textMuted)
             .backgroundColor(this.palette().bgElevated)
-            .borderRadius(RADIUS_SM)
-            .border({ width: 0.5, color: this.palette().border })
+            .border({ width: CARD_BORDER, color: this.palette().border })
+            .borderRadius(CONTROL_RADIUS)
             .height(FIELD_HEIGHT)
+            .padding({ left: SPACE_MD, right: SPACE_MD })
             .onChange((value: string): void => {
               this.setDraftPresetId('');
               this.setDraftChromeFullVersion(value);
@@ -1690,26 +1741,30 @@ export struct FingerprintDetailSheet {
             })
             .accessibilityText('Chrome 完整版本')
           Text('主版本 ' + this.draftChromeMajor.toString() + ' · Sec-CH-UA 品牌已同步')
-            .fontSize(FONT_LABEL)
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(this.palette().textTertiary)
             .margin({ top: SPACE_XS })
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')
-        .margin({ top: SECTION_GAP })
+        .margin({ top: CARD_GAP })
         .transition(this.drawerTransition())
 
         // --- WebGL vendor / renderer ---
         Column() {
           this.fieldLabel('WebGL Vendor')
           TextInput({ text: this.draftWebglVendor, placeholder: '例如 Qualcomm' })
-            .fontSize(FONT_BODY_SM)
+            .fontSize(BODY)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(this.palette().textPrimary)
+            .placeholderFont(FIELD_PLACEHOLDER)
             .placeholderColor(this.palette().textMuted)
             .backgroundColor(this.palette().bgElevated)
-            .borderRadius(RADIUS_SM)
-            .border({ width: 0.5, color: this.palette().border })
+            .border({ width: CARD_BORDER, color: this.palette().border })
+            .borderRadius(CONTROL_RADIUS)
             .height(FIELD_HEIGHT)
+            .padding({ left: SPACE_MD, right: SPACE_MD })
             .onChange((value: string): void => {
               this.setDraftWebglVendor(value);
             })
@@ -1717,19 +1772,22 @@ export struct FingerprintDetailSheet {
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')
-        .margin({ top: SECTION_GAP })
+        .margin({ top: CARD_GAP })
         .transition(this.drawerTransition())
 
         Column() {
           this.fieldLabel('WebGL Renderer')
           TextInput({ text: this.draftWebglRenderer, placeholder: '例如 Adreno (TM) 740' })
-            .fontSize(FONT_BODY_SM)
+            .fontSize(BODY)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(this.palette().textPrimary)
+            .placeholderFont(FIELD_PLACEHOLDER)
             .placeholderColor(this.palette().textMuted)
             .backgroundColor(this.palette().bgElevated)
-            .borderRadius(RADIUS_SM)
-            .border({ width: 0.5, color: this.palette().border })
+            .border({ width: CARD_BORDER, color: this.palette().border })
+            .borderRadius(CONTROL_RADIUS)
             .height(FIELD_HEIGHT)
+            .padding({ left: SPACE_MD, right: SPACE_MD })
             .onChange((value: string): void => {
               this.setDraftWebglRenderer(value);
             })
@@ -1737,13 +1795,14 @@ export struct FingerprintDetailSheet {
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')
-        .margin({ top: SECTION_GAP })
+        .margin({ top: CARD_GAP })
         .transition(this.drawerTransition())
 
         // --- User-Agent: auto-sync switch + custom editor ---
         Row() {
           Text('自动同步 UA')
-            .fontSize(FONT_BODY_SM)
+            .fontSize(TITLE_ROW)
+            .fontWeight(WEIGHT_MEDIUM)
             .fontColor(this.palette().textPrimary)
             .layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.autoSyncUa })
@@ -1766,30 +1825,33 @@ export struct FingerprintDetailSheet {
         }
         .width('100%')
         .height(36)
-        .margin({ top: SECTION_GAP })
+        .margin({ top: CARD_GAP })
         .alignItems(VerticalAlign.Center)
         .transition(this.drawerTransition())
 
         if (this.autoSyncUa) {
           Text(this.autoUaPreview())
-            .fontSize(FONT_LABEL)
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(this.palette().textTertiary)
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
             .padding(SPACE_SM)
-            .borderRadius(RADIUS_SM)
+            .borderRadius(CONTROL_RADIUS)
             .backgroundColor(this.palette().bgElevated)
         } else {
           Column() {
             this.fieldLabel('自定义 User-Agent')
             TextArea({ text: this.draftUserAgent, placeholder: '输入完整移动端 User-Agent' })
-              .fontSize(FONT_LABEL)
+              .fontSize(BODY)
+              .fontWeight(WEIGHT_REGULAR)
               .fontColor(this.palette().textPrimary)
+              .placeholderFont(FIELD_PLACEHOLDER)
               .placeholderColor(this.palette().textMuted)
               .backgroundColor(this.palette().bgElevated)
-              .borderRadius(RADIUS_SM)
-              .border({ width: 0.5, color: this.palette().border })
+              .border({ width: CARD_BORDER, color: this.palette().border })
+              .borderRadius(CONTROL_RADIUS)
               .height(88)
               .onChange((value: string): void => {
                 this.setDraftUserAgent(value);
@@ -1802,17 +1864,19 @@ export struct FingerprintDetailSheet {
           if (this.currentUaWarning() !== '') {
             Row() {
               Text('⚠')
-                .fontSize(FONT_LABEL)
+                .fontSize(CAPTION)
+                .fontWeight(WEIGHT_REGULAR)
                 .fontColor(this.palette().warning)
               Text(this.currentUaWarning())
-                .fontSize(FONT_LABEL)
+                .fontSize(CAPTION)
+                .fontWeight(WEIGHT_REGULAR)
                 .fontColor(this.palette().warning)
                 .layoutWeight(1)
                 .margin({ left: SPACE_SM })
             }
             .width('100%')
             .padding(SPACE_SM)
-            .borderRadius(RADIUS_SM)
+            .borderRadius(CONTROL_RADIUS)
             .backgroundColor(this.palette().bgElevated)
             .margin({ top: SPACE_SM })
           }
@@ -1823,26 +1887,32 @@ export struct FingerprintDetailSheet {
           this.fieldLabel('噪声种子 seed')
           Row() {
             TextInput({ text: this.draftSeedText, placeholder: '例如 123456789' })
-              .fontSize(FONT_BODY_SM)
+              .fontSize(BODY)
+              .fontWeight(WEIGHT_REGULAR)
               .fontColor(this.palette().textPrimary)
+              .placeholderFont(FIELD_PLACEHOLDER)
               .placeholderColor(this.palette().textMuted)
               .backgroundColor(this.palette().bgElevated)
-              .borderRadius(RADIUS_SM)
-              .border({ width: 0.5, color: this.palette().border })
-              .height(FIELD_HEIGHT)
+              .border({ width: CARD_BORDER, color: this.palette().border })
+              .borderRadius(CONTROL_RADIUS)
               .type(InputType.Number)
               .layoutWeight(1)
+              .height(FIELD_HEIGHT)
+              .padding({ left: SPACE_MD, right: SPACE_MD })
               .onChange((value: string): void => {
                 this.setDraftSeedText(value);
               })
               .accessibilityText('噪声种子')
-            Button('换种子')
-              .fontSize(FONT_LABEL)
+            Button('换种子', { type: ButtonType.Normal })
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+              .fontSize(BUTTON_COMPACT)
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(this.palette().textPrimary)
               .backgroundColor(this.palette().bgElevated)
-              .height(FIELD_HEIGHT)
-              .borderRadius(RADIUS_SM)
+              .height(BUTTON_COMPACT_HEIGHT)
+              .borderRadius(BUTTON_COMPACT_RADIUS)
+              .padding(COMPACT_INSETS)
+              .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .margin({ left: SPACE_SM })
               .onClick((): void => {
@@ -1855,32 +1925,34 @@ export struct FingerprintDetailSheet {
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')
-        .margin({ top: SECTION_GAP })
+        .margin({ top: CARD_GAP })
         .transition(this.drawerTransition())
       }
     }
     .width('100%')
     .padding(CARD_PADDING)
-    .borderRadius(CARD_RADIUS)
     .backgroundColor(this.palette().bgCard)
-    .border({ width: 0.5, color: this.palette().border })
+    .border({ width: CARD_BORDER, color: this.palette().border })
+    .borderRadius(CARD_RADIUS)
   }
 
   @Builder
   private errorBanner() {
     Column() {
       Text('无法保存，请修正以下问题')
-        .fontSize(FONT_LABEL)
-        .fontWeight(WEIGHT_SEMI)
+        .fontSize(TITLE_ROW)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.palette().danger)
         .width('100%')
       ForEach(this.saveErrors, (errorText: string, index: number) => {
         Row() {
           Text('·')
-            .fontSize(FONT_LABEL)
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(this.palette().danger)
           Text(errorText)
-            .fontSize(FONT_LABEL)
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(this.palette().danger)
             .layoutWeight(1)
             .margin({ left: SPACE_XS })
@@ -1895,7 +1967,7 @@ export struct FingerprintDetailSheet {
     .padding({ left: SPACE_MD, right: SPACE_MD, top: SPACE_SM, bottom: SPACE_SM })
     .borderRadius(RADIUS_MD)
     .backgroundColor(this.isDark ? '#26EF4444' : '#14DC2626')
-    .border({ width: 0.5, color: this.palette().danger })
+    .border({ width: CARD_BORDER, color: this.palette().danger })
     .margin({ bottom: SPACE_SM })
   }
 
@@ -1907,13 +1979,15 @@ export struct FingerprintDetailSheet {
       }
 
       Row({ space: SPACE_SM }) {
-        Button('随机换机')
-          .fontSize(13)
+        Button('随机换机', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
           .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textPrimary)
           .backgroundColor(this.palette().bgElevated)
-          .height(ACTION_HEIGHT)
-          .borderRadius(RADIUS_MD)
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .layoutWeight(1)
           .onClick((): void => {
@@ -1921,13 +1995,15 @@ export struct FingerprintDetailSheet {
           })
           .accessibilityText('随机生成全新美区指纹')
 
-        Button('指纹自检')
-          .fontSize(13)
+        Button('指纹自检', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
           .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textPrimary)
           .backgroundColor(this.palette().bgElevated)
-          .height(ACTION_HEIGHT)
-          .borderRadius(RADIUS_MD)
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .layoutWeight(1)
           .onClick((): void => {
@@ -1935,13 +2011,15 @@ export struct FingerprintDetailSheet {
           })
           .accessibilityText('打开指纹自检')
 
-        Button('保存')
-          .fontSize(13)
-          .fontWeight(WEIGHT_SEMI)
+        Button('保存', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor('#FFFFFF')
-          .backgroundColor(PRIMARY_ACTION_BLUE)
-          .height(ACTION_HEIGHT)
-          .borderRadius(RADIUS_MD)
+          .backgroundColor(this.palette().accentSolid)
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .layoutWeight(1)
           .onClick((): void => {
@@ -1954,13 +2032,13 @@ export struct FingerprintDetailSheet {
     .width('100%')
     .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_SM, bottom: SPACE_LG })
     .backgroundColor(this.palette().bgCard)
-    .border({ width: { top: 0.5 }, color: this.palette().border })
+    .border({ width: { top: CARD_BORDER }, color: this.palette().border })
   }
 
   build() {
     Column() {
       Scroll() {
-        Column({ space: SECTION_GAP }) {
+        Column({ space: CARD_GAP }) {
           this.summaryCard()
           this.presetCard()
           this.identityCard()

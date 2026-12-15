@@ -25,7 +25,12 @@ import {
   isProxyUiDark,
   ScreenedNodeBrief
 } from '../proxy/ProxyUiModels';
-import { FONT_BADGE, FONT_BODY_SM, FONT_CAPTION, WEIGHT_SEMI } from '../theme/DesignTokens';
+import {
+  SPACE_LG,
+  CARD_GAP,
+  SEGMENT_BAR_HEIGHT,
+  SEGMENT_LABEL
+} from '../theme/DesignTokens';
 import { SegmentedBar, SegmentOption } from '../proxy/ProxyUiWidgets';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import { DisplaySync120HzBooster } from '../../core/performance/FrameRateHelper';
@@ -136,15 +141,14 @@ export struct AdvancedProxyTabView {
   }
 
   build() {
-    Column({ space: 10 }) {
+    Column({ space: CARD_GAP }) {
       // Sub-segment bar — inset 16vp so it aligns flush with the cards below.
       Column() {
         SegmentedBar({
           options: SUB_TAB_SEGMENTS,
           selectedValue: this.subTab === AdvancedSubTab.CHAINED ? 'chained' : 'filter',
-          barHeight: 36,
-          // Segmented tab-bar label tier (13fp body-sm).
-          segmentFontSize: FONT_BODY_SM,
+          barHeight: SEGMENT_BAR_HEIGHT,
+          segmentFontSize: SEGMENT_LABEL,
           // Navigation-level bar: the shared elevated neutral style keeps it
           // from clashing with the blue action buttons below.
           onSelect: (value: string) => {
@@ -153,10 +157,10 @@ export struct AdvancedProxyTabView {
         })
       }
       .width('100%')
-      .padding({ left: 16, right: 16, top: 2, bottom: 6 })
+      .padding({ left: SPACE_LG, right: SPACE_LG, top: 6 })
 
       Scroll() {
-        Column({ space: 10 }) {
+        Column({ space: CARD_GAP }) {
           // Both bodies stay alive; the hidden one is removed from layout
           // (Visibility.None) and hit-testing so it can never steal gestures.
           Stack({ alignContent: Alignment.TopStart }) {
@@ -181,7 +185,7 @@ export struct AdvancedProxyTabView {
             .hitTestBehavior(this.subTab === AdvancedSubTab.CHAINED
               ? HitTestMode.Default : HitTestMode.None)
 
-            Column({ space: 10 }) {
+            Column({ space: CARD_GAP }) {
               PoolTargetCard({
                 targetCount: this.filterConfig.minAliveThreshold !== undefined
                   ? this.filterConfig.minAliveThreshold : 10,
@@ -241,7 +245,7 @@ export struct AdvancedProxyTabView {
           Blank().height(24)
         }
         .width('100%')
-        .padding({ left: 16, right: 16, top: 4, bottom: 12 })
+        .padding({ left: SPACE_LG, right: SPACE_LG, bottom: 12 })
       }
       .align(Alignment.Top)
       .scrollBar(BarState.Off)

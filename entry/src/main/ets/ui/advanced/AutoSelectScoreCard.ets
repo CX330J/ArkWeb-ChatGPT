@@ -9,7 +9,20 @@ import {
 } from '../../proxy/core/AutoSelectScorePolicy';
 import { NumberFieldRow, ErrorBanner } from '../proxy/ProxyUiWidgets';
 import { PROXY_UI_DARK_KEY, ProxyUiColors, isProxyUiDark } from '../proxy/ProxyUiModels';
-import { CARD_RADIUS, FONT_CAPTION, FONT_CONTROL, FONT_SECTION, WEIGHT_SEMI } from '../theme/DesignTokens';
+import {
+  CARD_RADIUS,
+  CARD_BORDER,
+  CARD_PADDING,
+  TITLE_SECTION,
+  BUTTON_COMPACT,
+  CAPTION,
+  BUTTON_COMPACT_HEIGHT,
+  BUTTON_COMPACT_RADIUS,
+  COMPACT_INSETS,
+  WEIGHT_REGULAR,
+  WEIGHT_MEDIUM,
+  WEIGHT_SEMI
+} from '../theme/DesignTokens';
 
 @Component
 export struct AutoSelectScoreCard {
@@ -78,14 +91,17 @@ export struct AutoSelectScoreCard {
 
   @Builder
   compactAction(label: string, action: () => void) {
-    Button(label)
-      .fontSize(FONT_CONTROL)
-      .height(32)
-      .padding({ left: 12, right: 12 })
-      .borderRadius(8)
+    Button(label, { type: ButtonType.Normal })
+      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+      .fontSize(BUTTON_COMPACT)
+      .fontWeight(WEIGHT_MEDIUM)
       .fontColor(ProxyUiColors.primary(this.darkMode))
       .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
       .enabled(!this.saving)
+      .height(BUTTON_COMPACT_HEIGHT)
+      .borderRadius(BUTTON_COMPACT_RADIUS)
+      .padding(COMPACT_INSETS)
+      .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
       .onClick(action)
       .accessibilityText('自动选优权重' + label)
   }
@@ -94,13 +110,20 @@ export struct AutoSelectScoreCard {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
         Text('自动选优评分权重')
-          .fontSize(FONT_SECTION)
+          .fontSize(TITLE_SECTION)
           .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
           .layoutWeight(1)
         Text(this.expanded ? '收起 ▴' : '展开 ▾')
-          .fontSize(FONT_CONTROL)
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.primary(this.darkMode))
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .textAlign(TextAlign.Center)
       }
       .width('100%')
       .height(40)
@@ -109,7 +132,8 @@ export struct AutoSelectScoreCard {
 
       if (this.expanded) {
         Text('各项独立设置 0–300，100 为原始权重，0 表示忽略；不需要合计 100。')
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .width('100%')
         NumberFieldRow({
@@ -137,7 +161,8 @@ export struct AutoSelectScoreCard {
           onFieldChange: (value: string) => this.updateWeight('sampleConfidence', value)
         })
         Text('保存后用于启动、手动选优和后台切换评分。连接验证、切换冷却与候选范围仍生效。')
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .width('100%')
         if (this.inputError.length > 0 || this.lastError.length > 0) {
@@ -160,7 +185,8 @@ export struct AutoSelectScoreCard {
         Text('延迟 ' + normalizeAutoSelectScoreWeights(this.weights).latency.toString()
           + ' · 成功率 ' + normalizeAutoSelectScoreWeights(this.weights).success.toString()
           + ' · 抖动 ' + normalizeAutoSelectScoreWeights(this.weights).jitter.toString())
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -168,9 +194,10 @@ export struct AutoSelectScoreCard {
       }
     }
     .width('100%')
-    .padding(14)
-    .borderRadius(CARD_RADIUS)
+    .padding(CARD_PADDING)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
+    .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+    .borderRadius(CARD_RADIUS)
     .alignItems(HorizontalAlign.Start)
   }
 }

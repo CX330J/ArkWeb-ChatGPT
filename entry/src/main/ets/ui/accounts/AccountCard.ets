@@ -2,14 +2,14 @@
  * AccountCard.ets — one multi-account card in the account list (Phase 2C).
  *
  * Compact elevated card (~56vp, unified CARD_RADIUS / CARD_BORDER): fixed-
- * height colored accent bar when active, 28vp avatar badge, 15fp semibold
+ * height colored accent bar when active, 28vp avatar badge, 14fp medium
  * name, ONE 12fp metadata line (device model · Cookie count) and a compact
  * quick-menu button with a 44vp hit target. The accent bar deliberately uses
  * a fixed height — a percentage height stretched every card to the full list
  * viewport.
  *
  * Active vs inactive reads at a glance without shouting, and without any
- * text badge: the active card keeps a 1.5vp accent border + left accent bar
+ * text badge: the active card keeps a 1vp accent border + left accent bar
  * + soft tinted surface, while inactive cards stay on the neutral card
  * surface with a hairline border. An incognito card still carries its
  * explicit `无痕` text badge (never color-only).
@@ -18,17 +18,19 @@ import { MobileUsFingerprint, MuseAccountProfile, SecChBrandVersion } from '../.
 import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
   Palette,
+  getPalette,
   SPACE_SM,
   CARD_RADIUS,
   CARD_BORDER,
-  FONT_BODY_SM,
-  FONT_BADGE,
-  FONT_CONTROL,
+  CARD_PADDING,
+  TITLE_ROW,
+  CAPTION,
+  BADGE,
   FONT_ICON,
-  WEIGHT_MEDIUM,
-  WEIGHT_SEMI,
-  WEIGHT_BOLD,
-  getPalette
+  BUTTON_COMPACT_HEIGHT,
+  BUTTON_COMPACT_RADIUS,
+  WEIGHT_REGULAR,
+  WEIGHT_MEDIUM
 } from '../theme/DesignTokens';
 
 /**
@@ -191,9 +193,8 @@ export struct AccountCard {
 
         // Compact 28vp avatar badge circle.
         Text(this.badgeText())
-          // Compact control tier: 2-char badge inside a 28vp circle.
-          .fontSize(FONT_CONTROL)
-          .fontWeight(WEIGHT_BOLD)
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
           // Ink follows the badge fill so ANY accent (legacy or new) stays AA.
           .fontColor(readableForegroundOn(this.accentColor()))
           .textAlign(TextAlign.Center)
@@ -209,9 +210,8 @@ export struct AccountCard {
         Column() {
           Row() {
             Text(this.displayName())
-              // Account row primary name → body-sm tier (13fp semibold).
-              .fontSize(FONT_BODY_SM)
-              .fontWeight(WEIGHT_SEMI)
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
               .fontColor(this.palette().textPrimary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -219,8 +219,7 @@ export struct AccountCard {
 
             if (this.isIncognitoProfile()) {
               Text('无痕')
-                // Tiny tag tier (11fp).
-                .fontSize(FONT_BADGE)
+                .fontSize(BADGE)
                 .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(this.palette().textSecondary)
                 .maxLines(1)
@@ -237,8 +236,8 @@ export struct AccountCard {
           // One concise metadata line — fingerprint hash & timezone live in
           // the Fingerprint Detail sheet, not on the list card.
           Text(this.metaText())
-            // Secondary metadata line → compact control tier (12fp).
-            .fontSize(FONT_CONTROL)
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(this.palette().textSecondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -259,20 +258,19 @@ export struct AccountCard {
       .accessibilityText('账号 ' + this.displayName() + (this.isActive ? '，当前使用中' : '') +
         '，点击切换到该账号')
 
-      // Compact 28vp quick-menu button (sibling of the clickable body).
+      // Keep the quick menu separate from account selection.
       // The visual stays compact; the effective hit target is 44vp.
       Text('⋯')
-        // Icon glyph tier (16fp) — a menu glyph, not body text.
         .fontSize(FONT_ICON)
-        .fontWeight(WEIGHT_BOLD)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.palette().textSecondary)
         .textAlign(TextAlign.Center)
-        .width(28)
-        .height(28)
-        .borderRadius(8)
+        .width(BUTTON_COMPACT_HEIGHT)
+        .height(BUTTON_COMPACT_HEIGHT)
+        .borderRadius(BUTTON_COMPACT_RADIUS)
         .backgroundColor(this.palette().bgElevated)
         .margin({ left: SPACE_SM })
-        .responseRegion({ x: -8, y: -8, width: 44, height: 44 })
+        .responseRegion({ x: -6, y: -6, width: 44, height: 44 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           this.onActionTapped();
@@ -281,17 +279,17 @@ export struct AccountCard {
     }
     .width('100%')
     .constraintSize({ minHeight: 56 })
-    .padding({ top: 7, bottom: 7, left: 8, right: 8 })
-    .borderRadius(CARD_RADIUS)
+    .padding(CARD_PADDING)
     .backgroundColor(this.isActive
       ? activeCardBackground(this.accentColor(), this.isDark)
       : this.palette().bgCard)
     .border({
-      // 1.5vp outer accent frame is the sole active-state outline cue; the
+      // 1vp outer accent frame is the sole active-state outline cue; the
       // 3×26vp left bar and soft tint complete it without any text badge.
-      width: this.isActive ? 1.5 : CARD_BORDER,
+      width: this.isActive ? 1 : CARD_BORDER,
       color: this.isActive ? this.accentColor() : this.palette().border
     })
+    .borderRadius(CARD_RADIUS)
     .clip(true)
     .alignItems(VerticalAlign.Center)
   }

@@ -37,6 +37,7 @@ import {
 } from '../proxy/ProxyUiModels';
 import {
   Palette,
+  getPalette,
   SPACE_XS,
   SPACE_SM,
   SPACE_MD,
@@ -44,16 +45,25 @@ import {
   RADIUS_LG,
   CARD_RADIUS,
   CARD_BORDER,
-  FONT_BODY_SM,
-  FONT_CAPTION,
-  FONT_CONTROL,
-  FONT_SECTION,
+  CARD_PADDING,
+  CONTROL_RADIUS,
+  SEGMENT_BAR_HEIGHT,
+  TITLE_SHEET,
+  TITLE_SECTION,
+  TITLE_ROW,
+  BODY,
+  BUTTON_COMPACT,
+  CAPTION,
+  BADGE,
+  SEGMENT_LABEL,
   FONT_ICON,
-  FONT_TITLE,
+  BUTTON_COMPACT_HEIGHT,
+  BUTTON_COMPACT_RADIUS,
+  COMPACT_INSETS,
+  WEIGHT_REGULAR,
   WEIGHT_MEDIUM,
   WEIGHT_SEMI,
   WEIGHT_BOLD,
-  getPalette,
   proxyStateColor
 } from '../theme/DesignTokens';
 
@@ -84,12 +94,6 @@ const TAB_SWITCH_ANIM_MS: number = 180;
 
 /** Number of segments in the fixed three-tab Control Hub switcher. */
 const HUB_TAB_COUNT: number = 3;
-
-/**
- * Total track height (vp). A 36vp track with the 3vp inset renders a crisp
- * 30vp thumb, so no negative-offset `responseRegion` is needed at all.
- */
-const HUB_SEGMENT_BAR_HEIGHT: number = 36;
 
 /** Frame-0 thumb fallback width before the track reports its exact vp size. */
 const SEGMENT_THUMB_FALLBACK_WIDTH: string = (100 / HUB_TAB_COUNT).toFixed(4) + '%';
@@ -228,7 +232,7 @@ struct HubIconButton {
     }
     .width(HUB_HEADER_BUTTON_VISUAL_VP)
     .height(HUB_HEADER_BUTTON_VISUAL_VP)
-    .borderRadius(10)
+    .borderRadius(CONTROL_RADIUS)
     .backgroundColor(this.palette().bgElevated)
     // 30vp visual, 44vp vertical band, 38vp wide (4vp bleed each side) so
     // adjacent header buttons never overlap horizontally.
@@ -373,9 +377,8 @@ export struct ControlHubSheet {
           .accessibilityText('代理状态 ' + statusText)
 
         Text(statusText)
-          // Status description tier (11fp caption).
-          .fontSize(FONT_CAPTION)
-          .fontWeight(WEIGHT_MEDIUM)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(this.palette().textPrimary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -400,11 +403,11 @@ export struct ControlHubSheet {
             + (isRunning ? '，当前开启' : '，当前关闭'))
       }
       .width('100%')
-      .height(32)
-      .padding({ left: 12, right: 10 })
-      .borderRadius(10)
+      .height(36)
+      .padding({ left: CARD_PADDING, right: CARD_PADDING })
       .backgroundColor(this.palette().bgCard)
-      .border({ width: 0.5, color: this.palette().border })
+      .border({ width: CARD_BORDER, color: this.palette().border })
+      .borderRadius(CARD_RADIUS)
       .alignItems(VerticalAlign.Center)
     }
     .width('100%')
@@ -599,8 +602,8 @@ export struct ControlHubSheet {
         .height(6)
         .fill(ink)
       Text('发现新版本 ' + tagName + ' · 查看更新内容 ›')
-        .fontSize(FONT_CAPTION)
-        .fontWeight(WEIGHT_SEMI)
+        .fontSize(BUTTON_COMPACT)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(ink)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -608,9 +611,9 @@ export struct ControlHubSheet {
         .margin({ left: SPACE_SM })
     }
     .width('100%')
-    .height(30)
-    .padding({ left: SPACE_MD, right: SPACE_MD })
-    .borderRadius(10)
+    .height(BUTTON_COMPACT_HEIGHT)
+    .padding({ left: CARD_PADDING, right: CARD_PADDING })
+    .borderRadius(BUTTON_COMPACT_RADIUS)
     .backgroundColor(surface)
     .alignItems(VerticalAlign.Center)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
@@ -633,17 +636,21 @@ export struct ControlHubSheet {
   @Builder
   private updateActionButton(labelText: string, primary: boolean, action: UpdateAction) {
     Text(labelText)
-      .fontSize(FONT_CONTROL)
-      .fontWeight(WEIGHT_SEMI)
+      .fontSize(BUTTON_COMPACT)
+      .fontWeight(WEIGHT_MEDIUM)
       .fontColor(primary ? '#FFFFFF'
         : (this.updateActionEnabled(action) ? this.palette().textPrimary
           : this.palette().textMuted))
       .textAlign(TextAlign.Center)
-      .height(34)
-      .padding({ left: SPACE_MD, right: SPACE_MD })
-      .borderRadius(17)
       .backgroundColor(primary ? this.palette().accentSolid : this.palette().bgElevated)
+      .layoutWeight(1)
       .opacity(this.updateActionEnabled(action) ? 1 : 0.45)
+      .height(BUTTON_COMPACT_HEIGHT)
+      .borderRadius(BUTTON_COMPACT_RADIUS)
+      .padding(COMPACT_INSETS)
+      .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => {
         if (!this.updateActionEnabled(action)) {
@@ -669,17 +676,23 @@ export struct ControlHubSheet {
     Column() {
       Row() {
         Text(this.updateTitleText())
-          .fontSize(FONT_SECTION)
+          .fontSize(TITLE_SECTION)
           .fontWeight(WEIGHT_SEMI)
           .fontColor(this.palette().textPrimary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
         Text('收起')
-          .fontSize(FONT_CAPTION)
+          .fontSize(BUTTON_COMPACT)
           .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textTertiary)
-          .padding({ left: SPACE_SM, right: SPACE_XS, top: 2, bottom: 2 })
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .textAlign(TextAlign.Center)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             this.setUpdateDrawerOpen(false);
@@ -690,7 +703,8 @@ export struct ControlHubSheet {
       .alignItems(VerticalAlign.Center)
 
       Text(this.updateSubtitleText())
-        .fontSize(FONT_CAPTION)
+        .fontSize(CAPTION)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(this.palette().textTertiary)
         .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -699,24 +713,24 @@ export struct ControlHubSheet {
       // Recessed notes box: capped height + its own scroll for long bodies.
       Column() {
         Text('更新内容')
-          .fontSize(FONT_CAPTION)
-          .fontWeight(WEIGHT_SEMI)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.palette().textSecondary)
         Scroll() {
           Column() {
             if (this.updateState.release !== null) {
               Text(this.updateNotesTitle())
-                .fontSize(FONT_CONTROL)
-                .fontWeight(WEIGHT_SEMI)
+                .fontSize(TITLE_ROW)
+                .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(this.palette().textPrimary)
                 .maxLines(2)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .margin({ bottom: 4 })
             }
             Text(this.updateNotesPreview())
-              .fontSize(FONT_CONTROL)
+              .fontSize(BODY)
+              .fontWeight(WEIGHT_REGULAR)
               .fontColor(this.palette().textSecondary)
-              .lineHeight(18)
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
@@ -728,7 +742,7 @@ export struct ControlHubSheet {
       }
       .width('100%')
       .padding(SPACE_SM)
-      .borderRadius(10)
+      .borderRadius(CONTROL_RADIUS)
       .backgroundColor(this.palette().bgElevated)
       .alignItems(HorizontalAlign.Start)
       .margin({ top: SPACE_SM })
@@ -748,10 +762,10 @@ export struct ControlHubSheet {
       .alignItems(VerticalAlign.Center)
     }
     .width('100%')
-    .padding(SPACE_MD)
-    .borderRadius(CARD_RADIUS)
+    .padding(CARD_PADDING)
     .backgroundColor(this.palette().bgCard)
     .border({ width: CARD_BORDER, color: this.palette().border })
+    .borderRadius(CARD_RADIUS)
     .alignItems(HorizontalAlign.Start)
   }
 
@@ -759,7 +773,8 @@ export struct ControlHubSheet {
   private emptySlot() {
     Column() {
       Text('内容加载中...')
-        .fontSize(FONT_BODY_SM)
+        .fontSize(BODY)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(this.palette().textTertiary)
     }
     .width('100%')
@@ -779,13 +794,12 @@ export struct ControlHubSheet {
   private navButton(labelText: string, glyph: HubGlyph, cmd: WebNavCommand) {
     Stack({ alignContent: Alignment.Center }) {
       SymbolGlyph(hubGlyphSymbol(glyph))
-        // Header glyph tier (icon, not body text).
         .fontSize(FONT_ICON)
         .fontColor([this.navEnabled(cmd) ? this.palette().textPrimary : this.palette().textMuted])
     }
     .width(HUB_HEADER_BUTTON_VISUAL_VP)
     .height(HUB_HEADER_BUTTON_VISUAL_VP)
-    .borderRadius(10)
+    .borderRadius(CONTROL_RADIUS)
     .backgroundColor(this.palette().bgElevated)
     .opacity(this.navEnabled(cmd) ? 1 : 0.45)
     // Same non-overlapping region as HubIconButton: 44vp tall, 38vp wide.
@@ -835,8 +849,7 @@ export struct ControlHubSheet {
   private segmentCell(labelText: string, tab: HubTab) {
     Row() {
       Text(labelText)
-        // Segmented tab-bar label tier (13fp body-sm).
-        .fontSize(FONT_BODY_SM)
+        .fontSize(SEGMENT_LABEL)
         .fontWeight(tab === this.currentTab ? WEIGHT_SEMI : WEIGHT_MEDIUM)
         .fontColor(tab === this.currentTab ? this.palette().textPrimary : this.palette().textSecondary)
         .maxLines(1)
@@ -864,7 +877,7 @@ export struct ControlHubSheet {
         Row()
           .width(this.segmentThumbWidth())
           .height('100%')
-          .borderRadius(8)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
           .backgroundColor(this.segmentActiveColor())
           .shadow(this.segmentShadow())
           .position(this.segmentThumbPosition())
@@ -894,9 +907,9 @@ export struct ControlHubSheet {
       })
     }
     .width('100%')
-    .height(HUB_SEGMENT_BAR_HEIGHT)
+    .height(SEGMENT_BAR_HEIGHT)
     .padding(3)
-    .borderRadius(10)
+    .borderRadius(CONTROL_RADIUS)
     .backgroundColor(this.segmentTrackColor())
     .accessibilityText('控制中枢分区切换')
   }
@@ -961,9 +974,8 @@ export struct ControlHubSheet {
         // Active account avatar + name.
         Row() {
           Text(this.activeProfile.badgeText)
-            // Compact control tier: a 2-char badge inside a 30vp circle.
-            .fontSize(FONT_CONTROL)
-            .fontWeight(WEIGHT_BOLD)
+            .fontSize(BADGE)
+            .fontWeight(WEIGHT_MEDIUM)
             // Ink follows the badge fill so ANY accent stays AA.
             .fontColor(readableForegroundOn(this.activeProfile.accentColor))
             .textAlign(TextAlign.Center)
@@ -974,10 +986,8 @@ export struct ControlHubSheet {
             .accessibilityText('当前账号 ' + this.activeProfile.name)
 
           Text(this.activeProfile.name)
-            // Hub header title tier (16fp semibold).
-            .fontSize(FONT_TITLE)
-            .fontWeight(WEIGHT_SEMI)
-            .lineHeight(20)
+            .fontSize(TITLE_SHEET)
+            .fontWeight(WEIGHT_BOLD)
             .fontColor(this.palette().textPrimary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -998,14 +1008,15 @@ export struct ControlHubSheet {
               .fill(this.updateAccentInk())
           }
           Text(this.updateChipText())
-            .fontSize(FONT_CAPTION)
-            .fontWeight(WEIGHT_SEMI)
+            .fontSize(BADGE)
+            .fontWeight(WEIGHT_MEDIUM)
             .fontColor(shouldShowUpdateBadge(this.updateState)
               ? this.updateAccentInk() : this.palette().textTertiary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .height(24)
+        .constraintSize({ maxWidth: '28%' })
         .padding({ left: SPACE_SM, right: SPACE_SM })
         .borderRadius(12)
         .backgroundColor(shouldShowUpdateBadge(this.updateState)

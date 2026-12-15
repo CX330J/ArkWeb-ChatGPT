@@ -18,11 +18,28 @@ import {
   readableForegroundOn
 } from './ProxyUiModels';
 import {
-  FONT_BADGE,
-  FONT_BODY_SM,
-  FONT_CAPTION,
-  FONT_CONTROL,
-  FONT_SECTION,
+  SPACE_MD,
+  CARD_BORDER,
+  CARD_PADDING,
+  CONTROL_RADIUS,
+  FIELD_HEIGHT,
+  FIELD_PLACEHOLDER,
+  SEGMENT_BAR_HEIGHT,
+  TITLE_ROW,
+  BODY,
+  BUTTON_PRIMARY,
+  BUTTON_COMPACT,
+  CAPTION,
+  BADGE,
+  FONT_ICON,
+  BUTTON_PRIMARY_HEIGHT,
+  BUTTON_PRIMARY_RADIUS,
+  BUTTON_COMPACT_HEIGHT,
+  BUTTON_COMPACT_RADIUS,
+  PRIMARY_INSETS,
+  COMPACT_INSETS,
+  WEIGHT_REGULAR,
+  WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
 
@@ -30,7 +47,7 @@ import {
 export const MIN_TOUCH_VP: number = 44;
 
 /**
- * Minimum effective touch band for compact widgets (vp). A 30vp chip or a
+ * Minimum effective touch band for compact widgets (vp). A compact chip or a
  * 28vp segment keeps its compact VISUAL height, while `responseRegion`
  * expands its hit area to this band (>= 36vp) so a 120 Hz tap never misses.
  */
@@ -142,27 +159,25 @@ export struct FilterChip {
 
   build() {
     Text(this.label)
-      // Filter chip tier (12fp control).
-      .fontSize(FONT_CONTROL)
-      .fontWeight(this.selected ? FontWeight.Medium : FontWeight.Normal)
+      .fontSize(BUTTON_COMPACT)
+      .fontWeight(WEIGHT_MEDIUM)
       .fontColor(this.selected ? ProxyUiColors.chipSelectedText(this.darkMode)
         : ProxyUiColors.chipRestText(this.darkMode))
       .backgroundColor(this.selected ? ProxyUiColors.chipSelected(this.darkMode)
         : ProxyUiColors.chipRest(this.darkMode))
-      .borderRadius(8)
-      .height(30)
-      .padding({ left: 11, right: 11 })
       .margin({ right: 6, bottom: 6 })
       .maxLines(1)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
       .textAlign(TextAlign.Center)
+      .height(BUTTON_COMPACT_HEIGHT)
+      .borderRadius(BUTTON_COMPACT_RADIUS)
+      .padding(COMPACT_INSETS)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-      // Visual stays a dense 30vp chip; the hit band reaches 36vp.
       .responseRegion({
         x: 0,
-        y: touchBandOffsetY(30),
+        y: touchBandOffsetY(BUTTON_COMPACT_HEIGHT),
         width: '100%',
-        height: touchBandHeight(30)
+        height: touchBandHeight(BUTTON_COMPACT_HEIGHT)
       })
       .accessibilityText(this.label + (this.selected ? '，已选中' : '，未选中'))
       .onClick(() => this.onChipClick())
@@ -202,9 +217,9 @@ export class SegmentOption {
 export struct SegmentedBar {
   @Prop options: Array<SegmentOption> = [];
   @Prop @Watch('onSelectedPropChanged') selectedValue: string = '';
-  @Prop barHeight: number = 36;
+  @Prop barHeight: number = SEGMENT_BAR_HEIGHT;
   /** Segment label tier; callers pass a canonical token (default 12fp). */
-  @Prop segmentFontSize: number = FONT_CONTROL;
+  @Prop segmentFontSize: number = BUTTON_COMPACT;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onSelect: (value: string) => void = (value: string): void => {
   };
@@ -372,10 +387,11 @@ export struct SegmentedBar {
         Row()
           .width(this.thumbWidth())
           .height(this.segmentHeight())
-          .borderRadius(8)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
           .backgroundColor(this.activeBackground())
           .border({
-            width: this.darkMode ? 0.5 : 0,
+            width: this.darkMode ? CARD_BORDER : 0,
+            radius: BUTTON_COMPACT_RADIUS,
             color: ProxyUiColors.segmentedActiveBorder(this.darkMode)
           })
           .shadow(this.segmentShadow())
@@ -389,7 +405,7 @@ export struct SegmentedBar {
           ForEach(this.options, (option: SegmentOption) => {
             Text(option.label)
               .fontSize(this.segmentFontSize)
-              .fontWeight(this.effectiveSelected() === option.value ? 600 : 500)
+              .fontWeight(this.effectiveSelected() === option.value ? WEIGHT_SEMI : WEIGHT_MEDIUM)
               .fontColor(this.effectiveSelected() === option.value ? this.activeTextColor()
                 : ProxyUiColors.textSecondary(this.darkMode))
               .height(this.segmentHeight())
@@ -421,7 +437,7 @@ export struct SegmentedBar {
     .width('100%')
     .height(this.effectiveBarHeight())
     .padding(SEGMENT_TRACK_PADDING_VP)
-    .borderRadius(10)
+    .borderRadius(CONTROL_RADIUS)
     .backgroundColor(this.trackColor())
   }
 }
@@ -557,9 +573,8 @@ export struct StatusPill {
         .fill(this.isNeutral() ? this.neutralDotColor()
           : (this.solid ? this.solidForeground() : this.softForeground()))
       Text(this.text)
-        // Status pill label tier (11fp caption/badge).
-        .fontSize(FONT_BADGE)
-        .fontWeight(FontWeight.Medium)
+        .fontSize(BADGE)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.isNeutral() ? this.neutralTextColor()
           : (this.solid ? this.solidForeground() : this.softForeground()))
         .maxLines(1)
@@ -629,13 +644,13 @@ export struct ToggleRow {
     Row() {
       Column() {
         Text(this.label)
-          // Row label tier (13fp body-sm).
-          .fontSize(FONT_BODY_SM)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.text(this.darkMode))
         if (this.hint.length > 0) {
           Text(this.hint)
-            // Hint tier (11fp caption).
-            .fontSize(FONT_CAPTION)
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(ProxyUiColors.textTertiary(this.darkMode))
             .margin({ top: 2 })
         }
@@ -784,13 +799,13 @@ export struct NumberFieldRow {
     Row() {
       Column() {
         Text(this.label)
-          // Field label tier (13fp body-sm).
-          .fontSize(FONT_BODY_SM)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.text(this.darkMode))
         if (this.hint.length > 0) {
           Text(this.hint)
-            // Hint tier (11fp caption).
-            .fontSize(FONT_CAPTION)
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(ProxyUiColors.textTertiary(this.darkMode))
             .margin({ top: 2 })
         }
@@ -801,13 +816,16 @@ export struct NumberFieldRow {
       TextInput({ text: this.draftText, placeholder: '0' })
         .type(InputType.Number)
         .width(88)
-        .height(36)
-        // Input text tier (13fp body-sm).
-        .fontSize(FONT_BODY_SM)
+        .fontSize(BODY)
+        .fontWeight(WEIGHT_REGULAR)
         .textAlign(TextAlign.Center)
         .backgroundColor(ProxyUiColors.field(this.darkMode))
         .fontColor(ProxyUiColors.text(this.darkMode))
-        .borderRadius(8)
+        .borderRadius(CONTROL_RADIUS)
+        .height(FIELD_HEIGHT)
+        .padding({ left: SPACE_MD, right: SPACE_MD })
+        .placeholderFont(FIELD_PLACEHOLDER)
+        .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
         .accessibilityText(this.label + '数值输入框')
         .onChange((value: string) => {
           // Empty input is a legal transient draft; commit is deferred.
@@ -875,15 +893,14 @@ export struct WeightSliderRow {
     Column() {
       Row() {
         Text(this.label)
-          // Slider label tier (13fp body-sm).
-          .fontSize(FONT_BODY_SM)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.text(this.darkMode))
           .layoutWeight(1)
         Text(this.dragValue.toString() + ' → ' + this.normalizedPct.toString() + '%')
-          // Live value readout tier (11fp caption).
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.primary(this.darkMode))
-          .fontWeight(FontWeight.Medium)
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -931,9 +948,6 @@ export struct PrimaryButton {
   @Prop isEnabled: boolean = true;
   /** Optional destructive styling (e.g. 停止筛选). */
   @Prop danger: boolean = false;
-  /** Optional size overrides for taller sheet-level CTAs (defaults 36 / 8). */
-  @Prop buttonHeight: number = 36;
-  @Prop buttonRadius: number = 8;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onButtonClick: () => void = () => {};
 
@@ -957,24 +971,23 @@ export struct PrimaryButton {
   }
 
   build() {
-    Button(this.label)
-      // Primary CTA tier (14fp semibold).
-      .fontSize(FONT_SECTION)
-      .fontWeight(WEIGHT_SEMI)
+    Button(this.label, { type: ButtonType.Normal })
+      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+      .fontSize(BUTTON_PRIMARY)
+      .fontWeight(WEIGHT_MEDIUM)
       .fontColor(this.resolvedForegroundColor())
       .backgroundColor(this.resolvedBackgroundColor())
-      .borderRadius(this.buttonRadius)
-      .height(this.buttonHeight)
       .width('100%')
+      .height(BUTTON_PRIMARY_HEIGHT)
+      .borderRadius(BUTTON_PRIMARY_RADIUS)
+      .padding(PRIMARY_INSETS)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-      // Hosts may shrink the visual CTA; the hit band never drops below 36vp.
       .responseRegion({
         x: 0,
-        y: touchBandOffsetY(this.buttonHeight),
+        y: touchBandOffsetY(BUTTON_PRIMARY_HEIGHT),
         width: '100%',
-        height: touchBandHeight(this.buttonHeight)
+        height: touchBandHeight(BUTTON_PRIMARY_HEIGHT)
       })
-      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
       .enabled(this.isEnabled)
       .accessibilityText(this.label + (this.isEnabled ? '' : '，不可用'))
       .onClick(() => this.onButtonClick())
@@ -989,20 +1002,19 @@ export struct GhostButton {
   onButtonClick: () => void = () => {};
 
   build() {
-    Button(this.label)
-      // Secondary inline button tier (12fp control).
-      .fontSize(FONT_CONTROL)
-      .fontWeight(FontWeight.Medium)
+    Button(this.label, { type: ButtonType.Normal })
+      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+      .fontSize(BUTTON_COMPACT)
+      .fontWeight(WEIGHT_MEDIUM)
       .fontColor(ProxyUiColors.primary(this.darkMode))
       .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-      .borderRadius(8)
-      .height(32)
       .constraintSize({ minWidth: 44 })
-      .padding({ left: 12, right: 12 })
+      .height(BUTTON_COMPACT_HEIGHT)
+      .borderRadius(BUTTON_COMPACT_RADIUS)
+      .padding(COMPACT_INSETS)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       // Visual height stays compact; the hit target reaches 44vp.
       .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
-      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
       .enabled(this.isEnabled)
       .accessibilityText(this.label + (this.isEnabled ? '' : '，不可用'))
       .onClick(() => this.onButtonClick())
@@ -1021,26 +1033,25 @@ export struct ErrorBanner {
   build() {
     Row({ space: 8 }) {
       Text('!')
-        // Banner glyph tier (13fp body-sm).
-        .fontSize(FONT_BODY_SM)
-        .fontWeight(FontWeight.Bold)
+        .fontSize(FONT_ICON)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(ProxyUiColors.danger(this.darkMode))
         .width(20)
         .height(20)
-        .borderRadius(10)
+        .borderRadius(CONTROL_RADIUS)
         .backgroundColor(ProxyUiColors.dangerSoft(this.darkMode))
         .textAlign(TextAlign.Center)
       Text(this.message)
-        // Banner message tier (12fp control).
-        .fontSize(FONT_CONTROL)
+        .fontSize(CAPTION)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(ProxyUiColors.danger(this.darkMode))
         .layoutWeight(1)
         .maxLines(3)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .width('100%')
-    .padding(10)
-    .borderRadius(10)
+    .padding(CARD_PADDING)
+    .borderRadius(CONTROL_RADIUS)
     .backgroundColor(ProxyUiColors.dangerSoft(this.darkMode))
     .alignItems(VerticalAlign.Center)
   }

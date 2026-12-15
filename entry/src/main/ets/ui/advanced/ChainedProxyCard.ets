@@ -13,7 +13,7 @@
  *      跳过证书验证).
  *
  * Every surface is a sibling HarmonyOS 7 card (unified CARD_RADIUS 14 /
- * padding 14 / CARD_BORDER 0.5 hairline) — no nested bordered card-in-card
+ * padding 12 / CARD_BORDER 0.5 hairline) — no nested bordered card-in-card
  * boxes.
  *
  * The full backend engine is untouched: ProxyMode CHAINED ↔ STANDARD,
@@ -54,12 +54,30 @@ import {
 import { HUKS_PAYLOAD_PREFIX } from '../../core/security/HuksVault';
 import { stripLegacyLandingPrefix } from '../../proxy/chain/ChainModel';
 import {
+  SPACE_MD,
+  RADIUS_SM,
   CARD_RADIUS,
   CARD_BORDER,
-  FONT_BODY_SM,
-  FONT_CAPTION,
-  FONT_CONTROL,
-  FONT_SECTION,
+  CARD_PADDING,
+  CARD_GAP,
+  CONTROL_RADIUS,
+  FIELD_HEIGHT,
+  FIELD_PLACEHOLDER,
+  SEGMENT_BAR_HEIGHT,
+  TITLE_SECTION,
+  BODY,
+  BUTTON_PRIMARY,
+  BUTTON_COMPACT,
+  CAPTION,
+  BADGE,
+  BUTTON_PRIMARY_HEIGHT,
+  BUTTON_PRIMARY_RADIUS,
+  BUTTON_COMPACT_HEIGHT,
+  BUTTON_COMPACT_RADIUS,
+  PRIMARY_INSETS,
+  COMPACT_INSETS,
+  WEIGHT_REGULAR,
+  WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
 import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
@@ -816,19 +834,18 @@ export struct ChainedProxyCard {
   landingSummaryRow() {
     Row({ space: 6 }) {
       Text(landingProtocolLabel(this.config.landing.protocol))
-        .fontSize(FONT_CAPTION)
-        .fontWeight(FontWeight.Medium)
+        .fontSize(BADGE)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(ProxyUiColors.primary(this.darkMode))
         .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-        .borderRadius(6)
+        .borderRadius(RADIUS_SM)
         .padding({ left: 6, right: 6, top: 2, bottom: 2 })
         .maxLines(1)
         .accessibilityText('协议 ' + landingProtocolLabel(this.config.landing.protocol))
 
       Text(this.landingAddressText())
-        // Secondary metadata line tier (12fp control).
-        .fontSize(FONT_CONTROL)
-        .fontWeight(FontWeight.Medium)
+        .fontSize(BODY)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(ProxyUiColors.text(this.darkMode))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -836,34 +853,37 @@ export struct ChainedProxyCard {
 
       if (this.landingSecretState() === 2) {
         Text('密钥已加密')
-          .fontSize(FONT_CAPTION)
-          .fontWeight(FontWeight.Medium)
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.success(this.darkMode))
           .backgroundColor(ProxyUiColors.successSoft(this.darkMode))
-          .borderRadius(6)
+          .borderRadius(RADIUS_SM)
           .padding({ left: 6, right: 6, top: 2, bottom: 2 })
           .maxLines(1)
           .accessibilityText('密钥已加密')
       } else if (this.landingSecretState() === 1) {
         Text('待保存加密')
-          .fontSize(FONT_CAPTION)
-          .fontWeight(FontWeight.Medium)
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.warn(this.darkMode))
           .backgroundColor(ProxyUiColors.warnSoft(this.darkMode))
-          .borderRadius(6)
+          .borderRadius(RADIUS_SM)
           .padding({ left: 6, right: 6, top: 2, bottom: 2 })
           .maxLines(1)
           .accessibilityText('密钥待保存加密')
       }
 
       Text(this.landingExpanded ? '收起 ▴' : '修改 ▾')
-        // Compact inline action tier (12fp control).
-        .fontSize(FONT_CONTROL)
-        .fontWeight(FontWeight.Medium)
+        .fontSize(BUTTON_COMPACT)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(ProxyUiColors.primary(this.darkMode))
-        .padding({ left: 6, right: 2, top: 4, bottom: 4 })
-        // ~24vp visual, 36vp minimum touch band; instant press feedback.
-        .responseRegion({ x: 0, y: -6, width: '100%', height: 36 })
+        .height(BUTTON_COMPACT_HEIGHT)
+        .borderRadius(BUTTON_COMPACT_RADIUS)
+        .padding(COMPACT_INSETS)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .textAlign(TextAlign.Center)
+        .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .onClick(() => this.toggleLandingEditor())
         .accessibilityText(this.landingExpanded ? '收起落地代理编辑' : '修改落地代理配置')
@@ -879,13 +899,16 @@ export struct ChainedProxyCard {
       Row({ space: 6 }) {
         TextInput({ placeholder: '粘贴代理链接 socks5:// / http:// / vless://',
           text: this.quickImportText })
-          // Search/input text tier (13fp body-sm).
-          .fontSize(FONT_BODY_SM)
-          .height(38)
+          .fontSize(BODY)
+          .fontWeight(WEIGHT_REGULAR)
           .layoutWeight(1)
           .backgroundColor(ProxyUiColors.field(this.darkMode))
           .fontColor(ProxyUiColors.text(this.darkMode))
-          .borderRadius(10)
+          .borderRadius(CONTROL_RADIUS)
+          .height(FIELD_HEIGHT)
+          .padding({ left: SPACE_MD, right: SPACE_MD })
+          .placeholderFont(FIELD_PLACEHOLDER)
+          .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
           .accessibilityText('粘贴代理链接')
           .onChange((value: string) => {
             if (this.quickImportText !== value) {
@@ -895,17 +918,17 @@ export struct ChainedProxyCard {
               this.quickImportMessage = '';
             }
           })
-        Button('解析')
-          // Compact inline action tier (12fp control).
-          .fontSize(FONT_CONTROL)
-          .fontWeight(FontWeight.Medium)
+        Button('解析', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor('#FFFFFF')
           .backgroundColor(ProxyUiColors.chipSelected(this.darkMode))
-          .borderRadius(8)
-          .height(38)
-          .width(58)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .constraintSize({ minWidth: 52 })
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .accessibilityText('解析代理链接')
           .onClick(() => this.runQuickImport())
@@ -915,8 +938,8 @@ export struct ChainedProxyCard {
 
       if (this.quickImportMessage.length > 0) {
         Text(this.quickImportMessage)
-          // Status/result line tier (11fp caption).
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(this.quickImportOk ? ProxyUiColors.success(this.darkMode)
             : ProxyUiColors.danger(this.darkMode))
           .maxLines(1)
@@ -930,11 +953,15 @@ export struct ChainedProxyCard {
       // the bare landing server IP is used instead, so nobody has to see a
       // `落地出口` filler in their chain names.
       TextInput({ placeholder: '自定义名称（选填，留空默认显示 IP）', text: this.editName })
-        .fontSize(FONT_BODY_SM)
-        .height(38)
+        .fontSize(BODY)
+        .fontWeight(WEIGHT_REGULAR)
         .backgroundColor(ProxyUiColors.field(this.darkMode))
         .fontColor(ProxyUiColors.text(this.darkMode))
-        .borderRadius(10)
+        .borderRadius(CONTROL_RADIUS)
+        .height(FIELD_HEIGHT)
+        .padding({ left: SPACE_MD, right: SPACE_MD })
+        .placeholderFont(FIELD_PLACEHOLDER)
+        .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
         .accessibilityText('落地代理名称')
         .onChange((value: string) => {
           if (this.editName !== value) {
@@ -946,8 +973,8 @@ export struct ChainedProxyCard {
       SegmentedBar({
         options: PROTOCOL_SEGMENTS,
         selectedValue: this.editProtocol,
-        barHeight: 34,
-        segmentFontSize: FONT_CONTROL,
+        barHeight: SEGMENT_BAR_HEIGHT,
+        segmentFontSize: BUTTON_COMPACT,
         onSelect: (value: string) => {
           const next: LandingProtocol = toLandingProtocol(value);
           if (this.editProtocol !== next) {
@@ -958,11 +985,15 @@ export struct ChainedProxyCard {
       })
 
       TextInput({ placeholder: '服务器', text: this.editServer })
-        .fontSize(FONT_BODY_SM)
-        .height(38)
+        .fontSize(BODY)
+        .fontWeight(WEIGHT_REGULAR)
         .backgroundColor(ProxyUiColors.field(this.darkMode))
         .fontColor(ProxyUiColors.text(this.darkMode))
-        .borderRadius(10)
+        .borderRadius(CONTROL_RADIUS)
+        .height(FIELD_HEIGHT)
+        .padding({ left: SPACE_MD, right: SPACE_MD })
+        .placeholderFont(FIELD_PLACEHOLDER)
+        .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
         .accessibilityText('落地代理服务器')
         .onChange((value: string) => {
           if (this.editServer !== value) {
@@ -973,11 +1004,15 @@ export struct ChainedProxyCard {
 
       TextInput({ placeholder: '端口', text: this.editPortText })
         .type(InputType.Number)
-        .fontSize(FONT_BODY_SM)
-        .height(38)
+        .fontSize(BODY)
+        .fontWeight(WEIGHT_REGULAR)
         .backgroundColor(ProxyUiColors.field(this.darkMode))
         .fontColor(ProxyUiColors.text(this.darkMode))
-        .borderRadius(10)
+        .borderRadius(CONTROL_RADIUS)
+        .height(FIELD_HEIGHT)
+        .padding({ left: SPACE_MD, right: SPACE_MD })
+        .placeholderFont(FIELD_PLACEHOLDER)
+        .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
         .accessibilityText('落地代理端口')
         .onChange((value: string) => {
           if (this.editPortText !== value) {
@@ -988,12 +1023,15 @@ export struct ChainedProxyCard {
 
       if (protocolHasUsername(this.editProtocol)) {
         TextInput({ placeholder: '用户名', text: this.editUsername })
-          // Input text tier (13fp body-sm).
-          .fontSize(FONT_BODY_SM)
-          .height(38)
+          .fontSize(BODY)
+          .fontWeight(WEIGHT_REGULAR)
           .backgroundColor(ProxyUiColors.field(this.darkMode))
           .fontColor(ProxyUiColors.text(this.darkMode))
-          .borderRadius(10)
+          .borderRadius(CONTROL_RADIUS)
+          .height(FIELD_HEIGHT)
+          .padding({ left: SPACE_MD, right: SPACE_MD })
+          .placeholderFont(FIELD_PLACEHOLDER)
+          .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
           .accessibilityText('落地代理用户名')
           .onChange((value: string) => {
             if (this.editUsername !== value) {
@@ -1005,11 +1043,15 @@ export struct ChainedProxyCard {
 
       TextInput({ placeholder: '密码 / UUID', text: this.editSecret })
         .type(InputType.Password)
-        .fontSize(FONT_BODY_SM)
-        .height(38)
+        .fontSize(BODY)
+        .fontWeight(WEIGHT_REGULAR)
         .backgroundColor(ProxyUiColors.field(this.darkMode))
         .fontColor(ProxyUiColors.text(this.darkMode))
-        .borderRadius(10)
+        .borderRadius(CONTROL_RADIUS)
+        .height(FIELD_HEIGHT)
+        .padding({ left: SPACE_MD, right: SPACE_MD })
+        .placeholderFont(FIELD_PLACEHOLDER)
+        .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
         .accessibilityText('落地代理密码或 UUID')
         .onChange((value: string) => {
           if (this.editSecret !== value) {
@@ -1020,12 +1062,15 @@ export struct ChainedProxyCard {
 
       if (protocolHasSni(this.editProtocol)) {
         TextInput({ placeholder: 'SNI', text: this.editSni })
-          // Input text tier (13fp body-sm).
-          .fontSize(FONT_BODY_SM)
-          .height(38)
+          .fontSize(BODY)
+          .fontWeight(WEIGHT_REGULAR)
           .backgroundColor(ProxyUiColors.field(this.darkMode))
           .fontColor(ProxyUiColors.text(this.darkMode))
-          .borderRadius(10)
+          .borderRadius(CONTROL_RADIUS)
+          .height(FIELD_HEIGHT)
+          .padding({ left: SPACE_MD, right: SPACE_MD })
+          .placeholderFont(FIELD_PLACEHOLDER)
+          .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
           .accessibilityText('落地代理 SNI')
           .onChange((value: string) => {
             if (this.editSni !== value) {
@@ -1047,12 +1092,11 @@ export struct ChainedProxyCard {
   /** Landing section inside card 1: summary header + inline editor. */
   @Builder
   landingSection() {
-    Column({ space: 10 }) {
+    Column({ space: CARD_GAP }) {
       Text('落地代理')
-        // Card title tier (14fp semibold) — matches every other card title.
-        .fontSize(FONT_SECTION)
+        .fontSize(TITLE_SECTION)
         .fontWeight(WEIGHT_SEMI)
-        .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+        .fontColor(ProxyUiColors.text(this.darkMode))
 
       if (this.config.landing.server.length > 0) {
         this.landingSummaryRow()
@@ -1063,18 +1107,18 @@ export struct ChainedProxyCard {
       }
 
       if (this.preparingChain) {
-        Button(this.saving ? '保存中…' : '保存并启用链式出口')
-          // Secondary full-width button tier (13fp body-sm).
-          .fontSize(FONT_BODY_SM)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#FFFFFF')
+        Button(this.saving ? '保存中…' : '保存并启用链式出口', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.saving ? ProxyUiColors.textSecondary(this.darkMode) : '#FFFFFF')
           .backgroundColor(this.saving ? ProxyUiColors.divider(this.darkMode)
             : ProxyUiColors.chipSelected(this.darkMode))
-          .borderRadius(8)
-          .height(40)
           .width('100%')
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(!this.saving && this.editServer.trim().length > 0)
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .accessibilityText(this.saving ? '正在保存落地代理配置' : '保存并启用链式出口')
           .onClick(() => this.saveNow())
@@ -1087,19 +1131,18 @@ export struct ChainedProxyCard {
   /** Card 2: transit selection + probe pill + actions + advanced drawer. */
   @Builder
   transitActionCard() {
-    Column({ space: 10 }) {
+    Column({ space: CARD_GAP }) {
       Text('中转方式')
-        // Card title tier (14fp semibold) — matches every other card title.
-        .fontSize(FONT_SECTION)
+        .fontSize(TITLE_SECTION)
         .fontWeight(WEIGHT_SEMI)
-        .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+        .fontColor(ProxyUiColors.text(this.darkMode))
 
       SegmentedBar({
         options: TRANSIT_SEGMENTS,
         selectedValue: this.config.transitMode === TransitSelectionMode.SINGLE_NODE
           ? 'pinned' : 'auto',
-        barHeight: 34,
-        segmentFontSize: FONT_CONTROL,
+        barHeight: SEGMENT_BAR_HEIGHT,
+        segmentFontSize: BUTTON_COMPACT,
         onSelect: (value: string) => {
           this.setTransitMode(value === 'pinned'
             ? TransitSelectionMode.SINGLE_NODE : TransitSelectionMode.AUTO_FALLBACK_POOL);
@@ -1109,18 +1152,21 @@ export struct ChainedProxyCard {
       if (this.config.transitMode === TransitSelectionMode.SINGLE_NODE) {
         if (this.transitCandidates.length === 0) {
           Text('暂无可用节点')
-            // Empty-state hint tier (11fp caption).
-            .fontSize(FONT_CAPTION)
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(ProxyUiColors.textTertiary(this.darkMode))
             .width('100%')
         } else {
           TextInput({ placeholder: '搜索中转节点…', text: this.transitSearchText })
-            // Search input text tier (13fp body-sm).
-            .fontSize(FONT_BODY_SM)
-            .height(34)
+            .fontSize(BODY)
+            .fontWeight(WEIGHT_REGULAR)
             .backgroundColor(ProxyUiColors.field(this.darkMode))
             .fontColor(ProxyUiColors.text(this.darkMode))
-            .borderRadius(9)
+            .borderRadius(CONTROL_RADIUS)
+            .height(FIELD_HEIGHT)
+            .padding({ left: SPACE_MD, right: SPACE_MD })
+            .placeholderFont(FIELD_PLACEHOLDER)
+            .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
             .accessibilityText('搜索中转节点')
             .onChange((value: string) => {
               if (this.transitSearchText !== value) {
@@ -1149,7 +1195,8 @@ export struct ChainedProxyCard {
 
           if (this.transitPickerCaption().length > 0) {
             Text(this.transitPickerCaption())
-              .fontSize(FONT_CAPTION)
+              .fontSize(CAPTION)
+              .fontWeight(WEIGHT_REGULAR)
               .fontColor(ProxyUiColors.textTertiary(this.darkMode))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1162,9 +1209,8 @@ export struct ChainedProxyCard {
         // GUARANTEED one line: the verdict glyph carries the meaning, so the
         // pill never wraps into a second, visually jarring row.
         Text(this.attributionPillText())
-          // Verdict pill tier (11fp badge).
-          .fontSize(FONT_CAPTION)
-          .fontWeight(FontWeight.Medium)
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(attributionColor(this.attribution.status, this.darkMode))
           .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
           .borderRadius(8)
@@ -1176,7 +1222,8 @@ export struct ChainedProxyCard {
 
       if (!this.proxyRunning) {
         Text('代理未运行，启动后才能检测链路')
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textTertiary(this.darkMode))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1184,40 +1231,38 @@ export struct ChainedProxyCard {
       }
 
       Row({ space: 8 }) {
-        Button(this.saving ? '保存中…' : '保存配置')
-          // Secondary full-width button tier (13fp body-sm).
-          .fontSize(FONT_BODY_SM)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#FFFFFF')
+        Button(this.saving ? '保存中…' : '保存配置', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.saving ? ProxyUiColors.textSecondary(this.darkMode) : '#FFFFFF')
           .backgroundColor(this.saving ? ProxyUiColors.divider(this.darkMode)
             : ProxyUiColors.chipSelected(this.darkMode))
-          .borderRadius(8)
-          .height(40)
           .layoutWeight(1)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(!this.saving)
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .accessibilityText(this.saving ? '正在保存链式代理配置' : '保存链式代理配置')
           .onClick(() => this.saveNow())
 
-        Button(this.probing ? '检测中…' : '链路检测')
-          // Secondary button tier (13fp body-sm).
-          .fontSize(FONT_BODY_SM)
-          .fontWeight(FontWeight.Medium)
+        Button(this.probing ? '检测中…' : '链路检测', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(this.probing || !this.proxyRunning
-            ? (this.darkMode ? '#8B97AD' : '#94A3B8')
+            ? ProxyUiColors.textTertiary(this.darkMode)
             : ProxyUiColors.primary(this.darkMode))
           .backgroundColor(this.probing || !this.proxyRunning
-            ? (this.darkMode ? '#1F2532' : '#F1F5F9')
+            ? ProxyUiColors.field(this.darkMode)
             : ProxyUiColors.primarySoft(this.darkMode))
-          .borderRadius(8)
-          .height(40)
           .layoutWeight(1)
-          .padding({ left: 0, right: 0 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .enabled(!this.probing && this.proxyRunning)
           .stateEffect(true)
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .accessibilityText(this.probing ? '链路检测中'
             : (this.proxyRunning ? '开始链路检测' : '代理未运行，无法检测链路'))
@@ -1227,14 +1272,19 @@ export struct ChainedProxyCard {
 
       Divider()
         .color(ProxyUiColors.divider(this.darkMode))
-        .strokeWidth(0.5)
+        .strokeWidth(CARD_BORDER)
 
       Row() {
         Text(this.advancedExpanded ? '高级设置 ▴' : '高级设置 ▾')
-          // Compact inline action tier (12fp control).
-          .fontSize(FONT_CONTROL)
-          .fontWeight(FontWeight.Medium)
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.primary(this.darkMode))
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .textAlign(TextAlign.Center)
         Blank()
       }
       .width('100%')
@@ -1249,7 +1299,7 @@ export struct ChainedProxyCard {
       .accessibilityText(this.advancedExpanded ? '收起高级设置' : '展开高级设置')
 
       if (this.advancedExpanded) {
-        Column({ space: 10 }) {
+        Column({ space: CARD_GAP }) {
           ToggleRow({
             label: '严格协议门控',
             isOn: this.config.strictProtocolGate,
@@ -1325,21 +1375,20 @@ export struct ChainedProxyCard {
       }
     }
     .width('100%')
-    .padding(14)
-    .borderRadius(CARD_RADIUS)
+    .padding(CARD_PADDING)
     .backgroundColor(ProxyUiColors.card(this.darkMode))
     .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+    .borderRadius(CARD_RADIUS)
     .alignItems(HorizontalAlign.Start)
   }
 
   build() {
-    Column({ space: 10 }) {
+    Column({ space: CARD_GAP }) {
       // Card 1 — master switch + the dual-mode contract.
-      Column({ space: 10 }) {
+      Column({ space: CARD_GAP }) {
         Row({ space: 10 }) {
           Text('链式出口')
-            // Card title tier (14fp semibold).
-            .fontSize(FONT_SECTION)
+            .fontSize(TITLE_SECTION)
             .fontWeight(WEIGHT_SEMI)
             .fontColor(ProxyUiColors.text(this.darkMode))
             .layoutWeight(1)
@@ -1359,8 +1408,8 @@ export struct ChainedProxyCard {
         if (this.chainEnabled
           && (this.config.landing.server.length === 0 || this.config.landing.port <= 0)) {
           Text('⚠ 请先填写落地代理服务器与端口，否则链式出口无法连接')
-            // Warning banner tier (11fp caption).
-            .fontSize(FONT_CAPTION)
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(ProxyUiColors.warn(this.darkMode))
             .backgroundColor(ProxyUiColors.warnSoft(this.darkMode))
             .borderRadius(8)
@@ -1371,10 +1420,10 @@ export struct ChainedProxyCard {
         }
       }
       .width('100%')
-      .padding(14)
-      .borderRadius(CARD_RADIUS)
+      .padding(CARD_PADDING)
       .backgroundColor(ProxyUiColors.card(this.darkMode))
       .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+      .borderRadius(CARD_RADIUS)
       .alignItems(HorizontalAlign.Start)
       .accessibilityText('链式出口设置卡片')
 
@@ -1383,10 +1432,10 @@ export struct ChainedProxyCard {
           this.landingSection()
         }
         .width('100%')
-        .padding(14)
-        .borderRadius(CARD_RADIUS)
+        .padding(CARD_PADDING)
         .backgroundColor(ProxyUiColors.card(this.darkMode))
         .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+        .borderRadius(CARD_RADIUS)
         .alignItems(HorizontalAlign.Start)
         .accessibilityText('落地代理设置卡片')
       }

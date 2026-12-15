@@ -39,10 +39,24 @@ import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import { normalizePoolTargetCount } from '../../proxy/core/PoolTargetPolicy';
 import { normalizeAutoSelectScoreWeights } from '../../proxy/core/AutoSelectScorePolicy';
 import {
-  FONT_BODY_SM,
-  FONT_CAPTION,
-  FONT_CONTROL,
-  FONT_SECTION,
+  CARD_RADIUS,
+  CARD_BORDER,
+  CARD_PADDING,
+  CONTROL_RADIUS,
+  CARD_GAP,
+  TITLE_SECTION,
+  TITLE_ROW,
+  BUTTON_PRIMARY,
+  BUTTON_COMPACT,
+  CAPTION,
+  BUTTON_PRIMARY_HEIGHT,
+  BUTTON_PRIMARY_RADIUS,
+  BUTTON_COMPACT_HEIGHT,
+  BUTTON_COMPACT_RADIUS,
+  PRIMARY_INSETS,
+  COMPACT_INSETS,
+  WEIGHT_REGULAR,
+  WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
 import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
@@ -314,10 +328,9 @@ export struct SmartFilterPanel {
 
   @Builder
   runnerCard() {
-    Column({ space: 10 }) {
+    Column({ space: CARD_GAP }) {
       Text('智能筛选')
-        // Card title tier (14fp semibold).
-        .fontSize(FONT_SECTION)
+        .fontSize(TITLE_SECTION)
         .fontWeight(WEIGHT_SEMI)
         .fontColor(ProxyUiColors.text(this.darkMode))
 
@@ -326,7 +339,8 @@ export struct SmartFilterPanel {
       Text(this.isChainedMode
         ? '链式代理模式：筛选结果作为落地出口加入链式池'
         : '普通模式：筛选结果作为单跳直连出口')
-        .fontSize(FONT_CAPTION)
+        .fontSize(CAPTION)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(ProxyUiColors.textTertiary(this.darkMode))
         .maxLines(2)
         .width('100%')
@@ -357,8 +371,8 @@ export struct SmartFilterPanel {
       Text('已筛 ' + this.progress.completed.toString() + ' / '
         + this.progress.total.toString() + ' · 合格 '
         + this.progress.qualifiedCount.toString())
-        // Live progress line tier (11fp caption).
-        .fontSize(FONT_CAPTION)
+        .fontSize(CAPTION)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(ProxyUiColors.textSecondary(this.darkMode))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -367,7 +381,8 @@ export struct SmartFilterPanel {
       // Live runner message (phase / per-node status) — never swallowed.
       if (this.progress.message.length > 0) {
         Text(this.progress.message)
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textTertiary(this.darkMode))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -390,9 +405,8 @@ export struct SmartFilterPanel {
       if (this.topNodes.length > 0) {
         Column({ space: 6 }) {
           Text('筛选胜出节点（Top 3）')
-            // Sub-section header tier (12fp control).
-            .fontSize(FONT_CONTROL)
-            .fontWeight(FontWeight.Medium)
+            .fontSize(TITLE_ROW)
+            .fontWeight(WEIGHT_MEDIUM)
             .fontColor(ProxyUiColors.text(this.darkMode))
             .width('100%')
 
@@ -403,9 +417,8 @@ export struct SmartFilterPanel {
                 // gap, so the visible copy drops it; the callback below still
                 // receives the RAW node name.
                 Text(stripInvisibleTwFlag(node.name))
-                  // Winner node name tier (12fp control).
-                  .fontSize(FONT_CONTROL)
-                  .fontWeight(FontWeight.Medium)
+                  .fontSize(TITLE_ROW)
+                  .fontWeight(WEIGHT_MEDIUM)
                   .fontColor(ProxyUiColors.text(this.darkMode))
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -413,7 +426,8 @@ export struct SmartFilterPanel {
                 Text((node.regionLabel.length > 0 ? node.regionLabel + ' · ' : '')
                   + formatDelayText(node.delayMs) + ' · 评分 '
                   + Math.round(node.score).toString())
-                  .fontSize(FONT_CAPTION)
+                  .fontSize(CAPTION)
+                  .fontWeight(WEIGHT_REGULAR)
                   .fontColor(ProxyUiColors.textTertiary(this.darkMode))
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -422,19 +436,17 @@ export struct SmartFilterPanel {
               .layoutWeight(1)
               .alignItems(HorizontalAlign.Start)
 
-              Button('切到此节点')
-                // Compact inline action tier (12fp control).
-                .fontSize(FONT_CONTROL)
-                .fontWeight(FontWeight.Medium)
+              Button('切到此节点', { type: ButtonType.Normal })
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .fontSize(BUTTON_COMPACT)
+                .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(ProxyUiColors.primary(this.darkMode))
                 .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-                .borderRadius(7)
-                .height(28)
-                .padding({ left: 8, right: 8 })
-                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                 .stateEffect(true)
-                // 28vp visual, 36vp minimum touch band.
-                .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
+                .height(BUTTON_COMPACT_HEIGHT)
+                .borderRadius(BUTTON_COMPACT_RADIUS)
+                .padding(COMPACT_INSETS)
+                .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
                 .onClick(() => this.onApplyScreenedNode(node.name))
                 .accessibilityText('切换到筛选胜出节点 ' + node.name)
@@ -446,21 +458,22 @@ export struct SmartFilterPanel {
         }
         .width('100%')
         .padding(8)
-        .borderRadius(8)
+        .borderRadius(CONTROL_RADIUS)
         .backgroundColor(ProxyUiColors.field(this.darkMode))
         .alignItems(HorizontalAlign.Start)
       }
 
       if (this.hasPendingResult) {
-        Button('应用筛选结果')
-          // Secondary full-width button tier (13fp body-sm).
-          .fontSize(FONT_BODY_SM)
-          .fontWeight(FontWeight.Medium)
+        Button('应用筛选结果', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-          .borderRadius(8)
-          .height(36)
           .width('100%')
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .accessibilityText('应用筛选结果')
           .onClick(() => this.onApplyResult())
@@ -478,18 +491,19 @@ export struct SmartFilterPanel {
   @Builder
   prefChip(label: string, order: Array<string>) {
     Text(label)
-      // Preference chip tier (12fp control).
-      .fontSize(FONT_CONTROL)
-      .fontWeight(this.isPrefSelected(order) ? FontWeight.Medium : FontWeight.Normal)
+      .fontSize(BUTTON_COMPACT)
+      .fontWeight(WEIGHT_MEDIUM)
       .fontColor(this.isPrefSelected(order) ? '#FFFFFF'
         : ProxyUiColors.chipRestText(this.darkMode))
       .backgroundColor(this.isPrefSelected(order) ? ProxyUiColors.chipSelected(this.darkMode)
         : ProxyUiColors.chipRest(this.darkMode))
-      .borderRadius(8)
-      .height(32)
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
       // 32vp visual, 36vp minimum touch band.
+      .height(BUTTON_COMPACT_HEIGHT)
+      .borderRadius(BUTTON_COMPACT_RADIUS)
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
       .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => this.applyPreferredPreset(order))
@@ -499,17 +513,16 @@ export struct SmartFilterPanel {
 
   @Builder
   preferenceCard() {
-    Column({ space: 10 }) {
+    Column({ space: CARD_GAP }) {
       Text('筛选偏好')
-        // Card title tier (14fp semibold).
-        .fontSize(FONT_SECTION)
+        .fontSize(TITLE_SECTION)
         .fontWeight(WEIGHT_SEMI)
         .fontColor(ProxyUiColors.text(this.darkMode))
 
       Column({ space: 6 }) {
         Text('地区偏好')
-          // Form field label tier (13fp body-sm).
-          .fontSize(FONT_BODY_SM)
+          .fontSize(TITLE_ROW)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.text(this.darkMode))
 
         Row({ space: 8 }) {
@@ -550,19 +563,19 @@ export struct SmartFilterPanel {
 
       // Secondary tinted action: the ONE bold blue CTA in this panel is
       // `一键智能筛选` above, so saving preferences must not compete.
-      Button(this.saving ? '保存中…' : '保存偏好')
-        // Secondary full-width button tier (13fp body-sm).
-        .fontSize(FONT_BODY_SM)
-        .fontWeight(FontWeight.Medium)
+      Button(this.saving ? '保存中…' : '保存偏好', { type: ButtonType.Normal })
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+        .fontSize(BUTTON_PRIMARY)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.saving ? ProxyUiColors.textSecondary(this.darkMode)
           : ProxyUiColors.primary(this.darkMode))
         .backgroundColor(this.saving ? ProxyUiColors.divider(this.darkMode)
           : ProxyUiColors.primarySoft(this.darkMode))
-        .borderRadius(10)
-        .height(38)
         .width('100%')
-        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
         .enabled(!this.saving)
+        .height(BUTTON_PRIMARY_HEIGHT)
+        .borderRadius(BUTTON_PRIMARY_RADIUS)
+        .padding(PRIMARY_INSETS)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .accessibilityText('保存筛选偏好' + (this.saving ? '，保存中' : ''))
         .onClick(() => {
@@ -575,27 +588,29 @@ export struct SmartFilterPanel {
   }
 
   build() {
-    Column({ space: 10 }) {
+    Column({ space: CARD_GAP }) {
       if (this.lastError.length > 0) {
         ErrorBanner({ message: this.lastError })
       }
 
-      Column({ space: 10 }) {
+      Column({ space: CARD_GAP }) {
         this.runnerCard()
       }
       .width('100%')
-      .padding(14)
-      .borderRadius(14)
+      .padding(CARD_PADDING)
       .backgroundColor(ProxyUiColors.card(this.darkMode))
+      .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+      .borderRadius(CARD_RADIUS)
       .alignItems(HorizontalAlign.Start)
 
-      Column({ space: 10 }) {
+      Column({ space: CARD_GAP }) {
         this.preferenceCard()
       }
       .width('100%')
-      .padding(14)
-      .borderRadius(14)
+      .padding(CARD_PADDING)
       .backgroundColor(ProxyUiColors.card(this.darkMode))
+      .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+      .borderRadius(CARD_RADIUS)
       .alignItems(HorizontalAlign.Start)
 
       Blank().height(8)

@@ -102,48 +102,37 @@ export const CARD_RADIUS: number = 14;
 /** Hairline card border width (vp) — crisp in both light and dark mode. */
 export const CARD_BORDER: number = 0.5;
 
-/**
- * Canonical six-tier typography scale (fp). Every text node in the capsule and
- * the Control Hub must use ONE of these tokens — no ad-hoc 10 / 10.5 / 11.5 /
- * 12.5 sizes anywhere. The tiers map 1:1 to the visual hierarchy:
- *
- *   16 TITLE   hub header identity, sheet titles, hero card primary title
- *   15 BODY    hero exit-node name / dialog body emphasis
- *   14 SECTION card titles + section headers + the ONE primary CTA per card
- *   13 BODY_SM row labels, form labels, node/account names, inputs, segments,
- *              secondary buttons
- *   12 CONTROL chips / pills / compact inline buttons / metadata lines
- *   11 CAPTION hints, status descriptions, badges and tiny tags
- *
- * `FONT_LABEL` and `FONT_BADGE` are semantic aliases (same values) so call
- * sites can read intent-first without introducing new numeric steps.
- */
-export const FONT_CAPTION: number = 11;
-export const FONT_CONTROL: number = 12;
-export const FONT_BODY_SM: number = 13;
-export const FONT_SECTION: number = 14;
-export const FONT_BODY: number = 15;
-export const FONT_TITLE: number = 16;
+export const CARD_PADDING: number = 12;
+export const CARD_GAP: number = 10;
+export const CONTROL_RADIUS: number = 10;
+export const FIELD_HEIGHT: number = 40;
+export const SEGMENT_BAR_HEIGHT: number = 38;
 
-/** Alias: form/row label tier (13) — identical to `FONT_BODY_SM`. */
-export const FONT_LABEL: number = FONT_BODY_SM;
-/** Alias: badge/tag tier (11) — identical to `FONT_CAPTION`. */
-export const FONT_BADGE: number = FONT_CAPTION;
-/**
- * Icon glyph tier (fp). Square glyph buttons (`✕` `↻` `⌂` `⋯`) are NOT body
- * text, so they get one fixed size instead of picking a text tier. Equal to
- * `FONT_TITLE` by design: a 16fp glyph optically matches 14–16fp labels.
- */
+/** Capsule typography (fp). Keep button roles independent of prose and headings. */
+export const TITLE_SHEET: number = 18;
+export const TITLE_SECTION: number = 15;
+export const TITLE_ROW: number = 14;
+export const BODY: number = 13;
+export const BUTTON_PRIMARY: number = 14;
+export const BUTTON_COMPACT: number = 12;
+export const CAPTION: number = 12;
+export const BADGE: number = 11;
+export const SEGMENT_LABEL: number = 13;
 export const FONT_ICON: number = 16;
+
+/** Visual button metrics (vp). Hit regions can extend beyond compact controls. */
+export const BUTTON_PRIMARY_HEIGHT: number = 40;
+export const BUTTON_PRIMARY_RADIUS: number = 11;
+export const BUTTON_PRIMARY_PADDING: number = 14;
+export const BUTTON_COMPACT_HEIGHT: number = 32;
+export const BUTTON_COMPACT_RADIUS: number = 9;
+export const BUTTON_COMPACT_PADDING: number = 8;
+export const PRIMARY_INSETS: Padding = { left: BUTTON_PRIMARY_PADDING, right: BUTTON_PRIMARY_PADDING };
+export const COMPACT_INSETS: Padding = { left: BUTTON_COMPACT_PADDING, right: BUTTON_COMPACT_PADDING };
 
 /** The six canonical sizes, smallest → largest. */
 export const TYPOGRAPHY_SCALE: Array<number> = [
-  FONT_CAPTION,
-  FONT_CONTROL,
-  FONT_BODY_SM,
-  FONT_SECTION,
-  FONT_BODY,
-  FONT_TITLE
+  BADGE, CAPTION, BODY, TITLE_ROW, TITLE_SECTION, TITLE_SHEET
 ];
 
 /** True when `size` is one of the six canonical font sizes. */
@@ -152,7 +141,7 @@ export function isCanonicalFontSize(size: number): boolean {
 }
 
 /**
- * Tier index of a font size (0 = caption … 5 = title); -1 when the size is
+ * Tier index of a font size (0 = badge … 5 = sheet); -1 when the size is
  * not part of the canonical scale (i.e. an ad-hoc value that should be fixed).
  */
 export function fontTierIndex(size: number): number {
@@ -160,9 +149,13 @@ export function fontTierIndex(size: number): number {
 }
 
 /** Font weight helpers. */
+export const WEIGHT_REGULAR: number = 400;
 export const WEIGHT_MEDIUM: number = 500;
 export const WEIGHT_SEMI: number = 600;
 export const WEIGHT_BOLD: number = 700;
+
+/** Keep the placeholder and typed text at the same size and weight. */
+export const FIELD_PLACEHOLDER: Font = { size: BODY, weight: WEIGHT_REGULAR };
 
 /** Semantic color for a proxy runtime state, adapted to color mode. */
 export function proxyStateColor(state: ProxyRuntimeState, isDark: boolean): string {

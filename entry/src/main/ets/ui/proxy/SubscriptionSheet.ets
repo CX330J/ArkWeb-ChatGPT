@@ -10,11 +10,8 @@
  *     front-transit pool. The pill is solid emerald while the subscription is
  *     enabled and toggles its pool membership (multi-select).
  *
- * Each card is exactly one ~48vp row: a thin status accent + name/node-count
- * column on the left, then `[普通] [链式] [更新] [删除]` (four 28vp compact
- * controls) on the right. The old two-line card (native Switch above a
- * right-aligned action row) left a large empty void under every card, so it
- * is gone — there is no per-mode card variant anymore.
+ * The identity spans the card above four equal-width actions, so a long
+ * name and a live refresh spinner cannot displace the mode selectors.
  *
  * The add form accepts BOTH a 订阅链接 URL and pasted YAML / node-URI payload,
  * with a loading state and a sanitized error banner. Crisp titles only — no
@@ -43,7 +40,32 @@ import {
   isAcceptableSubscriptionUrl,
   isSubscriptionEnabledInPool
 } from './SubscriptionSheetLogic';
-import { CARD_BORDER, CARD_RADIUS } from '../theme/DesignTokens';
+import {
+  SPACE_SM,
+  SPACE_MD,
+  SPACE_LG,
+  CARD_RADIUS,
+  CARD_BORDER,
+  CARD_PADDING,
+  CARD_GAP,
+  CONTROL_RADIUS,
+  FIELD_HEIGHT,
+  FIELD_PLACEHOLDER,
+  SEGMENT_BAR_HEIGHT,
+  TITLE_SHEET,
+  TITLE_SECTION,
+  TITLE_ROW,
+  BODY,
+  BUTTON_COMPACT,
+  CAPTION,
+  BUTTON_COMPACT_HEIGHT,
+  BUTTON_COMPACT_RADIUS,
+  COMPACT_INSETS,
+  WEIGHT_REGULAR,
+  WEIGHT_MEDIUM,
+  WEIGHT_SEMI,
+  WEIGHT_BOLD
+} from '../theme/DesignTokens';
 import { redactSensitiveText } from '../../core/logging/SafeLogger';
 import { animateAt120Hz, DisplaySync120HzBooster, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 
@@ -79,7 +101,7 @@ const STANDARD_OPTIMISTIC_TIMEOUT_MS: number = 2000;
  *
  * The chained ACTIVE fill is the deepened `#15803D` in BOTH themes: the
  * brighter `#16A34A` pairs with white ink at only ~3.3:1, which would break
- * the sheet's AA contract for an 11fp label.
+ * the sheet's AA contract for a compact action.
  */
 const ACTION_INK_DARK: string = '#93B4F8';
 const CHAIN_ACTIVE_FILL: string = '#15803D';
@@ -449,8 +471,7 @@ export struct SubscriptionSheet {
    * Section header — ONE line that reports BOTH modes at once:
    * `普通 1 选 · 链式 2/3 · 41 节点`.
    *
-   * Deliberately tight (~180vp at 13fp) so it never ellipsizes on a 360vp
-   * phone. `普通` reports the real single-select state (`未选` when the host
+   * `普通` reports the real single-select state (`未选` when the host
    * has no active id yet) and `链式` reports the enabled-pool count plus the
    * merged node total, so neither mode's state is hidden by the other.
    */
@@ -602,9 +623,10 @@ export struct SubscriptionSheet {
           .height(11)
           .color(ProxyUiColors.primary(this.darkMode))
       }
-      .height(28)
-      .padding({ left: 7, right: 7 })
-      .borderRadius(7)
+      .layoutWeight(1)
+      .height(BUTTON_COMPACT_HEIGHT)
+      .padding(COMPACT_INSETS)
+      .borderRadius(BUTTON_COMPACT_RADIUS)
       .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
       .justifyContent(FlexAlign.Center)
       .alignItems(VerticalAlign.Center)
@@ -616,18 +638,18 @@ export struct SubscriptionSheet {
       .accessibilityText('正在更新订阅 ' + record.name)
     } else {
       Text('更新')
-        .fontSize(11)
-        .fontWeight(FontWeight.Medium)
+        .fontSize(BUTTON_COMPACT)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.refreshInk())
         .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-        .borderRadius(7)
-        .height(28)
-        .padding({ left: 7, right: 7 })
-        // 28vp visual, 36vp minimum touch band.
-        .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
+        .layoutWeight(1)
+        .height(BUTTON_COMPACT_HEIGHT)
+        .borderRadius(BUTTON_COMPACT_RADIUS)
+        .padding(COMPACT_INSETS)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .textAlign(TextAlign.Center)
+        .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .enabled(!this.submitting)
         .transition(TransitionEffect.OPACITY.animation({
@@ -644,18 +666,18 @@ export struct SubscriptionSheet {
   @Builder
   deleteAction(record: SubscriptionRecord) {
     Text('删除')
-      .fontSize(11)
-      .fontWeight(FontWeight.Medium)
+      .fontSize(BUTTON_COMPACT)
+      .fontWeight(WEIGHT_MEDIUM)
       .fontColor(this.dangerInk())
       .backgroundColor(ProxyUiColors.dangerSoft(this.darkMode))
-      .borderRadius(7)
-      .height(28)
-      .padding({ left: 7, right: 7 })
-      // 28vp visual, 36vp minimum touch band.
-      .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
+      .layoutWeight(1)
+      .height(BUTTON_COMPACT_HEIGHT)
+      .borderRadius(BUTTON_COMPACT_RADIUS)
+      .padding(COMPACT_INSETS)
       .maxLines(1)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
       .textAlign(TextAlign.Center)
+      .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .enabled(!this.submitting)
       .accessibilityText('删除订阅 ' + record.name)
@@ -669,8 +691,8 @@ export struct SubscriptionSheet {
   @Builder
   standardPill(record: SubscriptionRecord) {
     Text('普通')
-      .fontSize(11)
-      .fontWeight(FontWeight.Medium)
+      .fontSize(BUTTON_COMPACT)
+      .fontWeight(WEIGHT_MEDIUM)
       .fontColor(this.isStandardActive(record.id)
         ? CHIP_ACTIVE_INK : ProxyUiColors.chipRestText(this.darkMode))
       .backgroundColor(this.isStandardActive(record.id)
@@ -679,14 +701,14 @@ export struct SubscriptionSheet {
         width: this.isStandardActive(record.id) ? 0 : 0.5,
         color: ProxyUiColors.divider(this.darkMode)
       })
-      .borderRadius(7)
-      .height(28)
-      .padding({ left: 7, right: 7 })
-      // 28vp visual, 36vp minimum touch band.
-      .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
+      .layoutWeight(1)
+      .height(BUTTON_COMPACT_HEIGHT)
+      .borderRadius(BUTTON_COMPACT_RADIUS)
+      .padding(COMPACT_INSETS)
       .maxLines(1)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
       .textAlign(TextAlign.Center)
+      .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .enabled(!this.submitting)
       .accessibilityText('普通代理'
@@ -704,8 +726,8 @@ export struct SubscriptionSheet {
   @Builder
   chainPill(record: SubscriptionRecord) {
     Text('链式')
-      .fontSize(11)
-      .fontWeight(FontWeight.Medium)
+      .fontSize(BUTTON_COMPACT)
+      .fontWeight(WEIGHT_MEDIUM)
       .fontColor(this.isPoolEnabled(record.id)
         ? CHIP_ACTIVE_INK : ProxyUiColors.chipRestText(this.darkMode))
       .backgroundColor(this.isPoolEnabled(record.id)
@@ -714,14 +736,14 @@ export struct SubscriptionSheet {
         width: this.isPoolEnabled(record.id) ? 0 : 0.5,
         color: ProxyUiColors.divider(this.darkMode)
       })
-      .borderRadius(7)
-      .height(28)
-      .padding({ left: 7, right: 7 })
-      // 28vp visual, 36vp minimum touch band.
-      .responseRegion({ x: 0, y: -4, width: '100%', height: 36 })
+      .layoutWeight(1)
+      .height(BUTTON_COMPACT_HEIGHT)
+      .borderRadius(BUTTON_COMPACT_RADIUS)
+      .padding(COMPACT_INSETS)
       .maxLines(1)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
       .textAlign(TextAlign.Center)
+      .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .enabled(!this.submitting)
       .accessibilityText('链式前置池'
@@ -734,14 +756,15 @@ export struct SubscriptionSheet {
   cardIdentity(record: SubscriptionRecord) {
     Column({ space: 1 }) {
       Text(record.name)
-        .fontSize(14)
-        .fontWeight(FontWeight.Medium)
+        .fontSize(TITLE_ROW)
+        .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.identityNameColor(record))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .width('100%')
       Text(record.nodeCount.toString() + ' 节点')
-        .fontSize(11)
+        .fontSize(CAPTION)
+        .fontWeight(WEIGHT_REGULAR)
         .fontColor(this.identityCaptionColor(record))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -771,34 +794,33 @@ export struct SubscriptionSheet {
     return ProxyUiColors.textSecondary(this.darkMode);
   }
 
-  /**
-   * ONE compact subscription row (~48vp): status accent + identity on the
-   * left, `[普通] [链式] [更新] [删除]` on the right. Both mode switches are
-   * always visible, so neither mode hides the other's state and there is no
-   * second action line leaving an empty void under the card.
-   */
+  /** Keep long subscription names independent of the four equal-width actions. */
   @Builder
   subscriptionCard(record: SubscriptionRecord) {
-    Row({ space: 6 }) {
-      // Thin status accent: blue for the STANDARD exit, emerald while the
-      // record is in the chained pool, transparent otherwise (a spacer keeps
-      // the text column from shifting).
-      Column()
-        .width(3)
-        .height(24)
-        .borderRadius(2)
-        .backgroundColor(this.isStandardActive(record.id)
-          ? ProxyUiColors.primary(this.darkMode)
-          : (this.isPoolEnabled(record.id) ? CHAIN_ACTIVE_FILL : Color.Transparent))
+    Column({ space: SPACE_SM }) {
+      Row({ space: 6 }) {
+        // Thin status accent: blue for the STANDARD exit, emerald while the
+        // record is in the chained pool, transparent otherwise (a spacer keeps
+        // the text column from shifting).
+        Column()
+          .width(3)
+          .height(24)
+          .borderRadius(2)
+          .backgroundColor(this.isStandardActive(record.id)
+            ? ProxyUiColors.primary(this.darkMode)
+            : (this.isPoolEnabled(record.id) ? CHAIN_ACTIVE_FILL : Color.Transparent))
 
-      Column() {
-        this.cardIdentity(record)
+        Column() {
+          this.cardIdentity(record)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+        .accessibilityText(record.name + '，' + record.nodeCount.toString() + ' 节点'
+          + (this.isStandardActive(record.id) ? '，普通代理使用中' : '')
+          + (this.isPoolEnabled(record.id) ? '，已加入链式前置池' : ''))
       }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
-      .accessibilityText(record.name + '，' + record.nodeCount.toString() + ' 节点'
-        + (this.isStandardActive(record.id) ? '，普通代理使用中' : '')
-        + (this.isPoolEnabled(record.id) ? '，已加入链式前置池' : ''))
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
 
       Row({ space: 4 }) {
         this.standardPill(record)
@@ -806,18 +828,19 @@ export struct SubscriptionSheet {
         this.refreshAction(record)
         this.deleteAction(record)
       }
+      .width('100%')
       .alignItems(VerticalAlign.Center)
     }
     .width('100%')
-    .padding({ left: 10, right: 8, top: 8, bottom: 8 })
-    .borderRadius(CARD_RADIUS)
+    .padding(CARD_PADDING)
     .backgroundColor(ProxyUiColors.field(this.darkMode))
     .border({
       width: this.isStandardActive(record.id) ? 1 : CARD_BORDER,
       color: this.isStandardActive(record.id) ? ProxyUiColors.primary(this.darkMode)
         : ProxyUiColors.divider(this.darkMode)
     })
-    .alignItems(VerticalAlign.Center)
+    .borderRadius(CONTROL_RADIUS)
+    .alignItems(HorizontalAlign.Start)
   }
 
   build() {
@@ -825,16 +848,20 @@ export struct SubscriptionSheet {
       // Header
       Row() {
         Text('管理订阅')
-          .fontSize(18)
-          .fontWeight(FontWeight.Bold)
+          .fontSize(TITLE_SHEET)
+          .fontWeight(WEIGHT_BOLD)
           .fontColor(ProxyUiColors.text(this.darkMode))
           .layoutWeight(1)
-        Button('完成')
-          .fontSize(14)
+        Button('完成', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_COMPACT)
+          .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.primary(this.darkMode))
           .backgroundColor(Color.Transparent)
-          .padding({ left: 8, right: 8 })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .accessibilityText('关闭订阅管理')
           .onClick(() => this.onClose())
@@ -843,14 +870,15 @@ export struct SubscriptionSheet {
       .padding({ left: 16, right: 12, top: 14, bottom: 6 })
 
       Scroll() {
-        Column({ space: 10 }) {
+        Column({ space: CARD_GAP }) {
           // Saved subscriptions — one left-aligned elevated card.
-          Column({ space: 8 }) {
+          Column({ space: CARD_GAP }) {
             Text(this.subscriptions.length > 0 ? this.headerSummaryText()
               : EMPTY_SUBSCRIPTION_HEADER)
-              .fontSize(14)
-              .fontWeight(FontWeight.Bold)
-              .lineHeight(19)
+              .fontSize(TITLE_SECTION)
+              .fontWeight(WEIGHT_SEMI)
+              .minFontSize(TITLE_ROW)
+              .maxFontSize(TITLE_SECTION)
               .fontColor(ProxyUiColors.text(this.darkMode))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -860,7 +888,8 @@ export struct SubscriptionSheet {
 
             if (this.subscriptions.length === 0) {
               Text('暂无订阅')
-                .fontSize(13)
+                .fontSize(BODY)
+                .fontWeight(WEIGHT_REGULAR)
                 .fontColor(ProxyUiColors.textTertiary(this.darkMode))
             } else {
               ForEach(this.subscriptions, (record: SubscriptionRecord) => {
@@ -869,16 +898,17 @@ export struct SubscriptionSheet {
             }
           }
           .width('100%')
-          .padding(12)
-          .borderRadius(CARD_RADIUS)
+          .padding(CARD_PADDING)
           .backgroundColor(ProxyUiColors.card(this.darkMode))
+          .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+          .borderRadius(CARD_RADIUS)
           .alignItems(HorizontalAlign.Start)
 
           // Add form — matching left-aligned elevated card.
           Column({ space: 8 }) {
             Text('添加订阅')
-              .fontSize(15)
-              .fontWeight(FontWeight.Bold)
+              .fontSize(TITLE_SECTION)
+              .fontWeight(WEIGHT_SEMI)
               .fontColor(ProxyUiColors.text(this.darkMode))
               .maxLines(1)
 
@@ -887,8 +917,8 @@ export struct SubscriptionSheet {
             SegmentedBar({
               options: SUBSCRIPTION_SOURCE_SEGMENTS,
               selectedValue: this.addSource,
-              barHeight: 34,
-              segmentFontSize: 12,
+              barHeight: SEGMENT_BAR_HEIGHT,
+              segmentFontSize: BUTTON_COMPACT,
               onSelect: (value: string) => {
                 const nextSource: AddSourceKind = value === AddSourceKind.PASTE
                   ? AddSourceKind.PASTE : AddSourceKind.URL;
@@ -900,13 +930,16 @@ export struct SubscriptionSheet {
             })
 
             TextInput({ placeholder: '订阅名称', text: this.inputName })
-              .fontSize(14)
-              .height(40)
+              .fontSize(BODY)
+              .fontWeight(WEIGHT_REGULAR)
               .backgroundColor(ProxyUiColors.field(this.darkMode))
               .fontColor(ProxyUiColors.text(this.darkMode))
-              .border({ width: 0.5, color: ProxyUiColors.divider(this.darkMode) })
-              .borderRadius(10)
-              .padding({ left: 12, right: 12 })
+              .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+              .borderRadius(CONTROL_RADIUS)
+              .height(FIELD_HEIGHT)
+              .padding({ left: SPACE_MD, right: SPACE_MD })
+              .placeholderFont(FIELD_PLACEHOLDER)
+              .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
               .accessibilityText('订阅名称输入框')
               .onChange((value: string) => {
                 if (this.inputName !== value) {
@@ -916,13 +949,16 @@ export struct SubscriptionSheet {
 
             if (this.addSource === AddSourceKind.URL) {
               TextInput({ placeholder: 'Clash 订阅链接 (https://…)', text: this.inputUrl })
-                .fontSize(14)
-                .height(40)
+                .fontSize(BODY)
+                .fontWeight(WEIGHT_REGULAR)
                 .backgroundColor(ProxyUiColors.field(this.darkMode))
                 .fontColor(ProxyUiColors.text(this.darkMode))
-                .border({ width: 0.5, color: ProxyUiColors.divider(this.darkMode) })
-                .borderRadius(10)
-                .padding({ left: 12, right: 12 })
+                .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+                .borderRadius(CONTROL_RADIUS)
+                .height(FIELD_HEIGHT)
+                .padding({ left: SPACE_MD, right: SPACE_MD })
+                .placeholderFont(FIELD_PLACEHOLDER)
+                .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
                 .accessibilityText('订阅链接输入框')
                 .onChange((value: string) => {
                   if (this.inputUrl !== value) {
@@ -931,13 +967,16 @@ export struct SubscriptionSheet {
                 })
             } else {
               TextArea({ placeholder: '粘贴 Clash YAML / Base64 / 节点 URI', text: this.inputPaste })
-                .fontSize(13)
+                .fontSize(BODY)
+                .fontWeight(WEIGHT_REGULAR)
                 .height(96)
                 .backgroundColor(ProxyUiColors.field(this.darkMode))
                 .fontColor(ProxyUiColors.text(this.darkMode))
-                .border({ width: 0.5, color: ProxyUiColors.divider(this.darkMode) })
-                .borderRadius(10)
+                .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+                .borderRadius(CONTROL_RADIUS)
                 .padding({ left: 12, right: 12, top: 8 })
+                .placeholderFont(FIELD_PLACEHOLDER)
+                .placeholderColor(ProxyUiColors.textTertiary(this.darkMode))
                 .accessibilityText('订阅配置粘贴框')
                 .onChange((value: string) => {
                   if (this.inputPaste !== value) {
@@ -957,7 +996,8 @@ export struct SubscriptionSheet {
                   .height(18)
                   .color(ProxyUiColors.primary(this.darkMode))
                 Text('正在添加…')
-                  .fontSize(13)
+                  .fontSize(BODY)
+                  .fontWeight(WEIGHT_REGULAR)
                   .fontColor(ProxyUiColors.textSecondary(this.darkMode))
               }
               .width('100%')
@@ -967,19 +1007,18 @@ export struct SubscriptionSheet {
             PrimaryButton({
               label: this.submitting ? '添加中…' : '添加订阅',
               isEnabled: !this.submitting,
-              buttonHeight: 40,
-              buttonRadius: 10,
               onButtonClick: () => this.validateAndSubmit()
             })
           }
           .width('100%')
-          .padding(12)
-          .borderRadius(CARD_RADIUS)
+          .padding(CARD_PADDING)
           .backgroundColor(ProxyUiColors.card(this.darkMode))
+          .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+          .borderRadius(CARD_RADIUS)
           .alignItems(HorizontalAlign.Start)
         }
         .width('100%')
-        .padding({ left: 12, right: 12, top: 4, bottom: 24 })
+        .padding({ left: SPACE_LG, right: SPACE_LG, top: 4, bottom: 24 })
       }
       .align(Alignment.Top)
       .layoutWeight(1)

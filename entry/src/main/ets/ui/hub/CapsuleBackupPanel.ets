@@ -1,4 +1,5 @@
 import { curves } from '@kit.ArkUI';
+import { ProxyUiColors } from '../proxy/ProxyUiModels';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { CapsuleSnapshot } from '../../core/backup/CapsuleBackupCodec';
@@ -9,8 +10,37 @@ import { CoreServices } from '../../core/CoreServices';
 import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import { ProxyDiagnostics, ProxyDiagEntry, formatDiagEntryLine } from '../../proxy/core/ProxyDiagnostics';
 import {
-  FONT_BODY_SM, FONT_CAPTION, FONT_CONTROL, FONT_ICON, FONT_SECTION, FONT_TITLE, Palette, RADIUS_MD, SPACE_LG,
-  SPACE_MD, SPACE_SM, WEIGHT_MEDIUM, WEIGHT_SEMI, getPalette
+  Palette,
+  getPalette,
+  SPACE_SM,
+  SPACE_MD,
+  SPACE_LG,
+  RADIUS_MD,
+  CARD_RADIUS,
+  CARD_BORDER,
+  CARD_PADDING,
+  CARD_GAP,
+  CONTROL_RADIUS,
+  FIELD_HEIGHT,
+  FIELD_PLACEHOLDER,
+  TITLE_SHEET,
+  TITLE_SECTION,
+  TITLE_ROW,
+  BODY,
+  BUTTON_PRIMARY,
+  BUTTON_COMPACT,
+  CAPTION,
+  FONT_ICON,
+  BUTTON_PRIMARY_HEIGHT,
+  BUTTON_PRIMARY_RADIUS,
+  BUTTON_COMPACT_HEIGHT,
+  BUTTON_COMPACT_RADIUS,
+  PRIMARY_INSETS,
+  COMPACT_INSETS,
+  WEIGHT_REGULAR,
+  WEIGHT_MEDIUM,
+  WEIGHT_SEMI,
+  WEIGHT_BOLD
 } from '../theme/DesignTokens';
 
 export const CAPSULE_SETTINGS_OPEN_KEY: string = 'ui.capsule.generalSettingsOpen';
@@ -207,60 +237,94 @@ export struct CapsuleBackupPanel {
   private backupRow() {
     Row({ space: SPACE_SM }) {
       Text('代理备份')
-        .fontSize(FONT_BODY_SM)
+        .fontSize(TITLE_ROW)
         .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.palette().textPrimary)
         .layoutWeight(1)
       Button('导出', { type: ButtonType.Normal })
-        .fontSize(FONT_CONTROL)
-        .fontColor(this.palette().accent)
-        .backgroundColor(Color.Transparent)
-        .height(44)
-        .padding({ left: SPACE_SM, right: SPACE_SM })
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+        .fontSize(BUTTON_COMPACT)
+        .fontWeight(WEIGHT_MEDIUM)
+        .fontColor(ProxyUiColors.primary(this.isDark))
+        .backgroundColor(this.palette().bgElevated)
+        .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
         .enabled(!this.busy)
+        .height(BUTTON_COMPACT_HEIGHT)
+        .borderRadius(BUTTON_COMPACT_RADIUS)
+        .padding(COMPACT_INSETS)
         .accessibilityText('导出代理备份')
         .onClick(() => { this.pickBackup(true); })
       Button('导入', { type: ButtonType.Normal })
-        .fontSize(FONT_CONTROL)
-        .fontColor(this.palette().accent)
-        .backgroundColor(Color.Transparent)
-        .height(44)
-        .padding({ left: SPACE_SM, right: SPACE_SM })
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+        .fontSize(BUTTON_COMPACT)
+        .fontWeight(WEIGHT_MEDIUM)
+        .fontColor(ProxyUiColors.primary(this.isDark))
+        .backgroundColor(this.palette().bgElevated)
+        .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
         .enabled(!this.busy)
+        .height(BUTTON_COMPACT_HEIGHT)
+        .borderRadius(BUTTON_COMPACT_RADIUS)
+        .padding(COMPACT_INSETS)
         .accessibilityText('导入代理备份')
         .onClick(() => { this.pickBackup(false); })
     }
     .width('100%')
-    .height(52)
-    .padding({ left: SPACE_MD, right: SPACE_SM })
-    .borderRadius(RADIUS_MD)
+    .padding(CARD_PADDING)
     .backgroundColor(this.palette().bgCard)
+    .border({ width: CARD_BORDER, color: this.palette().border })
+    .borderRadius(CARD_RADIUS)
   }
 
   @Builder
   private legacyUnlock() {
     Column({ space: SPACE_SM }) {
       TextInput({ text: this.legacyPassword, placeholder: '旧版备份密码' })
+        .fontSize(BODY)
+        .fontWeight(WEIGHT_REGULAR)
         .type(InputType.Password)
         .maxLength(128)
         .enableAutoFill(false)
         .enabled(!this.busy)
+        .height(FIELD_HEIGHT)
+        .padding({ left: SPACE_MD, right: SPACE_MD })
+        .fontColor(this.palette().textPrimary)
+        .backgroundColor(this.palette().bgElevated)
+        .borderRadius(CONTROL_RADIUS)
+        .placeholderFont(FIELD_PLACEHOLDER)
+        .placeholderColor(this.palette().textMuted)
         .onChange((value: string) => { this.legacyPassword = value; })
       Row({ space: SPACE_SM }) {
         Button('取消', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.palette().textSecondary)
+          .backgroundColor(this.palette().bgElevated)
           .enabled(!this.busy)
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
           .onClick(() => { this.clearLegacy(); })
         Button('解锁并导入', { type: ButtonType.Normal })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontSize(BUTTON_PRIMARY)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor('#FFFFFF')
+          .backgroundColor(this.palette().accentSolid)
           .enabled(!this.busy && this.legacyPassword.length > 0)
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
           .onClick(() => { this.unlockLegacy(); })
       }
       .justifyContent(FlexAlign.End)
       .width('100%')
     }
-    .padding(SPACE_MD)
+    .padding(CARD_PADDING)
     .width('100%')
     .backgroundColor(this.palette().bgCard)
-    .borderRadius(RADIUS_MD)
+    .border({ width: CARD_BORDER, color: this.palette().border })
+    .borderRadius(CARD_RADIUS)
   }
 
   /**
@@ -272,24 +336,31 @@ export struct CapsuleBackupPanel {
     Column({ space: 0 }) {
       Row({ space: SPACE_SM }) {
         Text('本地诊断日志')
-          .fontSize(FONT_SECTION)
+          .fontSize(TITLE_SECTION)
           .fontWeight(WEIGHT_SEMI)
           .fontColor(this.palette().textPrimary)
           .maxLines(1)
         Text(this.diagCount > 0 ? this.diagCount.toString() + ' 条记录' : '暂无记录')
-          .fontSize(FONT_CAPTION)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
           .fontColor(this.palette().textSecondary)
           .maxLines(1)
           .textAlign(TextAlign.End)
           .layoutWeight(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(this.diagExpanded ? '收起 ▴' : '查看 ▾')
-          .fontSize(FONT_CONTROL)
+          .fontSize(BUTTON_COMPACT)
           .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(this.palette().accent)
+          .fontColor(ProxyUiColors.primary(this.isDark))
+          .height(BUTTON_COMPACT_HEIGHT)
+          .borderRadius(BUTTON_COMPACT_RADIUS)
+          .padding(COMPACT_INSETS)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .textAlign(TextAlign.Center)
       }
       .width('100%')
-      .height(40)
+      .height(36)
       .alignItems(VerticalAlign.Center)
       // Same 120 Hz spring recipe as the proxy tab's collapsible drawers.
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
@@ -305,26 +376,53 @@ export struct CapsuleBackupPanel {
 
       if (this.diagExpanded) {
         Column({ space: 6 }) {
+          Text('仅本地记录脱敏事件与耗时，不含节点/地址/聊天')
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
+            .fontColor(this.palette().textTertiary)
+            .width('100%')
           Row({ space: SPACE_SM }) {
-            Text('仅本地记录脱敏事件与耗时，不含节点/地址/聊天')
-              .fontSize(FONT_CAPTION)
-              .fontColor(this.palette().textTertiary)
-              .layoutWeight(1)
-              .maxLines(2)
             Text('刷新')
-              .fontSize(FONT_CONTROL)
-              .fontColor(this.palette().accent)
-              .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+              .fontSize(BUTTON_COMPACT)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(ProxyUiColors.primary(this.isDark))
+              .backgroundColor(this.palette().bgElevated)
+              .layoutWeight(1)
+              .height(BUTTON_COMPACT_HEIGHT)
+              .borderRadius(BUTTON_COMPACT_RADIUS)
+              .padding(COMPACT_INSETS)
+              .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .textAlign(TextAlign.Center)
               .onClick(() => this.refreshDiagnostics())
             Text(this.diagCopied ? '已复制' : '复制')
-              .fontSize(FONT_CONTROL)
-              .fontColor(this.palette().accent)
-              .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+              .fontSize(BUTTON_COMPACT)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(ProxyUiColors.primary(this.isDark))
+              .backgroundColor(this.palette().bgElevated)
+              .layoutWeight(1)
+              .height(BUTTON_COMPACT_HEIGHT)
+              .borderRadius(BUTTON_COMPACT_RADIUS)
+              .padding(COMPACT_INSETS)
+              .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .textAlign(TextAlign.Center)
               .onClick(() => this.copyDiagnostics())
             Text('清空')
-              .fontSize(FONT_CONTROL)
+              .fontSize(BUTTON_COMPACT)
+              .fontWeight(WEIGHT_MEDIUM)
               .fontColor(this.palette().danger)
-              .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+              .backgroundColor(this.palette().bgElevated)
+              .layoutWeight(1)
+              .height(BUTTON_COMPACT_HEIGHT)
+              .borderRadius(BUTTON_COMPACT_RADIUS)
+              .padding(COMPACT_INSETS)
+              .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .textAlign(TextAlign.Center)
               .onClick(() => this.clearDiagnostics())
           }
           .width('100%')
@@ -332,7 +430,8 @@ export struct CapsuleBackupPanel {
 
           if (this.diagLines.length === 0) {
             Text('暂无代理诊断事件')
-              .fontSize(FONT_CAPTION)
+              .fontSize(CAPTION)
+              .fontWeight(WEIGHT_REGULAR)
               .fontColor(this.palette().textTertiary)
               .width('100%')
               .padding({ top: 4, bottom: 4 })
@@ -340,8 +439,8 @@ export struct CapsuleBackupPanel {
             Column({ space: 3 }) {
               ForEach(this.diagLines, (line: string, idx: number) => {
                 Text(line)
-                  .fontSize(FONT_CAPTION)
-                  .lineHeight(15)
+                  .fontSize(CAPTION)
+                  .fontWeight(WEIGHT_REGULAR)
                   .fontColor(line.indexOf('[ERR]') >= 0
                     ? this.palette().danger
                     : this.palette().textSecondary)
@@ -352,12 +451,12 @@ export struct CapsuleBackupPanel {
             }
             .width('100%')
             .padding(SPACE_SM)
-            .borderRadius(8)
+            .borderRadius(CONTROL_RADIUS)
             .backgroundColor(this.palette().bgElevated)
           }
         }
         .width('100%')
-        .padding({ top: 2, bottom: 10 })
+        .padding({ top: SPACE_SM })
         .alignItems(HorizontalAlign.Start)
         .transition(TransitionEffect.OPACITY.animation({
           duration: DRAWER_ANIM_MS,
@@ -367,9 +466,10 @@ export struct CapsuleBackupPanel {
       }
     }
     .width('100%')
-    .padding({ left: SPACE_MD, right: SPACE_MD, top: 2, bottom: 2 })
-    .borderRadius(RADIUS_MD)
+    .padding(CARD_PADDING)
     .backgroundColor(this.palette().bgCard)
+    .border({ width: CARD_BORDER, color: this.palette().border })
+    .borderRadius(CARD_RADIUS)
   }
 
   build() {
@@ -390,8 +490,8 @@ export struct CapsuleBackupPanel {
         .onClick(() => { this.onBack(); })
 
         Text('通用设置')
-          .fontSize(FONT_TITLE)
-          .fontWeight(WEIGHT_SEMI)
+          .fontSize(TITLE_SHEET)
+          .fontWeight(WEIGHT_BOLD)
           .fontColor(this.palette().textPrimary)
           .layoutWeight(1)
       }
@@ -400,7 +500,7 @@ export struct CapsuleBackupPanel {
       .alignItems(VerticalAlign.Center)
 
       Scroll() {
-        Column({ space: SPACE_SM }) {
+        Column({ space: CARD_GAP }) {
           this.backupRow()
           if (this.legacyArchive.length > 0) {
             this.legacyUnlock()
