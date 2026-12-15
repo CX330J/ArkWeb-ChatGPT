@@ -193,7 +193,7 @@ export interface ScoreWeights {
   email: number;
 }
 
-/** Independent percentages of the existing automatic-selection score terms. */
+/** Shares of a 100-point automatic-selection score. Higher quality wins. */
 export interface AutoSelectScoreWeights {
   latency: number;
   success: number;

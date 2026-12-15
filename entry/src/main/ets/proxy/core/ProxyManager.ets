@@ -26,7 +26,7 @@
  */
 
 import {
-  compareProbeWindow, compareRoutes, LatencyHealthController, orderByLatencyHint,
+  compareProbeWindow, rankLiveRoutes, LatencyHealthController, orderByLatencyHint,
   RouteSample, validLatency
 } from './ProxyRankingPolicy';
 import { ValidatedPoolCache, poolFingerprint } from './ValidatedPoolCache';
@@ -138,7 +138,6 @@ import {
 } from '../chain/FastFailoverPolicy';
 import {
   DEFAULT_MOBILE_STICKY_POLICY,
-  NodeHealthStats,
   NodeTopologyMeta,
   PoolTier,
   resolveLastGoodInPool,
@@ -7465,20 +7464,29 @@ export class ProxyManagerImpl implements IProxyManager {
       else { reserve.push(name); }
     }
     const ready: Array<string> = boot ? this.frontLoadVerifiedHistory(available) : available;
-    return frontLoadAutoSelectCandidate(ready.concat(reserve), incumbent).slice(0, AUTO_PROBE_MAX_CANDIDATES);
+    const alternatives: boolean = available.some((name: string): boolean => name !== incumbent);
+    const fallback: Array<string> = alternatives ? reserve.filter((name: string): boolean =>
+      name === incumbent || !this.stickyHealth.isBackedOff(name)) : reserve;
+    return frontLoadAutoSelectCandidate(ready.concat(fallback), incumbent).slice(0, AUTO_PROBE_MAX_CANDIDATES);
   }
 
   private bestLiveSample(rows: Array<RouteSample>, active: string): RouteSample | null {
     const successes: Array<RouteSample> = rows.filter((row: RouteSample): boolean => validLatency(row.delay));
     const eligible: Array<RouteSample> = successes.filter((row: RouteSample): boolean =>
       row.name === active || this.stickyHealth.eligible(row.name));
-    const ranked: Array<RouteSample> = eligible.length > 0 ? eligible : successes;
+    const pool: Array<RouteSample> = eligible.length > 0 ? eligible : successes;
+    const incumbent: RouteSample | undefined = pool.find((row: RouteSample): boolean => row.name === active);
+    // A good current route cannot lose to a slower sample, even if historical
+    // reliability or sample count would rank the other route higher.
+    const ranked: Array<RouteSample> = incumbent === undefined ? pool :
+      pool.filter((row: RouteSample): boolean => row.name === active || row.delay < incumbent.delay);
     for (const row of ranked) {
-      const stats: NodeHealthStats | null = this.stickyHealth.computeStats(row.name);
-      row.score = stats !== null ? stats.score : Number.MAX_SAFE_INTEGER;
+      const stats = this.stickyHealth.computeStats(row.name);
+      row.historyCost = stats?.score;
+      row.score = this.stickyHealth.liveRouteCost(row.name, row.delay, stats);
     }
-    ranked.sort((a: RouteSample, b: RouteSample): number => compareRoutes(a, b, active));
-    return ranked.length > 0 ? ranked[0] : null;
+    const ordered: Array<RouteSample> = rankLiveRoutes(ranked, active);
+    return ordered.length > 0 ? ordered[0] : null;
   }
 
   /** Compare same-URL samples before committing a verified route. Cached delays only seed probe order. */

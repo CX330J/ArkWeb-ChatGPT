@@ -5090,12 +5090,8 @@ export class AppCoordinator {
     this.filterError = '';
     this.publish();
     try {
-      const prefs: IPreferencesStore = CoreServices.prefs;
-      if (prefs.putStringDurable !== undefined) {
-        await prefs.putStringDurable(FILTER_CONFIG_JSON, JSON.stringify(committed));
-      } else {
-        await prefs.putString(FILTER_CONFIG_JSON, JSON.stringify(committed));
-      }
+      await CoreServices.prefs.putStringDurable(FILTER_CONFIG_JSON, JSON.stringify(committed));
+      if (this.disposed) { return; }
       this.filterConfig = committed;
       const draft: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
       draft.autoSelectWeights = normalizeAutoSelectScoreWeights(normalized);
@@ -5103,12 +5099,13 @@ export class AppCoordinator {
       this.proxyManager.setAutoSelectScoreWeights(normalized);
       this.toast('自动选优评分权重已保存');
     } catch (err) {
+      if (this.disposed) { return; }
       this.filterError = '评分权重保存失败，请重试';
       this.toast(this.filterError);
       CoreServices.logger.warn(TAG, 'persist auto-select weights failed');
     } finally {
       this.filterSaving = false;
-      this.publish();
+      if (!this.disposed) { this.publish(); }
     }
   }
 

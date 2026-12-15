@@ -2,6 +2,7 @@ import { curves } from '@kit.ArkUI';
 import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 import { AutoSelectScoreWeights } from '../../contracts/ProxyContracts';
 import {
+  autoSelectWeightTotal,
   defaultAutoSelectScoreWeights,
   equalAutoSelectScoreWeights,
   hasAutoSelectScoreWeight,
@@ -104,13 +105,26 @@ export struct AutoSelectScoreCard {
     this.inputError = '';
   }
 
+  private applyPreset(next: AutoSelectScoreWeights): void {
+    if (this.inputError.length > 0) {
+      this.inputError = '';
+    }
+    if (!equalAutoSelectScoreWeights(this.draft, next)) {
+      this.draft = next;
+    }
+  }
+
   private save(): void {
     if (!hasAutoSelectScoreWeight(this.draft)) {
       this.inputError = '至少保留一项大于 0 的权重';
       return;
     }
-    this.inputError = '';
-    this.onSave(normalizeAutoSelectScoreWeights(this.draft));
+    if (this.inputError.length > 0) {
+      this.inputError = '';
+    }
+    const normalized: AutoSelectScoreWeights = normalizeAutoSelectScoreWeights(this.draft);
+    this.draft = normalized;
+    this.onSave(normalized);
   }
 
   @Builder
@@ -122,11 +136,11 @@ export struct AutoSelectScoreCard {
       .fontColor(ProxyUiColors.primary(this.darkMode))
       .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
       .enabled(!this.saving)
+      .layoutWeight(1)
       .height(BUTTON_COMPACT_HEIGHT)
       .borderRadius(BUTTON_COMPACT_RADIUS)
       .padding(COMPACT_INSETS)
       .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
-      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(action)
       .accessibilityText('自动选优权重' + label)
   }
@@ -139,6 +153,12 @@ export struct AutoSelectScoreCard {
           .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
           .layoutWeight(1)
+        Text(this.expanded && autoSelectWeightTotal(this.draft) !== 100 ? '保存时折算为 100 分' : '100 分')
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
         DropdownLabel({ isOpen: this.expanded, closedLabel: '展开',
           ink: ProxyUiColors.primary(this.darkMode) })
       }
@@ -150,53 +170,40 @@ export struct AutoSelectScoreCard {
 
       if (this.expanded) {
         Column({ space: 8 }) {
-          Text('各项独立设置 0–300，100 为原始权重，0 表示忽略；不需要合计 100。')
-            .fontSize(CAPTION)
-            .fontWeight(WEIGHT_REGULAR)
-            .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-            .width('100%')
           NumberFieldRow({
-            label: '延迟权重', fieldValue: this.draft.latency.toString(),
+            label: '延迟', fieldValue: this.draft.latency.toString(),
             onFieldChange: (value: string) => this.updateWeight('latency', value)
           })
           NumberFieldRow({
-            label: '成功率权重', fieldValue: this.draft.success.toString(),
+            label: '成功率', fieldValue: this.draft.success.toString(),
             onFieldChange: (value: string) => this.updateWeight('success', value)
           })
           NumberFieldRow({
-            label: '抖动权重', fieldValue: this.draft.jitter.toString(),
-            onFieldChange: (value: string) => this.updateWeight('jitter', value)
-          })
-          NumberFieldRow({
-            label: '近期失败权重', fieldValue: this.draft.nodeFailure.toString(),
+            label: '近期失败', fieldValue: this.draft.nodeFailure.toString(),
             onFieldChange: (value: string) => this.updateWeight('nodeFailure', value)
           })
           NumberFieldRow({
-            label: '共享服务器失败权重', fieldValue: this.draft.hostFailure.toString(),
+            label: '抖动', fieldValue: this.draft.jitter.toString(),
+            onFieldChange: (value: string) => this.updateWeight('jitter', value)
+          })
+          NumberFieldRow({
+            label: '同服务器失败', fieldValue: this.draft.hostFailure.toString(),
             onFieldChange: (value: string) => this.updateWeight('hostFailure', value)
           })
           NumberFieldRow({
-            label: '样本可信度权重', fieldValue: this.draft.sampleConfidence.toString(),
+            label: '样本可信度', fieldValue: this.draft.sampleConfidence.toString(),
             onFieldChange: (value: string) => this.updateWeight('sampleConfidence', value)
           })
-          Text('保存后用于启动、手动选优和后台切换评分。连接验证、切换冷却与候选范围仍生效。')
-            .fontSize(CAPTION)
-            .fontWeight(WEIGHT_REGULAR)
-            .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-            .width('100%')
           if (this.inputError.length > 0 || this.lastError.length > 0) {
             ErrorBanner({ message: this.inputError.length > 0 ? this.inputError : this.lastError })
           }
           Row({ space: 8 }) {
             this.compactAction('延迟优先', (): void => {
-              this.draft = latencyPreferredAutoSelectScoreWeights();
-              this.inputError = '';
+              this.applyPreset(latencyPreferredAutoSelectScoreWeights());
             })
             this.compactAction('恢复默认', (): void => {
-              this.draft = defaultAutoSelectScoreWeights();
-              this.inputError = '';
+              this.applyPreset(defaultAutoSelectScoreWeights());
             })
-            Blank()
             this.compactAction(this.saving ? '保存中…' : '保存', (): void => this.save())
           }
           .width('100%')
@@ -205,18 +212,6 @@ export struct AutoSelectScoreCard {
         .alignItems(HorizontalAlign.Start)
         .clip(true)
         .transition(dropdownExpandTransition())
-      } else {
-        Text('延迟 ' + normalizeAutoSelectScoreWeights(this.weights).latency.toString()
-          + ' · 成功率 ' + normalizeAutoSelectScoreWeights(this.weights).success.toString()
-          + ' · 抖动 ' + normalizeAutoSelectScoreWeights(this.weights).jitter.toString())
-          .fontSize(CAPTION)
-          .fontWeight(WEIGHT_REGULAR)
-          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-          .clip(true)
-          .transition(dropdownExpandTransition())
       }
     }
     .width('100%')

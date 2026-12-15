@@ -13,6 +13,8 @@ export interface RouteSample {
   name: string;
   delay: number;
   score: number;
+  /** Used only when live cost and delay tie, after the incumbent. */
+  historyCost?: number;
 }
 
 export function validLatency(delay: number): boolean {
@@ -20,10 +22,13 @@ export function validLatency(delay: number): boolean {
 }
 
 export function compareRoutes(a: RouteSample, b: RouteSample, active: string): number {
+  if (a.score !== b.score) { return a.score - b.score; }
   if (a.delay !== b.delay) { return a.delay - b.delay; }
   if (a.name === b.name) { return 0; }
   if (a.name === active || b.name === active) { return a.name === active ? -1 : 1; }
-  if (a.score !== b.score) { return a.score - b.score; }
+  const aHistory: number = a.historyCost ?? Number.MAX_SAFE_INTEGER;
+  const bHistory: number = b.historyCost ?? Number.MAX_SAFE_INTEGER;
+  if (aHistory !== bHistory) { return aHistory - bHistory; }
   return a.name < b.name ? -1 : 1;
 }
 
@@ -89,6 +94,16 @@ export async function compareProbeWindow(names: Array<string>, concurrency: numb
 function dramaticGain(active: number, candidate: number): boolean {
   return active - candidate >= Math.max(DRAMATIC_UPGRADE_MIN_ADVANTAGE_MS,
     active * DRAMATIC_UPGRADE_MIN_ADVANTAGE_RATIO);
+}
+
+/** Keep a slow historical favorite out of a fresh race after a dramatic RTT loss. */
+export function rankLiveRoutes(rows: Array<RouteSample>, active: string): Array<RouteSample> {
+  let fastest: number = Number.MAX_SAFE_INTEGER;
+  for (const row of rows) {
+    if (validLatency(row.delay)) { fastest = Math.min(fastest, row.delay); }
+  }
+  return rows.filter((row: RouteSample): boolean => validLatency(row.delay) && !dramaticGain(row.delay, fastest))
+    .sort((a: RouteSample, b: RouteSample): number => compareRoutes(a, b, active));
 }
 
 export function upgradeAllowed(active: number, candidate: number, elapsed: number, cooldown: number,
@@ -172,9 +187,9 @@ export class LatencyHealthController extends StickyHealthController {
     if (this.isAbandoned(name) || this.isQuarantined(name)) {
       return false;
     }
+    if (this.isBackedOff(name)) { return false; }
     const stats: NodeHealthStats | null = this.computeStats(name);
-    return stats === null ? !this.isBackedOff(name) : (stats.ewmaFail <= DEFAULT_MOBILE_STICKY_POLICY.viableMaxEwmaFail &&
-      (!this.isBackedOff(name) || stats.failStreak < DEFAULT_MOBILE_STICKY_POLICY.candidateBlockStreak));
+    return stats === null || stats.ewmaFail <= DEFAULT_MOBILE_STICKY_POLICY.viableMaxEwmaFail;
   }
 
   canUpgrade(active: string, baseline: number, row: RouteSample, promotion: boolean): boolean {
@@ -187,6 +202,8 @@ export class LatencyHealthController extends StickyHealthController {
     const incumbent: NodeHealthStats | null = this.computeStats(active);
     if (stats === null || stats.successRate < policy.proactiveMinSuccess ||
       (incumbent !== null && incumbent.host !== 'unknown' && incumbent.host === stats.host)) { return false; }
+    if (!dramaticGain(baseline, row.delay) &&
+      this.liveRouteCost(row.name, row.delay) > this.liveRouteCost(active, baseline)) { return false; }
     // A large gain is still multi-verified on both endpoints before switching.
     if (dramaticGain(baseline, row.delay)) { return true; }
     if (promotion) {
@@ -273,10 +290,11 @@ export class LatencyHealthController extends StickyHealthController {
       const passed: Array<RouteSample> = rows.filter((row: RouteSample): boolean => validLatency(row.delay));
       for (const row of passed) {
         const stats: NodeHealthStats | null = this.computeStats(row.name);
-        row.score = stats !== null ? stats.score : Number.MAX_SAFE_INTEGER;
+        row.historyCost = stats?.score;
+        row.score = this.liveRouteCost(row.name, row.delay, stats);
       }
-      passed.sort((a: RouteSample, b: RouteSample): number => compareRoutes(a, b, ''));
-      return passed;
+      const available: Array<RouteSample> = passed.filter((row: RouteSample): boolean => this.eligible(row.name));
+      return rankLiveRoutes(available.length > 0 ? available : passed, '');
     } finally {
       open = false;
     }

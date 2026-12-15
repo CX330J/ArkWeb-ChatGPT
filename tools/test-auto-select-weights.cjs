@@ -81,23 +81,65 @@ function fixture() {
   return { c, writes, runtime };
 }
 (async () => {
-  await test('legacy defaults preserve the original score exactly', () => {
-    const f = health();
-    for (let i = 0; i < 4; i++) { f.c.recordProbe('fast', 100); f.tick(); }
-    assert.equal(f.c.computeStats('fast').score, 400);
-    f.c.applyScoreWeights(defaults());
-    assert.equal(f.c.computeStats('fast').score, 400);
+  await test('verification counts both jitter tails and breaks live ties without replacing a healthy incumbent', async () => {
+    const m = new ProxyManagerImpl(log);
+    const health = m.stickyHealth;
+    for (let i = 0; i < 12; i++) {
+      health.recordProbe('A', 330);
+      health.recordProbe('Z', 30);
+    }
+    const rows = await health.compareVerified(['A', 'Z'], async () => 60, () => true, 3000, 500);
+    assert.deepEqual(rows.map(r => r.name), ['Z', 'A']);
+    assert.ok(rows[0].score < rows[1].score);
+    assert.ok(health.computeStats('A').jitter > health.computeStats('Z').jitter);
+    assert.ok(rows[0].historyCost < rows[1].historyCost);
+    const samples = (a, z) => [{ name: 'A', delay:a, score:0 }, { name: 'Z', delay:z, score:0 }];
+    health.applyScoreWeights(latencyOnly());
+    assert.equal(health.liveRouteCost('A', 60), health.liveRouteCost('Z', 60));
+    assert.equal(m.bestLiveSample(samples(60, 60), '').name, 'Z');
+    assert.equal(m.bestLiveSample(samples(60, 60), 'A').name, 'A');
+    assert.equal(m.bestLiveSample(samples(59, 60), '').name, 'A');
+    assert.equal(m.bestLiveSample(samples(60, 61), 'A').name, 'A');
   });
-  await test('weights independently control the six production score components', () => {
+  await test('default selection uses a 100 point budget and migrates legacy ratios', () => {
+    const f = health();
+    const w = defaults();
+    assert.deepEqual(w, { latency: 42, success: 28, jitter: 5, nodeFailure: 18, hostFailure: 4, sampleConfidence: 3 });
+    assert.equal(policy.autoSelectWeightTotal(w), 100);
+    assert.deepEqual(policy.normalizeAutoSelectScoreWeights(Object.fromEntries(Object.keys(w).map(k => [k, 100]))), w);
+    for (let n = 1; n < 301; n++) {
+      const normalized = policy.normalizeAutoSelectScoreWeights({ ...w, latency: n, jitter: n % 21 });
+      assert.equal(policy.autoSelectWeightTotal(normalized), 100);
+      assert.deepEqual(policy.normalizeAutoSelectScoreWeights(normalized), normalized);
+    }
+    for (let i = 0; i < 4; i++) { f.c.recordProbe('fast', 100); f.tick(); }
+    const stats = f.c.computeStats('fast');
+    assert.equal(stats.score, 12);
+    assert.equal(stats.quality, 88);
+    assert.equal(stats.quality + stats.score, 100);
+  });
+  await test('each production term independently affects the live score and stays bounded', () => {
+    const zeroCost = [1, 1, 0, 0, 0, 10];
+    for (const [idx, field] of Object.keys(zero()).entries()) {
+      const weights = { ...zero(), [field]: 100 };
+      const good = policy.evaluateRouteScore(weights, ...zeroCost);
+      const worse = [...zeroCost];
+      worse[idx] = [600, .6, 55, .2, .2, 1][idx];
+      const bad = policy.evaluateRouteScore(weights, ...worse);
+      assert.ok(good.quality > bad.quality && good.quality <= 100 && bad.quality >= 0, field);
+      assert.equal(bad.cost + bad.quality, 100);
+    }
     const f = health();
     for (const delay of [100, -1, 200, 400]) { f.c.recordProbe('fast', delay); f.tick(); }
     const before = f.c.computeStats('fast');
-    f.c.applyScoreWeights({ latency: 200, success: 200, jitter: 200,
-      nodeFailure: 200, hostFailure: 200, sampleConfidence: 200 });
-    assert.ok(Math.abs(f.c.computeStats('fast').score - before.score * 2) < 1e-8);
+    assert.ok(before.failPenalty > 0 && before.ewmaPenalty > 0 && before.hostPenalty > 0);
+    const normal = f.c.backoffSecondsFor(1);
+    f.c.applyScoreWeights({ ...zero(), nodeFailure: 100 });
+    assert.ok(f.c.backoffSecondsFor(1) > normal);
+    assert.equal(f.c.backoffSecondsFor(100), 3600);
     f.c.applyScoreWeights(latencyOnly());
     const after = f.c.computeStats('fast');
-    assert.equal(after.score, before.median);
+    assert.ok(Math.abs(after.score - 100 * before.median / (250 + before.median)) < 1e-8);
     for (const key of ['samplePenalty', 'failPenalty', 'jitterPenalty', 'ewmaPenalty', 'hostPenalty'])
       assert.equal(after[key], 0);
   });
@@ -129,7 +171,7 @@ function fixture() {
       latency: 999, success: -1, jitter: NaN, nodeFailure: 'bad', hostFailure: 25.6, sampleConfidence: 0
     });
     assert.deepEqual(normalized, {
-      latency: 300, success: 0, jitter: 100, nodeFailure: 100, hostFailure: 26, sampleConfidence: 0
+      latency: 92, success: 0, jitter: 0, nodeFailure: 0, hostFailure: 8, sampleConfidence: 0
     });
   });
   await test('save preserves the pool target and unrelated committed/draft preferences', async () => {
@@ -188,7 +230,7 @@ function fixture() {
     assert.equal(manager.stickyHealth, f.c);
     assert.equal(f.c.getActiveNode(), 'fast');
     assert.equal(f.c.computeStats('fast').samples, 1);
-    assert.equal(f.c.computeStats('fast').score, 100);
+    assert.ok(Math.abs(f.c.computeStats('fast').score - 10000 / 350) < 1e-8);
     assert.equal(manager.lifecycleGeneration, generation);
   });
   await test('background prop refreshes preserve unsaved weight edits', () => {

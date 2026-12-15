@@ -53,18 +53,13 @@
  *   - AI/speed/UDP dimensions of the router daemon are intentionally out of
  *     scope; this controller owns probing, scoring, stickiness and failover.
  *
- * Scoring (lower is better, `webshare-health-v3.1.rb:470-523`):
- *   adjusted_success = (ok + 2) / (total + 4)
- *   sample_penalty   = max(MIN_SAMPLES - total, 0) * 30
- *   fail_penalty     = (1 - adjusted_success) * 1200
- *   jitter_penalty   = min(max(p90 - median, 0), 400) * 0.6
- *   ewma_penalty     = node_ewma_fail * 600
- *   host_penalty     = host_ewma_fail * 800
- *   score            = (median || 2000) + sample + fail + jitter + ewma + host
+ * A route starts at 100 points. Weighted penalties use live end-to-end
+ * samples and history. Sorting uses total points lost (lower is better).
+ * Time gates always compare actual RTT, never weighted points.
  */
 
 import { AutoSelectScoreWeights } from '../../contracts/ProxyContracts';
-import { defaultAutoSelectScoreWeights, normalizeAutoSelectScoreWeights } from '../core/AutoSelectScorePolicy';
+import { defaultAutoSelectScoreWeights, normalizeAutoSelectScoreWeights, evaluateRouteScore, RouteScoreBreakdown } from '../core/AutoSelectScorePolicy';
 import { FALLBACK_PROBE_URL, PRIMARY_PROBE_URL } from '../core/ProxyConstants';
 
 /** Two-tier topology. `NEAR` = JP/HK/TW/SG/KR; `FAR` = US/EU/other. */
@@ -120,7 +115,7 @@ export const STICKY_ACTION_SKIPPED = 'skipped';
  * Dramatic-upgrade cooldown acceleration (healthy active node).
  *
  * A clean candidate that beats the current active by at least 150 ms AND a
- * 40% composite-score advantage is a user-visible latency win, so it may be
+ * 40% median RTT advantage is a user-visible latency win, so it may be
  * adopted after the accelerated 60 s gate instead of the full proactive
  * cooldown (180 s by default, up to 300 s). The accelerated gate is floored
  * at `emergencyMinGapSec` so two switches can never stack closer than the
@@ -334,13 +329,6 @@ export interface StickyHealthPolicy {
   /** Multi-probe candidate verification (2/3 proven, 3/3 unproven). */
   candidateVerifyProbes: number;
   candidateVerifyRequired: number;
-  /** Composite score weights (all milliseconds, lower is better). */
-  samplePenaltyMs: number;
-  failPenaltyMs: number;
-  jitterWeight: number;
-  jitterCapMs: number;
-  ewmaPenaltyMs: number;
-  hostEwmaPenaltyMs: number;
   /** Warm-standby reserve cap per shared front host (policy parity). */
   hostReserveMax: number;
   /** Proactive switching gates (degraded active). */
@@ -370,7 +358,6 @@ export interface StickyHealthPolicy {
   candidateBlockStreak: number;
   /** Budget defaults (dynamic probe timeout). */
   defaultMedianMs: number;
-  defaultScoreMedianMs: number;
   probeMinBudgetMs: number;
   probeMaxBudgetMs: number;
   verifyProbeBudgetMs: number;
@@ -400,12 +387,6 @@ export const DEFAULT_MOBILE_STICKY_POLICY: StickyHealthPolicy = {
   candidateMinSuccess: 0.75,
   candidateVerifyProbes: 3,
   candidateVerifyRequired: 2,
-  samplePenaltyMs: 30,
-  failPenaltyMs: 1200,
-  jitterWeight: 0.6,
-  jitterCapMs: 400,
-  ewmaPenaltyMs: 600,
-  hostEwmaPenaltyMs: 800,
   hostReserveMax: 2,
   proactiveMinSamples: 3,
   proactiveMinSpanSec: 45,
@@ -429,7 +410,6 @@ export const DEFAULT_MOBILE_STICKY_POLICY: StickyHealthPolicy = {
   viableMaxEwmaFail: 0.35,
   candidateBlockStreak: 3,
   defaultMedianMs: 250,
-  defaultScoreMedianMs: 2000,
   probeMinBudgetMs: 5500,
   probeMaxBudgetMs: 6000,
   verifyProbeBudgetMs: 5000,
@@ -469,7 +449,7 @@ export interface NodeHealthStats {
   p90: number | null;
   /** Largest successful delay (ms), null when every sample failed. */
   maxDelay: number | null;
-  /** `max(p90 - median, 0)`, null when unmeasurable. */
+  /** `max(p90 - median, median - p10, 0)`, null when unmeasurable. */
   jitter: number | null;
   firstAt: number;
   lastAt: number;
@@ -487,8 +467,10 @@ export interface NodeHealthStats {
   provider: string;
   hostEwmaFail: number;
   hostPenalty: number;
-  /** Composite score (lower is better). */
+  /** Points lost (lower is better). */
   score: number;
+  /** Display score in [0, 100]. */
+  quality: number;
 }
 
 /** Result of the multi-probe candidate verification. */
@@ -748,12 +730,6 @@ function clonePolicy(policy: StickyHealthPolicy): StickyHealthPolicy {
     candidateMinSuccess: policy.candidateMinSuccess,
     candidateVerifyProbes: policy.candidateVerifyProbes,
     candidateVerifyRequired: policy.candidateVerifyRequired,
-    samplePenaltyMs: policy.samplePenaltyMs,
-    failPenaltyMs: policy.failPenaltyMs,
-    jitterWeight: policy.jitterWeight,
-    jitterCapMs: policy.jitterCapMs,
-    ewmaPenaltyMs: policy.ewmaPenaltyMs,
-    hostEwmaPenaltyMs: policy.hostEwmaPenaltyMs,
     hostReserveMax: policy.hostReserveMax,
     proactiveMinSamples: policy.proactiveMinSamples,
     proactiveMinSpanSec: policy.proactiveMinSpanSec,
@@ -774,7 +750,6 @@ function clonePolicy(policy: StickyHealthPolicy): StickyHealthPolicy {
     viableMaxEwmaFail: policy.viableMaxEwmaFail,
     candidateBlockStreak: policy.candidateBlockStreak,
     defaultMedianMs: policy.defaultMedianMs,
-    defaultScoreMedianMs: policy.defaultScoreMedianMs,
     probeMinBudgetMs: policy.probeMinBudgetMs,
     probeMaxBudgetMs: policy.probeMaxBudgetMs,
     verifyProbeBudgetMs: policy.verifyProbeBudgetMs,
@@ -1320,6 +1295,14 @@ export class StickyHealthController {
   // scoring
   // --------------------------------------------------------------------------
 
+  /** No cached RTT may substitute for the current race. Unseen routes get a one-sample prior. */
+  liveRouteCost(name: string, delay: number, stats: NodeHealthStats | null = this.computeStats(name)): number {
+    if (!Number.isFinite(delay) || delay <= 0) { return Number.MAX_SAFE_INTEGER; }
+    return evaluateRouteScore(this.scoreWeights, delay, stats?.successRate ?? 1,
+      stats?.jitter ?? 0, stats?.ewmaFail ?? 0, stats?.hostEwmaFail ?? 0,
+      Math.max(1, stats?.samples ?? 0), this.policy.minSamples).cost;
+  }
+
   /** Exact composite stats / score for one node, or null with no samples. */
   computeStats(nodeName: string): NodeHealthStats | null {
     const allRows: Array<StickySample> | undefined = this.history.get(nodeName);
@@ -1356,7 +1339,10 @@ export class StickyHealthController {
     const p90: number | null = this.percentile(delays, 0.90);
     let jitter: number | null = null;
     if (median !== null && p90 !== null) {
-      jitter = Math.max(p90 - median, 0);
+      // A large RTT decrease is also variability. A one-sided spread penalizes
+      // the more stable route when verification converges to the same RTT.
+      const p10: number = this.percentile(delays, 0.10) ?? median;
+      jitter = Math.max(p90 - median, median - p10, 0);
     }
     const adjustedSuccess: number = (ok + 2.0) / (total + 4.0);
     const successRate: number = ok / total;
@@ -1369,17 +1355,8 @@ export class StickyHealthController {
     const hostRep: StickyHostState | undefined = this.hostState.get(host);
     const hostEwma: number = hostRep !== undefined ? hostRep.ewmaFail : 0;
 
-    const samplePenalty: number = Math.max(this.policy.minSamples - total, 0) * this.policy.samplePenaltyMs *
-      this.scoreWeights.sampleConfidence / 100;
-    const failPenalty: number = (1.0 - adjustedSuccess) * this.policy.failPenaltyMs * this.scoreWeights.success / 100;
-    const jitterPenalty: number = Math.min(jitter !== null ? jitter : 0, this.policy.jitterCapMs) *
-      this.policy.jitterWeight * this.scoreWeights.jitter / 100;
-    const ewmaPenalty: number = ewma * this.policy.ewmaPenaltyMs * this.scoreWeights.nodeFailure / 100;
-    const hostPenalty: number = hostEwma * this.policy.hostEwmaPenaltyMs * this.scoreWeights.hostFailure / 100;
-
-    const score: number = (median !== null ? median : this.policy.defaultScoreMedianMs) *
-      this.scoreWeights.latency / 100 +
-      jitterPenalty + failPenalty + samplePenalty + ewmaPenalty + hostPenalty;
+    const evaluation: RouteScoreBreakdown = evaluateRouteScore(this.scoreWeights, median ?? 0,
+      successRate, jitter ?? 0, ewma, hostEwma, total, this.policy.minSamples);
 
     const stats: NodeHealthStats = {
       name: nodeName,
@@ -1397,15 +1374,16 @@ export class StickyHealthController {
       lastDelay: lastDelay,
       ewmaFail: ewma,
       failStreak: failStreak,
-      samplePenalty: samplePenalty,
-      failPenalty: failPenalty,
-      jitterPenalty: jitterPenalty,
-      ewmaPenalty: ewmaPenalty,
+      samplePenalty: evaluation.samplePenalty,
+      failPenalty: evaluation.failPenalty,
+      jitterPenalty: evaluation.jitterPenalty,
+      ewmaPenalty: evaluation.ewmaPenalty,
       host: host,
       provider: this.providerFor(nodeName),
       hostEwmaFail: hostEwma,
-      hostPenalty: hostPenalty,
-      score: score
+      hostPenalty: evaluation.hostPenalty,
+      score: evaluation.cost,
+      quality: evaluation.quality
     };
     return stats;
   }
@@ -3156,7 +3134,7 @@ export class StickyHealthController {
    *  2. healthy active: a proven candidate with >= 2 samples, success
    *     >= 0.85 and a >= 80 ms AND >= 25% advantage (fast upgrade).
    *
-   * A DRAMATIC fast upgrade (>= 150 ms AND >= 40% composite-score advantage)
+   * A DRAMATIC fast upgrade (>= 150 ms AND >= 40% median RTT advantage)
    * uses the accelerated `min(proactiveCooldownSec, 60 s)` gate instead of the
    * full proactive cooldown, so a user-visible latency collapse is adopted
    * within a minute while the emergency gap (§30 s) still prevents thrash.
@@ -3209,7 +3187,7 @@ export class StickyHealthController {
       candidate = this.findProactiveCandidate();
       if (candidate.length > 0) {
         candidateTier = this.activeTier;
-        reason = 'sustained composite score advantage';
+        reason = 'sustained median RTT advantage';
       }
     }
     if (candidate.length === 0) {
@@ -3279,6 +3257,13 @@ export class StickyHealthController {
 
     const currentStats: NodeHealthStats | null = this.computeStats(activeName);
     const candidateStats: NodeHealthStats | null = this.computeStats(candidate);
+    if (currentStats && currentStats.median !== null && (!candidateStats || candidateStats.median === null ||
+      candidateStats.median >= currentStats.median || !this.isSuccess(probe) || probe >= currentStats.median ||
+      candidateStats.score > currentStats.score)) {
+      const refused: StickyTickDecision = this.baseDecision(STICKY_ACTION_PROACTIVE_UNPROVEN, probe);
+      refused.detail = 'fresh candidate no longer improves the active route';
+      return refused;
+    }
     const switched: boolean = await switchFn(candidate, candidateTier, reason);
     if (!switched) {
       const failed: StickyTickDecision = this.baseDecision(STICKY_ACTION_SWITCH_FAILED, probe);
@@ -3298,7 +3283,7 @@ export class StickyHealthController {
     decision.candidatesTried = 1;
     decision.candidateScore = candidateStats !== null ? candidateStats.score : 0;
     decision.advantageMs = currentStats !== null && candidateStats !== null
-      ? currentStats.score - candidateStats.score : 0;
+      ? (currentStats.median ?? 0) - (candidateStats.median ?? 0) : 0;
     decision.detail = (decision.action === STICKY_ACTION_PROMOTED ? 'PROMOTE ' : 'PROACTIVE SWITCH ') +
       activeName + ' -> ' + candidate + ' tier=' + candidateTier + ' advantage=' +
       decision.advantageMs.toString() + 'ms';
@@ -3347,7 +3332,7 @@ export class StickyHealthController {
 
   /**
    * Degraded-active path: a proven, independent-host candidate with a
-   * >= 60 ms AND >= 20% composite advantage.
+   * >= 60 ms AND >= 20% median RTT advantage.
    */
   private findProactiveCandidate(): string {
     if (this.activeTier === null) {
@@ -3388,9 +3373,10 @@ export class StickyHealthController {
       if (stats.lastDelay === null) {
         continue;
       }
-      const advantage: number = current.score - stats.score;
+      if (current.median === null || stats.median === null || stats.score > current.score) { continue; }
+      const advantage: number = current.median - stats.median;
       const required: number = Math.max(this.policy.proactiveMinAdvantageMs,
-        current.score * this.policy.proactiveMinAdvantageRatio);
+        current.median * this.policy.proactiveMinAdvantageRatio);
       if (advantage < required) {
         continue;
       }
@@ -3402,7 +3388,7 @@ export class StickyHealthController {
   /**
    * Healthy-active fast-upgrade path: even a healthy active is upgraded
    * seamlessly when a proven candidate is dramatically faster
-   * (>= 80 ms AND >= 25% composite advantage).
+   * (>= 80 ms AND >= 25% median RTT advantage).
    */
   private findFastUpgradeCandidate(): string {
     if (this.activeTier === null) {
@@ -3443,9 +3429,10 @@ export class StickyHealthController {
       if (stats.lastDelay === null) {
         continue;
       }
-      const advantage: number = current.score - stats.score;
+      if (current.median === null || stats.median === null || stats.score > current.score) { continue; }
+      const advantage: number = current.median - stats.median;
       const required: number = Math.max(this.policy.fastUpgradeMinAdvantageMs,
-        current.score * this.policy.fastUpgradeMinAdvantageRatio);
+        current.median * this.policy.fastUpgradeMinAdvantageRatio);
       if (advantage < required) {
         continue;
       }
@@ -3469,18 +3456,19 @@ export class StickyHealthController {
   /**
    * True when a candidate is a DRAMATIC upgrade over the current active:
    * >= `DRAMATIC_UPGRADE_MIN_ADVANTAGE_MS` AND
-   * >= `DRAMATIC_UPGRADE_MIN_ADVANTAGE_RATIO` composite-score advantage.
-   * Score is lower-is-better, so the advantage is `current - candidate`.
+   * >= `DRAMATIC_UPGRADE_MIN_ADVANTAGE_RATIO` median RTT advantage.
+   * Use the median RTT delta, with weighted cost as a separate veto.
    */
   private isDramaticUpgrade(current: NodeHealthStats, candidate: NodeHealthStats): boolean {
-    const advantageMs: number = current.score - candidate.score;
-    if (advantageMs < DRAMATIC_UPGRADE_MIN_ADVANTAGE_MS) {
+    if (current === null || candidate === null || current.median === null ||
+      candidate.median === null || current.median <= 0 || candidate.score > current.score) {
       return false;
     }
-    if (current.score <= 0) {
+    const advantage: number = current.median - candidate.median;
+    if (advantage < DRAMATIC_UPGRADE_MIN_ADVANTAGE_MS) {
       return false;
     }
-    return advantageMs / current.score >= DRAMATIC_UPGRADE_MIN_ADVANTAGE_RATIO;
+    return advantage >= current.median * DRAMATIC_UPGRADE_MIN_ADVANTAGE_RATIO;
   }
 
   /**
@@ -3827,7 +3815,10 @@ export class StickyHealthController {
       return 0;
     }
     const index: number = Math.min(Math.max(Math.floor(streak) - 1, 0), schedule.length - 1);
-    return schedule[index];
+    // Preserve the safety floor when disabled. Stronger failure budgets
+    // progressively space retries, bounded by the original one-hour cap.
+    const multiplier: number = 1 + this.scoreWeights.nodeFailure / 36;
+    return Math.min(3600, Math.round(schedule[index] * multiplier));
   }
 
   isBackedOff(nodeName: string): boolean {

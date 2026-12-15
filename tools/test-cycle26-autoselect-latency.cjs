@@ -83,12 +83,50 @@ async function fixture(delays, active, chained = false) {
 }
 
 (async () => {
-  await test('live RTT wins before incumbent, score and name, within the eligible set', async () => {
+  for (const chained of [false, true]) {
+    for (const boot of [false, true]) {
+      await test('actual weighted route write changes for identical samples, chain=' + chained + ', boot=' + boot, async () => {
+        const chosen = [];
+        for (const preferLatency of [false, true]) {
+          const { m, writes } = await fixture({ JP: 100, US: 145 }, '', chained);
+          const route = name => chained ? chain(name) : name;
+          for (const sample of [100, -1, 100, 100, 100]) m.stickyHealth.recordChainProbe(route('JP'), sample);
+          for (let i = 0; i < 5; i++) m.stickyHealth.recordChainProbe(route('US'), 145);
+          if (preferLatency) m.setAutoSelectScoreWeights({ latency: 100, success: 0, jitter: 0,
+            nodeFailure: 0, hostFailure: 0, sampleConfidence: 0 });
+          assert.equal(await m.runAutoSelectInternal(boot, m.lifecycleGeneration), true);
+          assert.equal(writes.length, 1);
+          chosen.push(writes[0]);
+        }
+        assert.deepEqual(chosen, chained ? [chain('US'), chain('JP')] : ['US', 'JP']);
+      });
+    }
+    await test('a slower perfect-history route cannot displace a healthy incumbent, chain=' + chained, async () => {
+      const { m } = await fixture({ JP: 91, US: 94 }, 'JP', chained);
+      const route = name => chained ? chain(name) : name;
+      for (let i = 0; i < 8; i++) m.stickyHealth.recordChainProbe(route('US'), 94);
+      assert.equal(await m.runAutoSelectInternal(false, m.lifecycleGeneration), true);
+      assert.equal(m.snapshot.activeNode, route('JP'));
+    });
+  }
+  await test('a recently failed route waits while healthy alternatives exist and recovers after backoff', async () => {
+    const { m } = await fixture({ JP: 90, US: 100, SG: 110 }, 'US');
+    m.stickyHealth.recordChainProbe('JP', -1);
+    const order = () => m.raceOrder(['JP', 'US', 'SG'], 'US');
+    assert.equal(order().includes('JP'), false);
+    assert.equal(order().includes('SG'), true);
+    now += 46000;
+    assert.equal(order().includes('JP'), true);
+    m.stickyHealth.recordChainProbe('JP', -1);
+    m.stickyHealth.recordChainProbe('JP', 90);
+    assert.equal(order().includes('JP'), true);
+  });
+  await test('weighted cost wins before live RTT, incumbent and name, within the eligible set', async () => {
     const row = (name, delay, score) => ({ name, delay, score });
     const rows = [row('B', 80, 1), row('JP', 80, 900), row('C', 80, 0),
       row('US', 79, 999), row('A', 80, 1)];
     rows.sort((a, b) => compareRoutes(a, b, 'JP'));
-    assert.deepEqual(rows.map(r => r.name), ['US', 'JP', 'C', 'A', 'B']);
+    assert.deepEqual(rows.map(r => r.name), ['C', 'A', 'B', 'JP', 'US']);
     const { m, writes } = await fixture({ JP: 280, US: 40, SG: 140 }, 'JP');
     const departed = now;
     m.stickyHealth.markUpgrade('US');
@@ -141,8 +179,8 @@ async function fixture(delays, active, chained = false) {
         for (let i = 0; i < 30; i++) m.stickyHealth.recordProbe(route('JP'), 18);
         m.measuredDelays.set(route('JP'), 5);
         m.measuredDelays.set(route('US'), 990);
-        m.setAutoSelectScoreWeights({ latency: 0, success: 300, jitter: 300,
-          nodeFailure: 300, hostFailure: 300, sampleConfidence: 300 });
+        m.setAutoSelectScoreWeights({ latency: 42, success: 28, jitter: 5,
+          nodeFailure: 18, hostFailure: 4, sampleConfidence: 3 });
         assert.equal(await m.runAutoSelectInternal(boot, m.lifecycleGeneration), true);
         await ticks();
         assert.deepEqual(writes, [route('US')]);
