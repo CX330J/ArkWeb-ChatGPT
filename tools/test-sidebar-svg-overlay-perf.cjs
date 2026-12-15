@@ -245,7 +245,63 @@ const checks = async function () {
   const reportCount = window.reports.length;
   window.eval(window.overlayScript); await settle(); await advance(200);
   check(window.reports.length === reportCount, 'overlay reinjection installs no duplicate reporters');
-  return { passed, icons: 151, svgFrames: drained, maxSyntheticClonesPerFrame: Math.max(...Object.values(window.clonesPerFrame)),
+  // A separate document has its own sprite cache. Trace only the private
+  // pending Map while exercising real DOM removals and controllable fetches.
+  const host = document.createElement('iframe');
+  document.body.appendChild(host);
+  const win = host.contentWindow, doc = win.document;
+  doc.open();
+  doc.write('<!doctype html><body><div id="retryRows"></div></body>');
+  doc.close();
+  const retryRows = doc.getElementById('retryRows');
+  const markup = '<svg><use href="/icons.svg#closed"></use></svg>';
+  retryRows.innerHTML = markup.repeat(800);
+  let calls = 0, resolveRequest, rejectRequest;
+  win.requestAnimationFrame = window.requestAnimationFrame;
+  win.setTimeout = window.setTimeout;
+  win.clearTimeout = window.clearTimeout;
+  Object.defineProperty(win.performance, 'now', { value: () => window.clock });
+  win.fetch = () => { calls++; return new Promise((resolve, reject) => {
+    resolveRequest = resolve; rejectRequest = reject;
+  }); };
+  win.eval(window.svgScript.replace('function boot(){', 'window.pendingCount=()=>pending.size;function boot(){'));
+  await settle(); await frame();
+  const pendingPeak = win.pendingCount();
+  check(calls === 1 && pendingPeak <= 256, 'unresolved sprites retain at most 256 queued elements');
+  retryRows.replaceChildren();
+  rejectRequest(Error('offline'));
+  await settle();
+  check(win.pendingCount() === 0, 'a failed request releases every removed row');
+  for (let i = 0; i < 5; i++) { retryRows.innerHTML = markup.repeat(340); await settle(); await frame(); }
+  check(calls === 1 && win.pendingCount() === 0, 'sidebar churn does not defeat sprite backoff');
+  await advance(500); await frame();
+  check(calls === 2, 'first retry uses a single bounded timer');
+  resolveRequest({ ok: false, text: async () => window.sprite });
+  await settle(); await advance(1500); await frame();
+  check(calls === 3, 'HTTP errors are retried without caching an error page');
+  const stale = resolveRequest;
+  await advance(12000);
+  check(win.pendingCount() === 0, 'a stalled request also releases its queued elements');
+  await advance(4500); await frame();
+  check(calls === 4, 'one timeout does not create a retry storm');
+  stale({ ok: true, text: async () => window.sprite });
+  await settle(); await frame();
+  check(!retryRows.querySelector('[data-ohos-inline]'), 'late timed-out response cannot win against a newer request');
+  resolveRequest({ ok: true, text: async () => '<html>not a sprite</html>' });
+  await settle();
+  retryRows.innerHTML = markup.repeat(340);
+  await settle(); await advance(5000); await frame();
+  check(calls === 4 && win.pendingCount() === 0, 'after three retries invalid content enters cooldown with no retained rows');
+  win.dispatchEvent(new win.Event('online'));
+  await frame();
+  check(calls === 5, 'online resumes a failed sprite load before the cooldown expires');
+  resolveRequest({ ok: true, text: async () => window.sprite });
+  await settle();
+  for (let i = 0; window.frames.size && i < 200; i++) await frame();
+  check(retryRows.querySelectorAll('[data-ohos-inline]').length === 340 && win.pendingCount() === 0,
+    'all connected rows recover, including those beyond the queue cap');
+  host.remove();
+  return { passed, pendingPeak, icons: 151, svgFrames: drained, maxSyntheticClonesPerFrame: Math.max(...Object.values(window.clonesPerFrame)),
     scope: 'Offline Chromium DOM and deterministic scheduling; no device latency measurement.' };
 };
 
