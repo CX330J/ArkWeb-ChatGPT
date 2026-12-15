@@ -151,6 +151,7 @@ import {
   DIRECT_PREWARM_MAX_ROUNDS,
   MIN_ALIVE_AUTO_SCREEN_THRESHOLD,
   NodeLookupIndexes,
+  HopProbeContext,
   ProxyManagerImpl,
   resolveFrontNodeForCandidate,
   shouldAutoPrewarmDirectStandby,
@@ -5317,29 +5318,46 @@ export class AppCoordinator {
   }
 
   async runHopAttributionProbe(): Promise<void> {
+    if (this.disposed) { return; }
     if (this.proxyManager.getSnapshot().state !== ProxyRuntimeState.RUNNING) {
       this.toast('请先开启代理再诊断链路');
       return;
     }
-    const current: ProxySnapshot = this.proxySnapshot;
-    let chainName: string = current.attribution.activeChainName;
-    let frontName: string = current.attribution.activeFrontName;
-    if (chainName.length === 0) {
-      chainName = current.activeNode;
+    const probe: HopProbeContext = this.proxyManager.beginHopAttributionProbe();
+    const valid = (): boolean => !this.disposed && this.proxyManager.isHopProbeCurrent(probe);
+    if (!valid()) {
+      this.toast('出口尚未验证，请在连接稳定后重试');
+      return;
     }
-    if (frontName.length === 0) {
-      frontName = this.chainConfig.pinnedTransitNode.length > 0
-        ? this.chainConfig.pinnedTransitNode : chainName;
+    try {
+      let result: HopAttributionResult;
+      if (probe.mode === ProxyMode.STANDARD) {
+        // A single-hop route has no separate transit or additional overhead.
+        const delay: number = await this.proxyManager.measureHop(probe, probe.activeNode);
+        result = {
+          status: delay > 0 ? HopAttributionStatus.OK :
+            (delay === PROBE_OFFLINE ? HopAttributionStatus.OFFLINE : HopAttributionStatus.TRANSIENT),
+          chainDelayMs: delay,
+          frontDelayMs: 0,
+          overheadMs: 0,
+          activeChainName: probe.activeNode,
+          activeFrontName: '',
+          checkedAt: Date.now()
+        };
+      } else {
+        result = await attributeChainHealth(probe.activeNode, probe.frontNode,
+          async (name: string): Promise<number> => {
+            if (!valid()) { return PROBE_OFFLINE; }
+            return this.proxyManager.measureHop(probe, name);
+          });
+      }
+      if (!valid()) { return; }
+      this.proxyManager.applyExternalAttribution(result, probe);
+      this.proxySnapshot = this.withActiveSubscription(this.proxyManager.getSnapshot());
+      this.publish();
+    } catch (err) {
+      if (valid()) { this.toast('链路检测失败，请稍后重试'); }
     }
-    const result: HopAttributionResult = await attributeChainHealth(chainName, frontName,
-      (name: string): Promise<number> => this.proxyManager.pingNode(name));
-    // Publish through the MANAGER, not just the coordinator copy: the next
-    // manager publish (traffic tick / heartbeat / any state change) replaces
-    // `proxySnapshot` with the manager snapshot, which used to silently revert
-    // this 链路检测 verdict to the stale attribution.
-    this.proxyManager.applyExternalAttribution(result);
-    this.proxySnapshot = this.withActiveSubscription(this.proxyManager.getSnapshot());
-    this.publish();
   }
 
   // --------------------------------------------------------------------------

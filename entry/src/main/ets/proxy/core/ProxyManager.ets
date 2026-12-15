@@ -353,6 +353,19 @@ interface ActiveConfigResult {
   timing: ConfigBuildTiming;
 }
 
+export interface HopProbeContext {
+  request: number;
+  generation: number;
+  epoch: number;
+  networkId: number;
+  manualRevision: number;
+  selectionRevision: number;
+  activeNode: string;
+  frontNode: string;
+  mode: ProxyMode;
+  topology: string;
+}
+
 /** Optional chain-injection provider wired by Phase 1D/Phase 2 (no import cycle). */
 export type ChainInjectionBuilder = () => Promise<ChainConfigInjection | null>;
 
@@ -2246,6 +2259,7 @@ export class ProxyManagerImpl implements IProxyManager {
   /** True while a probe-and-select pass is in flight (prevents overlap). */
   private autoSelecting: boolean = false;
   /** Monotonic intent token: a user tap invalidates uncommitted auto-picks. */
+  private hopProbeSequence: number = 0;
   private manualSelectionRevision: number = 0;
   /** Suppresses speculative background hot reloads right after a reload failure. */
   private hotReloadCooldownUntil: number = 0;
@@ -2648,6 +2662,45 @@ export class ProxyManagerImpl implements IProxyManager {
     return this.snapshot;
   }
 
+  /** Capture the installed route, never an unsaved pin or a stale UI snapshot. */
+  beginHopAttributionProbe(): HopProbeContext {
+    const active: string = this.snapshot.activeNode;
+    const parsed: StructuredNodeName | null = parseChainNameParts(active);
+    const front: string = this.mode === ProxyMode.CHAINED && parsed !== null && parsed.role === 'landing'
+      ? formatTransitName(parsed.airport, parsed.label) : '';
+    return {
+      request: ++this.hopProbeSequence,
+      generation: this.lifecycleGeneration,
+      epoch: this.networkHandoffEpoch,
+      networkId: NetworkWatcher.currentNetId(),
+      manualRevision: this.manualSelectionRevision,
+      selectionRevision: this.selectionRevision,
+      activeNode: active,
+      frontNode: front,
+      mode: this.mode,
+      topology: this.poolProbeContext()
+    };
+  }
+
+  isHopProbeCurrent(probe: HopProbeContext): boolean {
+    return probe.request === this.hopProbeSequence && probe.mode === this.mode &&
+      probe.manualRevision === this.manualSelectionRevision && probe.selectionRevision === this.selectionRevision &&
+      this.routeCurrent(probe.generation, probe.epoch, probe.networkId) &&
+      this.networkObservationSettled && !this.snapshot.networkTransitionPending && !this.routeWriting &&
+      this.snapshot.verifiedExitReady === true && probe.activeNode.length > 0 &&
+      probe.activeNode === this.snapshot.activeNode && !isBuiltinProxyName(probe.activeNode) &&
+      (probe.mode === ProxyMode.STANDARD || (probe.mode === ProxyMode.CHAINED && probe.frontNode.length > 0)) &&
+      probe.topology === this.poolProbeContext();
+  }
+
+  /** Sample the two installed outbounds against one URL without changing selection history. */
+  async measureHop(probe: HopProbeContext, name: string): Promise<number> {
+    if (name.length === 0 || (name !== probe.activeNode && name !== probe.frontNode) ||
+      !this.isHopProbeCurrent(probe)) { return STICKY_PROBE_OFFLINE; }
+    const delay: number = await this.probeDelay(name, PRIMARY_PROBE_URL, PROBE_TIMEOUT_MS, false);
+    return this.isHopProbeCurrent(probe) ? resolvePingVerdict(delay) : STICKY_PROBE_OFFLINE;
+  }
+
   /**
    * Publish a hop-attribution verdict produced OUTSIDE the manager
    * (`AppCoordinator.runHopAttributionProbe`).
@@ -2660,13 +2713,15 @@ export class ProxyManagerImpl implements IProxyManager {
    * Values are copied (never aliased) and non-finite delays are clamped to 0
    * so a malformed probe result can never poison the projection.
    */
-  applyExternalAttribution(result: HopAttributionResult): void {
-    if (this.snapshot.activeNode.length > 0 && this.snapshot.activeNode !== result.activeChainName) { return; }
+  applyExternalAttribution(result: HopAttributionResult, probe: HopProbeContext): void {
+    if (probe === undefined || !this.isHopProbeCurrent(probe) || probe.activeNode !== result.activeChainName ||
+      probe.frontNode !== result.activeFrontName) { return; }
     const delayOf = (value: number): number => Number.isFinite(value) ? value : 0;
     this.snapshot.attribution.status = result.status;
     this.snapshot.attribution.chainDelayMs = delayOf(result.chainDelayMs);
     this.snapshot.attribution.frontDelayMs = delayOf(result.frontDelayMs);
-    this.snapshot.attribution.overheadMs = delayOf(result.overheadMs);
+    this.snapshot.attribution.overheadMs = this.snapshot.attribution.frontDelayMs > 0
+      ? Math.max(0, this.snapshot.attribution.chainDelayMs - this.snapshot.attribution.frontDelayMs) : 0;
     this.snapshot.attribution.activeChainName = result.activeChainName;
     this.snapshot.attribution.activeFrontName = result.activeFrontName;
     this.snapshot.attribution.checkedAt = Number.isFinite(result.checkedAt)
