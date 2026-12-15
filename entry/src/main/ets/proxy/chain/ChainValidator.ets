@@ -260,10 +260,11 @@ export function validateChainPool(ctx: ChainValidationContext): Array<ChainValid
   const issues: Array<ChainValidationIssue> = [];
 
   // 1. Landing endpoint sanity (once per pool).
-  if (ctx.landingServer.length === 0) {
+  if (ctx.landingServer.trim().length === 0) {
     issues.push(issue(ISSUE_LANDING_INVALID, 'landing', 'landing server is empty'));
   }
-  if (ctx.landingPort < 1 || ctx.landingPort > 65535) {
+  if (!Number.isFinite(ctx.landingPort) || Math.floor(ctx.landingPort) !== ctx.landingPort ||
+    ctx.landingPort < 1 || ctx.landingPort > 65535) {
     issues.push(issue(ISSUE_LANDING_INVALID, 'landing', 'landing port out of range 1..65535'));
   }
   if (ctx.landingProtocol === LandingProtocol.HTTP || ctx.landingProtocol === LandingProtocol.SOCKS5
@@ -274,12 +275,12 @@ export function validateChainPool(ctx: ChainValidationContext): Array<ChainValid
   }
 
   // 5. Unique proxy names across the whole emission set.
-  const seen: Map<string, string> = new Map<string, string>();
+  const seen: Set<string> = new Set<string>();
   for (const name of ctx.emittedProxyNames) {
     if (seen.has(name)) {
       issues.push(issue(ISSUE_DUPLICATE_NAME, name, 'duplicate proxy name in output'));
     } else {
-      seen.set(name, name);
+      seen.add(name);
     }
   }
 

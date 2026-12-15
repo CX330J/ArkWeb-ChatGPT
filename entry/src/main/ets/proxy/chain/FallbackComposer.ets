@@ -97,9 +97,27 @@ export function scoreTransitForPool(delayMs: number | undefined): number {
   return delayMs;
 }
 
+/** Sanitised score: non-finite (NaN) rows sort deterministically to the tail. */
+function rowScore(row: FallbackRow): number {
+  return Number.isFinite(row.healthScore) ? row.healthScore : POOL_SCORE_DEAD;
+}
+
 /** True when a row carries the confirmed-dead tier (absolute last resort). */
 function isConfirmedDeadRow(row: FallbackRow): boolean {
-  return row.healthScore >= POOL_SCORE_DEAD;
+  return rowScore(row) >= POOL_SCORE_DEAD;
+}
+
+/** Deterministic row order: sanitised score, then name as the tie-break. */
+function compareRows(a: FallbackRow, b: FallbackRow): number {
+  const sa: number = rowScore(a);
+  const sb: number = rowScore(b);
+  if (sa !== sb) {
+    return sa < sb ? -1 : 1;
+  }
+  if (a.name === b.name) {
+    return 0;
+  }
+  return a.name < b.name ? -1 : 1;
 }
 
 interface ComposerState {
@@ -178,6 +196,17 @@ function slotsOf(state: ComposerState, server: string): number {
   return state.serverSlots.get(server) ?? 0;
 }
 
+/** Append a row to one per-server bucket, creating the bucket lazily. */
+function appendServerRow(map: Map<string, Array<FallbackRow>>, server: string,
+  row: FallbackRow): void {
+  let bucket: Array<FallbackRow> | undefined = map.get(server);
+  if (bucket === undefined) {
+    bucket = [];
+    map.set(server, bucket);
+  }
+  bucket.push(row);
+}
+
 /**
  * Shared-host set in O(N): count occurrences once, then mark every server
  * seen more than once. (The previous per-row scan made composition O(N²).)
@@ -212,8 +241,9 @@ function maxSlotsFor(row: FallbackRow): number {
 function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
   sharedHosts: Set<string>, limit: number, maxSlotsPerSharedHost?: number): void {
   const configuredCap: number =
-    maxSlotsPerSharedHost !== undefined && maxSlotsPerSharedHost > 0
-      ? maxSlotsPerSharedHost : DEFAULT_MAX_SLOTS_PER_SHARED_HOST;
+    maxSlotsPerSharedHost !== undefined && Number.isFinite(maxSlotsPerSharedHost) &&
+      maxSlotsPerSharedHost > 0
+      ? Math.floor(maxSlotsPerSharedHost) : DEFAULT_MAX_SLOTS_PER_SHARED_HOST;
   // ---- Pass 1: independent single-host servers first, alternating airports.
   const independent = subset.filter((r: FallbackRow): boolean => !sharedHosts.has(r.server));
   // Alternate airports: bucket by airport, round-robin.
@@ -234,7 +264,7 @@ function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
   for (const airport of airportNames) {
     const bucket = byAirport.get(airport);
     if (bucket !== undefined) {
-      bucket.sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
+      bucket.sort(compareRows);
     }
   }
   // Alternate airports by healthScore: the healthiest airport's best node
@@ -243,108 +273,140 @@ function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
     const bucketA = byAirport.get(a);
     const bucketB = byAirport.get(b);
     const ha: number = bucketA !== undefined && bucketA.length > 0
-      ? bucketA[0].healthScore : Number.MAX_SAFE_INTEGER;
+      ? rowScore(bucketA[0]) : Number.MAX_SAFE_INTEGER;
     const hb: number = bucketB !== undefined && bucketB.length > 0
-      ? bucketB[0].healthScore : Number.MAX_SAFE_INTEGER;
+      ? rowScore(bucketB[0]) : Number.MAX_SAFE_INTEGER;
     if (ha !== hb) {
       return ha < hb ? -1 : 1;
     }
     return a < b ? -1 : (a > b ? 1 : 0);
   });
+  const bucketCursors: Array<number> = [];
+  for (let i = 0; i < airportNames.length; i++) {
+    bucketCursors.push(0);
+  }
   let airportCursor = 0;
   let progress = true;
   while (state.chosen.length < limit && progress) {
     progress = false;
     for (let attempt = 0; attempt < airportNames.length && state.chosen.length < limit; attempt++) {
-      const airport = airportNames[(airportCursor + attempt) % airportNames.length];
+      const slot: number = (airportCursor + attempt) % airportNames.length;
+      const airport = airportNames[slot];
       const bucket = byAirport.get(airport);
-      if (bucket !== undefined) {
-        for (const r of bucket) {
-          if (tryAdmit(state, r, maxSlotsFor(r))) {
-            progress = true;
-            break;
-          }
+      if (bucket === undefined) {
+        continue;
+      }
+      // Admission rejections are permanent (every tryAdmit condition is
+      // monotonic), so each sorted bucket row is visited at most once.
+      let cursor: number = bucketCursors[slot];
+      while (cursor < bucket.length) {
+        const r: FallbackRow = bucket[cursor];
+        cursor++;
+        if (tryAdmit(state, r, maxSlotsFor(r))) {
+          progress = true;
+          break;
         }
       }
+      bucketCursors[slot] = cursor;
     }
     airportCursor++;
   }
 
   // ---- Pass 2: Trojan protocol diversity guarantee (inside this block).
-  const hasTrojan = subset.some((r: FallbackRow): boolean => r.isTrojan);
-  if (hasTrojan) {
-    const trojans = subset.filter((r: FallbackRow): boolean => r.isTrojan)
-      .sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
+  const trojans: Array<FallbackRow> =
+    subset.filter((r: FallbackRow): boolean => r.isTrojan);
+  if (trojans.length > 0) {
+    trojans.sort(compareRows);
     for (const r of trojans) {
       if (state.chosen.length >= limit) {
         break;
       }
-      tryAdmit(state, r, maxSlotsFor(r));
+      tryAdmit(state, r, Math.min(configuredCap, maxSlotsFor(r)));
     }
   }
 
   // ---- Pass 3: shared-host round-robin (cap 4 healthy / 2 degraded,
   // distinct (port, country), ≤3 near + 1 remote per host).
+  //
+  // Pre-group and pre-sort each shared host's rows ONCE. The old code
+  // re-filtered/re-sorted the full subset for every shared server on every
+  // round (O(N² log N)); admission rejections are permanent, so each row is
+  // now considered at most once and the overall pass is O(N log N).
+  const healthyNearByServer: Map<string, Array<FallbackRow>> =
+    new Map<string, Array<FallbackRow>>();
+  const healthyRemoteByServer: Map<string, Array<FallbackRow>> =
+    new Map<string, Array<FallbackRow>>();
+  const degradedByServer: Map<string, Array<FallbackRow>> =
+    new Map<string, Array<FallbackRow>>();
+  const presentShared: Set<string> = new Set<string>();
+  for (const r of subset) {
+    if (!sharedHosts.has(r.server)) {
+      continue;
+    }
+    presentShared.add(r.server);
+    if (r.degraded) {
+      appendServerRow(degradedByServer, r.server, r);
+    } else if (r.isNear) {
+      appendServerRow(healthyNearByServer, r.server, r);
+    } else {
+      appendServerRow(healthyRemoteByServer, r.server, r);
+    }
+  }
+  healthyNearByServer.forEach((list: Array<FallbackRow>): void => {
+    list.sort(compareRows);
+  });
+  healthyRemoteByServer.forEach((list: Array<FallbackRow>): void => {
+    list.sort(compareRows);
+  });
+  degradedByServer.forEach((list: Array<FallbackRow>): void => {
+    list.sort(compareRows);
+  });
   const sharedServers: Array<string> = [];
-  sharedHosts.forEach((server: string): void => {
-    let inSubset = false;
-    for (const r of subset) {
-      if (r.server === server) {
-        inSubset = true;
-        break;
-      }
-    }
-    if (inSubset) {
-      sharedServers.push(server);
-    }
+  presentShared.forEach((server: string): void => {
+    sharedServers.push(server);
   });
   sharedServers.sort();
-  let sharedProgress = true;
-  while (state.chosen.length < limit && sharedProgress) {
-    sharedProgress = false;
-    for (const server of sharedServers) {
-      if (state.chosen.length >= limit) {
-        break;
-      }
-      const hostRows = subset.filter((r: FallbackRow): boolean => r.server === server);
-      if (hostRows.length === 0) {
-        continue;
-      }
-      // First healthy slots (nearest-first by near flag), then degraded.
-      const healthy = hostRows.filter((r: FallbackRow): boolean => !r.degraded)
-        .sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
-      const degraded = hostRows.filter((r: FallbackRow): boolean => r.degraded)
-        .sort((a: FallbackRow, b: FallbackRow): number => a.healthScore - b.healthScore);
-      // Per-row cap: the configured cap AND the row's own healthy/degraded
-      // cap (P2-PROXY-2 / P2-APP-23). A degraded row therefore respects the
-      // tighter of the two instead of the first row's cap.
-      // Near slots first (≤3), then remote (≤1).
-      for (const r of healthy) {
+  for (const server of sharedServers) {
+    if (state.chosen.length >= limit) {
+      break;
+    }
+    const nearHealthy: Array<FallbackRow> | undefined = healthyNearByServer.get(server);
+    if (nearHealthy !== undefined) {
+      for (const r of nearHealthy) {
+        if (state.chosen.length >= limit) {
+          break;
+        }
         const rowCap = Math.min(configuredCap, maxSlotsFor(r));
         if (slotsOf(state, server) >= rowCap) {
           break;
         }
-        if (r.isNear && tryAdmit(state, r, rowCap)) {
-          sharedProgress = true;
-        }
+        tryAdmit(state, r, rowCap);
       }
-      for (const r of healthy) {
+    }
+    const remoteHealthy: Array<FallbackRow> | undefined = healthyRemoteByServer.get(server);
+    if (remoteHealthy !== undefined) {
+      for (const r of remoteHealthy) {
+        if (state.chosen.length >= limit) {
+          break;
+        }
         const rowCap = Math.min(configuredCap, maxSlotsFor(r));
         if (slotsOf(state, server) >= rowCap) {
           break;
         }
-        if (!r.isNear && tryAdmit(state, r, rowCap)) {
-          sharedProgress = true;
-        }
+        tryAdmit(state, r, rowCap);
       }
+    }
+    const degraded: Array<FallbackRow> | undefined = degradedByServer.get(server);
+    if (degraded !== undefined) {
       for (const r of degraded) {
+        if (state.chosen.length >= limit) {
+          break;
+        }
         const rowCap = Math.min(configuredCap, maxSlotsFor(r));
         if (slotsOf(state, server) >= rowCap) {
           break;
         }
-        if (tryAdmit(state, r, rowCap)) {
-          sharedProgress = true;
-        }
+        tryAdmit(state, r, rowCap);
       }
     }
   }
@@ -355,7 +417,7 @@ function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
       if (a.degraded !== b.degraded) {
         return a.degraded ? 1 : -1;
       }
-      return a.healthScore - b.healthScore;
+      return compareRows(a, b);
     });
   for (const r of remaining) {
     if (state.chosen.length >= limit) {
@@ -379,7 +441,8 @@ function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
  */
 export function composeFallbackOrder(rows: Array<FallbackRow>, poolSize?: number,
   maxSlotsPerSharedHost?: number, championName?: string): Array<FallbackRow> {
-  const size = poolSize !== undefined && poolSize > 0 ? poolSize : DEFAULT_POOL_SIZE;
+  const size: number = poolSize !== undefined && Number.isFinite(poolSize) && poolSize > 0
+    ? Math.max(1, Math.floor(poolSize)) : DEFAULT_POOL_SIZE;
   const state = newState();
 
   // CONFIRMED-DEAD DEMOTION: timed-out rows are held OUT of the normal

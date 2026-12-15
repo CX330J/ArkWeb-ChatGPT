@@ -68,6 +68,25 @@ function clampInt(value: number, min: number, max: number, fallback: number): nu
   return rounded;
 }
 
+/**
+ * Normalises a fail streak for policy decisions. NaN / -Infinity map to the
+ * healthy 0 state; +Infinity maps to the largest safe streak so a corrupt
+ * persisted counter can never suppress the fast burst (it used to fall back
+ * to the slow normal interval and never confirm failover).
+ */
+function normalizeFailStreak(value: number): number {
+  if (typeof value !== 'number' || Number.isNaN(value)) {
+    return 0;
+  }
+  if (value === Number.POSITIVE_INFINITY) {
+    return Number.MAX_SAFE_INTEGER;
+  }
+  if (value === Number.NEGATIVE_INFINITY) {
+    return 0;
+  }
+  return value;
+}
+
 /** Default burst policy (10 s retry, 3 confirmation rounds). */
 export function defaultFastFailoverConfig(): FastFailoverConfig {
   const config: FastFailoverConfig = {
@@ -122,10 +141,7 @@ export function shouldUseFastBurst(failStreak: number, online: boolean): boolean
   if (!online) {
     return false;
   }
-  if (!Number.isFinite(failStreak)) {
-    return false;
-  }
-  return failStreak >= 1;
+  return normalizeFailStreak(failStreak) >= 1;
 }
 
 /**
@@ -138,7 +154,7 @@ export function shouldUseFastBurst(failStreak: number, online: boolean): boolean
 export function computeNextHeartbeatDelayMs(normalIntervalSec: number, failStreak: number,
   policy?: FastFailoverConfig): number {
   const normalSec: number = clampNormalIntervalSec(normalIntervalSec);
-  const streak: number = Number.isFinite(failStreak) ? failStreak : 0;
+  const streak: number = normalizeFailStreak(failStreak);
   if (streak < 1) {
     return normalSec * 1000;
   }
@@ -151,11 +167,8 @@ export function computeNextHeartbeatDelayMs(normalIntervalSec: number, failStrea
  * the active node is dead (the controller then starts failover).
  */
 export function isFastBurstConfirmed(failStreak: number, policy?: FastFailoverConfig): boolean {
-  if (!Number.isFinite(failStreak)) {
-    return false;
-  }
   const resolved: FastFailoverConfig = resolveFastFailoverConfig(policy);
-  return failStreak >= resolved.fastConfirmRounds;
+  return normalizeFailStreak(failStreak) >= resolved.fastConfirmRounds;
 }
 
 /**
@@ -184,7 +197,9 @@ export function formatCompactAutoPolicySummary(probeIntervalSec: number,
   switchCooldownSec: number, autoSwitchEnabled: boolean, netAutoEnabled: boolean,
   envLabel: string, netActionLabel: string): string {
   const normalSec: number = clampNormalIntervalSec(probeIntervalSec);
-  const cooldownSec: number = clampInt(switchCooldownSec, 0, SWITCH_COOLDOWN_MAX_SEC,
+  const cooldownSource: number = Number.isFinite(switchCooldownSec) && switchCooldownSec >= 0
+    ? switchCooldownSec : SWITCH_COOLDOWN_DEFAULT_SEC;
+  const cooldownSec: number = clampInt(cooldownSource, 0, SWITCH_COOLDOWN_MAX_SEC,
     SWITCH_COOLDOWN_DEFAULT_SEC);
   const fast: FastFailoverConfig = resolveFastFailoverConfig();
   const envTrimmed: string = envLabel.trim();

@@ -51,7 +51,8 @@ import {
   normalizeLandingRoleName,
   parseStructuredName,
   resolveSourceNodeIdentity,
-  SourceNodeIdentity
+  SourceNodeIdentity,
+  StructuredNodeName
 } from './ChainModel';
 import {
   composeFallbackOrder,
@@ -81,6 +82,9 @@ export const GROUP_REMOTE = '远端备用池';
 
 /** Alternate landing-role prefix used by some imported chain names. */
 export const CHAIN_PREFIX: string = LEGACY_LANDING_ROLE;
+
+/** YAML scalar lines whose value is nil (`~` / `null`) are dropped. */
+const YAML_NIL_VALUE_RE: RegExp = /^[A-Za-z-]+:\s*(~|null|Null|NULL)\s*$/;
 
 /**
  * Map a landing chain name back to its 1:1 transit (front) name:
@@ -119,12 +123,12 @@ export function sanitizeTransitLinesForMobile(lines: Array<string>, newName: str
   const type = yamlScalar(lines, 'type').toLowerCase();
   const isVless = type === 'vless';
   for (const line of lines) {
+    const trimmed = line.trim();
     // Reject YAML anchors/aliases outright — never propagate them.
-    if (line.includes(': &') || line.includes(': *') || line.trim().startsWith('- &')
-      || line.trim().startsWith('*')) {
+    if (line.includes(': &') || line.includes(': *') || trimmed.startsWith('- &')
+      || trimmed.startsWith('*')) {
       continue;
     }
-    const trimmed = line.trim();
     const indent = line.length - line.trimStart().length;
     if (nameBlockKeyIndent >= 0) {
       if (trimmed.length === 0) {
@@ -185,7 +189,7 @@ export function sanitizeTransitLinesForMobile(lines: Array<string>, newName: str
       continue;
     }
     // Drop nil values.
-    if (/^[A-Za-z-]+:\s*(~|null|Null|NULL)\s*$/.test(trimmed)) {
+    if (YAML_NIL_VALUE_RE.test(trimmed)) {
       continue;
     }
     out.push(line);
@@ -396,6 +400,8 @@ interface CandidateRow {
   chainName: string;
   healthScore: number;
   degraded: boolean;
+  /** Near-region label, computed once per candidate row. */
+  isNear: boolean;
   /** Provider slot minted into the pair (innermost airport / subscription). */
   airport: string;
   /** Fully stripped, Unicode-decoded label the pair was minted from. */
@@ -525,11 +531,10 @@ function mintedIdentityOf(node: ProxyNode): SourceNodeIdentity {
  * structured name (transit or landing) resolves by airport + label.
  */
 function matchesCandidateIdentity(nodeName: string, chainName: string, transitName: string,
-  airport: string, label: string, pinned: string): boolean {
+  airport: string, label: string, pinned: string, parsedPinned: StructuredNodeName): boolean {
   if (nodeName === pinned || chainName === pinned || transitName === pinned) {
     return true;
   }
-  const parsedPinned = parseStructuredName(pinned);
   if (parsedPinned.role !== 'plain') {
     return parsedPinned.airport === airport && parsedPinned.label === label;
   }
@@ -538,9 +543,9 @@ function matchesCandidateIdentity(nodeName: string, chainName: string, transitNa
 }
 
 /** Match `pinnedTransitNode` against a minted row. */
-function matchesPinnedTransit(row: CandidateRow, pinned: string): boolean {
+function matchesPinnedTransit(row: CandidateRow, pinned: string, parsedPinned: StructuredNodeName): boolean {
   return matchesCandidateIdentity(row.node.name, row.chainName, row.transitName,
-    row.airport, row.label, pinned);
+    row.airport, row.label, pinned, parsedPinned);
 }
 
 /**
@@ -561,16 +566,15 @@ function measuredDelayForCandidate(chainName: string, transitName: string,
   if (measuredDelays === undefined) {
     return undefined;
   }
-  if (measuredDelays.has(chainName)) {
-    return measuredDelays.get(chainName);
+  const chainDelay: number | undefined = measuredDelays.get(chainName);
+  if (chainDelay !== undefined) {
+    return chainDelay;
   }
-  if (measuredDelays.has(transitName)) {
-    return measuredDelays.get(transitName);
+  const transitDelay: number | undefined = measuredDelays.get(transitName);
+  if (transitDelay !== undefined) {
+    return transitDelay;
   }
-  if (measuredDelays.has(plainName)) {
-    return measuredDelays.get(plainName);
-  }
-  return undefined;
+  return measuredDelays.get(plainName);
 }
 
 /**
@@ -601,10 +605,12 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   measuredDelays?: Map<string, number>): ChainBuildOutput {
   const issues: Array<ChainValidationIssue> = [];
 
-  const poolSize = chainConfig.fallbackPoolSize > 0
-    ? chainConfig.fallbackPoolSize : DEFAULT_CANDIDATE_POOL_SIZE;
-  const maxShared = chainConfig.maxSlotsPerSharedHost > 0
-    ? chainConfig.maxSlotsPerSharedHost : DEFAULT_MAX_SLOTS_PER_HOST;
+  const poolSize: number = Number.isFinite(chainConfig.fallbackPoolSize) &&
+    chainConfig.fallbackPoolSize > 0
+    ? Math.max(1, Math.floor(chainConfig.fallbackPoolSize)) : DEFAULT_CANDIDATE_POOL_SIZE;
+  const maxShared: number = Number.isFinite(chainConfig.maxSlotsPerSharedHost) &&
+    chainConfig.maxSlotsPerSharedHost > 0
+    ? Math.max(1, Math.floor(chainConfig.maxSlotsPerSharedHost)) : DEFAULT_MAX_SLOTS_PER_HOST;
 
   // 0. Automatic info/banner filtering: dummy nodes must never become a
   //    transit hop (a "剩余流量" pseudo-node in the relay pool would blackhole
@@ -626,6 +632,7 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   //    and any residual collision gets a deterministic ` #2`, ` #3` … label
   //    suffix (transitName and chainName stay 1:1 paired).
   const rows: Array<CandidateRow> = [];
+  const nameToRow: Map<string, CandidateRow> = new Map<string, CandidateRow>();
   // Landing role stamped into every chain name: the user's own
   // `landing.name` (never a hardcoded personal brand). A blank or legacy
   // auto-generated `落地出口` name resolves to the landing SERVER (IP), so
@@ -651,6 +658,7 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
     usedRenderedNames.add(decodeYamlUnicodeEscapes(emitted));
   }
   const seenSourceNames: Set<string> = new Set<string>();
+  const parsedChampion: StructuredNodeName = parseStructuredName(championName);
   for (let i = 0; i < realCandidates.length; i++) {
     const node: ProxyNode = realCandidates[i];
     // EXACT duplicate source names can never coexist in mihomo: keep the
@@ -687,48 +695,57 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
     // active chain is deliberately NOT pinned (it is the slot to replace).
     if (measured !== undefined && measured > 0 && measured < POOL_SCORE_DEAD &&
       championName.length > 0 && matchesCandidateIdentity(node.name, chainName,
-        transitName, airport, label, championName)) {
+        transitName, airport, label, championName, parsedChampion)) {
       hs = ACTIVE_CHAIN_POOL_SCORE;
     }
-    rows.push({
+    const row: CandidateRow = {
       node: node,
       transitName: transitName,
       chainName: chainName,
       healthScore: hs,
       degraded: degradedHosts.has(node.server),
+      isNear: isNearRegionLabel(label),
       airport: airport,
       label: label,
       plainName: plainNames[i]
-    });
+    };
+    rows.push(row);
+    nameToRow.set(row.chainName, row);
   }
 
   // 2. Fallback order via the 4-pass host-aware composer. SINGLE_NODE
   //    (指定节点) pins exactly ONE user-chosen transit; a missing pinned node
   //    fails closed with a clear validation error instead of silently using
   //    a different route.
-  const composerRows: Array<FallbackRow> = rows.map((r: CandidateRow): FallbackRow => {
+  const composerRows: Array<FallbackRow> = [];
+  const fallbackByName: Map<string, FallbackRow> = new Map<string, FallbackRow>();
+  for (let i = 0; i < rows.length; i++) {
+    const r: CandidateRow = rows[i];
     const fr: FallbackRow = {
       name: r.chainName,
       server: r.node.server,
       port: r.node.port,
       country: r.node.regionCode.length > 0 ? r.node.regionCode : 'ZZ',
-      isNear: isNearRegionLabel(r.label),
+      isNear: r.isNear,
       isTrojan: r.node.type === 'trojan',
       healthScore: r.healthScore,
       degraded: r.degraded,
       airport: r.node.airport
     };
-    return fr;
-  });
+    composerRows.push(fr);
+    fallbackByName.set(fr.name, fr);
+  }
   let ordered: Array<FallbackRow> = [];
   const pinnedTransit: string = chainConfig.pinnedTransitNode.trim();
+  const parsedPreferred: StructuredNodeName = parseStructuredName(preferredNodeName);
+  const parsedPinnedTransit: StructuredNodeName = parseStructuredName(pinnedTransit);
   // A manual tap on a node outside the normal pool is a temporary preferred
   // transit: it must be part of the emitted 2-hop pool even when the composer
   // would otherwise truncate it. Resolve it ONCE here.
   let preferredRow: CandidateRow | null = null;
   if (preferredNodeName.length > 0) {
     for (let i = 0; i < rows.length; i++) {
-      if (matchesPinnedTransit(rows[i], preferredNodeName)) {
+      if (matchesPinnedTransit(rows[i], preferredNodeName, parsedPreferred)) {
         preferredRow = rows[i];
         break;
       }
@@ -743,7 +760,7 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
       pinnedRow = preferredRow;
     }
     for (let i = 0; i < rows.length && pinnedRow === null; i++) {
-      if (matchesPinnedTransit(rows[i], pinnedTransit)) {
+      if (matchesPinnedTransit(rows[i], pinnedTransit, parsedPinnedTransit)) {
         pinnedRow = rows[i];
         break;
       }
@@ -769,12 +786,9 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
       };
       return empty;
     }
-    const pinnedChainName: string = pinnedRow.chainName;
-    for (let i = 0; i < composerRows.length; i++) {
-      if (composerRows[i].name === pinnedChainName) {
-        ordered.push(composerRows[i]);
-        break;
-      }
+    const pinnedFallback: FallbackRow | undefined = fallbackByName.get(pinnedRow.chainName);
+    if (pinnedFallback !== undefined) {
+      ordered.push(pinnedFallback);
     }
   } else {
     // A preferred tapped chain is championed so the composer keeps it even
@@ -790,13 +804,9 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   // 1-hop subscription node.
   if (preferredRow !== null) {
     const preferredName: string = preferredRow.chainName;
-    let preferredFallback: FallbackRow | null = null;
-    for (let i = 0; i < composerRows.length; i++) {
-      if (composerRows[i].name === preferredName) {
-        preferredFallback = composerRows[i];
-        break;
-      }
-    }
+    const matchedFallback: FallbackRow | undefined = fallbackByName.get(preferredName);
+    const preferredFallback: FallbackRow | null =
+      matchedFallback !== undefined ? matchedFallback : null;
     let existingAt: number = -1;
     for (let i = 0; i < ordered.length; i++) {
       if (ordered[i].name === preferredName) {
@@ -821,10 +831,6 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
 
   // 3. Emit only the ordered subset as pairs (keeps output minimal).
   let pairs: Array<ChainPair> = [];
-  const nameToRow: Map<string, CandidateRow> = new Map<string, CandidateRow>();
-  for (let i = 0; i < rows.length; i++) {
-    nameToRow.set(rows[i].chainName, rows[i]);
-  }
   for (let i = 0; i < ordered.length; i++) {
     const src: CandidateRow | undefined = nameToRow.get(ordered[i].name);
     if (src === undefined) {
@@ -837,7 +843,7 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
       transitPort: src.node.port,
       regionCode: src.node.regionCode,
       airport: src.node.airport,
-      isNear: isNearRegionLabel(src.label),
+      isNear: src.isNear,
       transitYamlLines: sanitizeTransitLinesForMobile(src.node.lines, src.transitName),
       landingYamlLines: buildLandingProxyLines(src.chainName, src.transitName,
         chainConfig.landing, decryptedLandingSecret)
