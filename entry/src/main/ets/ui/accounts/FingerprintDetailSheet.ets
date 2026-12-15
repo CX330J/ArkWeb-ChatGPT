@@ -48,16 +48,18 @@ import {
 } from '../../fingerprint/UsPersonaPresets';
 import {
   animateAt120Hz,
-  DisplaySync120HzBooster,
-  FRAME_RATE_120HZ
+  DisplaySync120HzBooster
 } from '../../core/performance/FrameRateHelper';
 import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
+  DropdownLabel,
   TOGGLE_VISUAL_HEIGHT,
   touchBandHeight,
   touchBandOffsetY
 } from '../proxy/ProxyUiWidgets';
 import {
+  DROPDOWN_ANIM_MS,
+  dropdownExpandTransition,
   Palette,
   getPalette,
   SPACE_XS,
@@ -142,7 +144,6 @@ const CHROME_FULL_VERSION_PATTERN: RegExp = new RegExp('^\\d+(\\.\\d+){1,3}$');
 
 /** 120 Hz interpolation windows for chips and the advanced drawer. */
 const CHIP_ANIM_MS: number = 140;
-const DRAWER_ANIM_MS: number = 180;
 
 /** Hardware segmented-picker option sets (all real navigator values). */
 const CORES_OPTIONS: Array<number> = [4, 6, 8, 12];
@@ -914,15 +915,6 @@ export struct FingerprintDetailSheet {
     return hash.length > 0 ? hash : '--------';
   }
 
-  /** 120 Hz opacity settle used by the advanced drawer's cards. */
-  private drawerTransition(): TransitionEffect {
-    return TransitionEffect.OPACITY.animation({
-      duration: DRAWER_ANIM_MS,
-      curve: curves.responsiveSpringMotion(0.3, 0.9),
-      expectedFrameRateRange: FRAME_RATE_120HZ
-    });
-  }
-
   // ---------- Builders (dynamic values always read this.* directly) ----------
 
   @Builder
@@ -1622,271 +1614,99 @@ export struct FingerprintDetailSheet {
           .fontWeight(WEIGHT_SEMI)
           .fontColor(this.palette().textPrimary)
           .layoutWeight(1)
-        Text(this.advancedExpanded ? '收起 ▴' : '展开 ▾')
-          .fontSize(BUTTON_COMPACT)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(this.palette().textSecondary)
-          .height(BUTTON_COMPACT_HEIGHT)
-          .borderRadius(BUTTON_COMPACT_RADIUS)
-          .padding(COMPACT_INSETS)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .textAlign(TextAlign.Center)
+        DropdownLabel({ isOpen: this.advancedExpanded, closedLabel: '展开',
+          ink: this.palette().textSecondary })
       }
       .width('100%')
       .height(36)
       .alignItems(VerticalAlign.Center)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
       .onClick((): void => {
-        this.animateGuarded(DRAWER_ANIM_MS, (): void => {
+        this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
           this.setAdvancedExpanded(!this.advancedExpanded);
         });
       })
       .accessibilityText(this.advancedExpanded ? '收起高级参数' : '展开高级参数')
 
       if (this.advancedExpanded) {
-        Divider().color(this.palette().border).strokeWidth(CARD_BORDER)
-
-        // --- Screen resolution + DPR ---
         Column() {
-          this.fieldLabel('屏幕分辨率 (px) 与 DPR')
-          Row({ space: SPACE_SM }) {
-            Column() {
-              TextInput({ text: this.draftScreenWidthText, placeholder: '宽 412' })
-                .fontSize(BODY)
-                .fontWeight(WEIGHT_REGULAR)
-                .fontColor(this.palette().textPrimary)
-                .placeholderFont(FIELD_PLACEHOLDER)
-                .placeholderColor(this.palette().textMuted)
-                .backgroundColor(this.palette().bgElevated)
-                .border({ width: CARD_BORDER, color: this.palette().border })
-                .borderRadius(CONTROL_RADIUS)
-                .type(InputType.Number)
-                .height(FIELD_HEIGHT)
-                .padding({ left: SPACE_MD, right: SPACE_MD })
-                .onChange((value: string): void => {
-                  this.setDraftScreenWidthText(value);
-                })
-                .accessibilityText('屏幕宽度')
-            }
-            .layoutWeight(1)
+          Divider().color(this.palette().border).strokeWidth(CARD_BORDER)
 
-            Column() {
-              TextInput({ text: this.draftScreenHeightText, placeholder: '高 915' })
-                .fontSize(BODY)
-                .fontWeight(WEIGHT_REGULAR)
-                .fontColor(this.palette().textPrimary)
-                .placeholderFont(FIELD_PLACEHOLDER)
-                .placeholderColor(this.palette().textMuted)
-                .backgroundColor(this.palette().bgElevated)
-                .border({ width: CARD_BORDER, color: this.palette().border })
-                .borderRadius(CONTROL_RADIUS)
-                .type(InputType.Number)
-                .height(FIELD_HEIGHT)
-                .padding({ left: SPACE_MD, right: SPACE_MD })
-                .onChange((value: string): void => {
-                  this.setDraftScreenHeightText(value);
-                })
-                .accessibilityText('屏幕高度')
-            }
-            .layoutWeight(1)
-
-            Column() {
-              TextInput({ text: this.draftDprText, placeholder: 'DPR 2.625' })
-                .fontSize(BODY)
-                .fontWeight(WEIGHT_REGULAR)
-                .fontColor(this.palette().textPrimary)
-                .placeholderFont(FIELD_PLACEHOLDER)
-                .placeholderColor(this.palette().textMuted)
-                .backgroundColor(this.palette().bgElevated)
-                .border({ width: CARD_BORDER, color: this.palette().border })
-                .borderRadius(CONTROL_RADIUS)
-                .type(InputType.NUMBER_DECIMAL)
-                .height(FIELD_HEIGHT)
-                .padding({ left: SPACE_MD, right: SPACE_MD })
-                .onChange((value: string): void => {
-                  this.setDraftDprText(value);
-                })
-                .accessibilityText('设备像素比')
-            }
-            .layoutWeight(1)
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Bottom)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .width('100%')
-        .margin({ top: CARD_GAP })
-        .transition(this.drawerTransition())
-
-        // --- Chrome version (drives UA + Sec-CH-UA brands) ---
-        Column() {
-          this.fieldLabel('Chrome 完整版本')
-          TextInput({ text: this.draftChromeFullVersion, placeholder: '例如 131.0.6778.81' })
-            .fontSize(BODY)
-            .fontWeight(WEIGHT_REGULAR)
-            .fontColor(this.palette().textPrimary)
-            .placeholderFont(FIELD_PLACEHOLDER)
-            .placeholderColor(this.palette().textMuted)
-            .backgroundColor(this.palette().bgElevated)
-            .border({ width: CARD_BORDER, color: this.palette().border })
-            .borderRadius(CONTROL_RADIUS)
-            .height(FIELD_HEIGHT)
-            .padding({ left: SPACE_MD, right: SPACE_MD })
-            .onChange((value: string): void => {
-              this.setDraftPresetId('');
-              this.setDraftChromeFullVersion(value);
-              this.syncChromeMajorFromFullVersion(value);
-              this.syncUaFromDeviceFields();
-            })
-            .accessibilityText('Chrome 完整版本')
-          Text('主版本 ' + this.draftChromeMajor.toString() + ' · Sec-CH-UA 品牌已同步')
-            .fontSize(CAPTION)
-            .fontWeight(WEIGHT_REGULAR)
-            .fontColor(this.palette().textTertiary)
-            .margin({ top: SPACE_XS })
-        }
-        .alignItems(HorizontalAlign.Start)
-        .width('100%')
-        .margin({ top: CARD_GAP })
-        .transition(this.drawerTransition())
-
-        // --- WebGL vendor / renderer ---
-        Column() {
-          this.fieldLabel('WebGL Vendor')
-          TextInput({ text: this.draftWebglVendor, placeholder: '例如 Qualcomm' })
-            .fontSize(BODY)
-            .fontWeight(WEIGHT_REGULAR)
-            .fontColor(this.palette().textPrimary)
-            .placeholderFont(FIELD_PLACEHOLDER)
-            .placeholderColor(this.palette().textMuted)
-            .backgroundColor(this.palette().bgElevated)
-            .border({ width: CARD_BORDER, color: this.palette().border })
-            .borderRadius(CONTROL_RADIUS)
-            .height(FIELD_HEIGHT)
-            .padding({ left: SPACE_MD, right: SPACE_MD })
-            .onChange((value: string): void => {
-              this.setDraftWebglVendor(value);
-            })
-            .accessibilityText('WebGL Vendor')
-        }
-        .alignItems(HorizontalAlign.Start)
-        .width('100%')
-        .margin({ top: CARD_GAP })
-        .transition(this.drawerTransition())
-
-        Column() {
-          this.fieldLabel('WebGL Renderer')
-          TextInput({ text: this.draftWebglRenderer, placeholder: '例如 Adreno (TM) 740' })
-            .fontSize(BODY)
-            .fontWeight(WEIGHT_REGULAR)
-            .fontColor(this.palette().textPrimary)
-            .placeholderFont(FIELD_PLACEHOLDER)
-            .placeholderColor(this.palette().textMuted)
-            .backgroundColor(this.palette().bgElevated)
-            .border({ width: CARD_BORDER, color: this.palette().border })
-            .borderRadius(CONTROL_RADIUS)
-            .height(FIELD_HEIGHT)
-            .padding({ left: SPACE_MD, right: SPACE_MD })
-            .onChange((value: string): void => {
-              this.setDraftWebglRenderer(value);
-            })
-            .accessibilityText('WebGL Renderer')
-        }
-        .alignItems(HorizontalAlign.Start)
-        .width('100%')
-        .margin({ top: CARD_GAP })
-        .transition(this.drawerTransition())
-
-        // --- User-Agent: auto-sync switch + custom editor ---
-        Row() {
-          Text('自动同步 UA')
-            .fontSize(TITLE_ROW)
-            .fontWeight(WEIGHT_MEDIUM)
-            .fontColor(this.palette().textPrimary)
-            .layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.autoSyncUa })
-            .selectedColor(this.palette().accent)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            // Compact switch visual; the tap band reaches 36vp.
-            .responseRegion({
-              x: 0,
-              y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
-              width: '100%',
-              height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
-            })
-            .onChange((value: boolean): void => {
-              this.setAutoSyncUa(value);
-              if (value) {
-                this.setDraftUserAgent(this.autoUaPreview());
-              }
-            })
-            .accessibilityText('自动按机型同步 UA')
-        }
-        .width('100%')
-        .height(36)
-        .margin({ top: CARD_GAP })
-        .alignItems(VerticalAlign.Center)
-        .transition(this.drawerTransition())
-
-        if (this.autoSyncUa) {
-          Text(this.autoUaPreview())
-            .fontSize(CAPTION)
-            .fontWeight(WEIGHT_REGULAR)
-            .fontColor(this.palette().textTertiary)
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .width('100%')
-            .padding(SPACE_SM)
-            .borderRadius(CONTROL_RADIUS)
-            .backgroundColor(this.palette().bgElevated)
-        } else {
+          // --- Screen resolution + DPR ---
           Column() {
-            this.fieldLabel('自定义 User-Agent')
-            TextArea({ text: this.draftUserAgent, placeholder: '输入完整移动端 User-Agent' })
-              .fontSize(BODY)
-              .fontWeight(WEIGHT_REGULAR)
-              .fontColor(this.palette().textPrimary)
-              .placeholderFont(FIELD_PLACEHOLDER)
-              .placeholderColor(this.palette().textMuted)
-              .backgroundColor(this.palette().bgElevated)
-              .border({ width: CARD_BORDER, color: this.palette().border })
-              .borderRadius(CONTROL_RADIUS)
-              .height(88)
-              .onChange((value: string): void => {
-                this.setDraftUserAgent(value);
-              })
-              .accessibilityText('自定义 User-Agent')
+            this.fieldLabel('屏幕分辨率 (px) 与 DPR')
+            Row({ space: SPACE_SM }) {
+              Column() {
+                TextInput({ text: this.draftScreenWidthText, placeholder: '宽 412' })
+                  .fontSize(BODY)
+                  .fontWeight(WEIGHT_REGULAR)
+                  .fontColor(this.palette().textPrimary)
+                  .placeholderFont(FIELD_PLACEHOLDER)
+                  .placeholderColor(this.palette().textMuted)
+                  .backgroundColor(this.palette().bgElevated)
+                  .border({ width: CARD_BORDER, color: this.palette().border })
+                  .borderRadius(CONTROL_RADIUS)
+                  .type(InputType.Number)
+                  .height(FIELD_HEIGHT)
+                  .padding({ left: SPACE_MD, right: SPACE_MD })
+                  .onChange((value: string): void => {
+                    this.setDraftScreenWidthText(value);
+                  })
+                  .accessibilityText('屏幕宽度')
+              }
+              .layoutWeight(1)
+
+              Column() {
+                TextInput({ text: this.draftScreenHeightText, placeholder: '高 915' })
+                  .fontSize(BODY)
+                  .fontWeight(WEIGHT_REGULAR)
+                  .fontColor(this.palette().textPrimary)
+                  .placeholderFont(FIELD_PLACEHOLDER)
+                  .placeholderColor(this.palette().textMuted)
+                  .backgroundColor(this.palette().bgElevated)
+                  .border({ width: CARD_BORDER, color: this.palette().border })
+                  .borderRadius(CONTROL_RADIUS)
+                  .type(InputType.Number)
+                  .height(FIELD_HEIGHT)
+                  .padding({ left: SPACE_MD, right: SPACE_MD })
+                  .onChange((value: string): void => {
+                    this.setDraftScreenHeightText(value);
+                  })
+                  .accessibilityText('屏幕高度')
+              }
+              .layoutWeight(1)
+
+              Column() {
+                TextInput({ text: this.draftDprText, placeholder: 'DPR 2.625' })
+                  .fontSize(BODY)
+                  .fontWeight(WEIGHT_REGULAR)
+                  .fontColor(this.palette().textPrimary)
+                  .placeholderFont(FIELD_PLACEHOLDER)
+                  .placeholderColor(this.palette().textMuted)
+                  .backgroundColor(this.palette().bgElevated)
+                  .border({ width: CARD_BORDER, color: this.palette().border })
+                  .borderRadius(CONTROL_RADIUS)
+                  .type(InputType.NUMBER_DECIMAL)
+                  .height(FIELD_HEIGHT)
+                  .padding({ left: SPACE_MD, right: SPACE_MD })
+                  .onChange((value: string): void => {
+                    this.setDraftDprText(value);
+                  })
+                  .accessibilityText('设备像素比')
+              }
+              .layoutWeight(1)
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Bottom)
           }
           .alignItems(HorizontalAlign.Start)
           .width('100%')
+          .margin({ top: CARD_GAP })
 
-          if (this.currentUaWarning() !== '') {
-            Row() {
-              Text('⚠')
-                .fontSize(CAPTION)
-                .fontWeight(WEIGHT_REGULAR)
-                .fontColor(this.palette().warning)
-              Text(this.currentUaWarning())
-                .fontSize(CAPTION)
-                .fontWeight(WEIGHT_REGULAR)
-                .fontColor(this.palette().warning)
-                .layoutWeight(1)
-                .margin({ left: SPACE_SM })
-            }
-            .width('100%')
-            .padding(SPACE_SM)
-            .borderRadius(CONTROL_RADIUS)
-            .backgroundColor(this.palette().bgElevated)
-            .margin({ top: SPACE_SM })
-          }
-        }
-
-        // --- Noise seed ---
-        Column() {
-          this.fieldLabel('噪声种子 seed')
-          Row() {
-            TextInput({ text: this.draftSeedText, placeholder: '例如 123456789' })
+          // --- Chrome version (drives UA + Sec-CH-UA brands) ---
+          Column() {
+            this.fieldLabel('Chrome 完整版本')
+            TextInput({ text: this.draftChromeFullVersion, placeholder: '例如 131.0.6778.81' })
               .fontSize(BODY)
               .fontWeight(WEIGHT_REGULAR)
               .fontColor(this.palette().textPrimary)
@@ -1895,38 +1715,208 @@ export struct FingerprintDetailSheet {
               .backgroundColor(this.palette().bgElevated)
               .border({ width: CARD_BORDER, color: this.palette().border })
               .borderRadius(CONTROL_RADIUS)
-              .type(InputType.Number)
-              .layoutWeight(1)
               .height(FIELD_HEIGHT)
               .padding({ left: SPACE_MD, right: SPACE_MD })
               .onChange((value: string): void => {
-                this.setDraftSeedText(value);
+                this.setDraftPresetId('');
+                this.setDraftChromeFullVersion(value);
+                this.syncChromeMajorFromFullVersion(value);
+                this.syncUaFromDeviceFields();
               })
-              .accessibilityText('噪声种子')
-            Button('换种子', { type: ButtonType.Normal })
-              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-              .fontSize(BUTTON_COMPACT)
+              .accessibilityText('Chrome 完整版本')
+            Text('主版本 ' + this.draftChromeMajor.toString() + ' · Sec-CH-UA 品牌已同步')
+              .fontSize(CAPTION)
+              .fontWeight(WEIGHT_REGULAR)
+              .fontColor(this.palette().textTertiary)
+              .margin({ top: SPACE_XS })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .margin({ top: CARD_GAP })
+
+          // --- WebGL vendor / renderer ---
+          Column() {
+            this.fieldLabel('WebGL Vendor')
+            TextInput({ text: this.draftWebglVendor, placeholder: '例如 Qualcomm' })
+              .fontSize(BODY)
+              .fontWeight(WEIGHT_REGULAR)
+              .fontColor(this.palette().textPrimary)
+              .placeholderFont(FIELD_PLACEHOLDER)
+              .placeholderColor(this.palette().textMuted)
+              .backgroundColor(this.palette().bgElevated)
+              .border({ width: CARD_BORDER, color: this.palette().border })
+              .borderRadius(CONTROL_RADIUS)
+              .height(FIELD_HEIGHT)
+              .padding({ left: SPACE_MD, right: SPACE_MD })
+              .onChange((value: string): void => {
+                this.setDraftWebglVendor(value);
+              })
+              .accessibilityText('WebGL Vendor')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .margin({ top: CARD_GAP })
+
+          Column() {
+            this.fieldLabel('WebGL Renderer')
+            TextInput({ text: this.draftWebglRenderer, placeholder: '例如 Adreno (TM) 740' })
+              .fontSize(BODY)
+              .fontWeight(WEIGHT_REGULAR)
+              .fontColor(this.palette().textPrimary)
+              .placeholderFont(FIELD_PLACEHOLDER)
+              .placeholderColor(this.palette().textMuted)
+              .backgroundColor(this.palette().bgElevated)
+              .border({ width: CARD_BORDER, color: this.palette().border })
+              .borderRadius(CONTROL_RADIUS)
+              .height(FIELD_HEIGHT)
+              .padding({ left: SPACE_MD, right: SPACE_MD })
+              .onChange((value: string): void => {
+                this.setDraftWebglRenderer(value);
+              })
+              .accessibilityText('WebGL Renderer')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .margin({ top: CARD_GAP })
+
+          // --- User-Agent: auto-sync switch + custom editor ---
+          Row() {
+            Text('自动同步 UA')
+              .fontSize(TITLE_ROW)
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(this.palette().textPrimary)
-              .backgroundColor(this.palette().bgElevated)
-              .height(BUTTON_COMPACT_HEIGHT)
-              .borderRadius(BUTTON_COMPACT_RADIUS)
-              .padding(COMPACT_INSETS)
-              .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
+              .layoutWeight(1)
+            Toggle({ type: ToggleType.Switch, isOn: this.autoSyncUa })
+              .selectedColor(this.palette().accent)
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-              .margin({ left: SPACE_SM })
-              .onClick((): void => {
-                this.randomizeSeed();
+              // Compact switch visual; the tap band reaches 36vp.
+              .responseRegion({
+                x: 0,
+                y: touchBandOffsetY(TOGGLE_VISUAL_HEIGHT),
+                width: '100%',
+                height: touchBandHeight(TOGGLE_VISUAL_HEIGHT)
               })
-              .accessibilityText('随机生成噪声种子')
+              .onChange((value: boolean): void => {
+                this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
+                  this.setAutoSyncUa(value);
+                  if (value) {
+                    this.setDraftUserAgent(this.autoUaPreview());
+                  }
+                });
+              })
+              .accessibilityText('自动按机型同步 UA')
           }
           .width('100%')
+          .height(36)
+          .margin({ top: CARD_GAP })
           .alignItems(VerticalAlign.Center)
+
+          if (this.autoSyncUa) {
+            Text(this.autoUaPreview())
+              .fontSize(CAPTION)
+              .fontWeight(WEIGHT_REGULAR)
+              .fontColor(this.palette().textTertiary)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+              .padding(SPACE_SM)
+              .borderRadius(CONTROL_RADIUS)
+              .backgroundColor(this.palette().bgElevated)
+              .clip(true)
+              .transition(dropdownExpandTransition())
+          } else {
+            Column() {
+              this.fieldLabel('自定义 User-Agent')
+              TextArea({ text: this.draftUserAgent, placeholder: '输入完整移动端 User-Agent' })
+                .fontSize(BODY)
+                .fontWeight(WEIGHT_REGULAR)
+                .fontColor(this.palette().textPrimary)
+                .placeholderFont(FIELD_PLACEHOLDER)
+                .placeholderColor(this.palette().textMuted)
+                .backgroundColor(this.palette().bgElevated)
+                .border({ width: CARD_BORDER, color: this.palette().border })
+                .borderRadius(CONTROL_RADIUS)
+                .height(88)
+                .onChange((value: string): void => {
+                  this.setDraftUserAgent(value);
+                })
+                .accessibilityText('自定义 User-Agent')
+                .clip(true)
+                .transition(dropdownExpandTransition())
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+
+            if (this.currentUaWarning() !== '') {
+              Row() {
+                Text('⚠')
+                  .fontSize(CAPTION)
+                  .fontWeight(WEIGHT_REGULAR)
+                  .fontColor(this.palette().warning)
+                Text(this.currentUaWarning())
+                  .fontSize(CAPTION)
+                  .fontWeight(WEIGHT_REGULAR)
+                  .fontColor(this.palette().warning)
+                  .layoutWeight(1)
+                  .margin({ left: SPACE_SM })
+              }
+              .width('100%')
+              .padding(SPACE_SM)
+              .borderRadius(CONTROL_RADIUS)
+              .backgroundColor(this.palette().bgElevated)
+              .margin({ top: SPACE_SM })
+            }
+          }
+
+          // --- Noise seed ---
+          Column() {
+            this.fieldLabel('噪声种子 seed')
+            Row() {
+              TextInput({ text: this.draftSeedText, placeholder: '例如 123456789' })
+                .fontSize(BODY)
+                .fontWeight(WEIGHT_REGULAR)
+                .fontColor(this.palette().textPrimary)
+                .placeholderFont(FIELD_PLACEHOLDER)
+                .placeholderColor(this.palette().textMuted)
+                .backgroundColor(this.palette().bgElevated)
+                .border({ width: CARD_BORDER, color: this.palette().border })
+                .borderRadius(CONTROL_RADIUS)
+                .type(InputType.Number)
+                .layoutWeight(1)
+                .height(FIELD_HEIGHT)
+                .padding({ left: SPACE_MD, right: SPACE_MD })
+                .onChange((value: string): void => {
+                  this.setDraftSeedText(value);
+                })
+                .accessibilityText('噪声种子')
+              Button('换种子', { type: ButtonType.Normal })
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .fontSize(BUTTON_COMPACT)
+                .fontWeight(WEIGHT_MEDIUM)
+                .fontColor(this.palette().textPrimary)
+                .backgroundColor(this.palette().bgElevated)
+                .height(BUTTON_COMPACT_HEIGHT)
+                .borderRadius(BUTTON_COMPACT_RADIUS)
+                .padding(COMPACT_INSETS)
+                .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .margin({ left: SPACE_SM })
+                .onClick((): void => {
+                  this.randomizeSeed();
+                })
+                .accessibilityText('随机生成噪声种子')
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .margin({ top: CARD_GAP })
         }
-        .alignItems(HorizontalAlign.Start)
         .width('100%')
-        .margin({ top: CARD_GAP })
-        .transition(this.drawerTransition())
+        .alignItems(HorizontalAlign.Start)
+        .clip(true)
+        .transition(dropdownExpandTransition())
       }
     }
     .width('100%')

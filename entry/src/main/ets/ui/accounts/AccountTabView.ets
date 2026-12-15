@@ -17,8 +17,10 @@ import {
   ProfileSwitchProgress,
   SwitchProgressStage
 } from '../../contracts/ProfileContracts';
-import { animateAt120Hz, DisplaySync120HzBooster, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import { animateAt120Hz, DisplaySync120HzBooster } from '../../core/performance/FrameRateHelper';
 import {
+  DROPDOWN_ANIM_MS,
+  dropdownExpandTransition,
   Palette,
   getPalette,
   SPACE_SM,
@@ -48,9 +50,6 @@ import {
 } from '../theme/DesignTokens';
 import { CAPSULE_SETTINGS_OPEN_KEY, CapsuleBackupPanel, capsuleSettingsTransition } from '../hub/CapsuleBackupPanel';
 import { AccountCard } from './AccountCard';
-
-/** Inline list-item insertion/removal window (120 Hz interpolated). */
-const LIST_ITEM_ANIM_MS: number = 160;
 
 /**
  * Duplicate-intent suppression window for account taps (Iter 51).
@@ -483,7 +482,7 @@ export struct AccountTabView {
               if (this.disposed || epoch !== this.lifecycleEpoch) {
                 return;
               }
-              this.animateGuarded(LIST_ITEM_ANIM_MS, (): void => {
+              this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
                 this.setRenamingProfileId(profile.id);
                 this.setRenameDraftText(profile.name);
               });
@@ -546,7 +545,7 @@ export struct AccountTabView {
     if (this.disposed) {
       return;
     }
-    this.animateGuarded(LIST_ITEM_ANIM_MS, (): void => {
+    this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
       this.setRenamingProfileId('');
       this.setRenameDraftText('');
     });
@@ -838,11 +837,8 @@ export struct AccountTabView {
             this.switchBanner()
           }
           .width('100%')
-          .transition(TransitionEffect.OPACITY.animation({
-            duration: LIST_ITEM_ANIM_MS,
-            curve: curves.responsiveSpringMotion(0.3, 0.9),
-            expectedFrameRateRange: FRAME_RATE_120HZ
-          }))
+          .clip(true)
+          .transition(dropdownExpandTransition())
         }
 
         // --- Inline rename bar ---
@@ -851,11 +847,8 @@ export struct AccountTabView {
             this.renameBar()
           }
           .width('100%')
-          .transition(TransitionEffect.OPACITY.animation({
-            duration: LIST_ITEM_ANIM_MS,
-            curve: curves.responsiveSpringMotion(0.3, 0.9),
-            expectedFrameRateRange: FRAME_RATE_120HZ
-          }))
+          .clip(true)
+          .transition(dropdownExpandTransition())
         }
 
         // --- Compact account cards ---

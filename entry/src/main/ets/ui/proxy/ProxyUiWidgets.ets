@@ -18,6 +18,7 @@ import {
   readableForegroundOn
 } from './ProxyUiModels';
 import {
+  dropdownAnimation,
   SPACE_MD,
   CARD_BORDER,
   CARD_PADDING,
@@ -42,6 +43,47 @@ import {
   WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
+
+/** Decorative only. The parent keeps the label, full hit area and accessibility action. */
+@Component
+export struct DropdownChevron {
+  @Prop isOpen: boolean = false;
+  @Prop ink: string = '';
+
+  build() {
+    SymbolGlyph($r('sys.symbol.chevron_down'))
+      .fontSize(BUTTON_COMPACT)
+      .fontColor([this.ink])
+      .rotate({ angle: this.isOpen ? 180 : 0 })
+      .animation(dropdownAnimation())
+      .hitTestBehavior(HitTestMode.None)
+      .accessibilityLevel('no')
+  }
+}
+
+@Component
+export struct DropdownLabel {
+  @Prop isOpen: boolean = false;
+  @Prop closedLabel: string = '';
+  @Prop openLabel: string = '收起';
+  @Prop ink: string = '';
+
+  build() {
+    Row({ space: 4 }) {
+      Text(this.isOpen ? this.openLabel : this.closedLabel)
+        .fontSize(BUTTON_COMPACT)
+        .fontWeight(WEIGHT_MEDIUM)
+        .fontColor(this.ink)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      DropdownChevron({ isOpen: this.isOpen, ink: this.ink })
+    }
+    .height(BUTTON_COMPACT_HEIGHT)
+    .borderRadius(BUTTON_COMPACT_RADIUS)
+    .padding(COMPACT_INSETS)
+    .alignItems(VerticalAlign.Center)
+  }
+}
 
 /** Minimum touch target per HarmonyOS UX guidance. */
 export const MIN_TOUCH_VP: number = 44;
@@ -208,7 +250,7 @@ export class SegmentOption {
  * hairline outline inside the recessed `#11141A` dark track) with primary ink
  * — solid brand blue is reserved for
  * primary CTAs, so a segmented bar never competes with `保存配置` /
- * `一键智能筛选` for attention.
+ * `筛选` for attention.
  *
  * `barHeight` is the total track height (floored at 34vp); each label cell
  * and the sliding thumb are `barHeight - 6` (3vp track inset).
@@ -243,8 +285,17 @@ export struct SegmentedBar {
    * optimistic highlight must not stay stuck on the wrong segment.
    */
   private fallbackTimer: number = -1;
+  private lifecycleEpoch: number = 0;
+  private disposed: boolean = false;
+
+  aboutToAppear(): void {
+    this.disposed = false;
+    this.lifecycleEpoch++;
+  }
 
   aboutToDisappear(): void {
+    this.disposed = true;
+    this.lifecycleEpoch++;
     this.clearFallbackTimer();
   }
 
@@ -267,23 +318,28 @@ export struct SegmentedBar {
   }
 
   private selectOption(value: string): void {
-    if (this.effectiveSelected() === value) {
+    if (this.disposed || this.effectiveSelected() === value) {
       return;
     }
     // The highlight pill flips on the tap frame (animateTo runs `update`
     // synchronously) and settles on the locked 120 Hz pipeline.
     this.clearFallbackTimer();
+    const epoch: number = this.lifecycleEpoch;
     animateAt120Hz(this.getUIContext(), SEGMENT_ANIM_MS,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
         this.optimisticValue = value;
       });
     this.onSelect(value);
+    if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
     // The host is expected to echo selectedValue; if it does not, revert to
     // the last accepted value after a short grace period.
     this.fallbackTimer = setTimeout(() => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
       this.fallbackTimer = -1;
       animateAt120Hz(this.getUIContext(), SEGMENT_ANIM_MS,
         curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+          if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
           this.optimisticValue = '';
         });
     }, SEGMENT_OPTIMISTIC_FALLBACK_MS);
@@ -722,13 +778,19 @@ export struct NumberFieldRow {
   private pendingBlurSync: boolean = false;
   private blurSyncTimerId: number = -1;
   private disposed: boolean = false;
+  private lifecycleEpoch: number = 0;
 
   aboutToAppear(): void {
+    this.disposed = false;
+    this.lifecycleEpoch++;
+    this.editing = false;
+    this.pendingBlurSync = false;
     this.draftText = this.fieldValue;
   }
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.lifecycleEpoch++;
     this.clearCommitTimer();
     this.clearBlurSyncTimer();
   }
@@ -761,9 +823,11 @@ export struct NumberFieldRow {
    */
   private scheduleBlurSync(): void {
     this.clearBlurSyncTimer();
+    const epoch: number = this.lifecycleEpoch;
     this.blurSyncTimerId = setTimeout(() => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
       this.blurSyncTimerId = -1;
-      if (this.disposed || !this.pendingBlurSync) {
+      if (!this.pendingBlurSync) {
         return;
       }
       this.pendingBlurSync = false;
@@ -789,7 +853,9 @@ export struct NumberFieldRow {
 
   private scheduleCommit(): void {
     this.clearCommitTimer();
+    const epoch: number = this.lifecycleEpoch;
     this.commitTimer = setTimeout(() => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
       this.commitTimer = -1;
       this.commitDraft();
     }, NUMBER_FIELD_COMMIT_DEBOUNCE_MS);

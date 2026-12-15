@@ -41,6 +41,7 @@
  */
 
 import { curves } from '@kit.ArkUI';
+import { DropdownLabel, DropdownChevron } from './ProxyUiWidgets';
 import {
   ProxyNode,
   RegionTier
@@ -66,6 +67,8 @@ import {
   partitionNodeRows
 } from './NodeListModel';
 import {
+  DROPDOWN_ANIM_MS,
+  dropdownExpandTransition,
   SPACE_MD,
   RADIUS_SM,
   CARD_BORDER,
@@ -86,7 +89,7 @@ import {
   WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
-import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 /** Flat purity entry the host passes down (Map is not @Prop-friendly). */
 export interface NodePurityEntry {
   nodeName: string;
@@ -156,7 +159,6 @@ const OPTIMISTIC_ACTIVE_TIMEOUT_MS: number = 2000;
 
 /** 120 Hz interpolation windows for chips and collapsible drawers. */
 const CHIP_ANIM_MS: number = 140;
-const DRAWER_ANIM_MS: number = 180;
 
 /** Separator for the rebuild-input filter key. */
 const FILTER_KEY_SEP: string = String.fromCharCode(0);
@@ -889,8 +891,10 @@ export struct NodeExplorerView {
     if (nextCount === this.visibleCount) {
       return;
     }
-    this.visibleCount = nextCount;
-    this.publishVisibleWindows();
+    this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
+      this.visibleCount = nextCount;
+      this.publishVisibleWindows();
+    });
   }
 
   /** Grows the expanded timed-out drawer window (bounded like the main list). */
@@ -901,8 +905,10 @@ export struct NodeExplorerView {
     if (nextCount === this.timedOutVisibleCount) {
       return;
     }
-    this.timedOutVisibleCount = nextCount;
-    this.publishVisibleWindows();
+    this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
+      this.timedOutVisibleCount = nextCount;
+      this.publishVisibleWindows();
+    });
   }
 
   /** Purity chip value for a node, or -1 when no snapshot exists. */
@@ -1451,16 +1457,8 @@ export struct NodeExplorerView {
           .textAlign(TextAlign.End)
           .layoutWeight(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.expanded ? '收起 ▴' : '展开 ▾')
-          .fontSize(BUTTON_COMPACT)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(ProxyUiColors.primary(this.darkMode))
-          .maxLines(1)
-          .height(BUTTON_COMPACT_HEIGHT)
-          .borderRadius(BUTTON_COMPACT_RADIUS)
-          .padding(COMPACT_INSETS)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .textAlign(TextAlign.Center)
+        DropdownLabel({ isOpen: this.expanded, closedLabel: '展开',
+          ink: ProxyUiColors.primary(this.darkMode) })
       }
       .width('100%')
       .constraintSize({ minHeight: 36 })
@@ -1469,7 +1467,7 @@ export struct NodeExplorerView {
       // frame inside the 120 Hz animator (same recipe as 自动优选巡检).
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => {
-        this.animateGuarded(DRAWER_ANIM_MS, (): void => {
+        this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
           this.expanded = !this.expanded;
         });
       })
@@ -1668,14 +1666,15 @@ export struct NodeExplorerView {
           if (!this.availableOnly && this.timedOutRows.length > 0) {
             Row({ space: 6 }) {
               Text(this.showTimedOut
-                ? '收起超时节点 ▴'
-                : '已收起 ' + this.timedOutRows.length.toString() + ' 个超时节点 ▾')
+                ? '收起超时节点'
+                : '已收起 ' + this.timedOutRows.length.toString() + ' 个超时节点')
                 .fontSize(TITLE_ROW)
                 .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(ProxyUiColors.textSecondary(this.darkMode))
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .layoutWeight(1)
+              DropdownChevron({ isOpen: this.showTimedOut, ink: ProxyUiColors.textSecondary(this.darkMode) })
             }
             .width('100%')
             .height(36)
@@ -1685,7 +1684,7 @@ export struct NodeExplorerView {
             .alignItems(VerticalAlign.Center)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
             .onClick(() => {
-              this.animateGuarded(DRAWER_ANIM_MS, (): void => {
+              this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
                 this.showTimedOut = !this.showTimedOut;
               });
             })
@@ -1723,11 +1722,8 @@ export struct NodeExplorerView {
                 }
               }
               .width('100%')
-              .transition(TransitionEffect.OPACITY.animation({
-                duration: DRAWER_ANIM_MS,
-                curve: curves.responsiveSpringMotion(0.3, 0.9),
-                expectedFrameRateRange: FRAME_RATE_120HZ
-              }))
+              .clip(true)
+              .transition(dropdownExpandTransition())
             }
           }
         }
@@ -1737,11 +1733,8 @@ export struct NodeExplorerView {
     .width('100%')
     .padding({ top: 2 })
     .alignItems(HorizontalAlign.Start)
-    .transition(TransitionEffect.OPACITY.animation({
-      duration: DRAWER_ANIM_MS,
-      curve: curves.responsiveSpringMotion(0.3, 0.9),
-      expectedFrameRateRange: FRAME_RATE_120HZ
-    }))
+    .clip(true)
+    .transition(dropdownExpandTransition())
   }
 }
 

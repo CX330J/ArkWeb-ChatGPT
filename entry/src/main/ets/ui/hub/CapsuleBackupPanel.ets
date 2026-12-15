@@ -1,3 +1,4 @@
+import { DropdownLabel } from '../proxy/ProxyUiWidgets';
 import { curves } from '@kit.ArkUI';
 import { ProxyUiColors } from '../proxy/ProxyUiModels';
 import { pasteboard } from '@kit.BasicServicesKit';
@@ -10,6 +11,8 @@ import { CoreServices } from '../../core/CoreServices';
 import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import { ProxyDiagnostics, ProxyDiagEntry, formatDiagEntryLine } from '../../proxy/core/ProxyDiagnostics';
 import {
+  DROPDOWN_ANIM_MS,
+  dropdownExpandTransition,
   Palette,
   getPalette,
   SPACE_SM,
@@ -44,9 +47,6 @@ import {
 } from '../theme/DesignTokens';
 
 export const CAPSULE_SETTINGS_OPEN_KEY: string = 'ui.capsule.generalSettingsOpen';
-
-/** 120 Hz interpolation window shared by the collapsible drawers. */
-const DRAWER_ANIM_MS: number = 180;
 
 /**
  * 通用设置 enter/exit: a full-width opaque horizontal slide.
@@ -87,24 +87,29 @@ export struct CapsuleBackupPanel {
   @State private diagLines: Array<string> = [];
   @State private diagCount: number = 0;
   @State private diagCopied: boolean = false;
-  private visible: boolean = false;
+
+  private disposed: boolean = false;
+  private lifecycleEpoch: number = 0;
 
   @Builder
   private emptySettings() {}
 
   aboutToAppear(): void {
-    this.visible = true;
+    this.disposed = false;
+    this.lifecycleEpoch++;
     // A freshly created panel always starts with empty legacy inputs; doing
     // this here (not in aboutToDisappear) keeps the exit frame free of state
     // mutations, so the 120 Hz slide never stalls on a teardown re-render.
+    this.busy = false;
     this.clearLegacy();
     this.diagCount = ProxyDiagnostics.count();
   }
 
   aboutToDisappear(): void {
+    this.disposed = true;
+    this.lifecycleEpoch++;
     // No state writes / disk reads on the exit frame: the component is about
     // to be destroyed, and the opaque slide already covers its removal.
-    this.visible = false;
   }
 
   private clearLegacy(): void {
@@ -124,6 +129,7 @@ export struct CapsuleBackupPanel {
   }
 
   private copyDiagnostics(): void {
+    const epoch: number = this.lifecycleEpoch;
     const text: string = ProxyDiagnostics.exportText(80);
     if (text.length === 0) {
       return;
@@ -131,8 +137,10 @@ export struct CapsuleBackupPanel {
     try {
       const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
       pasteboard.getSystemPasteboard().setData(data).then((): void => {
+        if (this.disposed || epoch !== this.lifecycleEpoch || !this.diagExpanded) { return; }
         this.diagCopied = true;
       }).catch((): void => {
+        if (this.disposed || epoch !== this.lifecycleEpoch || !this.diagExpanded) { return; }
         this.diagCopied = false;
       });
     } catch (err) {
@@ -152,7 +160,7 @@ export struct CapsuleBackupPanel {
   }
 
   private toast(message: string): void {
-    if (this.visible) {
+    if (!this.disposed) {
       try {
         this.getUIContext().getPromptAction().showToast({ message: message });
       } catch (err) {
@@ -162,9 +170,10 @@ export struct CapsuleBackupPanel {
   }
 
   private async confirmRestore(context: common.Context, backup: CapsuleSnapshot): Promise<void> {
-    if (!this.visible) {
+    if (this.disposed) {
       return;
     }
+    const epoch: number = this.lifecycleEpoch;
     try {
       const choice = await this.getUIContext().getPromptAction().showDialog({
         title: '导入代理备份',
@@ -174,8 +183,8 @@ export struct CapsuleBackupPanel {
           { text: '导入', color: this.palette().accent }
         ]
       });
-      if (choice.index === 1 && this.visible) {
-        if (!await scheduleCapsuleRestore(context, backup)) {
+      if (choice.index === 1 && !this.disposed && epoch === this.lifecycleEpoch) {
+        if (!await scheduleCapsuleRestore(context, backup) && epoch === this.lifecycleEpoch) {
           this.toast('备份将在下次打开应用时生效。');
         }
       }
@@ -185,6 +194,8 @@ export struct CapsuleBackupPanel {
   }
 
   private async pickBackup(exporting: boolean): Promise<void> {
+    if (this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
     const context: common.Context | undefined = this.getUIContext().getHostContext();
     if (!context || this.busy) {
       return;
@@ -193,12 +204,12 @@ export struct CapsuleBackupPanel {
     this.busy = true;
     try {
       if (exporting) {
-        if (await exportCapsule(context)) {
+        if (await exportCapsule(context) && epoch === this.lifecycleEpoch) {
           this.toast('备份已保存。文件含代理凭据，请妥善保管。');
         }
       } else {
         const file: CapsuleImportFile | null = await openCapsule(context);
-        if (this.visible && file !== null) {
+        if (!this.disposed && epoch === this.lifecycleEpoch && file !== null) {
           if (file.snapshot === null) {
             this.legacyArchive = file.encryptedArchive;
           } else {
@@ -208,13 +219,16 @@ export struct CapsuleBackupPanel {
       }
     } catch (err) {
       CoreServices.logger.warn('CapsuleBackup', exporting ? 'export did not complete' : 'import did not complete');
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
       this.toast(exporting ? '未能导出备份，请检查存储位置。' : '未能导入备份，请检查文件后重试。');
     } finally {
-      this.busy = false;
+      if (!this.disposed && epoch === this.lifecycleEpoch) { this.busy = false; }
     }
   }
 
   private async unlockLegacy(): Promise<void> {
+    if (this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
     const context: common.Context | undefined = this.getUIContext().getHostContext();
     if (!context || this.busy || this.legacyPassword.length === 0 || this.legacyArchive.length === 0) {
       return;
@@ -224,12 +238,14 @@ export struct CapsuleBackupPanel {
     this.legacyPassword = '';
     try {
       const backup: CapsuleSnapshot = await decryptCapsuleSnapshot(this.legacyArchive, password);
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
       this.clearLegacy();
       await this.confirmRestore(context, backup);
     } catch (err) {
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
       this.toast('无法恢复旧版备份，请核对密码和文件。');
     } finally {
-      this.busy = false;
+      if (!this.disposed && epoch === this.lifecycleEpoch) { this.busy = false; }
     }
   }
 
@@ -253,6 +269,7 @@ export struct CapsuleBackupPanel {
         .borderRadius(BUTTON_COMPACT_RADIUS)
         .padding(COMPACT_INSETS)
         .accessibilityText('导出代理备份')
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => { this.pickBackup(true); })
       Button('导入', { type: ButtonType.Normal })
         .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
@@ -266,6 +283,7 @@ export struct CapsuleBackupPanel {
         .borderRadius(BUTTON_COMPACT_RADIUS)
         .padding(COMPACT_INSETS)
         .accessibilityText('导入代理备份')
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => { this.pickBackup(false); })
     }
     .width('100%')
@@ -304,6 +322,7 @@ export struct CapsuleBackupPanel {
           .height(BUTTON_PRIMARY_HEIGHT)
           .borderRadius(BUTTON_PRIMARY_RADIUS)
           .padding(PRIMARY_INSETS)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => { this.clearLegacy(); })
         Button('解锁并导入', { type: ButtonType.Normal })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
@@ -315,6 +334,7 @@ export struct CapsuleBackupPanel {
           .height(BUTTON_PRIMARY_HEIGHT)
           .borderRadius(BUTTON_PRIMARY_RADIUS)
           .padding(PRIMARY_INSETS)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => { this.unlockLegacy(); })
       }
       .justifyContent(FlexAlign.End)
@@ -348,16 +368,8 @@ export struct CapsuleBackupPanel {
           .textAlign(TextAlign.End)
           .layoutWeight(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.diagExpanded ? '收起 ▴' : '查看 ▾')
-          .fontSize(BUTTON_COMPACT)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(ProxyUiColors.primary(this.isDark))
-          .height(BUTTON_COMPACT_HEIGHT)
-          .borderRadius(BUTTON_COMPACT_RADIUS)
-          .padding(COMPACT_INSETS)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .textAlign(TextAlign.Center)
+        DropdownLabel({ isOpen: this.diagExpanded, closedLabel: '查看',
+          ink: ProxyUiColors.primary(this.isDark) })
       }
       .width('100%')
       .height(36)
@@ -365,14 +377,18 @@ export struct CapsuleBackupPanel {
       // Same 120 Hz spring recipe as the proxy tab's collapsible drawers.
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => {
-        animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
+        if (this.disposed) { return; }
+        const epoch: number = this.lifecycleEpoch;
+        animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS,
           curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+            if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
             this.diagExpanded = !this.diagExpanded;
+            if (this.diagExpanded) {
+              this.refreshDiagnostics();
+            }
           });
-        if (this.diagExpanded) {
-          this.refreshDiagnostics();
-        }
       })
+      .accessibilityText(this.diagExpanded ? '收起本地诊断日志' : '查看本地诊断日志')
 
       if (this.diagExpanded) {
         Column({ space: 6 }) {
@@ -395,6 +411,7 @@ export struct CapsuleBackupPanel {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .textAlign(TextAlign.Center)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => this.refreshDiagnostics())
             Text(this.diagCopied ? '已复制' : '复制')
               .fontSize(BUTTON_COMPACT)
@@ -409,6 +426,7 @@ export struct CapsuleBackupPanel {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .textAlign(TextAlign.Center)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => this.copyDiagnostics())
             Text('清空')
               .fontSize(BUTTON_COMPACT)
@@ -423,6 +441,7 @@ export struct CapsuleBackupPanel {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .textAlign(TextAlign.Center)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => this.clearDiagnostics())
           }
           .width('100%')
@@ -458,11 +477,8 @@ export struct CapsuleBackupPanel {
         .width('100%')
         .padding({ top: SPACE_SM })
         .alignItems(HorizontalAlign.Start)
-        .transition(TransitionEffect.OPACITY.animation({
-          duration: DRAWER_ANIM_MS,
-          curve: curves.responsiveSpringMotion(0.3, 0.9),
-          expectedFrameRateRange: FRAME_RATE_120HZ
-        }))
+        .clip(true)
+        .transition(dropdownExpandTransition())
       }
     }
     .width('100%')
@@ -503,7 +519,12 @@ export struct CapsuleBackupPanel {
         Column({ space: CARD_GAP }) {
           this.backupRow()
           if (this.legacyArchive.length > 0) {
-            this.legacyUnlock()
+            Column() {
+              this.legacyUnlock()
+            }
+            .width('100%')
+            .clip(true)
+            .transition(dropdownExpandTransition())
           }
           this.additionalSettings()
           // 本地诊断日志: collapsed by default, on-demand sanitized events.

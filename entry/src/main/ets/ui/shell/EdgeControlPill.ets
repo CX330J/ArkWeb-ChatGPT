@@ -766,14 +766,18 @@ export struct EdgeControlPill {
 
   /** Starts the 3500ms auto-collapse window after the 1st tap. */
   private scheduleAutoCollapse(): void {
+    if (this.disposed) { return; }
     this.clearAutoCollapse();
+    const epoch: number = this.lifecycleEpoch;
     this.autoCollapseTimer = setTimeout(() => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
       this.autoCollapseTimer = -1;
       this.getUIContext().animateTo({
         duration: PILL_ANIM_MS,
         curve: curves.responsiveSpringMotion(0.28, 0.90),
         expectedFrameRateRange: FRAME_RATE_120HZ
       }, () => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
         this.expanded = false;
       });
     }, AUTO_COLLAPSE_MS);
@@ -788,14 +792,18 @@ export struct EdgeControlPill {
    * the very next frame instead of waiting for the pill animation to finish.
    */
   private handleTap(): void {
+    if (this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
     if (this.expanded) {
       this.clearAutoCollapse();
       this.onOpenHub();
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
       this.getUIContext().animateTo({
         duration: PILL_ANIM_MS,
         curve: curves.responsiveSpringMotion(0.28, 0.90),
         expectedFrameRateRange: FRAME_RATE_120HZ
       }, () => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
         this.expanded = false;
       });
       return;
@@ -805,6 +813,7 @@ export struct EdgeControlPill {
       curve: curves.responsiveSpringMotion(0.28, 0.90),
       expectedFrameRateRange: FRAME_RATE_120HZ
     }, () => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
       this.expanded = true;
     });
     this.scheduleAutoCollapse();
@@ -1052,6 +1061,8 @@ export struct EdgeControlPill {
             ? Math.max(0, Math.min(travel, event.offsetX)) : Math.min(0, Math.max(-travel, event.offsetX));
         })
         .onActionEnd((event: GestureEvent) => {
+          if (this.disposed) { return; }
+          const epoch: number = this.lifecycleEpoch;
           const width: number = this.pillWidthVp > 0 ? this.pillWidthVp : PILL_WIDTH_VP;
           const baseCenterX: number = this.dragStartSide === PILL_SIDE_LEFT
             ? width / 2 : this.screenWidthVp - width / 2;
@@ -1066,6 +1077,7 @@ export struct EdgeControlPill {
             curve: curves.responsiveSpringMotion(),
             expectedFrameRateRange: FRAME_RATE_120HZ
           }, () => {
+            if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
             this.dockSide = nextSide;
             this.dragging = false;
             this.dragDxVp = 0;

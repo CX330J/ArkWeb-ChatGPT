@@ -26,6 +26,8 @@ import {
   ScreenedNodeBrief
 } from '../proxy/ProxyUiModels';
 import {
+  DROPDOWN_SLIDE_Y_VP,
+  dropdownAnimation,
   SPACE_LG,
   CARD_GAP,
   SEGMENT_BAR_HEIGHT,
@@ -180,6 +182,10 @@ export struct AdvancedProxyTabView {
               })
             }
             .width('100%')
+
+            .opacity(this.subTab === AdvancedSubTab.CHAINED ? 1 : 0)
+            .translate({ y: this.subTab === AdvancedSubTab.CHAINED ? 0 : DROPDOWN_SLIDE_Y_VP })
+            .animation(dropdownAnimation())
             .visibility(this.subTab === AdvancedSubTab.CHAINED
               ? Visibility.Visible : Visibility.None)
             .hitTestBehavior(this.subTab === AdvancedSubTab.CHAINED
@@ -234,6 +240,10 @@ export struct AdvancedProxyTabView {
               })
             }
             .width('100%')
+
+            .opacity(this.subTab === AdvancedSubTab.SMART_FILTER ? 1 : 0)
+            .translate({ y: this.subTab === AdvancedSubTab.SMART_FILTER ? 0 : DROPDOWN_SLIDE_Y_VP })
+            .animation(dropdownAnimation())
             .visibility(this.subTab === AdvancedSubTab.SMART_FILTER
               ? Visibility.Visible : Visibility.None)
             .hitTestBehavior(this.subTab === AdvancedSubTab.SMART_FILTER
@@ -241,6 +251,7 @@ export struct AdvancedProxyTabView {
           }
           .width('100%')
           .alignContent(Alignment.TopStart)
+          .clip(true)
 
           Blank().height(24)
         }

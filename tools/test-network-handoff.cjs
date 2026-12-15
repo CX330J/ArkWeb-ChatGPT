@@ -51,6 +51,7 @@ class ProxyConfig {
 }
 let ingressConfig;
 const kit = {
+  '@kit.ArkUI': {}, '@kit.ArkGraphics2D': {},
   '@kit.ArkWeb': { webview: { ProxyConfig, ProxyController: {
     applyProxyOverride(config, callback) { applied++; ingressConfig = config; callback(); }
   } } },

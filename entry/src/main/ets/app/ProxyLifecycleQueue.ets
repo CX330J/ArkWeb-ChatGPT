@@ -15,9 +15,8 @@
  *    intent that already has a newer same-lane successor is never executed;
  *  - every intent carries a monotonic sequence number; `isSuperseded(seq)`
  *    lets callers suppress stale failure toasts once a newer intent exists;
- *  - before executing, the queue cooperatively waits (bounded, short polls)
- *    for ProxyManager to release `busy`, and a transition the manager still
- *    refuses as BUSY is retried once after a short delay.
+ *  - by default, the queue waits for manager idle and retries BUSY once.
+ *    Chain saves wait after persistence so only the apply step is retried.
  *
  * Pure ArkTS: no Kit imports, no native modules — the local Hypium suite
  * exercises the exact production scheduling rules.
@@ -352,14 +351,19 @@ export class ProxyLifecycleQueue {
   }
 
   /**
-   * Run one intent after a bounded cooperative wait for ProxyManager idle.
-   * A BUSY refusal is retried once (never immediately surfaced as a failure).
+   * Preserve same-lane coalescing even for a persist-first chain save.
    */
   private async executeWithCooperativeRetry(
     entry: QueuedProxyTransition): Promise<ProxyTransitionResult> {
     let retries: number = 0;
     while (true) {
-      await this.waitForManagerIdle();
+      // Chain saves own one bounded post-persist wait. Replaying the whole
+      // executor would rewrite the vault and preferences on a busy refusal.
+      if (entry.lane === PROXY_LANE_CHAIN) {
+        await Promise.resolve();
+      } else {
+        await this.waitForManagerIdle();
+      }
       if (this.disposed) {
         return proxyTransitionSuperseded();
       }
@@ -376,7 +380,7 @@ export class ProxyLifecycleQueue {
       } catch (err) {
         result = proxyTransitionFailed(transitionErrorText(err));
       }
-      if (result.outcome !== ProxyTransitionOutcome.BUSY) {
+      if (entry.lane === PROXY_LANE_CHAIN || result.outcome !== ProxyTransitionOutcome.BUSY) {
         return result;
       }
       if (retries >= this.maxBusyRetries || this.disposed ||

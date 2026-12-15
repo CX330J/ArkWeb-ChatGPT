@@ -41,6 +41,8 @@ import {
   isSubscriptionEnabledInPool
 } from './SubscriptionSheetLogic';
 import {
+  DROPDOWN_ANIM_MS,
+  dropdownExpandTransition,
   SPACE_SM,
   SPACE_MD,
   SPACE_LG,
@@ -67,7 +69,7 @@ import {
   WEIGHT_BOLD
 } from '../theme/DesignTokens';
 import { redactSensitiveText } from '../../core/logging/SafeLogger';
-import { animateAt120Hz, DisplaySync120HzBooster, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import { animateAt120Hz, DisplaySync120HzBooster } from '../../core/performance/FrameRateHelper';
 
 /** Source kind chosen for the add form. */
 enum AddSourceKind {
@@ -630,11 +632,8 @@ export struct SubscriptionSheet {
       .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
       .justifyContent(FlexAlign.Center)
       .alignItems(VerticalAlign.Center)
-      .transition(TransitionEffect.OPACITY.animation({
-        duration: PILL_ANIM_MS,
-        curve: curves.responsiveSpringMotion(0.3, 0.9),
-        expectedFrameRateRange: FRAME_RATE_120HZ
-      }))
+      .clip(true)
+      .transition(dropdownExpandTransition())
       .accessibilityText('正在更新订阅 ' + record.name)
     } else {
       Text('更新')
@@ -652,11 +651,8 @@ export struct SubscriptionSheet {
         .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .enabled(!this.submitting)
-        .transition(TransitionEffect.OPACITY.animation({
-          duration: PILL_ANIM_MS,
-          curve: curves.responsiveSpringMotion(0.3, 0.9),
-          expectedFrameRateRange: FRAME_RATE_120HZ
-        }))
+        .clip(true)
+        .transition(dropdownExpandTransition())
         .accessibilityText('更新订阅 ' + record.name)
         .onClick(() => this.beginRefresh(record))
     }
@@ -923,7 +919,9 @@ export struct SubscriptionSheet {
                 const nextSource: AddSourceKind = value === AddSourceKind.PASTE
                   ? AddSourceKind.PASTE : AddSourceKind.URL;
                 if (this.addSource !== nextSource) {
-                  this.addSource = nextSource;
+                  this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
+                    this.addSource = nextSource;
+                  });
                 }
                 this.setErrorText('');
               }
@@ -965,6 +963,8 @@ export struct SubscriptionSheet {
                     this.inputUrl = value;
                   }
                 })
+                .clip(true)
+                .transition(dropdownExpandTransition())
             } else {
               TextArea({ placeholder: '粘贴 Clash YAML / Base64 / 节点 URI', text: this.inputPaste })
                 .fontSize(BODY)
@@ -983,6 +983,8 @@ export struct SubscriptionSheet {
                     this.inputPaste = value;
                   }
                 })
+                .clip(true)
+                .transition(dropdownExpandTransition())
             }
 
             if (this.errorText.length > 0) {
@@ -1002,6 +1004,8 @@ export struct SubscriptionSheet {
               }
               .width('100%')
               .justifyContent(FlexAlign.Center)
+              .clip(true)
+              .transition(dropdownExpandTransition())
             }
 
             PrimaryButton({

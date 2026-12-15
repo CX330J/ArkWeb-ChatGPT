@@ -356,25 +356,6 @@ export function resolveManualDirectDisable(state: ProxyRuntimeState,
 }
 
 /**
- * P2-21: `ProxyManager.setMode()` is void, so the coordinator must infer
- * whether the requested mode really took effect:
- *  - the same mode is a no-op success (setMode() returns before its busy check);
- *  - a busy rejection leaves the old live mode untouched;
- *  - a failed internal restart REVERTS the mode, and a runtime that left
- *    RUNNING is the observable signal.
- */
-export function modeSwitchApplied(previousMode: ProxyMode, nextMode: ProxyMode,
-  busyBefore: boolean, wasRunning: boolean, stateAfter: ProxyRuntimeState): boolean {
-  if (previousMode === nextMode) {
-    return true;
-  }
-  if (busyBefore) {
-    return false;
-  }
-  return !wasRunning || stateAfter === ProxyRuntimeState.RUNNING;
-}
-
-/**
  * P2-21: honest save toast. The config IS persisted either way; only the live
  * kernel switch/restart may have been refused (busy) or failed.
  */
@@ -383,7 +364,7 @@ export function formatConfigSavedToast(label: string, modeApplied: boolean,
   if (modeApplied && restarted) {
     return label + '已保存';
   }
-  return label + '已保存，但内核切换/重启未完成（请稍后重试）';
+  return label + '已保存，尚未应用到代理，请稍后重试';
 }
 
 /** P2-21: honest subscription-activation toast (the switch itself persisted). */

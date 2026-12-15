@@ -8,6 +8,7 @@
  * advanced tab implementations (Worker 8) — it never imports them.
  */
 import { curves } from '@kit.ArkUI';
+import { DropdownChevron } from '../proxy/ProxyUiWidgets';
 import { MobileUsFingerprint, MuseAccountProfile, SecChBrandVersion } from '../../contracts/ProfileContracts';
 import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 import {
@@ -36,6 +37,8 @@ import {
   readableForegroundOn
 } from '../proxy/ProxyUiModels';
 import {
+  DROPDOWN_ANIM_MS,
+  dropdownExpandTransition,
   Palette,
   getPalette,
   SPACE_XS,
@@ -332,10 +335,20 @@ export struct ControlHubSheet {
   @BuilderParam proxyTabBuilder: () => void = this.emptySlot;
   @BuilderParam advancedTabBuilder: () => void = this.emptySlot;
 
+  private disposed: boolean = false;
+  private lifecycleEpoch: number = 0;
+
   aboutToAppear(): void {
+    this.disposed = false;
+    this.lifecycleEpoch++;
     // Cold open: only the initially selected tab is built now; the other two
     // mount lazily on their first visit (P2-7).
     this.markTabVisited(this.currentTab);
+  }
+
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.lifecycleEpoch++;
   }
 
   /** @Watch: the first visit to a tab mounts its body; it then stays mounted. */
@@ -354,7 +367,19 @@ export struct ControlHubSheet {
   }
 
   private setUpdateDrawerOpen(open: boolean): void {
-    if (this.updateDrawerOpen !== open) { this.updateDrawerOpen = open; }
+    if (this.updateDrawerOpen !== open) {
+      this.animateDrawer(open);
+    }
+  }
+
+  private animateDrawer(open: boolean): void {
+    if (this.disposed) { return; }
+    const epoch: number = this.lifecycleEpoch;
+    animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
+        this.updateDrawerOpen = open;
+      });
   }
 
   private palette(): Palette {
@@ -593,7 +618,7 @@ export struct ControlHubSheet {
     return release.htmlUrl.length > 0 ? release.htmlUrl : release.hapDownloadUrl;
   }
 
-  /** One crisp collapsed row: `发现新版本 vX · 查看更新内容 ›`. */
+  /** One crisp collapsed row: `发现新版本 vX · 查看更新内容`. */
   @Builder
   private updateBanner(tagName: string, ink: string, surface: string) {
     Row() {
@@ -601,7 +626,7 @@ export struct ControlHubSheet {
         .width(6)
         .height(6)
         .fill(ink)
-      Text('发现新版本 ' + tagName + ' · 查看更新内容 ›')
+      Text('发现新版本 ' + tagName + ' · 查看更新内容')
         .fontSize(BUTTON_COMPACT)
         .fontWeight(WEIGHT_MEDIUM)
         .fontColor(ink)
@@ -609,6 +634,7 @@ export struct ControlHubSheet {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
         .margin({ left: SPACE_SM })
+      DropdownChevron({ isOpen: this.updateDrawerOpen, ink: ink })
     }
     .width('100%')
     .height(BUTTON_COMPACT_HEIGHT)
@@ -1014,6 +1040,8 @@ export struct ControlHubSheet {
               ? this.updateAccentInk() : this.palette().textTertiary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+          DropdownChevron({ isOpen: this.updateDrawerOpen, ink: this.palette().textSecondary })
         }
         .height(24)
         .constraintSize({ maxWidth: '28%' })
@@ -1026,7 +1054,7 @@ export struct ControlHubSheet {
         .onClick(() => {
           this.setUpdateDrawerOpen(!this.updateDrawerOpen);
         })
-        .accessibilityText(shouldShowUpdateBadge(this.updateState)
+        .accessibilityText(this.updateDrawerOpen ? '收起更新面板' : shouldShowUpdateBadge(this.updateState)
           ? '有新版本 ' + this.updateTagName() + '，查看更新'
           : '当前版本 ' + this.updateState.currentVersion + '，检查更新')
 
@@ -1062,6 +1090,8 @@ export struct ControlHubSheet {
         }
         .width('100%')
         .padding({ left: SPACE_LG, right: SPACE_LG, top: 2, bottom: 6 })
+        .clip(true)
+        .transition(dropdownExpandTransition())
       } else if (shouldShowUpdateBadge(this.updateState)) {
         Column() {
           this.updateBanner(this.updateTagName(), this.updateAccentInk(),
@@ -1069,6 +1099,8 @@ export struct ControlHubSheet {
         }
         .width('100%')
         .padding({ left: SPACE_LG, right: SPACE_LG, top: 2, bottom: 6 })
+        .clip(true)
+        .transition(dropdownExpandTransition())
       }
 
       // ===== 3. Inset live proxy bar (soft card, no harsh full-width band) =====

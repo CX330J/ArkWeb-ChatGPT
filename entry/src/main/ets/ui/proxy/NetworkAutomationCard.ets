@@ -28,6 +28,7 @@ import {
   readableForegroundOn
 } from './ProxyUiModels';
 import {
+  DropdownLabel,
   SegmentedBar,
   SegmentOption,
   ToggleRow,
@@ -37,6 +38,8 @@ import {
   touchBandOffsetY
 } from './ProxyUiWidgets';
 import {
+  DROPDOWN_ANIM_MS,
+  dropdownExpandTransition,
   SPACE_XS,
   SPACE_MD,
   CARD_RADIUS,
@@ -64,7 +67,7 @@ import {
   WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
-import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 
 /** The four automation actions as compact single-row segments. */
 const ACTION_SEGMENTS: Array<SegmentOption> = [
@@ -81,10 +84,6 @@ const MATCH_SEGMENTS: Array<SegmentOption> = [
   new SegmentOption('contains', '包含'),
   new SegmentOption('wildcard', '通配符')
 ];
-
-/** 120 Hz interpolation windows for the drawer and the inline form. */
-const DRAWER_ANIM_MS: number = 180;
-const FORM_ANIM_MS: number = 160;
 
 /** Crisp, everyday action labels for chips and badges. */
 function autoActionLabel(action: UiNetworkAutoAction): string {
@@ -321,7 +320,7 @@ export struct NetworkAutomationCard {
     this.setFormAction('disable_proxy');
     this.setFormNote('');
     this.setFormError('');
-    this.animateGuarded(FORM_ANIM_MS, (): void => {
+    this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
       this.setFormVisible(true);
       this.setExpanded(true);
     });
@@ -337,7 +336,7 @@ export struct NetworkAutomationCard {
     this.setFormAction(rule.action);
     this.setFormNote(rule.note);
     this.setFormError('');
-    this.animateGuarded(FORM_ANIM_MS, (): void => {
+    this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
       this.setFormVisible(true);
       this.setExpanded(true);
     });
@@ -382,7 +381,7 @@ export struct NetworkAutomationCard {
     if (this.disposed) {
       return;
     }
-    this.animateGuarded(FORM_ANIM_MS, (): void => {
+    this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
       this.setFormVisible(false);
       this.setEditingRuleId('');
       this.setFormPattern('');
@@ -636,11 +635,8 @@ export struct NetworkAutomationCard {
     .padding(CARD_PADDING)
     .borderRadius(CONTROL_RADIUS)
     .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-    .transition(TransitionEffect.OPACITY.animation({
-      duration: FORM_ANIM_MS,
-      curve: curves.responsiveSpringMotion(0.3, 0.9),
-      expectedFrameRateRange: FRAME_RATE_120HZ
-    }))
+    .clip(true)
+    .transition(dropdownExpandTransition())
   }
 
   build() {
@@ -695,16 +691,10 @@ export struct NetworkAutomationCard {
             this.onMasterToggle(on);
           })
 
-        Text(this.expanded ? '收起 ▴' : '规则 ▾')
-          .fontSize(BUTTON_COMPACT)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(ProxyUiColors.primary(this.darkMode))
-          .maxLines(1)
-          .height(BUTTON_COMPACT_HEIGHT)
-          .borderRadius(BUTTON_COMPACT_RADIUS)
-          .padding(COMPACT_INSETS)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .textAlign(TextAlign.Center)
+        Row() {
+          DropdownLabel({ isOpen: this.expanded, closedLabel: '规则',
+            ink: ProxyUiColors.primary(this.darkMode) })
+        }
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           // The chevron visual is compact; its tap band reaches 36vp.
           .responseRegion({
@@ -718,7 +708,7 @@ export struct NetworkAutomationCard {
               return;
             }
             const next: boolean = !this.expanded;
-            this.animateGuarded(DRAWER_ANIM_MS, (): void => {
+            this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
               this.setExpanded(next);
             });
           })
@@ -935,6 +925,8 @@ export struct NetworkAutomationCard {
                 + rule.matchMode + '_' + rule.action + '_' + (rule.enabled ? '1' : '0'))
             }
             .width('100%')
+            .clip(true)
+            .transition(dropdownExpandTransition())
           } else {
             Text('暂无 Wi-Fi 规则')
               .fontSize(CAPTION)
@@ -975,11 +967,8 @@ export struct NetworkAutomationCard {
         .width('100%')
         .padding({ top: 8 })
         .alignItems(HorizontalAlign.Start)
-        .transition(TransitionEffect.OPACITY.animation({
-          duration: DRAWER_ANIM_MS,
-          curve: curves.responsiveSpringMotion(0.3, 0.9),
-          expectedFrameRateRange: FRAME_RATE_120HZ
-        }))
+        .clip(true)
+        .transition(dropdownExpandTransition())
       }
     }
     .width('100%')

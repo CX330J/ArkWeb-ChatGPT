@@ -52,6 +52,7 @@ const MemoryLevel = {
 
 const origLoad = Module._load;
 Module._load = function (name, parent, main) {
+  if (name === '@kit.ArkUI' || name === '@kit.ArkGraphics2D') return {};
   if (name === '@kit.CoreFileKit') return { fileIo: fakeFileIo };
   if (name === '@kit.AbilityKit') return { AbilityConstant: { MemoryLevel } };
   return origLoad.call(this, name, parent, main);

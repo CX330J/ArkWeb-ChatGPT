@@ -141,10 +141,11 @@ test('NodeExplorerView guards timers/animations and tears down caches determinis
   assert.match(anim, /curves\.responsiveSpringMotion\(0\.3, 0\.9\)/);
   assert.match(anim, /this\.disposed \|\| epoch !== this\.lifecycleEpoch/);
   // Drawer expand/collapse keeps the 120 Hz spring recipe used by 自动优选巡检.
-  assert.match(nodeExplorer, /this\.animateGuarded\(DRAWER_ANIM_MS/);
-  assert.match(nodeExplorer, /expectedFrameRateRange: FRAME_RATE_120HZ/);
+  assert.match(nodeExplorer, /this\.animateGuarded\(DROPDOWN_ANIM_MS/);
+  assert.match(nodeExplorer, /\.transition\(dropdownExpandTransition\(\)\)/);
+  assert.match(read('ui/theme/DesignTokens.ets'), /expectedFrameRateRange: FRAME_RATE_120HZ/);
   assert.match(automationCard, /curves\.responsiveSpringMotion\(0\.3, 0\.9\)/);
-  assert.match(proxyTab, /animateAt120Hz\(this\.getUIContext\(\), DRAWER_ANIM_MS,\s*curves\.responsiveSpringMotion\(0\.3, 0\.9\)/);
+  assert.match(proxyTab, /animateAt120Hz\(this\.getUIContext\(\), DROPDOWN_ANIM_MS,\s*curves\.responsiveSpringMotion\(0\.3, 0\.9\)/);
 });
 
 test('NodeExplorerView preserves accessibility labels and actions', () => {
@@ -255,7 +256,7 @@ test('FingerprintDetailSheet equality-guards @State writes and save errors', () 
 test('FingerprintDetailSheet guards animations and disclosure lifecycle', () => {
   assert.equal(countMatches(fingerprintSheet, /animateAt120Hz\(/g), 1);
   assert.match(fingerprintSheet, /this\.animateGuarded\(CHIP_ANIM_MS/g);
-  assert.match(fingerprintSheet, /this\.animateGuarded\(DRAWER_ANIM_MS/g);
+  assert.match(fingerprintSheet, /this\.animateGuarded\(DROPDOWN_ANIM_MS/g);
   const anim = methodBody(fingerprintSheet, 'private animateGuarded(', 'syncFromProfile(): void {');
   assert.match(anim, /curves\.responsiveSpringMotion\(0\.3, 0\.9\)/);
   assert.match(anim, /this\.disposed \|\| epoch !== this\.lifecycleEpoch/);
@@ -291,7 +292,8 @@ test('SubscriptionSheet guards async submit, timers, animations and mirrored sta
   const anim = methodBody(subscriptionSheet, 'private animateGuarded(', 'private onActiveSubscriptionChanged(');
   assert.match(anim, /curves\.responsiveSpringMotion\(0\.3, 0\.9\)/);
   assert.match(anim, /this\.disposed \|\| epoch !== this\.lifecycleEpoch/);
-  assert.equal(countMatches(subscriptionSheet, /this\.animateGuarded\(/g), 3);
+  assert.equal(countMatches(subscriptionSheet, /this\.animateGuarded\(PILL_ANIM_MS/g), 3);
+  assert.match(subscriptionSheet, /this\.animateGuarded\(DROPDOWN_ANIM_MS,[\s\S]*?this\.addSource = nextSource/);
 
   const disappear = methodBody(subscriptionSheet, 'aboutToDisappear(): void {', 'private clearOptimisticTimer(');
   assert.match(disappear, /this\.disposed = true;/);

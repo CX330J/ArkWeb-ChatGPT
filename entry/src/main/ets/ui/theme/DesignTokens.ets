@@ -6,6 +6,8 @@
  * generous touch targets. Pure helpers only (no UI state) so unit tests and
  * sibling workers can import them without pulling in components.
  */
+import { curves } from '@kit.ArkUI';
+import { FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import { ProxyRuntimeState } from '../../contracts/ProxyContracts';
 
 /** Complete light/dark palette for all Muse shell surfaces. */
@@ -96,6 +98,24 @@ export const RADIUS_SM: number = 8;
 export const RADIUS_MD: number = 12;
 export const RADIUS_LG: number = 16;
 export const RADIUS_PILL: number = 999;
+
+/** Shared timing for drawer layout, content and the disclosure arrow. */
+export const DROPDOWN_ANIM_MS: number = 180;
+export const DROPDOWN_SLIDE_Y_VP: number = -8;
+
+export function dropdownAnimation(): AnimateParam {
+  const options: AnimateParam = {
+    duration: DROPDOWN_ANIM_MS,
+    curve: curves.responsiveSpringMotion(0.3, 0.9),
+    expectedFrameRateRange: FRAME_RATE_120HZ
+  };
+  return options;
+}
+
+export function dropdownExpandTransition(): TransitionEffect {
+  return TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: DROPDOWN_SLIDE_Y_VP }))
+    .animation(dropdownAnimation());
+}
 
 /** Unified HarmonyOS 7 card radius (vp) shared by all three tabs. */
 export const CARD_RADIUS: number = 14;
