@@ -4,7 +4,7 @@
  * Pipeline (mirrors the vetted ArkWeb-ChatGPT implementation, generalized):
  *  1. HTTP GET the subscription (User-Agent: clash-verge/v2.0.0,
  *     usingProxy: false — never route subscription fetches through ourselves).
- *  2. Hand the raw body to MihomoCore.normalizeSubscription, which accepts
+ *  2. Hand the raw body to MihomoCore.normalizeSubscriptionAsync, which accepts
  *     YAML, Base64 and V2Ray URI lists and returns mihomo YAML. Its response
  *     may list `proxy-providers` URLs that must be fetched separately —
  *     2-pass: fetch those, feed them back in, get the final YAML.
@@ -317,7 +317,7 @@ function emptyResult(): SubscriptionParseResult {
 // ---------------------------------------------------------------------------
 // Pure-TS subscription normalization fallback
 //
-// The native Go normalizer (MihomoCore.normalizeSubscription) is the primary
+// The native Go normalizer (MihomoCore.normalizeSubscriptionAsync) is the primary
 // path, but it is unavailable when libmihomo.so failed to load (x86_64
 // emulator, stripped HAP, temporary NAPI fault). This fallback keeps standard
 // Clash subscriptions importable in that state:
@@ -1710,6 +1710,15 @@ export class SubscriptionLoader {
     return SubscriptionLoader.normalizeAndParse(text);
   }
 
+  private static async normalize(input: NormalizeInput): Promise<NormalizeResult> {
+    const payload: string = JSON.stringify(input);
+    // Some local tests replace the entire facade with a sync-only mock.
+    const output: string = typeof MihomoCore.normalizeSubscriptionAsync === 'function'
+      ? await MihomoCore.normalizeSubscriptionAsync(payload)
+      : MihomoCore.normalizeSubscription(payload);
+    return JSON.parse(output);
+  }
+
   /** Shared normalize (incl. proxy-providers 2-pass) + parse pipeline. */
   private static async normalizeAndParse(body: string): Promise<SubscriptionParseResult> {
     const failed: SubscriptionParseResult = emptyResult();
@@ -1724,8 +1733,7 @@ export class SubscriptionLoader {
     const input: NormalizeInput = { body: body, providers: [] };
     let providerBytes: number = 0;
     try {
-      let normalized: NormalizeResult =
-        JSON.parse(MihomoCore.normalizeSubscription(JSON.stringify(input))) as NormalizeResult;
+      let normalized: NormalizeResult = await SubscriptionLoader.normalize(input);
       if (normalized === undefined || normalized === null) {
         nativeError = 'normalizer returned empty result';
       } else if (!normalized.ok) {
@@ -1767,8 +1775,7 @@ export class SubscriptionLoader {
           });
         }
         if (input.providers.length > 0) {
-          normalized =
-            JSON.parse(MihomoCore.normalizeSubscription(JSON.stringify(input))) as NormalizeResult;
+          normalized = await SubscriptionLoader.normalize(input);
           if (!normalized.ok || normalized.yaml.length === 0 || normalized.providers.length > 0) {
             failed.error = normalized.error !== undefined ? normalized.error : 'proxy-providers incomplete';
             return failed;

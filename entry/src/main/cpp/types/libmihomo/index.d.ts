@@ -48,12 +48,17 @@ export interface MihomoNativeApi {
   loadCoreAsync(bundleCodeDir: string, safeDir: string): Promise<CoreLoadResult>;
   /** Parse config and start listening on a worker pool; resolves on the JS thread. */
   coreStart(configPath: string): Promise<CoreOpResult>;
+  /** Invalidate only the pending start without waiting for its worker. */
+  coreCancelStart(): CoreOpResult;
   /** Stop listening. Safe to call while a start is pending (requests cancellation). */
   coreStop(): CoreOpResult;
+  coreStopAsync(): Promise<CoreOpResult>;
   /** Query runtime status. */
   coreStatus(): CoreStatusResult;
+  coreStatusAsync(): Promise<CoreStatusResult>;
   /** Normalize a subscription payload into mihomo provider JSON. */
   normalizeSubscription(input: string): string;
+  normalizeSubscriptionAsync(inputJson: string): Promise<string>;
 }
 
 declare const mihomoNative: MihomoNativeApi;

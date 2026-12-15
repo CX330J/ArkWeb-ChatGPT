@@ -62,11 +62,12 @@ export class MihomoCore {
    */
   private static inFlight: Promise<CoreLoadResult> | null = null;
   /**
-   * Rapid stop() -> start() serialization tail. `start()` calls run strictly
-   * one after another (a queued start waits for the previous native start to
-   * settle) so two kernel boots can never overlap.
+   * Serialize starts until settlement or cancellation. The native generation
+   * owns cleanup of abandoned workers and prevents overlapping kernel boots.
    */
   private static startTail: Promise<void> = Promise.resolve();
+  /** Only the current owner of startTail can install or clear this resolver. */
+  private static abortStart: (() => void) | null = null;
   /**
    * Monotonic stop epoch. A `stop()` issued while a start is queued (or
    * between its port-conflict retries) increments this, and the start aborts
@@ -80,6 +81,13 @@ export class MihomoCore {
   /** Normalize a subscription payload (YAML / Base64 / URI list) into mihomo YAML. */
   static normalizeSubscription(input: string): string {
     return mihomoNative.normalizeSubscription(input);
+  }
+
+  static async normalizeSubscriptionAsync(inputJson: string): Promise<string> {
+    if (mihomoNative && typeof mihomoNative.normalizeSubscriptionAsync === 'function') {
+      return await mihomoNative.normalizeSubscriptionAsync(inputJson);
+    }
+    return MihomoCore.normalizeSubscription(inputJson);
   }
 
   /**
@@ -200,75 +208,104 @@ export class MihomoCore {
     // The tail only ever exposes resolved gates, so a failed start can never
     // poison the next caller's `await previous`.
     MihomoCore.startTail = previous.then((): Promise<void> => gate);
-    let stopEpoch: number = MihomoCore.stopEpoch;
+    const stopEpoch: number = MihomoCore.stopEpoch;
     try {
       await previous;
       if (stopEpoch !== MihomoCore.stopEpoch) {
         return MihomoCore.canceledResult();
       }
-      await MihomoCore.awaitPortReleaseGrace();
-      if (stopEpoch !== MihomoCore.stopEpoch) {
-        return MihomoCore.canceledResult();
-      }
-      let result: CoreOpResult = await MihomoCore.invokeStart(configPath);
-      if (result.ok && stopEpoch !== MihomoCore.stopEpoch) {
-        // An external stop landed while the native start was running and the
-        // kernel still came up: tear it back down instead of reporting a
-        // zombie success to a caller that already moved on. This cleanup is
-        // OURS — it must not bump the external stop epoch (see cleanupStop).
-        MihomoCore.cleanupStop();
-        return MihomoCore.canceledResult();
-      }
-      let retries: number = 0;
-      while (!result.ok &&
-        shouldRetryKernelStart(MihomoCore.resultError(result), retries)) {
-        if (stopEpoch !== MihomoCore.stopEpoch) {
-          return MihomoCore.canceledResult();
-        }
-        retries++;
-        // Clean teardown before the retry: the half-started kernel (or the
-        // previous instance) must release the mixed/controller ports. This
-        // stop belongs to THIS start, so it deliberately does not advance the
-        // external stop epoch: a newer start queued after the last real
-        // stop() must still be allowed to boot once this one drains.
-        MihomoCore.cleanupStop();
-        await MihomoCore.sleep(KERNEL_START_RETRY_DELAY_MS);
-        if (stopEpoch !== MihomoCore.stopEpoch) {
-          return MihomoCore.canceledResult();
-        }
-        result = await MihomoCore.invokeStart(configPath);
-        if (result.ok && stopEpoch !== MihomoCore.stopEpoch) {
-          MihomoCore.cleanupStop();
-          return MihomoCore.canceledResult();
-        }
-      }
-      return result;
+      const canceled: Promise<CoreOpResult> = new Promise<CoreOpResult>(
+        (resolve: (value: CoreOpResult) => void): void => {
+          MihomoCore.abortStart = (): void => resolve(MihomoCore.canceledResult());
+        });
+      // Cover grace, native init AND retry cleanup. Never stop from a late
+      // completion: a replacement kernel may already own the native singleton.
+      const result: CoreOpResult = await Promise.race([
+        MihomoCore.startWithRetry(configPath, stopEpoch), canceled
+      ]);
+      return stopEpoch === MihomoCore.stopEpoch ? result : MihomoCore.canceledResult();
     } finally {
+      MihomoCore.abortStart = null;
       releaseGate();
+    }
+  }
+
+  private static async startWithRetry(configPath: string, stopEpoch: number): Promise<CoreOpResult> {
+    await MihomoCore.awaitPortReleaseGrace();
+    let retries: number = 0;
+    while (stopEpoch === MihomoCore.stopEpoch) {
+      const result: CoreOpResult = await MihomoCore.invokeStart(configPath);
+      if (stopEpoch !== MihomoCore.stopEpoch) {
+        break;
+      }
+      if (result.ok || !shouldRetryKernelStart(MihomoCore.resultError(result), retries)) {
+        return result;
+      }
+      retries++;
+      // This cleanup belongs to the retry. Keep queued starts in the same epoch.
+      MihomoCore.lastStopAtMs = Date.now();
+      await MihomoCore.invokeStopAsync();
+      if (stopEpoch !== MihomoCore.stopEpoch) {
+        break;
+      }
+      await MihomoCore.sleep(KERNEL_START_RETRY_DELAY_MS);
+    }
+    return MihomoCore.canceledResult();
+  }
+
+  private static invalidateStarts(): void {
+    MihomoCore.stopEpoch++;
+    MihomoCore.lastStopAtMs = Date.now();
+    const abort: (() => void) | null = MihomoCore.abortStart;
+    if (abort !== null) {
+      abort();
+    }
+  }
+
+  /** Release the JS gate even if the native cancel binding is absent or fails. */
+  static cancelStart(): CoreOpResult {
+    const pending: boolean = MihomoCore.abortStart !== null;
+    MihomoCore.invalidateStarts();
+    try {
+      if (MihomoCore.testHooks === null && mihomoNative && typeof mihomoNative.coreCancelStart === 'function') {
+        return mihomoNative.coreCancelStart();
+      }
+      if (pending && (MihomoCore.testHooks !== null || (mihomoNative && typeof mihomoNative.coreStop === 'function'))) {
+        return MihomoCore.invokeStop();
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: 'NAPI exception: ' + MihomoCore.errText(err) };
     }
   }
 
   /** Stop listening. Safe to call repeatedly or while a start is pending. */
   static stop(): CoreOpResult {
-    // Invalidate every queued / retrying start BEFORE the native call: even a
-    // throwing stop must prevent a subsequent zombie boot.
-    MihomoCore.stopEpoch++;
-    MihomoCore.lastStopAtMs = Date.now();
+    MihomoCore.invalidateStarts();
     return MihomoCore.invokeStop();
   }
 
-  /**
-   * Cleanup stop OWNED by an in-flight `start()` (port-conflict retry or
-   * zombie teardown). It refreshes the socket-release grace exactly like a
-   * public stop, but does NOT bump the external stop epoch: this is not a
-   * caller cancellation, so a newer start that was queued after the last real
-   * `stop()` must still boot. Bumping the epoch here used to cancel that
-   * newer start (`start canceled by stop`), which made the first retry after
-   * a timed-out boot fail deterministically.
-   */
-  private static cleanupStop(): CoreOpResult {
-    MihomoCore.lastStopAtMs = Date.now();
-    return MihomoCore.invokeStop();
+  static async stopAsync(): Promise<CoreOpResult> {
+    if (!MihomoCore.hasAsyncStop()) {
+      return MihomoCore.stop();
+    }
+    MihomoCore.invalidateStarts();
+    return MihomoCore.invokeStopAsync();
+  }
+
+  private static hasAsyncStop(): boolean {
+    return MihomoCore.testHooks === null && !!mihomoNative && typeof mihomoNative.coreStopAsync === 'function';
+  }
+
+  private static async invokeStopAsync(): Promise<CoreOpResult> {
+    if (!MihomoCore.hasAsyncStop()) {
+      return MihomoCore.invokeStop();
+    }
+    try {
+      return await mihomoNative.coreStopAsync();
+    } catch (err) {
+      return { ok: false, error: 'NAPI exception: ' + MihomoCore.errText(err) };
+    }
   }
 
   /** One native stop call with in-band error mapping (never throws). */
@@ -372,6 +409,17 @@ export class MihomoCore {
         error: 'NAPI exception: ' + MihomoCore.errText(err)
       };
       return failResult;
+    }
+  }
+
+  static async statusAsync(): Promise<CoreStatusResult> {
+    try {
+      if (mihomoNative && typeof mihomoNative.coreStatusAsync === 'function') {
+        return await mihomoNative.coreStatusAsync();
+      }
+      return MihomoCore.status();
+    } catch (err) {
+      return { ok: false, error: 'NAPI exception: ' + MihomoCore.errText(err) };
     }
   }
 
