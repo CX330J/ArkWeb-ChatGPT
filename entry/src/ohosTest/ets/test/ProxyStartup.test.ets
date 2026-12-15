@@ -1,7 +1,8 @@
 import { abilityDelegatorRegistry } from '@kit.TestKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { describe, it, expect } from '@ohos/hypium';
-import { MihomoCore, CoreOpResult } from '../../../main/ets/mihomo/MihomoCore';
+import { MihomoCore } from '../../../main/ets/proxy/core/MihomoCore';
+import { CoreOpResult } from 'libmihomo.so';
 
 // Run with tools/mihomo/slow-rule-server.py and hdc rport tcp:18080 tcp:18080.
 // The eight-second rule response deliberately exceeds the UI watchdog threshold.
