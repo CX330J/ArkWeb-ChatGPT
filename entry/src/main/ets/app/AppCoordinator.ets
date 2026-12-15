@@ -1220,6 +1220,8 @@ export class AppCoordinator {
   private batchTestStatusText: string = '';
 
   private automationConfig: NetworkAutomationConfig = createDefaultAutomationConfig();
+  private automationDraft: UiNetworkAutomationState | null = null;
+  private automationSaveRevision: number = 0;
   private automationState: UiNetworkAutomationState =
     mapAutomationConfig(createDefaultAutomationConfig(), null);
   private networkEnv: UiNetworkEnv = buildOfflineEnv();
@@ -2098,15 +2100,9 @@ export class AppCoordinator {
       const manualOverrideActive: boolean = liveDecision !== null &&
         liveDecision.suppressedByManualOverride &&
         liveDecision.networkKey === currentEnv.networkKey;
-      // When an explicit Wi-Fi -> DIRECT rule matches (or ProxyManager already
-      // applied an unsuppressed DISABLE_PROXY on this network), never let a
-      // stale lastExitMode lock `proxyRequired = true` against an IDLE runtime,
-      // which would otherwise deadlock WebView on `正在连接代理…` (403 Forbidden).
-      if (!manualOverrideActive &&
-        ((decision.matched && decision.action === NetworkAutoAction.DISABLE_PROXY) ||
-          (liveDecision !== null && liveDecision.action === NetworkAutoAction.DISABLE_PROXY &&
-            liveDecision.networkKey === currentEnv.networkKey &&
-            this.proxySnapshot.state === ProxyRuntimeState.IDLE))) {
+      // Only the currently committed rule can authorize automatic DIRECT.
+      // The previous decision can describe a rule which has just been removed.
+      if (!manualOverrideActive && decision.action === NetworkAutoAction.DISABLE_PROXY) {
         this.proxyRequired = false;
         this.targetMode = ProxyMode.DIRECT;
         return;
@@ -4699,78 +4695,76 @@ export class AppCoordinator {
   // --------------------------------------------------------------------------
 
   async saveNetworkAutomation(uiState: UiNetworkAutomationState): Promise<void> {
-    const config: NetworkAutomationConfig = mapUiAutomationState(uiState);
-    // OPTIMISTIC: reflect the user's action in the SAME frame, before the
-    // async disk write, so every automation toggle feels instant (0 ms).
-    this.automationState = this.cloneAutomationState(uiState);
+    if (this.disposed) { return; }
+    const revision: number = ++this.automationSaveRevision;
+    const draft: UiNetworkAutomationState = this.cloneAutomationState(uiState);
+    const config: NetworkAutomationConfig = mapUiAutomationState(draft);
+    draft.lastDecisionText = '正在保存网络规则…';
+    draft.suppressedByManualOverride = false;
+    this.automationDraft = draft;
+    this.publish();
+    try {
+      await this.proxyManager.saveAutomationConfig(config);
+    } catch (err) {
+      if (this.disposed || revision !== this.automationSaveRevision) { return; }
+      this.automationDraft = null;
+      if (this.settings !== null) { this.automationConfig = this.settings.getCached().automation; }
+      this.automationState = mapAutomationConfig(this.automationConfig, null);
+      this.automationState.lastDecisionText = '网络规则保存失败，请重试';
+      this.refreshProxyData();
+      this.refreshGateView();
+      this.toast('网络规则保存失败，请重试');
+      this.publish();
+      return;
+    }
+    if (this.disposed || revision !== this.automationSaveRevision) { return; }
     this.automationConfig = config;
+    this.automationDraft = null;
+    this.automationState = mapAutomationConfig(config, null);
+    this.automationState.lastDecisionText = '正在应用网络规则…';
+    this.manualDirectIntent = false;
+    this.manualDirectNetworkKey = '';
     this.publish();
-    await this.proxyManager.saveAutomationConfig(config);
-    // Re-project the fail-closed requirement: enabling/disabling automation
-    // can flip the gate between "intentional DIRECT" and "proxy required".
-    const settings: ProxySettingsStore | null = this.settings;
-    if (settings !== null) {
-      this.evaluateProxyRequirement(settings.getCached(), this.networkEnv);
-    }
-    this.automationState =
-      mapAutomationConfig(config, this.proxyManager.getLastAutomationDecision());
-    this.refreshGateView();
-    this.publish();
-    // P1-APP-6: an automation edit can flip the requirement ON while the
-    // kernel is idle. Kick the acquisition NOW so the fail-closed gate never
-    // spins forever waiting for a runtime that nobody started.
-    if (this.proxyRequired && !this.manualDirectIntent &&
-      this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
-      this.kickProxyAcquisition();
-    }
+    await this.applySavedAutomation(revision);
   }
 
-  /** P1-APP-6: fire-and-forget boot of the just-required proxy/chain. */
-  private kickProxyAcquisition(): void {
-    this.lifecycleQueue.enqueue(PROXY_LANE_AUTOMATION, 'automation-acquire',
+  /** Re-evaluate on every saved edit, including RUNNING to DIRECT and rule removal. */
+  private async applySavedAutomation(revision: number): Promise<void> {
+    const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
+      PROXY_LANE_AUTOMATION, 'automation-save',
       async (seq: number): Promise<ProxyTransitionResult> => {
-        if (this.disposed) {
-          return proxyTransitionDone();
-        }
-        if (this.proxyManager.isBusy()) {
-          return proxyTransitionBusy();
-        }
-        try {
-          // Read the LATEST automation policy at execution time: rapid saves
-          // coalesce into this one intent, so the newest switch decides.
-          if (this.automationConfig.enabled) {
-            await this.proxyManager.applyAutomationNow();
-            this.refreshProxyData();
-            this.syncProxyRequirementFromRuntime();
-            // An automation KEEP decision leaves a dead/idle runtime alone;
-            // the saved manual setting still demands a proxy, so boot it
-            // instead of spinning behind the fail-closed gate forever.
-            if (shouldFallbackEnableOnRetry(this.proxyRequired,
-              this.proxyManager.getSnapshot().state)) {
-              const enableOutcome: EnableTransitionOutcome =
-                await this.enableKernelWithRecovery(true);
-              if (enableOutcome.busy) {
-                return proxyTransitionBusy();
-              }
-            }
-          } else {
-            const enableOutcome: EnableTransitionOutcome =
-              await this.enableKernelWithRecovery(true);
-            if (enableOutcome.busy) {
-              return proxyTransitionBusy();
-            }
-          }
-        } catch (err) {
-          CoreServices.logger.warn(TAG,
-            'proxy acquisition kick failed: ' + this.errText(err));
-          return proxyTransitionFailed(redactSensitiveText(this.errText(err)));
-        }
+        if (this.disposed || revision !== this.automationSaveRevision) { return proxyTransitionDone(); }
+        const decision: AutomationDecision = await this.proxyManager.applyAutomationNow(true);
+        if (this.disposed || revision !== this.automationSaveRevision ||
+          this.lifecycleQueue.isSupersededInLane(PROXY_LANE_AUTOMATION, seq)) { return proxyTransitionDone(); }
+        this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
         this.refreshProxyData();
         this.syncProxyRequirementFromRuntime();
-        this.refreshGateView();
-        this.publish();
+        // A disabled policy or KEEP falls back to the saved protected mode.
+        // A deferred handoff will rerun the newest policy when its owner exits.
+        if (decision.action === NetworkAutoAction.KEEP && !decision.holdDirect &&
+          !this.proxyManager.isAutomationPending() && this.networkEnv.online && this.proxyRequired &&
+          this.proxyManager.getSnapshot().state === ProxyRuntimeState.IDLE) {
+          const outcome: EnableTransitionOutcome = await this.enableKernelWithRecovery(false);
+          if (outcome.busy) { return proxyTransitionBusy(); }
+        }
         return proxyTransitionDone();
       });
+    if (this.disposed || revision !== this.automationSaveRevision ||
+      this.lifecycleQueue.isSupersededInLane(PROXY_LANE_AUTOMATION, completion.seq)) { return; }
+    this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
+    this.refreshProxyData();
+    this.syncProxyRequirementFromRuntime();
+    this.automationState = mapAutomationConfig(this.automationConfig, this.proxyManager.getLastAutomationDecision());
+    if (completion.result.outcome === ProxyTransitionOutcome.FAILED ||
+      this.proxyManager.getSnapshot().state === ProxyRuntimeState.ERROR) {
+      this.automationState.lastDecisionText = '规则已保存，出口切换失败，请重试';
+      this.toast(this.automationState.lastDecisionText);
+    } else if (this.proxyManager.isAutomationPending() || completion.result.outcome === ProxyTransitionOutcome.BUSY) {
+      this.automationState.lastDecisionText = '规则已保存，等待当前操作完成';
+    }
+    this.refreshGateView();
+    this.publish();
   }
 
   private cloneAutomationState(state: UiNetworkAutomationState): UiNetworkAutomationState {
@@ -4802,13 +4796,13 @@ export class AppCoordinator {
   }
 
   async setAutomationEnabled(enabled: boolean): Promise<void> {
-    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationState);
+    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationDraft ?? this.automationState);
     next.enabled = enabled;
-    // Optimistic publish happens inside saveNetworkAutomation (before await).
+    // Pending edits compose on the draft while the committed policy stays unchanged.
     await this.saveNetworkAutomation(next);
   }
   async setManualOverride(enabled: boolean): Promise<void> {
-    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationState);
+    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationDraft ?? this.automationState);
     next.respectManualOverrideUntilNetworkChanges = enabled;
     await this.saveNetworkAutomation(next);
   }
@@ -4827,7 +4821,7 @@ export class AppCoordinator {
   }
 
   async setAutomationBaseAction(transport: string, action: string): Promise<void> {
-    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationState);
+    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationDraft ?? this.automationState);
     const parsed: UiNetworkAutoAction = this.parseUiAction(action);
     if (transport === 'cellular') {
       next.cellularAction = parsed;
@@ -4842,7 +4836,7 @@ export class AppCoordinator {
   }
 
   async upsertSsidRule(rule: UiWifiSsidRule): Promise<void> {
-    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationState);
+    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationDraft ?? this.automationState);
     let replaced: boolean = false;
     for (let i = 0; i < next.ssidRules.length; i++) {
       if (next.ssidRules[i].id === rule.id) {
@@ -4858,7 +4852,7 @@ export class AppCoordinator {
   }
 
   async toggleSsidRule(ruleId: string, enabled: boolean): Promise<void> {
-    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationState);
+    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationDraft ?? this.automationState);
     for (let i = 0; i < next.ssidRules.length; i++) {
       if (next.ssidRules[i].id === ruleId) {
         next.ssidRules[i].enabled = enabled;
@@ -4869,7 +4863,7 @@ export class AppCoordinator {
   }
 
   async deleteSsidRule(ruleId: string): Promise<void> {
-    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationState);
+    const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationDraft ?? this.automationState);
     const kept: Array<UiWifiSsidRule> = [];
     for (let i = 0; i < next.ssidRules.length; i++) {
       if (next.ssidRules[i].id !== ruleId) {
@@ -4881,6 +4875,11 @@ export class AppCoordinator {
   }
 
   async runAutomationNow(): Promise<void> {
+    if (this.disposed) { return; }
+    if (this.automationDraft !== null) {
+      this.toast('正在保存网络规则，完成后将自动应用');
+      return;
+    }
     let decisionText: string = '';
     const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
       PROXY_LANE_AUTOMATION, 'automation-now',
@@ -4894,7 +4893,8 @@ export class AppCoordinator {
         try {
           const decision: AutomationDecision =
             await this.proxyManager.applyAutomationNow();
-          decisionText = formatDecisionText(decision);
+          decisionText = this.proxyManager.isAutomationPending()
+            ? '等待当前网络操作完成' : formatDecisionText(decision);
         } catch (err) {
           CoreServices.logger.warn(TAG, 'automation apply failed: ' + this.errText(err));
           return proxyTransitionFailed(redactSensitiveText(this.errText(err)));
@@ -4908,9 +4908,14 @@ export class AppCoordinator {
         this.publish();
         return proxyTransitionDone();
       });
+    if (this.disposed) { return; }
     if (completion.result.outcome === ProxyTransitionOutcome.COMPLETED &&
       !this.lifecycleQueue.isSupersededInLane(PROXY_LANE_AUTOMATION, completion.seq)) {
-      this.toast(decisionText);
+      this.toast(this.proxyManager.getSnapshot().state === ProxyRuntimeState.ERROR
+        ? '网络规则执行失败，请检查代理连接' : decisionText);
+    } else if (completion.result.outcome === ProxyTransitionOutcome.FAILED &&
+      !this.lifecycleQueue.isSupersededInLane(PROXY_LANE_AUTOMATION, completion.seq)) {
+      this.toast('网络规则执行失败，请重试');
     } else if (completion.result.outcome === ProxyTransitionOutcome.BUSY &&
       !this.lifecycleQueue.isSupersededInLane(PROXY_LANE_AUTOMATION, completion.seq)) {
       this.toast('代理切换繁忙，请稍后重试');
@@ -6899,7 +6904,7 @@ export class AppCoordinator {
       purityEntries: this.purityEntries,
       batchTesting: this.batchTesting,
       batchTestStatusText: this.batchTestStatusText,
-      automationState: this.automationState,
+      automationState: this.automationDraft ?? this.automationState,
       networkEnv: this.networkEnv,
       chainConfig: this.chainConfig,
       filterConfig: this.filterConfig,

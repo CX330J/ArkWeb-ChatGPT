@@ -574,8 +574,14 @@ export class ProxySettingsStore {
 
   /** Persist automation config. */
   async saveAutomation(cfg: NetworkAutomationConfig): Promise<void> {
-    this.cached.automation = cfg;
-    await this.putString(KEY_NETWORK_AUTOMATION, JSON.stringify(cfg));
+    const prefs: IPreferencesStore | null = this.prefs;
+    if (prefs === null || prefs.putStringDurable === undefined) {
+      throw new Error('网络规则存储尚未就绪，请重试');
+    }
+    const payload: string = JSON.stringify(cfg);
+    await prefs.putStringDurable(KEY_NETWORK_AUTOMATION, payload);
+    this.cached.automation = parseAutomation(this.parseJson(payload));
+    this.markPersisted();
   }
 
   /** Persist group selections. */
