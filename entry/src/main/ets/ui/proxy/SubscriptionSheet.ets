@@ -172,9 +172,12 @@ export struct SubscriptionSheet {
   private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
   /** True after unmount — async continuations must not mutate state. */
   private disposed: boolean = false;
+  /** Monotonic lifecycle epoch guarding timers and animations. */
+  private lifecycleEpoch: number = 0;
 
   aboutToAppear(): void {
     this.disposed = false;
+    this.lifecycleEpoch++;
     // A reused/re-appeared instance gets a fresh pump after teardown.
     if (this.scrollBooster.isDisposed()) {
       this.scrollBooster = new DisplaySync120HzBooster();
@@ -183,6 +186,7 @@ export struct SubscriptionSheet {
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.lifecycleEpoch++;
     this.scrollBooster.dispose();
     this.clearRefreshTimer();
     this.clearOptimisticTimer();
@@ -195,10 +199,52 @@ export struct SubscriptionSheet {
     }
   }
 
+  /** Equality-guarded rendered @State writes. */
+  private setErrorText(text: string): void {
+    if (this.errorText !== text) {
+      this.errorText = text;
+    }
+  }
+
+  private setSubmitting(value: boolean): void {
+    if (this.submitting !== value) {
+      this.submitting = value;
+    }
+  }
+
+  private stringArraysEqual(a: Array<string>, b: Array<string>): boolean {
+    if (a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Guarded 120 Hz animation helper: stale lanes never mutate state. */
+  private animateGuarded(durationMs: number, action: () => void): void {
+    if (this.disposed) {
+      return;
+    }
+    const epoch: number = this.lifecycleEpoch;
+    animateAt120Hz(this.getUIContext(), durationMs,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) {
+          return;
+        }
+        action();
+      });
+  }
+
   /** Host 普通 selection echoed: the optimistic copy has done its job. */
   private onActiveSubscriptionChanged(): void {
     this.clearOptimisticTimer();
-    this.optimisticActiveId = '';
+    if (!this.disposed && this.optimisticActiveId.length > 0) {
+      this.optimisticActiveId = '';
+    }
   }
 
   private clearRefreshTimer(): void {
@@ -210,12 +256,33 @@ export struct SubscriptionSheet {
 
   private finishRefresh(): void {
     this.clearRefreshTimer();
-    animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
-      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.refreshingId = '';
-      });
+    this.setRefreshingId('');
     this.refreshStartCount = -1;
     this.refreshStartUpdatedAt = -1;
+  }
+
+  /** Equality-guarded refresh-spinner write inside the 120 Hz animator. */
+  private setRefreshingId(nextId: string): void {
+    if (this.refreshingId === nextId) {
+      return;
+    }
+    this.animateGuarded(PILL_ANIM_MS, (): void => {
+      if (this.refreshingId !== nextId) {
+        this.refreshingId = nextId;
+      }
+    });
+  }
+
+  /** Equality-guarded optimistic 普通 write inside the 120 Hz animator. */
+  private setOptimisticActiveId(nextId: string): void {
+    if (this.optimisticActiveId === nextId) {
+      return;
+    }
+    this.animateGuarded(PILL_ANIM_MS, (): void => {
+      if (this.optimisticActiveId !== nextId) {
+        this.optimisticActiveId = nextId;
+      }
+    });
   }
 
   /**
@@ -245,18 +312,23 @@ export struct SubscriptionSheet {
     this.refreshStartCount = record.nodeCount;
     this.refreshStartUpdatedAt = record.updatedAt;
     // Paint the spinner on the tap frame, then start the host refresh.
-    animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
-      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.refreshingId = record.id;
-      });
+    this.setRefreshingId(record.id);
     this.onRefreshSubscription(record.id);
     this.clearRefreshTimer();
-    // The host gives no completion callback; nodeCount @Watch normally clears
-    // the spinner, and this safety window covers a no-op refresh.
-    this.refreshTimer = setTimeout(() => {
-      this.refreshTimer = -1;
-      this.refreshingId = '';
-    }, REFRESH_SPINNER_TIMEOUT_MS);
+    if (!this.disposed) {
+      const epoch: number = this.lifecycleEpoch;
+      // The host gives no completion callback; nodeCount @Watch normally clears
+      // the spinner, and this safety window covers a no-op refresh.
+      this.refreshTimer = setTimeout(() => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) {
+          return;
+        }
+        this.refreshTimer = -1;
+        if (this.refreshingId.length > 0) {
+          this.refreshingId = '';
+        }
+      }, REFRESH_SPINNER_TIMEOUT_MS);
+    }
   }
 
   /** Confirms before deleting a subscription (name shown in the dialog). */
@@ -283,9 +355,9 @@ export struct SubscriptionSheet {
 
   private async validateAndSubmit(): Promise<void> {
     const name: string = this.inputName.trim();
-    this.errorText = '';
+    this.setErrorText('');
     if (name.length === 0) {
-      this.errorText = '请先填写订阅名称';
+      this.setErrorText('请先填写订阅名称');
       return;
     }
     let url: string = '';
@@ -293,44 +365,50 @@ export struct SubscriptionSheet {
     if (this.addSource === AddSourceKind.URL) {
       url = this.inputUrl.trim();
       if (url.length === 0) {
-        this.errorText = '请粘贴订阅链接';
+        this.setErrorText('请粘贴订阅链接');
         return;
       }
       const lowerUrl: string = url.toLowerCase();
       if (!isAcceptableSubscriptionUrl(lowerUrl)) {
-        this.errorText = '订阅链接必须以 http:// 或 https:// 开头';
+        this.setErrorText('订阅链接必须以 http:// 或 https:// 开头');
         return;
       }
     } else {
       payload = this.inputPaste.trim();
       if (payload.length === 0) {
-        this.errorText = '请粘贴 YAML 配置或节点 URI';
+        this.setErrorText('请粘贴 YAML 配置或节点 URI');
         return;
       }
     }
-    this.submitting = true;
-    this.errorText = '';
+    this.setSubmitting(true);
+    const epoch: number = this.lifecycleEpoch;
     try {
       const err: string = await this.onAddSubscription(name, url, payload);
-      if (this.disposed) {
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
         return;
       }
       if (err.length > 0) {
-        this.errorText = sanitizeSubscriptionErrorText(err);
+        this.setErrorText(sanitizeSubscriptionErrorText(err));
       } else {
-        this.inputName = '';
-        this.inputUrl = '';
-        this.inputPaste = '';
+        if (this.inputName.length > 0) {
+          this.inputName = '';
+        }
+        if (this.inputUrl.length > 0) {
+          this.inputUrl = '';
+        }
+        if (this.inputPaste.length > 0) {
+          this.inputPaste = '';
+        }
       }
     } catch (e) {
-      if (!this.disposed) {
+      if (!this.disposed && epoch === this.lifecycleEpoch) {
         // Code/message only — never JSON.stringify (it can embed the URL).
-        this.errorText = sanitizeSubscriptionErrorText(
-          e instanceof Error ? e.message : '添加订阅失败');
+        this.setErrorText(sanitizeSubscriptionErrorText(
+          e instanceof Error ? e.message : '添加订阅失败'));
       }
     } finally {
-      if (!this.disposed) {
-        this.submitting = false;
+      if (!this.disposed && epoch === this.lifecycleEpoch) {
+        this.setSubmitting(false);
       }
     }
   }
@@ -346,8 +424,12 @@ export struct SubscriptionSheet {
    * `请至少启用 1 个订阅`.
    */
   private onEnabledIdsChanged(): void {
-    this.poolSelectionLocal = false;
-    this.poolEnabledIds = [];
+    if (this.poolSelectionLocal) {
+      this.poolSelectionLocal = false;
+    }
+    if (this.poolEnabledIds.length > 0) {
+      this.poolEnabledIds = [];
+    }
   }
 
   /**
@@ -372,6 +454,11 @@ export struct SubscriptionSheet {
    * has no active id yet) and `链式` reports the enabled-pool count plus the
    * merged node total, so neither mode's state is hidden by the other.
    */
+  /** Host list authoritative unless truly unwired (zero saved subscriptions). */
+  private useDefaultAllPool(): boolean {
+    return !this.poolSelectionLocal && this.subscriptions.length === 0;
+  }
+
   private headerSummaryText(): string {
     if (this.subscriptions.length === 0) {
       return EMPTY_SUBSCRIPTION_HEADER;
@@ -387,7 +474,7 @@ export struct SubscriptionSheet {
     // With saved subscriptions the host list is authoritative even when it is
     // empty (all disabled); default-all only applies to the truly unwired
     // zero-subscription case.
-    const defaultAll: boolean = !this.poolSelectionLocal && this.subscriptions.length === 0;
+    const defaultAll: boolean = this.useDefaultAllPool();
     let enabledCount: number = 0;
     for (let i = 0; i < this.subscriptions.length; i++) {
       const id: string = this.subscriptions[i].id;
@@ -407,9 +494,8 @@ export struct SubscriptionSheet {
   private isPoolEnabled(id: string): boolean {
     // Saved subscriptions + an empty host list mean "all disabled", so the
     // legacy default-all expansion is only legal while nothing is saved.
-    const defaultAll: boolean = !this.poolSelectionLocal && this.subscriptions.length === 0;
     return isSubscriptionEnabledInPool(id, this.subscriptions,
-      this.effectivePoolEnabledIds(), defaultAll);
+      this.effectivePoolEnabledIds(), this.useDefaultAllPool());
   }
 
   /** True when this subscription is the live STANDARD single-hop exit. */
@@ -430,15 +516,20 @@ export struct SubscriptionSheet {
     if (this.isStandardActive(record.id)) {
       return;
     }
-    animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
-      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.optimisticActiveId = record.id;
-      });
+    this.setOptimisticActiveId(record.id);
     this.clearOptimisticTimer();
-    this.optimisticTimer = setTimeout(() => {
-      this.optimisticTimer = -1;
-      this.optimisticActiveId = '';
-    }, STANDARD_OPTIMISTIC_TIMEOUT_MS);
+    if (!this.disposed) {
+      const epoch: number = this.lifecycleEpoch;
+      this.optimisticTimer = setTimeout(() => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) {
+          return;
+        }
+        this.optimisticTimer = -1;
+        if (this.optimisticActiveId.length > 0) {
+          this.optimisticActiveId = '';
+        }
+      }, STANDARD_OPTIMISTIC_TIMEOUT_MS);
+    }
     this.onActivateSubscription(record.id);
   }
 
@@ -459,11 +550,14 @@ export struct SubscriptionSheet {
       }
     }
     // Visual flip first (tap frame), host notification after.
-    animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
-      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+    this.animateGuarded(PILL_ANIM_MS, (): void => {
+      if (!this.stringArraysEqual(this.poolEnabledIds, next)) {
         this.poolEnabledIds = next;
+      }
+      if (!this.poolSelectionLocal) {
         this.poolSelectionLocal = true;
-      });
+      }
+    });
     this.onToggleSubscriptionEnabled(record.id, isOn);
   }
 
@@ -796,9 +890,12 @@ export struct SubscriptionSheet {
               barHeight: 34,
               segmentFontSize: 12,
               onSelect: (value: string) => {
-                this.addSource = value === AddSourceKind.PASTE
+                const nextSource: AddSourceKind = value === AddSourceKind.PASTE
                   ? AddSourceKind.PASTE : AddSourceKind.URL;
-                this.errorText = '';
+                if (this.addSource !== nextSource) {
+                  this.addSource = nextSource;
+                }
+                this.setErrorText('');
               }
             })
 
@@ -812,7 +909,9 @@ export struct SubscriptionSheet {
               .padding({ left: 12, right: 12 })
               .accessibilityText('订阅名称输入框')
               .onChange((value: string) => {
-                this.inputName = value;
+                if (this.inputName !== value) {
+                  this.inputName = value;
+                }
               })
 
             if (this.addSource === AddSourceKind.URL) {
@@ -826,7 +925,9 @@ export struct SubscriptionSheet {
                 .padding({ left: 12, right: 12 })
                 .accessibilityText('订阅链接输入框')
                 .onChange((value: string) => {
-                  this.inputUrl = value;
+                  if (this.inputUrl !== value) {
+                    this.inputUrl = value;
+                  }
                 })
             } else {
               TextArea({ placeholder: '粘贴 Clash YAML / Base64 / 节点 URI', text: this.inputPaste })
@@ -839,7 +940,9 @@ export struct SubscriptionSheet {
                 .padding({ left: 12, right: 12, top: 8 })
                 .accessibilityText('订阅配置粘贴框')
                 .onChange((value: string) => {
-                  this.inputPaste = value;
+                  if (this.inputPaste !== value) {
+                    this.inputPaste = value;
+                  }
                 })
             }
 

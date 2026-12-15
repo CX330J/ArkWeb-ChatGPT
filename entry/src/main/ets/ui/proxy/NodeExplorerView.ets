@@ -145,6 +145,62 @@ const OPTIMISTIC_ACTIVE_TIMEOUT_MS: number = 2000;
 const CHIP_ANIM_MS: number = 140;
 const DRAWER_ANIM_MS: number = 180;
 
+/** Separator for the rebuild-input filter key. */
+const FILTER_KEY_SEP: string = String.fromCharCode(0);
+
+/**
+ * FNV-1a 32-bit fold used for cheap rebuild-input fingerprints. Purely a
+ * change detector (never an identity), so hash collisions can only cause an
+ * extra rebuild, never a stale list.
+ */
+function mixHash32(hash: number, value: number): number {
+  return Math.imul(hash ^ (value | 0), 16777619) >>> 0;
+}
+
+/** Folds a string into the running 32-bit fingerprint. */
+function mixHashString(hash: number, value: string): number {
+  let next: number = mixHash32(hash, value.length);
+  for (let i = 0; i < value.length; i++) {
+    next = mixHash32(next, value.charCodeAt(i));
+  }
+  return next;
+}
+
+/** Fingerprint of node delay/alive state, detecting in-place mutations. */
+function nodeDelayAliveFingerprint(nodes: Array<ProxyNode>): number {
+  let hash: number = 2166136261;
+  hash = mixHash32(hash, nodes.length);
+  for (let i = 0; i < nodes.length; i++) {
+    const node: ProxyNode = nodes[i];
+    hash = mixHashString(hash, node.name);
+    hash = mixHash32(hash, node.delayMs);
+    hash = mixHash32(hash, node.alive ? 1 : 0);
+  }
+  return hash;
+}
+
+/** Fingerprint of purity entries, detecting in-place snapshot mutations. */
+function purityEntriesFingerprint(entries: Array<NodePurityEntry>): number {
+  let hash: number = 2166136261;
+  hash = mixHash32(hash, entries.length);
+  for (let i = 0; i < entries.length; i++) {
+    const entry: NodePurityEntry = entries[i];
+    hash = mixHashString(hash, entry.nodeName);
+    hash = mixHash32(hash, entry.compositeScore);
+  }
+  return hash;
+}
+
+/** Fingerprint of chained-pool names, detecting in-place array mutations. */
+function namesFingerprint(names: Array<string>): number {
+  let hash: number = 2166136261;
+  hash = mixHash32(hash, names.length);
+  for (let i = 0; i < names.length; i++) {
+    hash = mixHashString(hash, names[i]);
+  }
+  return hash;
+}
+
 /**
  * Builds the O(1) purity lookup once per rebuild. Duplicate node names keep
  * the last entry; the host emits one entry per node.
@@ -402,14 +458,14 @@ export struct NodeExplorerView {
   @Prop @Watch('scheduleDataRebuild') activeNodeName: string = '';
   @Prop @Watch('scheduleDataRebuild') purityEntries: Array<NodePurityEntry> = [];
   /** Name of the node whose single-node probe is in flight ('' = none). */
-  @Prop pingingNodeName: string = '';
+  @Prop @Watch('scheduleDataRebuild') pingingNodeName: string = '';
   /**
    * Live chained-pool membership (exact node names). When non-empty and
    * `isChainedMode` is true, eligible rows get a `链式池` badge and the rest
    * a subtle `池外` marker. Optional — existing hosts compile unchanged.
    */
-  @Prop chainedEligibleNames: Array<string> = [];
-  @Prop isChainedMode: boolean = false;
+  @Prop @Watch('scheduleDataRebuild') chainedEligibleNames: Array<string> = [];
+  @Prop @Watch('scheduleDataRebuild') isChainedMode: boolean = false;
   /**
    * Resolved landing exit name (chained mode only). Shown beside the mode
    * badge so `落地出口` is always visible; ignored in standard mode.
@@ -474,12 +530,20 @@ export struct NodeExplorerView {
   private purityByName: Map<string, number> = new Map<string, number>();
   /** Last purityEntries array the lookup was built from (identity reuse). */
   private purityEntriesSource: Array<NodePurityEntry> | null = null;
+  /** Content fingerprint of the purity snapshot (detects in-place edits). */
+  private purityEntriesFingerprintValue: number = -1;
   /** O(1) chained-pool membership for row keys / badges. */
   private chainedEligibleSet: Set<string> = new Set<string>();
   private chainedEligibleSource: Array<string> | null = null;
+  /** Content fingerprint of the chained-pool name list (in-place edits). */
+  private chainedEligibleFingerprint: number = -1;
   private searchDebounceTimer: number = -1;
   /** True while a coalesced rebuild is already queued for this microtask. */
   private rebuildScheduled: boolean = false;
+  /** True when the queued rebuild was triggered by a filter change. */
+  private pendingWindowReset: boolean = false;
+  /** Monotonic lifecycle epoch guarding timers / microtasks / animations. */
+  private lifecycleEpoch: number = 0;
   /** True after unmount — queued microtasks / timers must not mutate state. */
   private disposed: boolean = false;
   /**
@@ -493,15 +557,53 @@ export struct NodeExplorerView {
   /** Trimmed ` | ` segments of the active node label, split ONCE per change. */
   private activeSegments: Array<string> = [];
   private activeSegmentsSource: string = '';
+  /** Cached rebuild inputs so no-op watch bursts never re-filter/re-sort. */
+  private cachedNodesSource: Array<ProxyNode> | null = null;
+  private cachedNodesLength: number = -1;
+  private cachedNodesFingerprint: number = -1;
+  private cachedFilterKey: string = '';
+  /** Row-key snapshot of the last published windows (element-wise equality). */
+  private visibleRowsKeys: Array<string> = [];
+  private visibleTimedOutRowsKeys: Array<string> = [];
 
   aboutToAppear(): void {
+    this.disposed = false;
+    this.lifecycleEpoch++;
+    this.rebuildScheduled = false;
+    this.pendingWindowReset = false;
     this.rebuildDataSource(true);
   }
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.lifecycleEpoch++;
+    this.rebuildScheduled = false;
+    this.pendingWindowReset = false;
     this.clearSearchDebounce();
     this.clearPendingActiveTimer();
+    this.releaseCaches();
+  }
+
+  /** Deterministically drops every cache/map owned by the view. */
+  private releaseCaches(): void {
+    this.purityByName.clear();
+    this.purityEntriesSource = null;
+    this.purityEntriesFingerprintValue = -1;
+    this.chainedEligibleSet.clear();
+    this.chainedEligibleSource = null;
+    this.chainedEligibleFingerprint = -1;
+    this.regionMemo.clear();
+    this.regionMemoPoolSize = -1;
+    this.regionMemoLeadKey = '';
+    this.activeSegments = [];
+    this.activeSegmentsSource = '';
+    this.primaryRowsAll = [];
+    this.cachedNodesSource = null;
+    this.cachedNodesLength = -1;
+    this.cachedNodesFingerprint = -1;
+    this.cachedFilterKey = '';
+    this.visibleRowsKeys = [];
+    this.visibleTimedOutRowsKeys = [];
   }
 
   private clearSearchDebounce(): void {
@@ -513,15 +615,24 @@ export struct NodeExplorerView {
 
   private scheduleSearchDebounce(value: string): void {
     this.clearSearchDebounce();
+    if (this.disposed) {
+      return;
+    }
+    const epoch: number = this.lifecycleEpoch;
     this.searchDebounceTimer = setTimeout(() => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
+        return;
+      }
       this.searchDebounceTimer = -1;
-      this.debouncedSearch = value;
+      if (this.debouncedSearch !== value) {
+        this.debouncedSearch = value;
+      }
     }, SEARCH_DEBOUNCE_MS);
   }
 
   /** Filter/search/sort changed → rebuild and restart from the first page. */
   private onFilterChanged(): void {
-    this.rebuildDataSource(true);
+    this.scheduleRebuild(true);
   }
 
   /**
@@ -532,70 +643,177 @@ export struct NodeExplorerView {
    * Coalesced through ONE microtask: a single host publish typically flips
    * `nodes`, `activeNodeName` and `purityEntries` together, and @Watch runs
    * per prop — queueing the rebuild collapses that burst into one pass
-   * instead of up to three.
+   * instead of up to three. Filter changes share the same queue so a burst
+   * touching both propagates exactly once.
    */
   private scheduleDataRebuild(): void {
-    if (this.disposed || this.rebuildScheduled) {
+    this.scheduleRebuild(false);
+  }
+
+  private scheduleRebuild(resetWindow: boolean): void {
+    if (this.disposed) {
+      return;
+    }
+    if (resetWindow) {
+      this.pendingWindowReset = true;
+    }
+    if (this.rebuildScheduled) {
       return;
     }
     this.rebuildScheduled = true;
+    const epoch: number = this.lifecycleEpoch;
     Promise.resolve().then((): void => {
-      this.rebuildScheduled = false;
-      if (this.disposed) {
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
         return;
       }
-      this.rebuildDataSource(false);
+      this.rebuildScheduled = false;
+      const reset: boolean = this.pendingWindowReset;
+      this.pendingWindowReset = false;
+      this.rebuildDataSource(reset);
     });
   }
 
   /**
    * Single rebuild path: filters + sorts OFF the scroll frame, swaps the
    * data source snapshot, refreshes the purity chip lookup and either resets
-   * or preserves the paginated window.
+   * or preserves the paginated window. Inputs are cached so a redundant
+   * watch firing skips the O(N log N) pass, while an in-place delay/alive
+   * mutation is still detected by the content fingerprint.
    */
   private rebuildDataSource(resetWindow: boolean): void {
+    if (this.disposed) {
+      return;
+    }
     // Host echo lands first: retire an optimistic selection it has confirmed.
     this.reconcilePendingActive();
     // Cache the active-name split once for this rebuild so isRowActive (up to
     // 6 calls per row) never re-splits the composite `|` label.
     this.refreshActiveSegments();
     this.refreshRegionMemoForPool();
-    // Build the purity lookup ONCE per purity snapshot and reuse it for both
-    // the sort and the row chips across filter/search rebuilds.
-    if (this.purityEntriesSource !== this.purityEntries) {
-      this.purityEntriesSource = this.purityEntries;
-      this.purityByName = buildPurityScoreMap(this.purityEntries);
-    }
-    this.ensureChainedEligibleSet();
-    const rows: Array<ProxyNode> = filterAndSortNodes(this.nodes, this.purityEntries,
-      this.countryKey, this.debouncedSearch, this.availableOnly, NodeSortMode.DELAY,
-      this.activeNodeName, NODE_LIST_MAX_COUNT, this.purityByName);
-    const partition: NodeRowPartition = partitionNodeRows(rows, this.availableOnly);
-    this.primaryRowsAll = partition.primaryRows;
-    this.timedOutRows = partition.timedOutRows;
-    this.resultCount = partition.primaryRows.length;
-    this.rebuildBuckets();
-    if (resetWindow) {
-      this.visibleCount = NODE_PAGE_INITIAL;
-      this.timedOutVisibleCount = NODE_PAGE_INITIAL;
-    } else {
-      if (this.visibleCount > partition.primaryRows.length) {
-        // Keep at least one page so a later data arrival still renders rows.
-        this.visibleCount = Math.max(NODE_PAGE_INITIAL, partition.primaryRows.length);
+    // Build the purity lookup ONCE per purity snapshot (and refresh it when
+    // the entries are mutated in place) for both sort and row chips.
+    this.refreshPurityLookup();
+    this.refreshChainedEligibleSet();
+    const filterKey: string = this.rebuildFilterKey();
+    const nodesFingerprint: number = nodeDelayAliveFingerprint(this.nodes);
+    const nodesChanged: boolean = this.cachedNodesSource !== this.nodes
+      || this.cachedNodesLength !== this.nodes.length
+      || this.cachedNodesFingerprint !== nodesFingerprint;
+    const filterChanged: boolean = this.cachedFilterKey !== filterKey;
+    if (nodesChanged || filterChanged) {
+      this.cachedNodesSource = this.nodes;
+      this.cachedNodesLength = this.nodes.length;
+      this.cachedNodesFingerprint = nodesFingerprint;
+      this.cachedFilterKey = filterKey;
+      const rows: Array<ProxyNode> = filterAndSortNodes(this.nodes, this.purityEntries,
+        this.countryKey, this.debouncedSearch, this.availableOnly, NodeSortMode.DELAY,
+        this.activeNodeName, NODE_LIST_MAX_COUNT, this.purityByName);
+      const partition: NodeRowPartition = partitionNodeRows(rows, this.availableOnly);
+      this.primaryRowsAll = partition.primaryRows;
+      if (!this.nodeArraysEqual(this.timedOutRows, partition.timedOutRows)) {
+        this.timedOutRows = partition.timedOutRows;
       }
-      if (this.timedOutVisibleCount > partition.timedOutRows.length) {
-        this.timedOutVisibleCount = Math.max(NODE_PAGE_INITIAL, partition.timedOutRows.length);
+      if (this.resultCount !== partition.primaryRows.length) {
+        this.resultCount = partition.primaryRows.length;
+      }
+      this.rebuildBuckets();
+      if (resetWindow) {
+        if (this.visibleCount !== NODE_PAGE_INITIAL) {
+          this.visibleCount = NODE_PAGE_INITIAL;
+        }
+        if (this.timedOutVisibleCount !== NODE_PAGE_INITIAL) {
+          this.timedOutVisibleCount = NODE_PAGE_INITIAL;
+        }
+      } else {
+        if (this.visibleCount > partition.primaryRows.length) {
+          // Keep at least one page so a later data arrival still renders rows.
+          const nextVisible: number = Math.max(NODE_PAGE_INITIAL, partition.primaryRows.length);
+          if (this.visibleCount !== nextVisible) {
+            this.visibleCount = nextVisible;
+          }
+        }
+        if (this.timedOutVisibleCount > partition.timedOutRows.length) {
+          const nextTimedOut: number = Math.max(NODE_PAGE_INITIAL, partition.timedOutRows.length);
+          if (this.timedOutVisibleCount !== nextTimedOut) {
+            this.timedOutVisibleCount = nextTimedOut;
+          }
+        }
+      }
+    } else if (resetWindow) {
+      if (this.visibleCount !== NODE_PAGE_INITIAL) {
+        this.visibleCount = NODE_PAGE_INITIAL;
+      }
+      if (this.timedOutVisibleCount !== NODE_PAGE_INITIAL) {
+        this.timedOutVisibleCount = NODE_PAGE_INITIAL;
       }
     }
-    // ALWAYS assign fresh arrays: this is what makes the filter change
-    // observable to ArkUI even when the row count is unchanged.
     this.publishVisibleWindows();
   }
 
-  /** Re-slices both paginated windows into their @State arrays. */
+  private rebuildFilterKey(): string {
+    return this.countryKey + FILTER_KEY_SEP + this.debouncedSearch + FILTER_KEY_SEP
+      + (this.availableOnly ? '1' : '0');
+  }
+
+  /** Element-wise node array comparison used to skip no-op state writes. */
+  private nodeArraysEqual(a: Array<ProxyNode>, b: Array<ProxyNode>): boolean {
+    if (a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      const left: ProxyNode = a[i];
+      const right: ProxyNode = b[i];
+      if (left.name !== right.name || left.delayMs !== right.delayMs
+        || left.alive !== right.alive) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Element-wise visible-window equality guard: re-slices both paginated
+   * windows and assigns the @State arrays only when the rendered row keys
+   * actually changed. A no-op refresh therefore never tears down / repaints
+   * the ForEach, while filter/active/purity/pool changes still repaint.
+   */
   private publishVisibleWindows(): void {
-    this.visibleRows = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
-    this.visibleTimedOutRows = sliceVisibleWindow(this.timedOutRows, this.timedOutVisibleCount);
+    const nextPrimary: Array<ProxyNode> = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
+    const nextPrimaryKeys: Array<string> = this.windowRowKeys(nextPrimary, '');
+    if (!this.windowKeysEqual(this.visibleRowsKeys, nextPrimaryKeys)) {
+      this.visibleRowsKeys = nextPrimaryKeys;
+      this.visibleRows = nextPrimary;
+    }
+    const nextTimedOut: Array<ProxyNode> = sliceVisibleWindow(this.timedOutRows,
+      this.timedOutVisibleCount);
+    const nextTimedOutKeys: Array<string> = this.windowRowKeys(nextTimedOut, 't_');
+    if (!this.windowKeysEqual(this.visibleTimedOutRowsKeys, nextTimedOutKeys)) {
+      this.visibleTimedOutRowsKeys = nextTimedOutKeys;
+      this.visibleTimedOutRows = nextTimedOut;
+    }
+  }
+
+  private windowRowKeys(rows: Array<ProxyNode>, prefix: string): Array<string> {
+    const keys: Array<string> = [];
+    for (let i = 0; i < rows.length; i++) {
+      const node: ProxyNode = rows[i];
+      keys.push(prefix + buildNodeRowKey(node.name, node.delayMs, node.alive,
+        this.isRowActive(node.name), this.pingingNodeName === node.name,
+        this.purityFor(node.name), this.poolMarkFor(node.name)));
+    }
+    return keys;
+  }
+
+  private windowKeysEqual(a: Array<string>, b: Array<string>): boolean {
+    if (a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** Safe lookup for a tally that is always seeded but typed optional. */
@@ -644,7 +862,7 @@ export struct NodeExplorerView {
     }
     for (let i = 0; i < a.length; i++) {
       if (a[i].key !== b[i].key || a[i].label !== b[i].label
-        || a[i].count !== b[i].count) {
+        || a[i].matchCode !== b[i].matchCode || a[i].count !== b[i].count) {
         return false;
       }
     }
@@ -654,21 +872,56 @@ export struct NodeExplorerView {
   /** Grows the rendered window by NODE_PAGE_STEP rows (capped at resultCount). */
   private expandVisibleRows(): void {
     const next: number = this.visibleCount + NODE_PAGE_STEP;
-    this.visibleCount = next > this.resultCount ? this.resultCount : next;
-    this.visibleRows = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
+    const nextCount: number = next > this.resultCount ? this.resultCount : next;
+    if (nextCount === this.visibleCount) {
+      return;
+    }
+    this.visibleCount = nextCount;
+    this.publishVisibleWindows();
   }
 
   /** Grows the expanded timed-out drawer window (bounded like the main list). */
   private expandTimedOutRows(): void {
     const next: number = this.timedOutVisibleCount + NODE_PAGE_STEP;
-    this.timedOutVisibleCount = next > this.timedOutRows.length
+    const nextCount: number = next > this.timedOutRows.length
       ? this.timedOutRows.length : next;
-    this.visibleTimedOutRows = sliceVisibleWindow(this.timedOutRows, this.timedOutVisibleCount);
+    if (nextCount === this.timedOutVisibleCount) {
+      return;
+    }
+    this.timedOutVisibleCount = nextCount;
+    this.publishVisibleWindows();
   }
 
   /** Purity chip value for a node, or -1 when no snapshot exists. */
   private purityFor(nodeName: string): number {
     return purityScoreOf(this.purityByName, nodeName);
+  }
+
+  /** Rebuilds the cached purity lookup when the snapshot changes (incl. in place). */
+  private refreshPurityLookup(): void {
+    const fingerprint: number = purityEntriesFingerprint(this.purityEntries);
+    if (this.purityEntriesSource === this.purityEntries
+      && this.purityEntriesFingerprintValue === fingerprint) {
+      return;
+    }
+    this.purityEntriesSource = this.purityEntries;
+    this.purityEntriesFingerprintValue = fingerprint;
+    this.purityByName = buildPurityScoreMap(this.purityEntries);
+  }
+
+  /** Guarded 120 Hz animation helper: stale lanes never mutate state. */
+  private animateGuarded(durationMs: number, action: () => void): void {
+    if (this.disposed) {
+      return;
+    }
+    const epoch: number = this.lifecycleEpoch;
+    animateAt120Hz(this.getUIContext(), durationMs,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) {
+          return;
+        }
+        action();
+      });
   }
 
   private clearPendingActiveTimer(): void {
@@ -736,12 +989,22 @@ export struct NodeExplorerView {
   private selectNode(nodeName: string): void {
     const trimmed: string = nodeName.trim();
     if (!this.isRowActive(trimmed)) {
-      this.pendingActiveName = trimmed;
+      if (this.pendingActiveName !== trimmed) {
+        this.pendingActiveName = trimmed;
+      }
       this.clearPendingActiveTimer();
-      this.pendingActiveTimer = setTimeout((): void => {
-        this.pendingActiveTimer = -1;
-        this.pendingActiveName = '';
-      }, OPTIMISTIC_ACTIVE_TIMEOUT_MS);
+      if (!this.disposed) {
+        const epoch: number = this.lifecycleEpoch;
+        this.pendingActiveTimer = setTimeout((): void => {
+          if (this.disposed || epoch !== this.lifecycleEpoch) {
+            return;
+          }
+          this.pendingActiveTimer = -1;
+          if (this.pendingActiveName.length > 0) {
+            this.pendingActiveName = '';
+          }
+        }, OPTIMISTIC_ACTIVE_TIMEOUT_MS);
+      }
     }
     this.onSelectNode(nodeName);
   }
@@ -773,17 +1036,28 @@ export struct NodeExplorerView {
     return this.isChainedMode && this.chainedEligibleNames.length > 0;
   }
 
-  /** Refreshes the O(1) pool-membership Set when the host array changes. */
-  private ensureChainedEligibleSet(): void {
-    if (this.chainedEligibleSource === this.chainedEligibleNames) {
+  /** Refreshes the O(1) pool-membership Set when names change (incl. in place). */
+  private refreshChainedEligibleSet(): void {
+    const fingerprint: number = namesFingerprint(this.chainedEligibleNames);
+    if (this.chainedEligibleSource === this.chainedEligibleNames
+      && this.chainedEligibleFingerprint === fingerprint) {
       return;
     }
     this.chainedEligibleSource = this.chainedEligibleNames;
+    this.chainedEligibleFingerprint = fingerprint;
     const next: Set<string> = new Set<string>();
     for (let i = 0; i < this.chainedEligibleNames.length; i++) {
       next.add(this.chainedEligibleNames[i]);
     }
     this.chainedEligibleSet = next;
+  }
+
+  /** O(1) fast path used during row rendering; rebuilds only on ref change. */
+  private ensureChainedEligibleSet(): void {
+    if (this.chainedEligibleSource === this.chainedEligibleNames) {
+      return;
+    }
+    this.refreshChainedEligibleSet();
   }
 
   /** True when the node belongs to the live chained exit pool. */
@@ -843,10 +1117,11 @@ export struct NodeExplorerView {
         if (bucket.key === this.countryKey) {
           return;
         }
-        animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        this.animateGuarded(CHIP_ANIM_MS, (): void => {
+          if (bucket.key !== this.countryKey) {
             this.countryKey = bucket.key;
-          });
+          }
+        });
       })
   }
 
@@ -877,21 +1152,20 @@ export struct NodeExplorerView {
    */
   private showAllNodes(): void {
     this.clearSearchDebounce();
-    animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        if (this.searchText.length > 0) {
-          this.searchText = '';
-        }
-        if (this.debouncedSearch.length > 0) {
-          this.debouncedSearch = '';
-        }
-        if (this.countryKey !== 'all') {
-          this.countryKey = 'all';
-        }
-        if (this.availableOnly) {
-          this.availableOnly = false;
-        }
-      });
+    this.animateGuarded(CHIP_ANIM_MS, (): void => {
+      if (this.searchText.length > 0) {
+        this.searchText = '';
+      }
+      if (this.debouncedSearch.length > 0) {
+        this.debouncedSearch = '';
+      }
+      if (this.countryKey !== 'all') {
+        this.countryKey = 'all';
+      }
+      if (this.availableOnly) {
+        this.availableOnly = false;
+      }
+    });
   }
 
   /**
@@ -1184,10 +1458,9 @@ export struct NodeExplorerView {
       // frame inside the 120 Hz animator (same recipe as 自动优选巡检).
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => {
-        animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
-          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-            this.expanded = !this.expanded;
-          });
+        this.animateGuarded(DRAWER_ANIM_MS, (): void => {
+          this.expanded = !this.expanded;
+        });
       })
       .accessibilityText((this.expanded ? '收起' : '展开') + '节点列表，共' + this.nodes.length.toString() + '个节点')
       if (this.expanded) {
@@ -1234,10 +1507,9 @@ export struct NodeExplorerView {
             .responseRegion({ x: 0, y: -1, width: '100%', height: 36 })
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
             .onClick(() => {
-              animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-                  this.availableOnly = !this.availableOnly;
-                });
+              this.animateGuarded(CHIP_ANIM_MS, (): void => {
+                this.availableOnly = !this.availableOnly;
+              });
             })
             .accessibilityText('仅看可用' + (this.availableOnly ? '，当前开启' : '，当前关闭'))
           Toggle({ type: ToggleType.Switch, isOn: this.availableOnly })
@@ -1247,10 +1519,11 @@ export struct NodeExplorerView {
             .onChange((on: boolean) => {
               // Echo guard: a snapshot re-render may deliver the same value back.
               if (on !== this.availableOnly) {
-                animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
-                  curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                this.animateGuarded(CHIP_ANIM_MS, (): void => {
+                  if (on !== this.availableOnly) {
                     this.availableOnly = on;
-                  });
+                  }
+                });
               }
             })
         }
@@ -1395,10 +1668,9 @@ export struct NodeExplorerView {
             .alignItems(VerticalAlign.Center)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
             .onClick(() => {
-              animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
-                curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-                  this.showTimedOut = !this.showTimedOut;
-                });
+              this.animateGuarded(DRAWER_ANIM_MS, (): void => {
+                this.showTimedOut = !this.showTimedOut;
+              });
             })
             .accessibilityText(this.showTimedOut
               ? '收起超时节点' : '展开 ' + this.timedOutRows.length.toString() + ' 个超时节点')
