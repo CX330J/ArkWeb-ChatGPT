@@ -51,8 +51,7 @@ export default class EntryAbility extends UIAbility {
 
     // Web 引擎预热与 BFCache 已前移到 MyAbilityStage.onCreate（更早，且不占 UIAbility 关键路径）
     AppStorage.setOrCreate('abilityWant', want);
-    // 键盘初始状态：冷启动时一定是收起的，先发布 0 基线，
-    // 避免 Index 的 @StorageProp 在首个 keyboardHeightChange 之前读到 undefined。
+    // 首次收到键盘高度前，EdgeControlPill 按键盘收起处理。
     this.publishedImeHeightPx = 0;
     AppStorage.setOrCreate('ime.heightPx', 0);
 
@@ -380,7 +379,7 @@ export default class EntryAbility extends UIAbility {
 
   /**
    * 软键盘高度（px）。负值/非法样本按 0 处理；值没变不写。
-   * 写入 'ime.heightPx'，Index 侧 px2vp 后交给 EdgeControlPill。
+   * EdgeControlPill 独立订阅 'ime.heightPx' 并换算为 vp。
    */
   private writeImeHeight(px: number): void {
     let height: number = (Number.isFinite(px) && px > 0) ? px : 0;
@@ -420,8 +419,7 @@ export default class EntryAbility extends UIAbility {
     let sizeCb: (size: window.Size) => void = (size: window.Size): void => {
       this.writeSize(size.width, size.height);
     };
-    // 软键盘高度（px，0 = 收起）。Index 侧换算成 vp 传给 EdgeControlPill，
-    // 让浮窗滑到键盘上方（KeyboardAvoidMode.RESIZE 只收缩页面，不管浮窗）。
+    // 软键盘高度只用于抬升浮窗，不参与根页面布局。
     let keyboardCb: (heightPx: number) => void = (heightPx: number): void => {
       this.writeImeHeight(heightPx);
     };
@@ -557,13 +555,10 @@ export default class EntryAbility extends UIAbility {
     this.applyWindowBackground(windowClass, isDark);
     this.applySystemBarStyle(windowClass, isDark);
 
-    // 键盘避让（Stage 2 / P0-1）：RESIZE 让窗口布局按 IME 高度收缩一次。
-    // 配合 Index 侧 <Web> 的 keyboardAvoidMode(RETURN_TO_UICONTEXT)（ArkWeb 不再做
-    // 组件级避让），整个链路只发生一次避让 —— 旧组合 OFFSET + ArkWeb 默认
-    // RESIZE_CONTENT 会把固定输入框抬两遍、页面顶部钻到状态栏下面，
-    // 并在收起键盘的动画里把点击目标移走（“第一次点 + 没反应”的成因之一）。
+    // 保持根布局尺寸和顶部位置，避免 ArkUI 随键盘缩放 Web Surface。
+    // 网页由 ArkWeb 避让，bindSheet 沿用各自的键盘策略。
     try {
-      windowClass.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+      windowClass.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.NONE);
     } catch (err) {
       this.logError('setKeyboardAvoidMode exception', err);
     }

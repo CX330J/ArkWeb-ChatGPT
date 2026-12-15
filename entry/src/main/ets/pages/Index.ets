@@ -614,8 +614,7 @@ struct WebComponent {
   // 系统状态栏高度（px）。EntryAbility 在 loadContent 之前写入 AppStorage，首帧即可读到。
   // 用于给页面容器加顶部让位，避免网页顶栏画到状态栏上（真机实测必须显式让位，隐式安全区不生效）。
   @StorageProp('insets.top') insetsTopPx: number = 0;
-  // 底部安全区 / 窗口尺寸 / 软键盘高度（px，EntryAbility 发布）。
-  // EdgeControlPill 需要 vp 值，统一在下面的 *Vp() 方法里换算。
+  // 底部安全区和窗口尺寸由 EntryAbility 发布，键盘高度由 EdgeControlPill 直接订阅。
   @StorageProp('insets.bottom') insetsBottomPx: number = 0;
   @StorageProp('win.widthPx') winWidthPx: number = 0;
   @StorageProp('win.heightPx') winHeightPx: number = 0;
@@ -2823,13 +2822,8 @@ struct WebComponent {
             // frame-sink replacement, so do not send bypassVsyncCondition.
             .optimizeParserBudget(true)
             .enableFollowSystemFontWeight(true)
-            // ---- API 26：单一键盘避让（P0-1）----
-            // RETURN_TO_UICONTEXT：ArkWeb 不做任何组件级避让，完全跟随 UIContext。
-            // EntryAbility 已把 UIContext 设为 KeyboardAvoidMode.RESIZE，因此整个链路
-            // 只发生一次窗口收缩；旧组合（OFFSET + ArkWeb 默认 RESIZE_CONTENT）会
-            // 双重避让，把 composer 抬两遍、页面顶部顶进状态栏，并在收起键盘的
-            // 动画里把点击目标移走（“第一次点 + 没反应”的成因之一）。
-            .keyboardAvoidMode(WebKeyboardAvoidMode.RETURN_TO_UICONTEXT)
+            // 根布局使用 KeyboardAvoidMode.NONE，仅由 ArkWeb 调整布局视口和可视视口。
+            .keyboardAvoidMode(WebKeyboardAvoidMode.RESIZE_CONTENT)
             // ---- API 26：输入法皮肤跟随深浅色，切换主题不再闪出反色键盘 ----
             .keyboardAppearance(this.sysIsDark
               ? WebKeyboardAppearanceMode.DARK_IMMERSIVE

@@ -22,7 +22,8 @@ for(const kind of ['old','new','search']){
 const checkbox=new Element('checkbox');checkbox.focus();assert.equal(document.activeElement,checkbox,'non-text controls retain focus behavior');
 now+=2000;const search=new Element('search');document.activeElement=search;events.focusin({target:search});assert.equal(document.activeElement,null,'native autofocus is blurred');
 events.keydown({isTrusted:true,key:'Tab',target:new Element('other')});search.focus();assert.equal(document.activeElement,search,'physical keyboard Tab stays usable');
-const mobile={matchMedia:q=>({matches:q==='(pointer: coarse)'})};vm.runInNewContext(HOVER_FIX_JS,{window:mobile});
+const mobile={matchMedia:q=>({matches:q==='(pointer: coarse)'})};
+vm.runInNewContext(HOVER_FIX_JS,{window:mobile,document:{...document,getElementById:()=>null}});
 assert.equal(mobile.matchMedia('(hover: hover)').matches,false);assert.equal(mobile.matchMedia('(hover: none)').matches,true);
 assert.equal(mobile.matchMedia('(any-hover: none)').matches,true);
 
