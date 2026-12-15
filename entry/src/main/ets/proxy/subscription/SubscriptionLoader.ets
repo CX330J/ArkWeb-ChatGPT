@@ -28,6 +28,7 @@ import {
 } from '../../contracts/ProxyContracts';
 import { classifyNodeRegion } from '../filter/RegionDict';
 import { q } from '../config/ConfigBuilder';
+import { appLogger } from '../../core/logging/SafeLogger';
 
 interface ProviderPayload {
   name: string;
@@ -55,6 +56,41 @@ interface NormalizeResult {
 export const MAX_SUBSCRIPTION_BODY_BYTES: number = 8 * 1024 * 1024;
 /** Hard cap on the number of proxy-providers a subscription may declare. */
 export const MAX_PROXY_PROVIDERS: number = 16;
+/** Bound combined fetched provider data so individually valid bodies stay bounded. */
+export const MAX_COMBINED_PROVIDER_BYTES: number = MAX_SUBSCRIPTION_BODY_BYTES * 2;
+/** Hard caps on parsed YAML list work. */
+export const MAX_PARSED_PROXY_NODES: number = 5000;
+export const MAX_PARSED_PROXY_GROUPS: number = 1000;
+
+function utf8ByteLength(value: string): number {
+  if (value.length > MAX_SUBSCRIPTION_BODY_BYTES) {
+    return MAX_SUBSCRIPTION_BODY_BYTES + 1;
+  }
+  let bytes: number = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code: number = value.charCodeAt(i);
+    if (code < 0x80) {
+      bytes++;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xD800 && code <= 0xDBFF) {
+      if (i + 1 >= value.length || value.charCodeAt(i + 1) < 0xDC00 ||
+        value.charCodeAt(i + 1) > 0xDFFF) {
+        return MAX_SUBSCRIPTION_BODY_BYTES + 1;
+      }
+      bytes += 4;
+      i++;
+    } else if (code >= 0xDC00 && code <= 0xDFFF) {
+      return MAX_SUBSCRIPTION_BODY_BYTES + 1;
+    } else {
+      bytes += 3;
+    }
+    if (bytes > MAX_SUBSCRIPTION_BODY_BYTES) {
+      return bytes;
+    }
+  }
+  return bytes;
+}
 
 /** Host component of an http(s) URL ('' when unparseable). */
 function hostOfHttpUrl(url: string): string {
@@ -73,35 +109,112 @@ function hostOfHttpUrl(url: string): string {
     }
   }
   let authority: string = rest.substring(0, end);
+  if (authority.length === 0 || /[\u0000-\u0020]/.test(authority)) {
+    return '';
+  }
   const at: number = authority.lastIndexOf('@');
   if (at >= 0) {
+    if (at === authority.length - 1) {
+      return '';
+    }
     authority = authority.substring(at + 1);
   }
   if (authority.startsWith('[')) {
     const close: number = authority.indexOf(']');
-    return close > 0 ? authority.substring(1, close).toLowerCase() : '';
+    if (close <= 0 || authority.substring(1, close).indexOf(':') < 0) {
+      return '';
+    }
+    const suffix: string = authority.substring(close + 1);
+    if (suffix.length > 0 && !/^:\d+$/.test(suffix)) {
+      return '';
+    }
+    return authority.substring(1, close).toLowerCase();
   }
   const colon: number = authority.lastIndexOf(':');
-  return (colon >= 0 ? authority.substring(0, colon) : authority).toLowerCase();
+  // Unbracketed IPv6 must not be mistaken for a hostname and port.
+  if (colon >= 0 && authority.indexOf(':') !== colon) {
+    return '';
+  }
+  if (colon >= 0 && !/^:\d+$/.test(authority.substring(colon))) {
+    return '';
+  }
+  const rawHost: string = colon >= 0 ? authority.substring(0, colon) : authority;
+  try {
+    // Normalize DNS dot variants and the optional root dot before comparison.
+    const host: string = decodeURIComponent(rawHost).toLowerCase().replace(/[\u3002\uff0e\uff61]/g, '.');
+    if (/[\u0000-\u0020\u007f%\\\/@?#:\[\]]/.test(host) || host.indexOf('..') >= 0) {
+      return '';
+    }
+    return host.endsWith('.') ? host.substring(0, host.length - 1) : host;
+  } catch (err) {
+    return '';
+  }
 }
 
-/** True for loopback / RFC1918 / link-local IPv4 literals. */
-function isPrivateIpv4Host(host: string): boolean {
+/** Strict dotted-quad parser used for IPv4 and IPv4-mapped IPv6 literals. */
+function parseIpv4Literal(host: string): Array<number> | null {
   const parts: Array<string> = host.split('.');
   if (parts.length !== 4) {
-    return false;
+    return null;
   }
   const octets: Array<number> = [];
   for (let i = 0; i < parts.length; i++) {
-    if (parts[i].length === 0 || parts[i].length > 3) {
-      return false;
+    const part: string = parts[i];
+    if (part.length === 0 || part.length > 3 || !/^\d+$/.test(part) ||
+      (part.length > 1 && part.charAt(0) === '0')) {
+      return null;
     }
-    const value: number = parseInt(parts[i], 10);
+    const value: number = parseInt(part, 10);
     if (isNaN(value) || value < 0 || value > 255) {
-      return false;
+      return null;
     }
     octets.push(value);
   }
+  return octets;
+}
+
+/** Expand a valid IPv6 literal into eight 16-bit words. */
+function parseIpv6Words(host: string): Array<number> | null {
+  let value: string = host;
+  const dot: number = value.lastIndexOf('.');
+  if (dot >= 0) {
+    const colon: number = value.lastIndexOf(':');
+    if (colon < 0) {
+      return null;
+    }
+    const octets: Array<number> | null = parseIpv4Literal(value.substring(colon + 1));
+    if (octets === null) {
+      return null;
+    }
+    const high: string = (octets[0] * 256 + octets[1]).toString(16);
+    const low: string = (octets[2] * 256 + octets[3]).toString(16);
+    value = value.substring(0, colon + 1) + high + ':' + low;
+  }
+  const halves: Array<string> = value.split('::');
+  if (halves.length > 2) {
+    return null;
+  }
+  const left: Array<string> = halves[0].length > 0 ? halves[0].split(':') : [];
+  const right: Array<string> = halves.length === 2 && halves[1].length > 0 ? halves[1].split(':') : [];
+  const missing: number = 8 - left.length - right.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) {
+    return null;
+  }
+  for (let i = 0; i < missing; i++) {
+    left.push('0');
+  }
+  const words: Array<number> = [];
+  for (const part of left.concat(right)) {
+    if (!/^[0-9a-f]{1,4}$/i.test(part)) {
+      return null;
+    }
+    words.push(parseInt(part, 16));
+  }
+  return words;
+}
+
+/** True for loopback / RFC1918 / link-local IPv4 literals. */
+function isPrivateIpv4(octets: Array<number>): boolean {
   const a: number = octets[0];
   const b: number = octets[1];
   if (a === 0 || a === 10 || a === 127) {
@@ -120,44 +233,19 @@ function isPrivateIpv4Host(host: string): boolean {
 }
 
 /**
- * Non-canonical numeric host forms that an OS resolver may still treat as an
- * IPv4 literal: `2130706433` (integer), `0x7f000001` (hex), `127.1` /
- * `0177.0.0.1` (short / octal dotted forms). They would slip past a strict
- * dotted-quad private-range check and reach loopback/LAN services, so any
- * such host is rejected outright.
- */
-function isAmbiguousNumericHost(host: string): boolean {
-  if (/^[0-9.]+$/.test(host)) {
-    const parts: Array<string> = host.split('.');
-    if (parts.length !== 4) {
-      return true;
-    }
-    for (let i = 0; i < parts.length; i++) {
-      const part: string = parts[i];
-      if (part.length === 0) {
-        return true;
-      }
-      // A leading zero turns `0177` into octal 127 on some resolvers.
-      if (part.length > 1 && part.charAt(0) === '0') {
-        return true;
-      }
-    }
-    return false;
-  }
-  return /^0x[0-9a-f]+$/.test(host);
-}
-
-/**
  * Validate a `proxy-providers` URL before it is fetched.
  *
  * Only `http://` / `https://` are allowed, and loopback / `localhost` /
  * `::1` / RFC1918 / link-local hosts are rejected so a malicious
  * subscription cannot make the device probe its own LAN or local services.
  * Non-canonical numeric hosts (integer / hex / short / octal IPv4) and
- * unspecified / IPv4-mapped IPv6 literals are rejected too.
+ * unspecified / private IPv4-mapped IPv6 literals are rejected too.
  */
 export function isAllowedProviderUrl(raw: string): boolean {
   const url: string = raw.trim().toLowerCase();
+  if (url.indexOf('\\') >= 0) {
+    return false;
+  }
   if (!url.startsWith('https://') && !url.startsWith('http://')) {
     return false;
   }
@@ -165,22 +253,28 @@ export function isAllowedProviderUrl(raw: string): boolean {
   if (host.length === 0) {
     return false;
   }
-  if (host === 'localhost' || host === '::1' || host === '0.0.0.0') {
+  if (host === 'localhost' || host.endsWith('.localhost')) {
     return false;
   }
-  if (isPrivateIpv4Host(host) || isAmbiguousNumericHost(host)) {
-    return false;
+  if (host.indexOf(':') >= 0) {
+    const words: Array<number> | null = parseIpv6Words(host);
+    if (words === null || (words[0] & 0xffc0) === 0xfe80 || (words[0] & 0xfe00) === 0xfc00) {
+      return false;
+    }
+    // Compare expanded words: compressed and fully expanded forms are equal.
+    const zeroPrefix: boolean = words[0] === 0 && words[1] === 0 && words[2] === 0 &&
+      words[3] === 0 && words[4] === 0;
+    if (zeroPrefix && (words[5] === 0 || words[5] === 0xffff)) {
+      const octets: Array<number> = [words[6] >> 8, words[6] & 255, words[7] >> 8, words[7] & 255];
+      return !isPrivateIpv4(octets);
+    }
+    return true;
   }
-  // `::`-prefixed literals cover unspecified and IPv4-mapped loopback
-  // (`::ffff:127.0.0.1`), not just the explicit `::1` above.
-  if (host.startsWith('::')) {
-    return false;
-  }
-  // IPv6 unique-local / link-local literals (only for colon-bearing hosts —
-  // a public hostname like `fcbarcelona.example.com` must stay allowed).
-  if (host.indexOf(':') >= 0 &&
-    (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80'))) {
-    return false;
+  // Resolvers may accept integer, hex, short or octal IPv4 spellings. Only
+  // canonical decimal quads are eligible when every label is numeric.
+  if (/^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*$/.test(host)) {
+    const octets: Array<number> | null = parseIpv4Literal(host);
+    return octets !== null && !isPrivateIpv4(octets);
   }
   return true;
 }
@@ -362,6 +456,10 @@ function utf8DecodeBytes(bytes: Uint8Array, byteLength: number): string {
         return '';
       }
       cp = (cp << 6) | (b & 0x3F);
+    }
+    if ((extra === 1 && cp < 0x80) || (extra === 2 && cp < 0x800) ||
+      (extra === 3 && cp < 0x10000) || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      return '';
     }
     out += String.fromCodePoint(cp);
     i += extra + 1;
@@ -1176,13 +1274,17 @@ export function parseSubscriptionTextFallback(text: string): SubscriptionParseRe
     failed.error = 'subscription body is empty';
     return failed;
   }
-  if (text.length > MAX_SUBSCRIPTION_BODY_BYTES) {
+  if (utf8ByteLength(text) > MAX_SUBSCRIPTION_BODY_BYTES) {
     failed.error = 'subscription body exceeds the 8 MB limit';
     return failed;
   }
   const normalized: FallbackNormalizationResult = normalizeSubscriptionFallback(text);
   if (!normalized.ok) {
     failed.error = normalized.error;
+    return failed;
+  }
+  if (utf8ByteLength(normalized.yaml) > MAX_SUBSCRIPTION_BODY_BYTES) {
+    failed.error = 'normalized subscription exceeds the 8 MB limit';
     return failed;
   }
   const parsed: ParsedSubscriptionData = SubscriptionLoader.parseYaml(normalized.yaml);
@@ -1394,7 +1496,7 @@ function indentOf(line: string): number {
 }
 
 /** Split a YAML list segment ("- ..." items) into blocks of raw lines. */
-function splitYamlList(lines: Array<string>): Array<Array<string>> {
+function splitYamlList(lines: Array<string>, maxItems: number): Array<Array<string>> {
   const blocks: Array<Array<string>> = [];
   let cur: Array<string> = [];
   let itemIndent: number = -1;
@@ -1411,6 +1513,9 @@ function splitYamlList(lines: Array<string>): Array<Array<string>> {
       }
       if (cur.length > 0) {
         blocks.push(cur);
+        if (blocks.length >= maxItems) {
+          return blocks;
+        }
       }
       cur = [line];
     } else if (cur.length > 0) {
@@ -1500,6 +1605,7 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
       connectTimeout: 15000,
       readTimeout: 20000,
       expectDataType: http.HttpDataType.STRING,
+      maxLimit: MAX_SUBSCRIPTION_BODY_BYTES,
       usingProxy: false
     });
     if (resp.responseCode !== 200) {
@@ -1507,7 +1613,13 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
     }
     intervalOut.hours = intervalFromHeaders(resp.header);
     const result: string | Object = resp.result;
-    return typeof result === 'string' ? result : JSON.stringify(result);
+    if (typeof result !== 'string') {
+      throw new Error('invalid subscription response');
+    }
+    if (utf8ByteLength(result) > MAX_SUBSCRIPTION_BODY_BYTES) {
+      throw new Error('subscription body exceeds the 8 MB limit');
+    }
+    return result;
   } catch (err) {
     // Keep only a numeric status code (safe, never the URL). Any other
     // failure text may quote the URL — token in query or path — and this
@@ -1517,7 +1629,12 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
     }
     throw new Error('http request failed');
   } finally {
-    req.destroy();
+    try {
+      req.destroy();
+    } catch (err) {
+      // Teardown failure must not mask a successful response or safe error.
+      appLogger.warn('SubscriptionLoader', 'http teardown failed');
+    }
   }
 }
 
@@ -1570,7 +1687,7 @@ export class SubscriptionLoader {
       failed.error = 'subscription body is empty';
       return failed;
     }
-    if (body.length > MAX_SUBSCRIPTION_BODY_BYTES) {
+    if (utf8ByteLength(body) > MAX_SUBSCRIPTION_BODY_BYTES) {
       failed.error = 'subscription body exceeds the 8 MB limit';
       return failed;
     }
@@ -1598,13 +1715,14 @@ export class SubscriptionLoader {
     const failed: SubscriptionParseResult = emptyResult();
     // Hard body cap applies to BOTH the network fetch and direct paste paths,
     // before any parsing / decoding work can allocate on a hostile payload.
-    if (body.length > MAX_SUBSCRIPTION_BODY_BYTES) {
+    if (utf8ByteLength(body) > MAX_SUBSCRIPTION_BODY_BYTES) {
       failed.error = 'subscription body exceeds the 8 MB limit';
       return failed;
     }
     let yamlText: string = '';
     let nativeError: string = '';
     const input: NormalizeInput = { body: body, providers: [] };
+    let providerBytes: number = 0;
     try {
       let normalized: NormalizeResult =
         JSON.parse(MihomoCore.normalizeSubscription(JSON.stringify(input))) as NormalizeResult;
@@ -1634,8 +1752,13 @@ export class SubscriptionLoader {
               (err instanceof Error ? err.message : JSON.stringify(err));
             return failed;
           }
-          if (providerBody.length > MAX_SUBSCRIPTION_BODY_BYTES) {
+          if (utf8ByteLength(providerBody) > MAX_SUBSCRIPTION_BODY_BYTES) {
             failed.error = 'proxy-provider body exceeds the 8 MB limit';
+            return failed;
+          }
+          providerBytes += utf8ByteLength(providerBody);
+          if (providerBytes > MAX_COMBINED_PROVIDER_BYTES) {
+            failed.error = 'combined proxy-provider bodies exceed the 16 MB limit';
             return failed;
           }
           input.providers.push({
@@ -1677,6 +1800,11 @@ export class SubscriptionLoader {
         : fallbackError;
       return failed;
     }
+    if (utf8ByteLength(yamlText) > MAX_SUBSCRIPTION_BODY_BYTES) {
+      failed.error = 'normalized subscription exceeds the 8 MB limit';
+      return failed;
+    }
+    body = '';
     const parsed: ParsedSubscriptionData = SubscriptionLoader.parseYaml(yamlText);
     if (parsed.proxies.length === 0) {
       failed.error = 'no nodes parsed from subscription';
@@ -1692,6 +1820,9 @@ export class SubscriptionLoader {
 
   /** Parse final mihomo YAML into the strict ParsedSubscriptionData model. */
   static parseYaml(yaml: string): ParsedSubscriptionData {
+    if (utf8ByteLength(yaml) > MAX_SUBSCRIPTION_BODY_BYTES) {
+      return emptyData();
+    }
     // P1-6: split the (200–500 KB) subscription YAML exactly ONCE and feed
     // the SAME line array to every section parser — previously each of the
     // four public parsers re-split the whole body on every cold start.
@@ -1711,9 +1842,12 @@ export class SubscriptionLoader {
 
   private static parseProxiesFromLines(lines: Array<string>): Array<ProxyNode> {
     const seg: Array<string> = sliceTopLevel(lines, 'proxies');
-    const blocks: Array<Array<string>> = splitYamlList(seg);
+    const blocks: Array<Array<string>> = splitYamlList(seg, MAX_PARSED_PROXY_NODES);
     const nodes: Array<ProxyNode> = [];
     for (let i = 0; i < blocks.length; i++) {
+      if (nodes.length >= MAX_PARSED_PROXY_NODES) {
+        break;
+      }
       // Inline flow mappings (`- {name: A, type: ss, ...}`) are canonicalized
       // into a block item first so the field extraction / line preservation
       // below works identically for both YAML shapes.
@@ -1806,13 +1940,14 @@ export class SubscriptionLoader {
 
   private static parseGroupsFromLines(lines: Array<string>): Array<ProxyGroup> {
     const seg: Array<string> = sliceTopLevel(lines, 'proxy-groups');
-    const blocks: Array<Array<string>> = splitYamlList(seg);
+    const blocks: Array<Array<string>> = splitYamlList(seg, MAX_PARSED_PROXY_GROUPS);
     const groups: Array<ProxyGroup> = [];
     for (let i = 0; i < blocks.length; i++) {
       const norm: Array<string> = normalizeBlock(blocks[i]);
       let name: string = fieldOf(norm[0], 'name');
       let type: string = fieldOf(norm[0], 'type');
       const proxies: Array<string> = [];
+      const seenMembers: Set<string> = new Set<string>();
       let proxiesKeyIndent: number = -1;
       let baseIndent: number = -1;
       for (let k = 0; k < norm.length; k++) {
@@ -1837,7 +1972,8 @@ export class SubscriptionLoader {
                 }
                 if (ind === baseIndent) {
                   const v: string = yamlScalar(t.substring(2).trim());
-                  if (v.length > 0 && !isBlockedGroupMember(v)) {
+                  if (v.length > 0 && !isBlockedGroupMember(v) && !seenMembers.has(v)) {
+                    seenMembers.add(v);
                     proxies.push(v);
                   }
                 }
@@ -1872,7 +2008,8 @@ export class SubscriptionLoader {
               for (let e = 0; e < entries.length; e++) {
                 const member: string = yamlScalar(entries[e].trim());
                 if (member.length > 0 && !isBlockedGroupMember(member) &&
-                  proxies.indexOf(member) < 0) {
+                  !seenMembers.has(member)) {
+                  seenMembers.add(member);
                   proxies.push(member);
                 }
               }

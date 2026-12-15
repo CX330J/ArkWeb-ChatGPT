@@ -891,6 +891,7 @@ function buildCanvasNoiseJs(): string {
     // copy through its native context so the public hook never adds noise twice.
     + 'function exportCanvas(source,offscreen){'
     + 'try{'
+    + 'if(offscreen?!(typeof OffscreenCanvas!=="undefined"&&source instanceof OffscreenCanvas):!(source instanceof HTMLCanvasElement))return source;'
     + 'var w=source.width,h=source.height;if(!w||!h)return source;'
     + 'var copy=offscreen?new OffscreenCanvas(w,h):document.createElement("canvas");'
     + 'if(!offscreen){copy.width=w;copy.height=h;}'
@@ -939,7 +940,7 @@ function buildWebGLJs(): string {
     + 'proto.readPixels=function(x,y,w,h,fmt,type,pixels){'
     + 'var r=origReadPixels.apply(this,arguments);'
     + 'try{'
-    + 'if(pixels&&pixels.length){'
+    + 'if(pixels&&(pixels instanceof Uint8Array||pixels instanceof Uint8ClampedArray)&&pixels.length){'
     + 'var cnt=mmin(pixels.length,256);'
     + 'for(var i=0;i<cnt;i++){var n=noiseFor(SEED,x+i,y,i);if(pixels[i]!==0&&pixels[i]!==255){pixels[i]=mmax(0,mmin(255,pixels[i]+n));}}'
     + '}'

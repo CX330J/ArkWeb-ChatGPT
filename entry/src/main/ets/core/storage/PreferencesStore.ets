@@ -32,7 +32,7 @@ export class PreferencesStore implements IPreferencesStore {
    */
   private readonly initGate: RetryableInit = new RetryableInit();
   /**
-   * Single-flight flush pump for the non-durable writers. Synchronous bursts
+   * Single-flight flush pump for all writers. Synchronous bursts
    * of putString/putNumber/putBoolean/remove coalesce into ONE disk flush
    * (the first request defers one microtask so same-tick siblings join it),
    * and a write that lands while a flush is in flight marks the loop dirty so
@@ -83,7 +83,7 @@ export class PreferencesStore implements IPreferencesStore {
     if (store === null) { throw new Error('存储尚未就绪，已中止操作，请重试'); }
     try {
       store.putSync(key, value);
-      await this.flushDurable(store);
+      await this.queueFlush();
     } catch (err) {
       appLogger.error(TAG, 'durable string write failed; key=' + key);
       throw new Error('关键状态保存失败，已中止操作，请重试');
@@ -198,6 +198,13 @@ export class PreferencesStore implements IPreferencesStore {
    * covered by the next pass. Failures are logged, never thrown.
    */
   private scheduleFlush(): Promise<void> {
+    return this.queueFlush().catch((): void => {
+      appLogger.warn(TAG, 'non-durable flush was not confirmed');
+    });
+  }
+
+  /** All writers share the pump, including failure-observing durable writes. */
+  private queueFlush(): Promise<void> {
     if (this.flushInFlight !== null) {
       this.flushDirty = true;
       return this.flushInFlight;
@@ -211,6 +218,7 @@ export class PreferencesStore implements IPreferencesStore {
   private async drainFlush(): Promise<void> {
     // Defer one microtask so synchronous putX bursts join the same flush.
     await Promise.resolve();
+    let failed: boolean = false;
     try {
       while (true) {
         this.flushDirty = false;
@@ -221,32 +229,18 @@ export class PreferencesStore implements IPreferencesStore {
         try {
           await store.flush();
         } catch (err) {
+          failed = true;
           appLogger.errorObject(TAG, 'flush failed', err as Object);
         }
         if (!this.flushDirty) {
+          if (failed) {
+            throw new Error('flush failed');
+          }
           return;
         }
       }
     } finally {
       this.flushInFlight = null;
-    }
-  }
-
-  /**
-   * Durable write flush: wait out any in-flight coalesced pump first so two
-   * native flushes never overlap, then flush directly so the caller observes
-   * the failure (putStringDurable aborts on rejection).
-   */
-  private async flushDurable(store: preferences.Preferences): Promise<void> {
-    const pending: Promise<void> | null = this.flushInFlight;
-    if (pending !== null) {
-      await pending;
-    }
-    try {
-      await store.flush();
-    } catch (err) {
-      // Propagate as a rejection; the durable caller maps it to the abort error.
-      throw new Error('flush failed');
     }
   }
 

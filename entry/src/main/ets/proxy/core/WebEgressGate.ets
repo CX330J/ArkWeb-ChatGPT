@@ -4,6 +4,7 @@
  * closing existing CONNECT/WebSocket/SSE traffic during a network handoff.
  */
 import { webview } from '@kit.ArkWeb';
+import { BusinessError } from '@kit.BasicServicesKit';
 import mihomoNative from 'libmihomo.so';
 import { appLogger } from '../../core/logging/SafeLogger';
 
@@ -51,6 +52,7 @@ export class WebEgressGate {
   }
 
   private static applyIngress(): Promise<void> {
+    WebEgressGate.ingressApplied = false;
     return new Promise<void>((resolve, reject) => {
       try {
         const port: number = mihomoNative.webEgressPort();
@@ -68,13 +70,25 @@ export class WebEgressGate {
         let expired: boolean = false;
         const timer: number = setTimeout((): void => {
           expired = true;
+          WebEgressGate.ingressApplied = false;
           WebEgressGate.block();
           reject(new Error('本地网络保护入口配置超时'));
         }, 5000);
         try {
-          webview.ProxyController.applyProxyOverride(config, (): void => {
+          // The current SDK declares a no-argument success callback; keep a
+          // defensive rest parameter for runtimes that surface AsyncCallback errors.
+          webview.ProxyController.applyProxyOverride(config, (...errors: Array<BusinessError>): void => {
             clearTimeout(timer);
             if (expired) {
+              return;
+            }
+            expired = true;
+            const err: BusinessError | undefined = errors.length > 0 ? errors[0] : undefined;
+            if (err !== undefined && err !== null) {
+              WebEgressGate.ingressApplied = false;
+              WebEgressGate.block();
+              appLogger.error('WebEgressGate', 'ingress callback reported an error');
+              reject(new Error('本地网络保护入口配置失败'));
               return;
             }
             WebEgressGate.ingressApplied = true;
@@ -83,6 +97,9 @@ export class WebEgressGate {
           });
         } catch (err) {
           clearTimeout(timer);
+          expired = true;
+          WebEgressGate.ingressApplied = false;
+          WebEgressGate.block();
           reject(new Error('本地网络保护入口配置失败'));
         }
       } catch (err) {

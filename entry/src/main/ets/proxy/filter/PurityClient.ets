@@ -300,7 +300,6 @@ export interface PurityCacheEntry {
 /** Per-IP LRU cache + backoff registry (pure logic; fetch is injectable). */
 export class PurityCache {
   private entries: Map<string, PurityCacheEntry> = new Map<string, PurityCacheEntry>();
-  private order: Array<string> = [];
 
   get(ip: string, nowSec: number): PurityCacheEntry | undefined {
     const entry = this.entries.get(ip);
@@ -331,7 +330,6 @@ export class PurityCache {
         lastError: error
       };
       this.entries.set(ip, entry);
-      this.order.push(ip);
       this.evictIfNeeded();
     }
   }
@@ -350,16 +348,16 @@ export class PurityCache {
   }
 
   private touch(ip: string): void {
-    const idx = this.order.indexOf(ip);
-    if (idx >= 0) {
-      this.order.splice(idx, 1);
+    const entry: PurityCacheEntry | undefined = this.entries.get(ip);
+    if (entry !== undefined) {
+      this.entries.delete(ip);
+      this.entries.set(ip, entry);
     }
-    this.order.push(ip);
   }
 
   private evictIfNeeded(): void {
-    while (this.order.length > CACHE_MAX_IPS) {
-      const oldest = this.order.shift();
+    while (this.entries.size > CACHE_MAX_IPS) {
+      const oldest: string | undefined = this.entries.keys().next().value;
       if (oldest !== undefined) {
         this.entries.delete(oldest);
       }

@@ -590,11 +590,13 @@ export class WebDownloadCoordinator {
         return; // user cancelled the save picker — normal, not an error
       }
       await streamCopyFile(tempPath, uris[0]);
+      deleteQuietly(tempPath);
+      // A picker/copy may finish after a replacement download has started.
+      if (this.currentTempPath === tempPath) {
+        this.clearSession();
+      }
     } catch (err) {
       CoreServices.logger.error(TAG, 'saveCompletedFile failed: ' + describeCatchError(err));
-    } finally {
-      deleteQuietly(tempPath);
-      this.clearSession();
     }
   }
 

@@ -187,11 +187,20 @@ export class ScreeningPipeline {
    * real delay in ms.
    */
   private async probeWithFallback(nodeName: string): Promise<number> {
-    const primary: number = await this.probeDelay(nodeName, PROBE_URL, PROBE_TIMEOUT_MS);
+    let primary: number = -1;
+    try {
+      primary = await this.probeDelay(nodeName, PROBE_URL, PROBE_TIMEOUT_MS);
+    } catch (err) {
+      primary = -1;
+    }
     if (primary !== -1) {
       return primary;
     }
-    return this.probeDelay(nodeName, this.fallbackProbeUrl, PROBE_TIMEOUT_MS);
+    try {
+      return await this.probeDelay(nodeName, this.fallbackProbeUrl, PROBE_TIMEOUT_MS);
+    } catch (err) {
+      return -1;
+    }
   }
 
   isCancelled(): boolean {
@@ -241,7 +250,8 @@ export class ScreeningPipeline {
       for (let i = 0; i < batch.length; i++) {
         probes.push(this.probeWithFallback(batch[i].name));
       }
-      const results: Array<number> = await Promise.all(probes);
+      const results: Array<number> = await Promise.all(probes.map((probe: Promise<number>): Promise<number> =>
+        probe.catch((): number => -1)));
       for (let j = 0; j < batch.length; j++) {
         const delay = results[j];
         const node = batch[j];
@@ -284,13 +294,18 @@ export class ScreeningPipeline {
       if (multiVerify) {
         // 3-sample verification (source: candidate verification 3 probes).
         for (let sample = 0; sample < 3; sample++) {
-          const d = await this.probeDelay(node.name, PROBE_URL, PROBE_TIMEOUT_MS);
+          let d: number = -1;
+          try {
+            d = await this.probeDelay(node.name, PROBE_URL, PROBE_TIMEOUT_MS);
+          } catch (err) {
+            d = -1;
+          }
           if (d >= 0) {
             oks++;
             totalMs += d;
           }
         }
-      } else if (node.delayMs > 0) {
+      } else if (node.delayMs >= 0) {
         // Fast path: the NETWORK phase success IS the qualification sample.
         oks = 1;
         totalMs = node.delayMs;
@@ -308,15 +323,21 @@ export class ScreeningPipeline {
       let purity: NodePuritySnapshot | null = null;
       // Start the independent ChatGPT + purity I/O together; the shortlist
       // verification previously awaited them serially per node.
-      const chatgptTask: Promise<boolean> | null =
-        this.probeChatGpt !== undefined ? this.probeChatGpt(node.name) : null;
-      const purityTask: Promise<NodePuritySnapshot | null> | null =
-        this.fetchPurity !== undefined ? this.fetchPurity(node.name) : null;
-      if (chatgptTask !== null && purityTask !== null) {
-        // Observe the second task's rejection when the first await throws so
-        // it cannot surface as an unhandled rejection; a successful flow
-        // still re-observes it through the await below.
-        purityTask.catch((): void => {});
+      let chatgptTask: Promise<boolean> | null = null;
+      let purityTask: Promise<NodePuritySnapshot | null> | null = null;
+      try {
+        if (this.probeChatGpt !== undefined) {
+          chatgptTask = this.probeChatGpt(node.name).catch((): boolean => false);
+        }
+      } catch (err) {
+        chatgptTask = Promise.resolve(false);
+      }
+      try {
+        if (this.fetchPurity !== undefined) {
+          purityTask = this.fetchPurity(node.name).catch((): NodePuritySnapshot | null => null);
+        }
+      } catch (err) {
+        purityTask = Promise.resolve(null);
       }
       if (chatgptTask !== null) {
         chatgptReachable = await chatgptTask;

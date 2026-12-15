@@ -582,15 +582,6 @@ function cloneNodeForPool(node: ProxyNode, newName: string, airport: string): Pr
   return pooled;
 }
 
-function findGroup(groups: Array<ProxyGroup>, name: string): ProxyGroup | null {
-  for (let i = 0; i < groups.length; i++) {
-    if (groups[i].name === name) {
-      return groups[i];
-    }
-  }
-  return null;
-}
-
 /**
  * mihomo builtin outbound names. A merged node or group carrying one of
  * these names would shadow / resolve to the builtin (DIRECT = real-IP leak),
@@ -639,6 +630,9 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
   const proxies: Array<ProxyNode> = [];
   const groups: Array<ProxyGroup> = [];
   const usedNames: Set<string> = new Set<string>();
+  const nextSuffix: Map<string, number> = new Map<string, number>();
+  const groupByName: Map<string, ProxyGroup> = new Map<string, ProxyGroup>();
+  const groupMembers: Map<string, Set<string>> = new Map<string, Set<string>>();
   for (let s = 0; s < inputs.length; s++) {
     const input: PooledSubscriptionInput = inputs[s];
     const trimmedName: string = input.subscriptionName.trim();
@@ -668,12 +662,14 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
       }
       let name: string = decodedName;
       if (usedNames.has(name)) {
-        let candidate: string = '[' + subName + '] ' + decodedName;
-        let suffix: number = 2;
+        const baseCandidate: string = '[' + subName + '] ' + decodedName;
+        let candidate: string = baseCandidate;
+        let suffix: number = nextSuffix.get(baseCandidate) ?? 2;
         while (usedNames.has(candidate)) {
           candidate = '[' + subName + ' #' + suffix.toString() + '] ' + decodedName;
           suffix++;
         }
+        nextSuffix.set(baseCandidate, suffix);
         name = candidate;
       }
       // Group members reference the ORIGINAL scalar, so every rename (escape
@@ -690,8 +686,8 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
         continue;
       }
       let target: ProxyGroup;
-      const existing: ProxyGroup | null = findGroup(groups, src.name);
-      if (existing === null) {
+      const existing: ProxyGroup | undefined = groupByName.get(src.name);
+      if (existing === undefined) {
         const created: ProxyGroup = {
           name: src.name,
           type: src.type,
@@ -699,15 +695,20 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
           now: ''
         };
         groups.push(created);
+        groupByName.set(src.name, created);
+        groupMembers.set(src.name, new Set<string>());
         target = created;
       } else {
         target = existing;
       }
+      const memberSet: Set<string> = groupMembers.get(src.name) ?? new Set<string>();
+      groupMembers.set(src.name, memberSet);
       for (let m = 0; m < src.members.length; m++) {
         const rawMember: string = src.members[m];
         const renamed: string | undefined = renames.get(rawMember);
         const member: string = renamed !== undefined ? renamed : rawMember;
-        if (member.length > 0 && target.members.indexOf(member) < 0) {
+        if (member.length > 0 && !memberSet.has(member)) {
+          memberSet.add(member);
           target.members.push(member);
         }
       }
