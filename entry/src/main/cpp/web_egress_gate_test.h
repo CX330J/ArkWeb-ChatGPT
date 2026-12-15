@@ -5,6 +5,7 @@
 
 namespace muse {
 namespace testing {
+void SetDefaultNetworkForTest(int network);
 // Native integration-test seam for the socket configuration shared by every
 // accepted client and dialed upstream socket.
 bool ConfigureGateSocketForTest(int fd);

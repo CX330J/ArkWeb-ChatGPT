@@ -42,10 +42,13 @@ extern "C" int __wrap_getaddrinfo(const char *host, const char *service, const a
 {
     ++lookups;
     const std::string name(host);
-    if (name != "echo.test" && name != "stale.test") {
+    if (name != "echo.test" && name != "stale.test" && name != "move.test") {
         return EAI_NONAME;
     }
     const int status = __real_getaddrinfo("127.0.0.1", service, hints, result);
+    if (name == "move.test") {
+        muse::testing::SetDefaultNetworkForTest(2);
+    }
     if (name == "stale.test") {
         muse::BlockWebEgressGate();
     }
@@ -198,6 +201,7 @@ const std::string HALF_CLOSE_REPLY(128 * 1024, 'r');
 struct FixtureServer {
     int port = 0;
     std::atomic<int> accepted{0};
+    std::atomic<size_t> payloadBytes{0};
     std::atomic<bool> releaseReset{false};
     std::atomic<bool> resetIssued{false};
     // Lives until test process exits, like the production gate owner.
@@ -251,6 +255,7 @@ struct FixtureServer {
                     }
                     while (true) {
                         const std::string part = Read(client);
+                        payloadBytes += part.size();
                         if (part.empty() || (!responseAfterEof && !Send(client, part))) {
                             break;
                         }
@@ -348,6 +353,15 @@ void TestNumericAddresses(int gate, int echoPort, int proxyPort)
         socketsCreated == before + 1,
         "route cut during DNS frees the stale result without opening a socket");
     Require(muse::OpenWebEgressGate(0, 1), "restore direct after stale DNS result");
+    muse::testing::SetDefaultNetworkForTest(0);
+    Require(!muse::testing::ConnectForTest("echo.test", echoPort) && lookups == 2,
+        "unknown default blocked before DNS");
+    muse::testing::SetDefaultNetworkForTest(1);
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct before DNS race");
+    Require(!muse::testing::ConnectForTest("move.test", echoPort) && lookups == 3 && freedResults == 3,
+        "changed default during DNS prevents connect and frees the result");
+    muse::testing::SetDefaultNetworkForTest(1);
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct after DNS race");
 #endif
 }
 }
@@ -391,6 +405,33 @@ int main()
     Require(Tunnel(gate, authority) < 0 && echo->accepted == 0, "starts blocked");
     Require(!muse::OpenWebEgressGate(0, 0), "unknown direct network fails closed");
     Require(muse::OpenWebEgressGate(0, 1), "open intentional direct");
+    // Simulate an OS route change before delivery of any ArkTS callback.
+    const int direct = Tunnel(gate, authority);
+    Require(direct >= 0 && Send(direct, "before") && Read(direct) == "before",
+        "direct fixture established on the prior network");
+    const int acceptedBefore = echo->accepted.load();
+    const size_t bytesBefore = echo->payloadBytes.load();
+    muse::testing::SetDefaultNetworkForTest(2);
+    Send(direct, "forbidden");
+    Require(Read(direct).empty(), "changed default closes an existing direct uplink");
+    close(direct);
+    Require(echo->payloadBytes.load() == bytesBefore, "no outbound payload reaches the stale upstream");
+    Require(Tunnel(gate, authority) < 0 && echo->accepted.load() == acceptedBefore,
+        "stale direct epoch cannot dial a literal");
+    Require(muse::OpenWebEgressGate(0, 1), "inject delayed approval for the obsolete direct route");
+    Require(Tunnel(gate, authority) < 0 && echo->accepted.load() == acceptedBefore,
+        "delayed ArkTS approval cannot bypass the native network check");
+    muse::testing::SetDefaultNetworkForTest(0);
+    Require(muse::OpenWebEgressGate(0, 1) && Tunnel(gate, authority) < 0 &&
+        echo->accepted.load() == acceptedBefore, "unknown default rejects direct dials");
+    Require(muse::OpenWebEgressGate(proxy->port, 0), "verified proxy remains local during native network checks");
+    const int verifiedProxy = Tunnel(gate, authority);
+    Require(verifiedProxy >= 0 && Send(verifiedProxy, "proxy") && Read(verifiedProxy) == "proxy" &&
+        echo->accepted.load() == acceptedBefore, "native network rejection cannot fall back from proxy to direct");
+    close(verifiedProxy);
+    muse::testing::SetDefaultNetworkForTest(1);
+    muse::BlockWebEgressGate();
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct after native network checks");
     TestWaitDeadline();
     TestNumericAddresses(gate, echo->port, proxy->port);
 #ifdef MUSE_WEB_EGRESS_TEST_FAULTS
