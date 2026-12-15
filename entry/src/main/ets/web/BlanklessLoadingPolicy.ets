@@ -264,9 +264,10 @@ const CHATGPT_HTTPS_PREFIX: string = 'https://';
  * so the input is always a stable, high-entropy app-generated id.
  */
 export function fnv1a32Hex(input: string): string {
+  const text: string = typeof input === 'string' ? input : '';
   let hash: number = FNV_OFFSET_BASIS_32;
-  for (let i = 0; i < input.length; i++) {
-    hash = hash ^ (input.charCodeAt(i) & 0xFF);
+  for (let i = 0; i < text.length; i++) {
+    hash = hash ^ (text.charCodeAt(i) & 0xFF);
     hash = Math.imul(hash, FNV_PRIME_32) >>> 0;
   }
   let hex: string = (hash >>> 0).toString(16);
@@ -276,8 +277,45 @@ export function fnv1a32Hex(input: string): string {
   return hex;
 }
 
+/**
+ * Strict DNS host syntax: 1..253 chars total, dot-separated labels of 1..63
+ * lower-case ASCII letters/digits/hyphens, with no empty label and no
+ * leading/trailing hyphen. Rejects double dots, leading/trailing dots and
+ * underscore/whitespace smuggling before any chatgpt.com suffix check.
+ */
+function isValidDnsHostName(host: string): boolean {
+  if (typeof host !== 'string' || host.length === 0 || host.length > 253) {
+    return false;
+  }
+  let labelStart: number = 0;
+  for (let i = 0; i <= host.length; i++) {
+    if (i === host.length || host.charCodeAt(i) === 0x2E) {
+      const labelLength: number = i - labelStart;
+      if (labelLength < 1 || labelLength > 63) {
+        return false;
+      }
+      if (host.charCodeAt(labelStart) === 0x2D || host.charCodeAt(i - 1) === 0x2D) {
+        return false;
+      }
+      labelStart = i + 1;
+    } else {
+      const code: number = host.charCodeAt(i);
+      const isDigit: boolean = code >= 0x30 && code <= 0x39;
+      const isLower: boolean = code >= 0x61 && code <= 0x7A;
+      const isHyphen: boolean = code === 0x2D;
+      if (!isDigit && !isLower && !isHyphen) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 /** True for chatgpt.com and any subdomain, and nothing else. */
 function isChatGptHostName(host: string): boolean {
+  if (typeof host !== 'string' || !isValidDnsHostName(host)) {
+    return false;
+  }
   if (host === CHATGPT_HOST) {
     return true;
   }
@@ -353,6 +391,9 @@ function compactChatGptPath(path: string): string {
  * closed). Idempotent: normalize(normalize(x)) === normalize(x).
  */
 export function normalizeChatGptRoute(rawUrl: string): string {
+  if (typeof rawUrl !== 'string') {
+    return '';
+  }
   const raw: string = rawUrl.trim();
   if (raw.length === 0) {
     return '';
@@ -431,11 +472,15 @@ export function normalizeChatGptRoute(rawUrl: string): string {
  */
 export function buildBlanklessKey(profileId: string, sessionEpoch: number,
   normalizedRoute: string, isDark: boolean, visualRevision: string): string {
+  if (typeof profileId !== 'string' || typeof normalizedRoute !== 'string'
+    || typeof visualRevision !== 'string') {
+    return '';
+  }
   const profile: string = profileId.trim();
   if (profile.length === 0) {
     return '';
   }
-  if (!Number.isFinite(sessionEpoch) || !Number.isInteger(sessionEpoch) || sessionEpoch <= 0) {
+  if (!Number.isFinite(sessionEpoch) || !Number.isSafeInteger(sessionEpoch) || sessionEpoch <= 0) {
     return '';
   }
   const route: string = normalizeChatGptRoute(normalizedRoute);
@@ -466,19 +511,25 @@ export function buildBlanklessKey(profileId: string, sessionEpoch: number,
  */
 export function evaluateBlanklessEligibility(
   input: BlanklessEligibilityInput): BlanklessEligibilityResult {
-  if (!input.enabledByFeatureFlag) {
+  if (input === null || typeof input !== 'object') {
+    const malformed: BlanklessEligibilityResult = {
+      allowed: false, key: '', reason: BLANKLESS_REASON_INELIGIBLE_KEY
+    };
+    return malformed;
+  }
+  if (input.enabledByFeatureFlag !== true) {
     const disabled: BlanklessEligibilityResult = {
       allowed: false, key: '', reason: BLANKLESS_REASON_DISABLED
     };
     return disabled;
   }
-  if (input.isIncognito) {
+  if (input.isIncognito === true) {
     const incognito: BlanklessEligibilityResult = {
       allowed: false, key: '', reason: BLANKLESS_REASON_INCOGNITO
     };
     return incognito;
   }
-  if (!input.proxyGateReady) {
+  if (input.proxyGateReady !== true) {
     const gateClosed: BlanklessEligibilityResult = {
       allowed: false, key: '', reason: BLANKLESS_REASON_GATE_CLOSED
     };
@@ -506,13 +557,44 @@ export function evaluateBlanklessEligibility(
  * detection for future loads), `set(key, true)` is deliberately skipped.
  */
 export function shouldActivateBlanklessFromInfo(info: BlanklessInfoLike): boolean {
-  if (info.errCode !== BLANKLESS_ERR_SUCCESS) {
+  if (info === null || typeof info !== 'object') {
+    return false;
+  }
+  if (!Number.isFinite(info.errCode) || info.errCode !== BLANKLESS_ERR_SUCCESS) {
     return false;
   }
   if (!Number.isFinite(info.similarity)) {
     return false;
   }
-  return info.similarity >= BLANKLESS_MIN_SIMILARITY;
+  return info.similarity >= BLANKLESS_MIN_SIMILARITY && info.similarity <= 1;
+}
+
+/**
+ * Sanitizes a native/provider BlanklessInfo value into a plain numeric copy.
+ * Null, undefined, non-object and non-finite/out-of-range fields degrade to
+ * the neutral non-SUCCESS value instead of leaking NaN/Infinity/overflow into
+ * the session controller.
+ */
+export function sanitizeBlanklessInfo(info: BlanklessInfoLike | null): BlanklessInfoLike {
+  if (info === null || typeof info !== 'object') {
+    return emptyBlanklessInfo();
+  }
+  const rawErrCode: number = info.errCode;
+  const errCode: number = Number.isFinite(rawErrCode) && Number.isInteger(rawErrCode)
+    ? rawErrCode : BLANKLESS_ERR_UNKNOWN;
+  const rawSimilarity: number = info.similarity;
+  const similarity: number = Number.isFinite(rawSimilarity)
+    && rawSimilarity >= 0 && rawSimilarity <= 1 ? rawSimilarity : 0;
+  const rawLoadingTime: number = info.loadingTime;
+  const roundedLoading: number = Number.isFinite(rawLoadingTime) && rawLoadingTime >= 0
+    ? Math.round(rawLoadingTime) : 0;
+  const loadingTime: number = Number.isSafeInteger(roundedLoading) ? roundedLoading : 0;
+  const copy: BlanklessInfoLike = {
+    errCode: errCode,
+    similarity: similarity,
+    loadingTime: loadingTime
+  };
+  return copy;
 }
 
 /** Neutral info value: never SUCCESS, so it can never activate anything. */
@@ -580,6 +662,21 @@ export class BlanklessSessionController {
   private activeKey: string = '';
   private activeGeneration: number = 0;
 
+  /**
+   * Monotonic safe-integer generation bump. A corrupted/overflowed value is
+   * normalized to 1 instead of leaking NaN/Infinity/unsafe precision into
+   * stale-generation comparisons.
+   */
+  private bumpGeneration(): number {
+    if (!Number.isSafeInteger(this.generation) || this.generation < 0
+      || this.generation >= Number.MAX_SAFE_INTEGER) {
+      this.generation = 1;
+    } else {
+      this.generation = this.generation + 1;
+    }
+    return this.generation;
+  }
+
   /** Current navigation/transition generation (monotonic, starts at 0). */
   getGeneration(): number {
     return this.generation;
@@ -609,7 +706,7 @@ export class BlanklessSessionController {
    */
   prepareBeforeLoad(input: BlanklessEligibilityInput,
     infoProvider: BlanklessInfoProvider): BlanklessPrepareResult {
-    this.generation = this.generation + 1;
+    this.bumpGeneration();
     this.pendingKey = '';
     this.pendingGeneration = 0;
     this.pendingActivate = false;
@@ -630,7 +727,9 @@ export class BlanklessSessionController {
     }
     let info: BlanklessInfoLike = emptyBlanklessInfo();
     try {
-      info = infoProvider(decision.key);
+      // A provider that throws, returns null/undefined or leaks malformed
+      // numeric fields degrades to the neutral non-SUCCESS info value.
+      info = sanitizeBlanklessInfo(infoProvider(decision.key));
     } catch (err) {
       // Unbound controller / unsupported engine: keep snapshots disabled.
       info = emptyBlanklessInfo();
@@ -666,7 +765,8 @@ export class BlanklessSessionController {
    */
   commitAfterLoad(expectedGeneration: number,
     activator: BlanklessActivator): BlanklessCommitResult {
-    if (expectedGeneration !== this.generation) {
+    if (!Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0
+      || expectedGeneration !== this.generation) {
       const stale: BlanklessCommitResult = {
         committed: false,
         activated: false,
@@ -769,7 +869,7 @@ export class BlanklessSessionController {
    */
   invalidateOnTransition(reason: string,
     clearer: BlanklessCacheClearer): BlanklessTransitionResult {
-    this.generation = this.generation + 1;
+    this.bumpGeneration();
     this.pendingKey = '';
     this.pendingGeneration = 0;
     this.pendingActivate = false;
@@ -786,7 +886,7 @@ export class BlanklessSessionController {
     const result: BlanklessTransitionResult = {
       generation: this.generation,
       cleared: cleared,
-      reason: reason
+      reason: typeof reason === 'string' ? reason : ''
     };
     return result;
   }
@@ -802,7 +902,10 @@ export function resolveBlanklessCacheCapacity(capacityMb: number): number {
     return -1;
   }
   let capacity: number = Math.round(capacityMb);
-  if (capacity < 0) {
+  if (!Number.isFinite(capacity)) {
+    return -1;
+  }
+  if (capacity <= 0) {
     capacity = 0;
   }
   if (capacity > BLANKLESS_CACHE_CAPACITY_MAX_MB) {
@@ -825,9 +928,16 @@ export function configureBlanklessCacheCapacitySafe(
   }
   try {
     const effective: number = webview.WebviewController.setBlanklessLoadingCacheCapacity(resolved);
-    // Defensive: unsupported/stub engines may return a non-number; report -1
-    // instead of leaking an unusable value into the caller.
-    return Number.isFinite(effective) ? effective : -1;
+    // Defensive: unsupported/stub engines may return a non-number, a
+    // negative value or a value beyond the SDK ceiling; report -1 instead of
+    // leaking an unusable value into the caller.
+    if (!Number.isFinite(effective) || !Number.isSafeInteger(effective)) {
+      return -1;
+    }
+    if (effective < 0 || effective > BLANKLESS_CACHE_CAPACITY_MAX_MB) {
+      return -1;
+    }
+    return effective;
   } catch (err) {
     return -1;
   }
@@ -841,7 +951,10 @@ export function configureBlanklessCacheCapacitySafe(
 @SuppressWarnings({ rules: [SuppressWarningsType.SYSCAP] })
 export function queryBlanklessInfoSafe(controller: webview.WebviewController | null,
   key: string): BlanklessInfoLike {
-  if (controller === null || key.length === 0 || key.length > BLANKLESS_SDK_MAX_KEY_LENGTH) {
+  if (controller === null || typeof controller !== 'object') {
+    return emptyBlanklessInfo();
+  }
+  if (typeof key !== 'string' || key.length === 0 || key.length > BLANKLESS_SDK_MAX_KEY_LENGTH) {
     return emptyBlanklessInfo();
   }
   try {
@@ -851,7 +964,7 @@ export function queryBlanklessInfoSafe(controller: webview.WebviewController | n
       similarity: info.similarity,
       loadingTime: info.loadingTime
     };
-    return copy;
+    return sanitizeBlanklessInfo(copy);
   } catch (err) {
     return emptyBlanklessInfo();
   }
@@ -866,17 +979,17 @@ export function queryBlanklessInfoSafe(controller: webview.WebviewController | n
 @SuppressWarnings({ rules: [SuppressWarningsType.SYSCAP] })
 export function enableBlanklessLoadingSafe(controller: webview.WebviewController | null,
   key: string, isStart: boolean = true): number {
-  if (controller === null) {
+  if (controller === null || typeof controller !== 'object') {
     return BLANKLESS_ERR_CONTROLLER_NOT_INITED;
   }
-  if (key.length === 0 || key.length > BLANKLESS_SDK_MAX_KEY_LENGTH) {
+  if (typeof key !== 'string' || key.length === 0 || key.length > BLANKLESS_SDK_MAX_KEY_LENGTH) {
     return BLANKLESS_ERR_INVALID_PARAM;
   }
   try {
     const code: number = controller.setBlanklessLoadingWithKey(key, isStart);
     // Defensive: a stub/unsupported engine must map to ERR_UNKNOWN rather
     // than a non-numeric value that could never equal SUCCESS anyway.
-    return Number.isFinite(code) ? code : BLANKLESS_ERR_UNKNOWN;
+    return Number.isFinite(code) && Number.isInteger(code) ? code : BLANKLESS_ERR_UNKNOWN;
   } catch (err) {
     return BLANKLESS_ERR_UNKNOWN;
   }

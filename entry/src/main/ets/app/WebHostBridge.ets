@@ -29,7 +29,10 @@ export function resolveBlanklessCacheCapacity(capacityMb: number): number {
     return -1;
   }
   let capacity: number = Math.round(capacityMb);
-  if (capacity < 0) {
+  if (!Number.isFinite(capacity)) {
+    return -1;
+  }
+  if (capacity <= 0) {
     capacity = 0;
   }
   if (capacity > BLANKLESS_CACHE_CAPACITY_MAX_MB) {
@@ -50,7 +53,13 @@ export function configureBlanklessCacheCapacitySafe(
   }
   try {
     const effective: number = webview.WebviewController.setBlanklessLoadingCacheCapacity(resolved);
-    return Number.isFinite(effective) ? effective : -1;
+    if (!Number.isFinite(effective) || !Number.isSafeInteger(effective)) {
+      return -1;
+    }
+    if (effective < 0 || effective > BLANKLESS_CACHE_CAPACITY_MAX_MB) {
+      return -1;
+    }
+    return effective;
   } catch (err) {
     return -1;
   }
@@ -87,16 +96,55 @@ function isDigitsOnly(value: string): boolean {
   return true;
 }
 
+/** True for a valid DNS host (1..253 chars, labels 1..63, LDH, no edge hyphen). */
+function isValidOriginHostName(host: string): boolean {
+  if (typeof host !== 'string' || host.length === 0 || host.length > 253) {
+    return false;
+  }
+  let labelStart: number = 0;
+  for (let i = 0; i <= host.length; i++) {
+    if (i === host.length || host.charCodeAt(i) === 0x2E) {
+      const labelLength: number = i - labelStart;
+      if (labelLength < 1 || labelLength > 63) {
+        return false;
+      }
+      if (host.charCodeAt(labelStart) === 0x2D || host.charCodeAt(i - 1) === 0x2D) {
+        return false;
+      }
+      labelStart = i + 1;
+    } else {
+      const code: number = host.charCodeAt(i);
+      const isDigit: boolean = code >= 0x30 && code <= 0x39;
+      const isLower: boolean = code >= 0x61 && code <= 0x7A;
+      const isHyphen: boolean = code === 0x2D;
+      if (!isDigit && !isLower && !isHyphen) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 /**
  * True only for `https://chatgpt.com`, `https://openai.com` and their HTTPS
  * subdomains (`auth.openai.com`, `*.chatgpt.com`). Mirrors the reference
- * `isMuseOrigin` parsing exactly, with the ChatGPT origin set.
+ * `isMuseOrigin` parsing exactly, with the ChatGPT origin set; malformed or
+ * non-string URLs fail closed.
  */
 export function isChatGptOrigin(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0) {
+    return false;
+  }
   const trimmed: string = rawUrl.trim().toLowerCase();
   const schemePrefix: string = 'https://';
   if (!trimmed.startsWith(schemePrefix)) {
     return false;
+  }
+  for (let i = 0; i < trimmed.length; i++) {
+    const code: number = trimmed.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7F || code === 0x5C) {
+      return false;
+    }
   }
   let authority: string = trimmed.substring(schemePrefix.length);
   const slash: number = authority.indexOf('/');
@@ -116,11 +164,21 @@ export function isChatGptOrigin(rawUrl: string): boolean {
   }
   const portColon: number = authority.lastIndexOf(':');
   if (portColon >= 0) {
+    if (authority.indexOf(':', portColon + 1) >= 0) {
+      return false;
+    }
     const port: string = authority.substring(portColon + 1);
-    if (!isDigitsOnly(port)) {
+    if (!isDigitsOnly(port) || port.length > 5) {
+      return false;
+    }
+    const portValue: number = parseInt(port, 10);
+    if (!Number.isFinite(portValue) || portValue < 1 || portValue > 65535) {
       return false;
     }
     authority = authority.substring(0, portColon);
+  }
+  if (!isValidOriginHostName(authority)) {
+    return false;
   }
   for (let i = 0; i < CHATGPT_ORIGIN_HOSTS.length; i++) {
     const host: string = CHATGPT_ORIGIN_HOSTS[i];

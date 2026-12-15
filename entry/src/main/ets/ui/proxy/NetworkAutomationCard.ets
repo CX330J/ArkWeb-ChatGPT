@@ -127,6 +127,93 @@ export struct NetworkAutomationCard {
   @State formNote: string = '';
   @State formError: string = '';
 
+  /** True after unmount — stale timers/animations must not mutate state. */
+  private disposed: boolean = false;
+  /** Monotonic lifecycle epoch guarding animation/disclosure continuations. */
+  private lifecycleEpoch: number = 0;
+
+  aboutToAppear(): void {
+    this.disposed = false;
+    this.lifecycleEpoch++;
+  }
+
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.lifecycleEpoch++;
+    this.setExpanded(false);
+    this.setFormVisible(false);
+    this.setEditingRuleId('');
+    this.setFormPattern('');
+    this.setFormMatchMode('exact');
+    this.setFormAction('disable_proxy');
+    this.setFormNote('');
+    this.setFormError('');
+  }
+
+  /** Equality-guarded rendered state writes (no redundant repaint churn). */
+  private setExpanded(value: boolean): void {
+    if (this.expanded !== value) {
+      this.expanded = value;
+    }
+  }
+
+  private setFormVisible(value: boolean): void {
+    if (this.formVisible !== value) {
+      this.formVisible = value;
+    }
+  }
+
+  private setEditingRuleId(value: string): void {
+    if (this.editingRuleId !== value) {
+      this.editingRuleId = value;
+    }
+  }
+
+  private setFormPattern(value: string): void {
+    if (this.formPattern !== value) {
+      this.formPattern = value;
+    }
+  }
+
+  private setFormMatchMode(value: UiSsidMatchMode): void {
+    if (this.formMatchMode !== value) {
+      this.formMatchMode = value;
+    }
+  }
+
+  private setFormAction(value: UiNetworkAutoAction): void {
+    if (this.formAction !== value) {
+      this.formAction = value;
+    }
+  }
+
+  private setFormNote(value: string): void {
+    if (this.formNote !== value) {
+      this.formNote = value;
+    }
+  }
+
+  private setFormError(value: string): void {
+    if (this.formError !== value) {
+      this.formError = value;
+    }
+  }
+
+  /** Guarded 120 Hz animation helper: stale lanes never mutate state. */
+  private animateGuarded(durationMs: number, action: () => void): void {
+    if (this.disposed) {
+      return;
+    }
+    const epoch: number = this.lifecycleEpoch;
+    animateAt120Hz(this.getUIContext(), durationMs,
+      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) {
+          return;
+        }
+        action();
+      });
+  }
+
   /**
    * Action chip ink. Every value clears AA (>= 4.5:1) on the resting chip
    * surface in BOTH modes — the shared `primary`/`warn`/`danger` tokens are
@@ -198,31 +285,35 @@ export struct NetworkAutomationCard {
   }
 
   private beginAddRule(): void {
-    this.editingRuleId = '';
-    this.formPattern = this.currentEnv.transport === 'wifi' ? this.currentEnv.ssid : '';
-    this.formMatchMode = 'exact';
-    this.formAction = 'disable_proxy';
-    this.formNote = '';
-    this.formError = '';
-    animateAt120Hz(this.getUIContext(), FORM_ANIM_MS,
-      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.formVisible = true;
-        this.expanded = true;
-      });
+    if (this.disposed) {
+      return;
+    }
+    this.setEditingRuleId('');
+    this.setFormPattern(this.currentEnv.transport === 'wifi' ? this.currentEnv.ssid : '');
+    this.setFormMatchMode('exact');
+    this.setFormAction('disable_proxy');
+    this.setFormNote('');
+    this.setFormError('');
+    this.animateGuarded(FORM_ANIM_MS, (): void => {
+      this.setFormVisible(true);
+      this.setExpanded(true);
+    });
   }
 
   private beginEditRule(rule: UiWifiSsidRule): void {
-    this.editingRuleId = rule.id;
-    this.formPattern = rule.pattern;
-    this.formMatchMode = rule.matchMode;
-    this.formAction = rule.action;
-    this.formNote = rule.note;
-    this.formError = '';
-    animateAt120Hz(this.getUIContext(), FORM_ANIM_MS,
-      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.formVisible = true;
-        this.expanded = true;
-      });
+    if (this.disposed || rule === undefined || rule === null) {
+      return;
+    }
+    this.setEditingRuleId(rule.id);
+    this.setFormPattern(rule.pattern);
+    this.setFormMatchMode(rule.matchMode);
+    this.setFormAction(rule.action);
+    this.setFormNote(rule.note);
+    this.setFormError('');
+    this.animateGuarded(FORM_ANIM_MS, (): void => {
+      this.setFormVisible(true);
+      this.setExpanded(true);
+    });
   }
 
   /**
@@ -230,15 +321,21 @@ export struct NetworkAutomationCard {
    * 关闭代理. Reuses an existing exact rule id so repeated taps are idempotent.
    */
   private addCurrentWifiRule(): void {
+    if (this.disposed) {
+      return;
+    }
     const ssid: string = this.currentEnv.ssid.trim();
     if (ssid.length === 0) {
       this.beginAddRule();
       return;
     }
     let existing: UiWifiSsidRule | null = null;
-    for (let i = 0; i < this.state.ssidRules.length; i++) {
-      const rule: UiWifiSsidRule = this.state.ssidRules[i];
-      if (rule.pattern === ssid && rule.matchMode === 'exact') {
+    const rules: Array<UiWifiSsidRule> = Array.isArray(this.state.ssidRules)
+      ? this.state.ssidRules : [];
+    for (let i = 0; i < rules.length; i++) {
+      const rule: UiWifiSsidRule = rules[i];
+      if (rule !== null && rule !== undefined
+        && rule.pattern === ssid && rule.matchMode === 'exact') {
         existing = rule;
         break;
       }
@@ -255,29 +352,36 @@ export struct NetworkAutomationCard {
   }
 
   private closeForm(): void {
-    animateAt120Hz(this.getUIContext(), FORM_ANIM_MS,
-      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.formVisible = false;
-        this.editingRuleId = '';
-        this.formPattern = '';
-        this.formNote = '';
-        this.formError = '';
-      });
+    if (this.disposed) {
+      return;
+    }
+    this.animateGuarded(FORM_ANIM_MS, (): void => {
+      this.setFormVisible(false);
+      this.setEditingRuleId('');
+      this.setFormPattern('');
+      this.setFormNote('');
+      this.setFormError('');
+    });
   }
 
   private saveForm(): void {
+    if (this.disposed) {
+      return;
+    }
     const pattern: string = this.formPattern.trim();
     if (pattern.length === 0) {
-      this.formError = '规则不能为空';
+      this.setFormError('规则不能为空');
       return;
     }
     // Editing an existing rule must preserve its enabled state — saving a
     // disabled rule used to silently re-enable it.
     let enabled: boolean = true;
     if (this.editingRuleId.length > 0) {
-      for (let i = 0; i < this.state.ssidRules.length; i++) {
-        const existing: UiWifiSsidRule = this.state.ssidRules[i];
-        if (existing.id === this.editingRuleId) {
+      const rules: Array<UiWifiSsidRule> = Array.isArray(this.state.ssidRules)
+        ? this.state.ssidRules : [];
+      for (let i = 0; i < rules.length; i++) {
+        const existing: UiWifiSsidRule = rules[i];
+        if (existing !== null && existing !== undefined && existing.id === this.editingRuleId) {
           enabled = existing.enabled;
           break;
         }
@@ -297,6 +401,10 @@ export struct NetworkAutomationCard {
 
   /** Confirms before deleting an SSID rule (pattern shown in the dialog). */
   private confirmDeleteRule(rule: UiWifiSsidRule): void {
+    if (this.disposed || rule === undefined || rule === null) {
+      return;
+    }
+    const epoch: number = this.lifecycleEpoch;
     const params: AlertDialogParamWithButtons = {
       title: '删除 Wi-Fi 规则',
       message: '确定删除规则「' + rule.pattern + '」？',
@@ -310,11 +418,19 @@ export struct NetworkAutomationCard {
         value: '删除',
         fontColor: ProxyUiColors.danger(this.darkMode),
         action: (): void => {
-          this.onDeleteSsidRule(rule.id);
+          // A dialog can outlive the card; stale continuations must not fire
+          // a host delete after teardown or a lifecycle recycle.
+          if (!this.disposed && epoch === this.lifecycleEpoch) {
+            this.onDeleteSsidRule(rule.id);
+          }
         }
       }
     };
-    this.getUIContext().showAlertDialog(params);
+    try {
+      this.getUIContext().showAlertDialog(params);
+    } catch (err) {
+      // UIContext torn down while presenting — the action is dropped.
+    }
   }
 
   @Builder
@@ -361,7 +477,7 @@ export struct NetworkAutomationCard {
         .onChange((on: boolean) => {
           // Programmatic echo guard — a state refresh must not re-fire the
           // host toggle (which used to double-apply the automation rule).
-          if (on === rule.enabled) {
+          if (on === rule.enabled || this.disposed) {
             return;
           }
           this.onToggleSsidRule(rule.id, on);
@@ -402,7 +518,7 @@ export struct NetworkAutomationCard {
         .borderRadius(10)
         .accessibilityText('Wi-Fi 名称或通配符')
         .onChange((value: string) => {
-          this.formPattern = value;
+          this.setFormPattern(value);
         })
 
       Text('匹配方式')
@@ -414,7 +530,7 @@ export struct NetworkAutomationCard {
         barHeight: 34,
         segmentFontSize: 12,
         onSelect: (value: string) => {
-          this.formMatchMode = toMatchMode(value);
+          this.setFormMatchMode(toMatchMode(value));
         }
       })
 
@@ -427,7 +543,7 @@ export struct NetworkAutomationCard {
         barHeight: 34,
         segmentFontSize: 12,
         onSelect: (value: string) => {
-          this.formAction = toAutoAction(value);
+          this.setFormAction(toAutoAction(value));
         }
       })
 
@@ -439,7 +555,7 @@ export struct NetworkAutomationCard {
         .borderRadius(10)
         .accessibilityText('规则备注')
         .onChange((value: string) => {
-          this.formNote = value;
+          this.setFormNote(value);
         })
 
       if (this.formError.length > 0) {
@@ -531,7 +647,7 @@ export struct NetworkAutomationCard {
           .accessibilityText('网络自动切换总开关' + (this.state.enabled ? '，当前开启' : '，当前关闭'))
           .onChange((on: boolean) => {
             // Ignore programmatic echoes from the host snapshot.
-            if (on === this.state.enabled) {
+            if (on === this.state.enabled || this.disposed) {
               return;
             }
             this.onMasterToggle(on);
@@ -552,10 +668,13 @@ export struct NetworkAutomationCard {
             height: touchBandHeight(25)
           })
           .onClick(() => {
-            animateAt120Hz(this.getUIContext(), DRAWER_ANIM_MS,
-              curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-                this.expanded = !this.expanded;
-              });
+            if (this.disposed) {
+              return;
+            }
+            const next: boolean = !this.expanded;
+            this.animateGuarded(DRAWER_ANIM_MS, (): void => {
+              this.setExpanded(next);
+            });
           })
           .accessibilityText(this.expanded ? '收起网络自动切换设置' : '展开网络自动切换规则')
       }
@@ -617,7 +736,9 @@ export struct NetworkAutomationCard {
                 barHeight: 34,
                 segmentFontSize: 12,
                 onSelect: (value: string) => {
-                  this.onBaseActionChange('cellular', toAutoAction(value));
+                  if (!this.disposed) {
+                    this.onBaseActionChange('cellular', toAutoAction(value));
+                  }
                 }
               })
             }
@@ -646,7 +767,9 @@ export struct NetworkAutomationCard {
                 barHeight: 34,
                 segmentFontSize: 12,
                 onSelect: (value: string) => {
-                  this.onBaseActionChange('wifi', toAutoAction(value));
+                  if (!this.disposed) {
+                    this.onBaseActionChange('wifi', toAutoAction(value));
+                  }
                 }
               })
             }
@@ -675,7 +798,9 @@ export struct NetworkAutomationCard {
                 barHeight: 34,
                 segmentFontSize: 12,
                 onSelect: (value: string) => {
-                  this.onBaseActionChange('offline', toAutoAction(value));
+                  if (!this.disposed) {
+                    this.onBaseActionChange('offline', toAutoAction(value));
+                  }
                 }
               })
             }
@@ -773,12 +898,20 @@ export struct NetworkAutomationCard {
             label: '手动操作优先',
             hint: '',
             isOn: this.state.respectManualOverrideUntilNetworkChanges,
-            onToggle: (on: boolean) => this.onManualOverrideToggle(on)
+            onToggle: (on: boolean) => {
+              if (!this.disposed) {
+                this.onManualOverrideToggle(on);
+              }
+            }
           })
 
           PrimaryButton({
             label: '立即执行一次',
-            onButtonClick: () => this.onRunOnceNow()
+            onButtonClick: () => {
+              if (!this.disposed) {
+                this.onRunOnceNow();
+              }
+            }
           })
         }
         .width('100%')

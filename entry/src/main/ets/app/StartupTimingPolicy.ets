@@ -97,20 +97,33 @@ export interface StartupTimelineSummary {
   missingPhaseCount: number;
 }
 
-/** Sanitises an absolute monotonic timestamp; invalid/negative -> -1. */
+/** Sanitises an absolute monotonic timestamp; invalid/overflow -> -1. */
 function sanitizeTimestampMsValue(value: number): number {
-  if (!Number.isFinite(value) || value < 0) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
     return STARTUP_UNAVAILABLE_MS;
   }
-  return Math.round(value);
+  const rounded: number = Math.round(value);
+  if (!Number.isFinite(rounded) || !Number.isSafeInteger(rounded)) {
+    return STARTUP_UNAVAILABLE_MS;
+  }
+  return rounded;
 }
 
-/** Exact delta, or -1 when an anchor is missing or the clock went backwards. */
+/** Exact delta, or -1 when an anchor is missing, invalid or backwards. */
 function deltaBetweenMs(startMs: number, endMs: number): number {
-  if (startMs < 0 || endMs < 0 || endMs < startMs) {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)
+    || !Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs)
+    || startMs < 0 || endMs < 0 || endMs < startMs) {
     return STARTUP_UNAVAILABLE_MS;
   }
-  return endMs - startMs;
+  const delta: number = endMs - startMs;
+  return Number.isSafeInteger(delta) ? delta : STARTUP_UNAVAILABLE_MS;
+}
+
+/** True for one of the canonical numeric phase enum values. */
+function isValidStartupPhase(phase: StartupPhase): boolean {
+  return typeof phase === 'number' && Number.isSafeInteger(phase)
+    && phase >= StartupPhase.STAGE && phase <= StartupPhase.INTERACTIVE;
 }
 
 /**
@@ -136,6 +149,9 @@ export class StartupTimelineTracker {
    * negative timestamp; a later mark for the same phase overwrites the old one.
    */
   mark(phase: StartupPhase, nowMs: number): boolean {
+    if (!isValidStartupPhase(phase)) {
+      return false;
+    }
     const at: number = sanitizeTimestampMsValue(nowMs);
     if (at < 0) {
       return false;
@@ -147,14 +163,23 @@ export class StartupTimelineTracker {
   /**
    * Derive the FCP mark from the engine-reported navigation-relative duration.
    * `PAGE_BEGIN` is treated as the navigation-start anchor. Returns false when
-   * PAGE_BEGIN is missing or the relative duration is invalid.
+   * PAGE_BEGIN is missing or the relative duration is invalid/overflows.
    */
   markFcpRelative(fcpRelativeMs: number): boolean {
     const begin: number | undefined = this.marks.get(StartupPhase.PAGE_BEGIN);
-    if (begin === undefined || !Number.isFinite(fcpRelativeMs) || fcpRelativeMs < 0) {
+    if (begin === undefined || typeof fcpRelativeMs !== 'number'
+      || !Number.isFinite(fcpRelativeMs) || fcpRelativeMs < 0) {
       return false;
     }
-    return this.mark(StartupPhase.FCP, begin + Math.round(fcpRelativeMs));
+    const rounded: number = Math.round(fcpRelativeMs);
+    if (!Number.isSafeInteger(rounded)) {
+      return false;
+    }
+    const absolute: number = begin + rounded;
+    if (!Number.isSafeInteger(absolute)) {
+      return false;
+    }
+    return this.mark(StartupPhase.FCP, absolute);
   }
 
   /** Absolute mark for a phase, or -1 when it has not been recorded. */
@@ -235,7 +260,14 @@ export class StartupTimelineTracker {
 
 /** Formats one millisecond value: digits plus `ms`, or `-1ms` when unknown. */
 function formatMs(value: number): string {
-  return value.toString() + 'ms';
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return STARTUP_UNAVAILABLE_MS.toString() + 'ms';
+  }
+  const rounded: number = Math.round(value);
+  if (!Number.isSafeInteger(rounded)) {
+    return STARTUP_UNAVAILABLE_MS.toString() + 'ms';
+  }
+  return rounded.toString() + 'ms';
 }
 
 /**
@@ -300,12 +332,29 @@ export const COOKIE_RESTORE_REASON_JAR_EMPTY_MISMATCH: string = 'jar-empty-misma
 
 /** Serialises a marker to stable JSON. Invalid numbers are written as 0. */
 export function serializeCookieJarMarker(marker: CookieJarStateMarker): string {
-  const epoch: number = Number.isFinite(marker.jarEpoch) && marker.jarEpoch >= 0
-    ? Math.round(marker.jarEpoch) : 0;
-  const updated: number = Number.isFinite(marker.updatedAtMs) && marker.updatedAtMs >= 0
-    ? Math.round(marker.updatedAtMs) : 0;
+  if (marker === null || typeof marker !== 'object') {
+    const empty: CookieJarStateMarker = {
+      ownerProfileId: '',
+      clean: false,
+      jarEpoch: 0,
+      updatedAtMs: 0
+    };
+    return JSON.stringify(empty);
+  }
+  const rawOwner: string = marker.ownerProfileId;
+  const owner: string = typeof rawOwner === 'string' ? rawOwner : '';
+  const rawEpoch: number = marker.jarEpoch;
+  const roundedEpoch: number = Number.isFinite(rawEpoch) && rawEpoch >= 0
+    ? Math.round(rawEpoch) : 0;
+  const epoch: number = Number.isSafeInteger(roundedEpoch) && roundedEpoch >= 0
+    ? roundedEpoch : 0;
+  const rawUpdated: number = marker.updatedAtMs;
+  const roundedUpdated: number = Number.isFinite(rawUpdated) && rawUpdated >= 0
+    ? Math.round(rawUpdated) : 0;
+  const updated: number = Number.isSafeInteger(roundedUpdated) && roundedUpdated >= 0
+    ? roundedUpdated : 0;
   const persisted: CookieJarStateMarker = {
-    ownerProfileId: marker.ownerProfileId,
+    ownerProfileId: owner,
     clean: marker.clean === true,
     jarEpoch: epoch,
     updatedAtMs: updated
@@ -323,6 +372,9 @@ function isPlainJsonObject(value: Object | null): boolean {
  * null result must be treated as "full restore required" by the caller.
  */
 export function parseCookieJarMarker(json: string): CookieJarStateMarker | null {
+  if (typeof json !== 'string') {
+    return null;
+  }
   const text: string = json.trim();
   if (text.length === 0) {
     return null;
@@ -351,10 +403,10 @@ export function parseCookieJarMarker(json: string): CookieJarStateMarker | null 
   const clean: boolean = cleanRaw as boolean;
   const epoch: number = epochRaw as number;
   const updated: number = updatedRaw as number;
-  if (!Number.isFinite(epoch) || !Number.isInteger(epoch) || epoch < 0) {
+  if (!Number.isFinite(epoch) || !Number.isSafeInteger(epoch) || epoch < 0) {
     return null;
   }
-  if (!Number.isFinite(updated) || updated < 0) {
+  if (!Number.isFinite(updated) || updated < 0 || updated > Number.MAX_SAFE_INTEGER) {
     return null;
   }
   const marker: CookieJarStateMarker = {
@@ -378,17 +430,21 @@ function cookieRestoreDecision(shouldSkip: boolean, reason: string): CookieResto
 
 /** Structural validation for a directly constructed (non-parsed) marker. */
 function isWellFormedMarker(marker: CookieJarStateMarker): boolean {
+  if (marker === null || typeof marker !== 'object') {
+    return false;
+  }
   if (typeof marker.ownerProfileId !== 'string') {
     return false;
   }
   if (typeof marker.clean !== 'boolean') {
     return false;
   }
-  if (!Number.isFinite(marker.jarEpoch) || !Number.isInteger(marker.jarEpoch) ||
+  if (!Number.isFinite(marker.jarEpoch) || !Number.isSafeInteger(marker.jarEpoch) ||
     marker.jarEpoch < 0) {
     return false;
   }
-  if (!Number.isFinite(marker.updatedAtMs) || marker.updatedAtMs < 0) {
+  if (!Number.isFinite(marker.updatedAtMs) || marker.updatedAtMs < 0
+    || marker.updatedAtMs > Number.MAX_SAFE_INTEGER) {
     return false;
   }
   return true;
@@ -408,10 +464,10 @@ function isWellFormedMarker(marker: CookieJarStateMarker): boolean {
  */
 export function evaluateColdCookieRestorePolicy(marker: CookieJarStateMarker | null,
   activeProfileId: string, isIncognito: boolean, expectedJarEpoch: number): CookieRestoreDecision {
-  if (isIncognito) {
+  if (isIncognito === true) {
     return cookieRestoreDecision(false, COOKIE_RESTORE_REASON_INCOGNITO);
   }
-  if (marker === null) {
+  if (marker === null || marker === undefined) {
     return cookieRestoreDecision(false, COOKIE_RESTORE_REASON_MISSING_MARKER);
   }
   if (!isWellFormedMarker(marker)) {
@@ -420,12 +476,12 @@ export function evaluateColdCookieRestorePolicy(marker: CookieJarStateMarker | n
   if (marker.clean !== true) {
     return cookieRestoreDecision(false, COOKIE_RESTORE_REASON_DIRTY_MARKER);
   }
-  if (activeProfileId.length === 0 || marker.ownerProfileId.length === 0 ||
-    marker.ownerProfileId !== activeProfileId) {
+  if (typeof activeProfileId !== 'string' || activeProfileId.length === 0
+    || marker.ownerProfileId.length === 0 || marker.ownerProfileId !== activeProfileId) {
     return cookieRestoreDecision(false, COOKIE_RESTORE_REASON_PROFILE_MISMATCH);
   }
-  if (!Number.isFinite(expectedJarEpoch) || !Number.isInteger(expectedJarEpoch) ||
-    expectedJarEpoch <= 0) {
+  if (!Number.isFinite(expectedJarEpoch) || !Number.isSafeInteger(expectedJarEpoch)
+    || expectedJarEpoch <= 0) {
     return cookieRestoreDecision(false, COOKIE_RESTORE_REASON_INVALID_INPUT);
   }
   if (marker.jarEpoch <= 0 || marker.jarEpoch !== expectedJarEpoch) {
@@ -509,6 +565,9 @@ export interface ScriptBundleReport {
  * (the same thing a standards-compliant UTF-8 encoder emits).
  */
 export function utf8ByteLength(text: string): number {
+  if (typeof text !== 'string' || text.length === 0) {
+    return 0;
+  }
   let bytes: number = 0;
   let index: number = 0;
   while (index < text.length) {
@@ -539,16 +598,31 @@ export function utf8ByteLength(text: string): number {
  */
 export function measureScriptBundleBytes(entries: Array<ScriptSourceEntry>): ScriptBundleReport {
   const measured: Array<ScriptByteEntry> = [];
+  if (!Array.isArray(entries)) {
+    const emptyReport: ScriptBundleReport = {
+      entries: measured,
+      totalBytes: 0
+    };
+    return emptyReport;
+  }
   let total: number = 0;
   for (let i = 0; i < entries.length; i++) {
     const source: ScriptSourceEntry = entries[i];
-    const size: number = utf8ByteLength(source.script);
+    if (source === null || source === undefined || typeof source !== 'object') {
+      continue;
+    }
+    const label: string = typeof source.label === 'string' ? source.label : '';
+    const script: string = typeof source.script === 'string' ? source.script : '';
+    const size: number = utf8ByteLength(script);
     const entry: ScriptByteEntry = {
-      label: source.label,
+      label: label,
       utf8Bytes: size
     };
     measured.push(entry);
     total += size;
+    if (!Number.isSafeInteger(total)) {
+      total = Number.MAX_SAFE_INTEGER;
+    }
   }
   const report: ScriptBundleReport = {
     entries: measured,
