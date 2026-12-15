@@ -98,10 +98,10 @@ export const TOUCH_RESPONSE_CSS: string =
  * 它是独立于网页 DOM 的一个 fixed 元素，不插入网页列表、不引起 React 重新渲染、不参与布局；
  * 位移用 transform（合成层），进度用 stroke-dashoffset（只重绘不重排）。
  *
- * 【滚动期零成本（本轮重点）】
- *   · touchstart 只记两个坐标，不查 DOM、不读 computedStyle；
- *   · touchmove 先做 O(1) 判定：!tracking / 回拉(dy<=0) / 已离开顶部(scrollTop>0)
- *     都在任何 DOM/SVG 写入之前返回；
+ * 【滚动期布局读取】
+ *   · touchstart 只排除交互控件并记录坐标，不读取布局或样式；
+ *   · 首次有效下拉只查一次滚动容器和顶部位置，后续移动只更新进度。
+ *     起手上滑、横滑或不在顶部时退出本次跟踪；
  *   · 真正需要画的时候，transform 与 stroke-dashoffset 通过 requestAnimationFrame
  *     合并成"每帧最多一次"写入，快速下滑/回滑不会同步触发布局抖动；
  *   · 从未触发过下拉时，圆环 DOM 根本不会被创建（paint(0) 直接返回）。
@@ -120,9 +120,9 @@ export const PULL_REFRESH_JS: string = '(function(){'
   + 'if(window.__ohosPullRefresh)return;window.__ohosPullRefresh=1;'
   + 'var THRESHOLD=180,MAX_DY=420,GAP=1200;'
   + 'var startY=0,startX=0,tracking=false,armed=false,dy=0,lastFire=0;'
-  + 'var bar=null,arc=null,shown=false,pendingRatio=0,rafId=0,rafIsTimeout=false,box=null;'
+  + 'var bar=null,arc=null,shown=false,pendingRatio=0,rafId=0,rafIsTimeout=false;'
   // 从触摸点向上找最近的纵向滚动容器。
-  // 先比较 scrollHeight/clientHeight（便宜、不读样式），只有确实溢出的祖先才读
+  // 先比较 scrollHeight/clientHeight，只有确实溢出的祖先才读
   // getComputedStyle 确认 overflowY —— 大多数祖先在这里被直接跳过。
   + 'function scroller(el){'
   + 'while(el&&el!==document.body&&el!==document.documentElement){'
@@ -214,35 +214,32 @@ export const PULL_REFRESH_JS: string = '(function(){'
   + '[contenteditable]:not([contenteditable=false])";'
   + 'function isInteractive(tgt){return !!(tgt&&tgt.closest&&tgt.closest(SKIP));}'
   // 按下只记录坐标：滚动容器延迟到"确实在下拉"时再解析，
-  // 普通点击/轻触不付任何 DOM 查询与 getComputedStyle 成本。
+  // 普通点击/轻触无需查询滚动高度或 getComputedStyle。
   + 'function beginAt(e,p){'
   + 'if(isInteractive(e.target)){tracking=false;return;}'
-  + 'tracking=true;armed=true;dy=0;startY=p.y;startX=p.x;box=null;}'
+  + 'tracking=true;armed=false;dy=0;startY=p.y;startX=p.x;}'
   + 'function moveTo(e,p){'
   // O(1) 早退：没有在跟踪（普通滚动/点击）直接返回，不碰 DOM。
   + 'if(!tracking)return;'
   + 'var d=p.y-startY;'
-  // O(1) 早退：向上滑或回拉到起点以上。只有圆环已经显示时才需要一次隐藏。
-  + 'if(d<=0){if(dy!==0){dy=0;paint(0);}return;}'
-  + 'if(d<12)return;'
+  + 'if(d<0){cancel();return;}'
   + 'var dx=Math.abs(p.x-startX);'
   // 横向为主 -> 用户在左右滑（例如消息横向滚动/侧栏手势），退出本次判定。
-  + 'if(dx>d*1.5){tracking=false;armed=false;dy=0;paint(0);return;}'
-  // 首次有效下拉才解析滚动容器；离开顶部（scrollTop>0）立即退出，
-  // 同样发生在任何 DOM/SVG 写入之前。
-  + 'if(!box)box=scroller(e.target);'
-  + 'if(!atTop(box)){tracking=false;armed=false;dy=0;paint(0);return;}'
+  + 'if(dx>=12&&dx>d*1.5){cancel();return;}'
+  // 第一次下移就判定顶部，不能等到圆环显示时才检查，否则短距离滚到顶也会触发。
+  + 'if(!armed&&d>0){if(!atTop(scroller(e.target))){cancel();return;}armed=true;}'
+  + 'if(d<12){if(dy!==0){dy=0;paintNow(0);}return;}'
   + 'dy=Math.min(d,MAX_DY);paint(Math.max(0.02,dy/THRESHOLD));}'
   + 'function finish(){'
   + 'if(!tracking){paintNow(0);return;}'
   + 'tracking=false;'
   + 'var fire=armed&&dy>=THRESHOLD&&Date.now()-lastFire>GAP;'
-  + 'armed=false;dy=0;box=null;paintNow(0);'
+  + 'armed=false;dy=0;paintNow(0);'
   + 'if(!fire)return;'
   + 'lastFire=Date.now();'
   + 'try{var b=window.ohosBridge;'
   + 'if(b&&b.onPullRefresh){b.onPullRefresh();}}catch(e){}}'
-  + 'function cancel(){tracking=false;armed=false;dy=0;box=null;paintNow(0);}'
+  + 'function cancel(){tracking=false;armed=false;dy=0;paintNow(0);}'
   // 【必须用 touch，不能用 pointer】
   // 真机实测：页面一开始向下滚动，浏览器就把它当作滚动手势接管，
   // pointer 事件立刻收到 pointercancel，此后 pointermove 全部消失 ——

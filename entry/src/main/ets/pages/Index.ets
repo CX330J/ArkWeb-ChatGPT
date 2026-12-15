@@ -502,7 +502,13 @@ class OhosBridge {
   private applyThemeToWindow(win: window.Window, isDark: boolean): void {
     try {
       const barProps: window.SystemBarProperties = { statusBarContentColor: isDark ? '#FFFFFF' : '#000000' };
-      win.setWindowSystemBarProperties(barProps);
+      win.setWindowSystemBarProperties(barProps).catch((err: BusinessError) => {
+        if (this.cachedWindow === win && this.lastIsDark === isDark) {
+          this.cachedWindow = null;
+          this.applied = false;
+        }
+        console.error('系统栏颜色设置失败: ' + err.code + ', ' + err.message);
+      });
       win.setWindowBackgroundColor(isDark ? '#000000' : '#FFFFFF');
     } catch (e) {
       // 窗口可能已被销毁（页面退出途中）：清掉缓存，下次重新获取
@@ -647,9 +653,14 @@ struct WebComponent {
   private pageDisposed: boolean = false;
   // 仅供同步 onBackPress 判定，不参与 ArkUI 组件状态更新。
   private webOverlayOpen: boolean = false;
-  /** 组合后的 documentStart 脚本缓存（coordinator 快照变化时才重建）。 */
-  private composedStartScriptsCache: Array<ScriptItem> | null = null;
+  // Web 只订阅脚本版本。数组保持为普通字段，避免订阅整份 ui 快照。
+  @State private webScriptsRevision: number = 0;
+  private renderedScriptsRevision: number = 0;
+  private pendingScriptNavigation: (() => void) | null = null;
+  private composedStartScriptsCache: Array<ScriptItem> = DOC_START_SCRIPTS;
   private composedStartScriptsSource: Array<ScriptItem> | null = null;
+  private composedStartScriptsProfileId: string = '';
+  private composedStartScriptsMountKey: string = '';
   private previewController: webview.WebviewController = new webview.WebviewController();
   private popupController: webview.WebviewController | undefined = undefined;
   uiContext: UIContext = this.getUIContext();
@@ -733,6 +744,7 @@ struct WebComponent {
     }
     this.benchMode = next;
     this.benchConsoleModifier = new BenchConsoleModifier(next);
+    this.webScriptsRevision++;
     const target: string = next ? BENCH_PAGE_URL : url;
     this.currentUrl = target;
     if (!this.initialNavigationStarted) {
@@ -740,10 +752,8 @@ struct WebComponent {
       return;
     }
     if (this.webAttached && !this.pageDisposed) {
-      // Same one-frame defer as the profile remount: the bench script list /
-      // onConsole modifier must be applied before the document starts.
-      setTimeout((): void => {
-        if (this.pageDisposed || !this.webAttached) {
+      this.pendingScriptNavigation = (): void => {
+        if (this.pageDisposed || !this.webAttached || this.benchMode !== next) {
           return;
         }
         try {
@@ -752,7 +762,7 @@ struct WebComponent {
         } catch (err) {
           console.error('benchMode 切换导航失败:', JSON.stringify(err));
         }
-      }, 50);
+      };
     }
     this.perfMark('benchModeSwitch', next ? '1' : '0');
   }
@@ -1198,6 +1208,11 @@ struct WebComponent {
     if (!this.webAttached || this.pageDisposed || this.benchMode) {
       return;
     }
+    // 引导发布与深链可能都在等首份脚本，显式启动目标优先于上次浏览地址。
+    if (!this.initialNavigationStarted && this.coldStartUrl && this.currentUrl === this.coldStartUrl) {
+      this.tryStartInitialNavigation();
+      return;
+    }
     const profile: MuseAccountProfile = this.ui.activeProfile;
     const target: string = profile.lastUrl.length > 0 ? profile.lastUrl : url;
     // Cold start: init() bumps webMountKey once after bootstrap, while the
@@ -1220,12 +1235,9 @@ struct WebComponent {
       this.tryStartInitialNavigation();
       return;
     }
-    // Defer one frame: the new documentStart script list (fingerprint +
-    // localStorage restore) is applied to the <Web> during the rebuild that
-    // follows this state change. Loading synchronously here could start the
-    // new document with the OUTGOING script list.
-    setTimeout((): void => {
-      if (this.pageDisposed || !this.webAttached) {
+    // 等待本次脚本下发，避免重载时仍使用上个账号的指纹和存储恢复脚本。
+    this.pendingScriptNavigation = (): void => {
+      if (this.pageDisposed || !this.webAttached || this.benchMode || this.lastWebMountKey !== key) {
         return;
       }
       try {
@@ -1234,7 +1246,7 @@ struct WebComponent {
       } catch (err) {
         console.error('账号切换后加载失败:', JSON.stringify(err));
       }
-    }, 50);
+    };
   }
 
   private pxToVp(px: number): number {
@@ -1363,17 +1375,17 @@ struct WebComponent {
   }
 
   /**
-   * 组合 documentStart 注入：coordinator 的指纹脚本 + localStorage 恢复脚本
-   * 必须最先执行（早于网页任何脚本），随后才是本页的被动监听/聚焦/主题补丁。
-   * 源数组由 coordinator 在账号切换时整体替换，用引用相等做缓存键。
+   * coordinator 重建指纹或移除一次性存储恢复脚本时会替换源数组。
+   * 普通发布复用原引用；即使挂载键不变，脚本替换也会通知 Web。
    */
-  private composedStartScripts(): Array<ScriptItem> {
-    if (this.benchMode) {
-      return BENCH_START_SCRIPTS;
-    }
-    const source: Array<ScriptItem> = this.ui.documentStartScripts;
-    if (this.composedStartScriptsSource === source && this.composedStartScriptsCache !== null) {
-      return this.composedStartScriptsCache;
+  private syncComposedStartScripts(snapshot: AppUiSnapshot): void {
+    const source: Array<ScriptItem> = snapshot.documentStartScripts;
+    const profileId: string = snapshot.activeProfile.id;
+    const mountKey: string = snapshot.webMountKey;
+    if (this.composedStartScriptsSource === source &&
+      this.composedStartScriptsProfileId === profileId &&
+      this.composedStartScriptsMountKey === mountKey) {
+      return;
     }
     const out: Array<ScriptItem> = [];
     for (let i = 0; i < source.length; i++) {
@@ -1384,21 +1396,26 @@ struct WebComponent {
     }
     this.composedStartScriptsSource = source;
     this.composedStartScriptsCache = out;
-    return out;
+    this.composedStartScriptsProfileId = profileId;
+    this.composedStartScriptsMountKey = mountKey;
+    this.webScriptsRevision++;
+  }
+
+  private startScriptsForWeb(revision: number): Array<ScriptItem> {
+    this.renderedScriptsRevision = revision;
+    const navigate = this.pendingScriptNavigation;
+    if (navigate !== null) {
+      this.pendingScriptNavigation = null;
+      // 退出当前 Web 修饰器调用栈后再导航，不依赖固定的帧耗时。
+      setTimeout(navigate, 0);
+    }
+    return this.benchMode ? BENCH_START_SCRIPTS : this.composedStartScriptsCache;
   }
 
   private composedEndScripts(): Array<ScriptItem> {
     return this.benchMode ? BENCH_END_SCRIPTS : DOC_END_SCRIPTS;
   }
-  // JS 桥配置对象提到成员字段（不再写在 build() 内联位置）。
-  // 【如实说明收益】bindPopup/bindSheet 已经移出 Web 节点，Web 节点不再位于任何 @State 的更新路径上，
-  // 所以内联字面量实际上只在首次 build() 时创建一次 —— 这项改动当前几乎没有性能收益。
-  // 保留它的理由是两个低成本的正确性收益：
-  //   ① 配置语义上就该只定义一次，放在字段里不会被人误以为"每次都会重新注册"；
-  //   ② 若将来有人把 bindPopup/bindSheet 移回 Web，内联写法会重新变成"每次状态变化都重建配置"，
-  //      字段写法天然免疫。
-  // 注意：object/controller 是引用类型，字段声明顺序必须在它们之后初始化（当前 controller 在 438 行、
-  // jsBridge 在 472 行，均早于此处）。
+  // 脚本版本或键盘外观变化时复用同一份桥配置，必须在 jsBridge 和 controller 之后初始化。
   private jsProxyConfig: JavaScriptProxy = {
     object: this.jsBridge,
     name: 'ohosBridge',
@@ -1460,6 +1477,11 @@ struct WebComponent {
     // can hit the closed ingress and fail after the UI already reports ready.
     // Join controller attachment and the authoritative gate without a timer.
     if (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen())) {
+      return;
+    }
+    // 冷启动可能在同一份快照中同时打开门禁并替换占位脚本。
+    if (this.renderedScriptsRevision < this.webScriptsRevision) {
+      this.pendingScriptNavigation = (): void => { this.tryStartInitialNavigation(); };
       return;
     }
     this.initialNavigationStarted = true;
@@ -1707,7 +1729,8 @@ struct WebComponent {
         method: http.RequestMethod.GET,
         connectTimeout: 60000,
         readTimeout: 60000,
-        expectDataType: http.HttpDataType.ARRAY_BUFFER
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        maxLimit: 20 * 1024 * 1024
       };
       // 代理运行时让原生下载也走本地内核：ArkWeb 的 ProxyController 只覆盖 Web 组件，
       // http.createHttp 需要显式传 usingProxy，否则图片会直连（被墙时保存必然失败）。
@@ -2164,6 +2187,7 @@ struct WebComponent {
     // （subscribe 会立即回放最新快照，不会丢状态），再 join 同一个 init promise。
     this.coordinator.bindUiContext(this.uiContext);
     this.coordinatorUnsub = this.coordinator.subscribe((snap: AppUiSnapshot): void => {
+      this.syncComposedStartScripts(snap);
       this.ui = snap;
     });
     // 冷启动加速基线：以当前快照为准。门禁若已打开（例如 DIRECT / 已恢复），
@@ -2463,6 +2487,7 @@ struct WebComponent {
 
   aboutToDisappear(): void {
     this.pageDisposed = true;
+    this.pendingScriptNavigation = null;
     this.webOverlayOpen = false;
     this.jsBridge.onWebOverlayChanged = (_open: boolean): void => {};
     // 冷启动加速：销毁后绝不能再打开预连接 socket；迟到的 Blankless commit
@@ -2876,7 +2901,7 @@ struct WebComponent {
             // Stage 3: the coordinator's per-profile fingerprint + localStorage
             // restore scripts run FIRST (index 0..n), then the host patches.
             // benchMode 下只跑生产脚本的 resource:// 版本（本地基准页）。
-            .runJavaScriptOnDocumentStart(this.composedStartScripts())
+            .runJavaScriptOnDocumentStart(this.startScriptsForWeb(this.webScriptsRevision))
             // documentEnd：视口补丁 + 隐藏横幅 + 长会话渲染减负
             .runJavaScriptOnDocumentEnd(this.composedEndScripts())
             // 多窗口：OAuth 登录弹窗承载 window.open

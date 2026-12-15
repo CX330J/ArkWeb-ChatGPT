@@ -1,0 +1,348 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { test } = require('node:test');
+const ts = require(process.argv[2] || process.env.TYPESCRIPT_MODULE ||
+  path.join(process.env.DEVECO_HOME || 'D:/DevEco Studio',
+    'tools/ohpm/node_modules/typescript/lib/typescript.js'));
+
+require.extensions['.ets'] = (mod, file) => {
+  mod._compile(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+  }).outputText, file);
+};
+
+const root = path.resolve(__dirname, '../entry/src/main/ets');
+const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+const interaction = require(path.join(root, 'component/WebInteractionScripts.ets'));
+const indexSource = read('pages/Index.ets');
+const coordinatorSource = read('app/AppCoordinator.ets');
+const abilitySource = read('entryability/EntryAbility.ets');
+
+// Extract only the production methods under test, without ArkUI's declarative build syntax.
+function method(name, source = indexSource) {
+  const start = source.search(new RegExp(`^  (?:private |async )?${name}\\(`, 'm'));
+  assert.ok(start >= 0, `missing method ${name}`);
+  const parsed = ts.createSourceFile('probe.ts', 'class Probe {\n' + source.slice(start), ts.ScriptTarget.Latest);
+  return parsed.statements[0].members[0].getText(parsed);
+}
+
+function probe(names, mocks) {
+  const body = names.map(name => method(name)).join('\n');
+  const compiled = ts.transpileModule(`class Probe {\n${body}\n}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2021 }
+  }).outputText;
+  return new Function(...Object.keys(mocks), compiled + '\nreturn new Probe();')(...Object.values(mocks));
+}
+
+function createPullHarness(initialScrollTop, interactive = false) {
+  const handlers = new Map();
+  const frames = new Map();
+  const counters = { scrollHeight: 0, clientHeight: 0, scrollTop: 0, computedStyle: 0 };
+  const attributes = {};
+  let nextFrame = 0;
+  let refreshes = 0;
+  let appendedBar = null;
+  const arc = { setAttribute: (name, value) => { attributes[name] = value; } };
+  const bar = {
+    style: { cssText: '', opacity: '', transform: '' },
+    innerHTML: '',
+    querySelector: () => arc
+  };
+  const target = {
+    get scrollHeight() { counters.scrollHeight++; return 1200; },
+    get clientHeight() { counters.clientHeight++; return 500; },
+    get scrollTop() { counters.scrollTop++; return initialScrollTop; },
+    parentElement: null,
+    getBoundingClientRect() { assert.fail('unexpected bounding box read'); },
+    closest: () => interactive ? target : null
+  };
+  const body = { appendChild: (child) => { appendedBar = child; } };
+  const document = {
+    body,
+    documentElement: { scrollTop: 0 },
+    scrollingElement: {},
+    activeElement: null,
+    addEventListener: (name, callback) => { handlers.set(name, callback); },
+    createElement: () => bar
+  };
+  const window = {
+    ontouchstart: true,
+    scrollY: 0,
+    requestAnimationFrame: (callback) => {
+      const id = ++nextFrame;
+      frames.set(id, callback);
+      return id;
+    },
+    cancelAnimationFrame: (id) => { frames.delete(id); },
+    ohosBridge: { onPullRefresh: () => { refreshes++; } }
+  };
+  const context = vm.createContext({
+    window,
+    document,
+    Math,
+    Date,
+    setTimeout,
+    clearTimeout,
+    getComputedStyle: () => {
+      counters.computedStyle++;
+      return { overflowY: 'auto' };
+    }
+  });
+  vm.runInContext(interaction.PULL_REFRESH_JS, context);
+
+  const flushFrames = () => {
+    const pending = Array.from(frames.values());
+    frames.clear();
+    for (const callback of pending) callback();
+  };
+  const touch = (eventName, y, x = 20, flush = true) => {
+    const callback = handlers.get(eventName);
+    assert.equal(typeof callback, 'function', 'missing listener: ' + eventName);
+    callback({ target, touches: [{ clientX: x, clientY: y }] });
+    if (flush) flushFrames();
+  };
+  return {
+    attributes,
+    counters,
+    frames,
+    get appendedBar() { return appendedBar; },
+    get refreshes() { return refreshes; },
+    touch
+  };
+}
+
+// ---------------------------------------------------------------------------
+// P1-2: script inputs are plain cached values, rebuilt only at real boundaries.
+// ---------------------------------------------------------------------------
+
+test('only the script revision links coordinator changes to the Web modifier', () => {
+  assert.match(indexSource, /@State private webScriptsRevision: number = 0/);
+  assert.match(indexSource, /^  private composedStartScriptsCache: Array<ScriptItem>/m);
+  assert.match(indexSource, /\.runJavaScriptOnDocumentStart\(this\.startScriptsForWeb\(this\.webScriptsRevision\)\)/);
+  assert.doesNotMatch(method('startScriptsForWeb') + method('composedEndScripts'), /this\.ui\b/);
+  assert.match(indexSource, /this\.coordinator\.subscribe\([^{}]*\{\s*this\.syncComposedStartScripts\(snap\);\s*this\.ui = snap;/);
+  assert.match(coordinatorSource, /documentStartScripts: this\.documentStartScripts,/);
+  assert.match(method('rebuildDocumentStartScripts', coordinatorSource),
+    /push\(fingerprintScript\)[\s\S]*push\(restoreScript\)[\s\S]*push\(defaults\[i\]\)[\s\S]*this\.documentStartScripts = scripts/);
+});
+
+function webProbe() {
+  const tasks = [], loads = [];
+  const page = probe(['syncComposedStartScripts', 'startScriptsForWeb', 'onBenchModeFlagChanged',
+    'tryStartInitialNavigation', 'onUiChanged'], {
+    DOC_START_SCRIPTS: ['host'], BENCH_START_SCRIPTS: ['bench'], BENCH_PAGE_URL: 'local',
+    BenchConsoleModifier: class {}, WebEgressGate: { isOpen: () => true }, url: 'home',
+    setTimeout: callback => tasks.push(callback)
+  });
+  Object.assign(page, {
+    webScriptsRevision: 0, renderedScriptsRevision: 0, pendingScriptNavigation: null,
+    webAttached: true, benchMode: false, initialNavigationStarted: false, lastWebMountKey: '',
+    applyUaAndLoad() { loads.push(this.currentUrl); }, dispatchBlanklessLoad(target) { loads.push(target); },
+    controller: { getUrl: () => 'about:blank', loadUrl: target => loads.push(target) },
+    handoffNav: { clear() {} }, syncBlanklessBoundaries() {}, resumeWebNetworkIfSuspended() {},
+    markHandoffLoadStarted() {}, perfMark() {}, hideMenu() {}
+  });
+  const render = () => page.startScriptsForWeb(page.webScriptsRevision);
+  const publish = snap => { page.syncComposedStartScripts(snap); page.ui = snap; page.onUiChanged(); };
+  return { page, publish, render, loads, flush: () => tasks.splice(0).forEach(task => task()) };
+}
+
+test('ordinary polls keep the array and version stable, each cache key independently invalidates', () => {
+  const { page, render } = webProbe();
+  const snapshot = { activeProfile: { id: 'a' }, webMountKey: '1', documentStartScripts: ['fp', 'restore', 'defaults'] };
+  page.syncComposedStartScripts(snapshot);
+  const initial = render();
+  assert.deepEqual(initial, ['fp', 'restore', 'defaults', 'host']);
+  for (let i = 0; i < 1000; i++) {
+    page.syncComposedStartScripts({ ...snapshot, activeProfile: { id: 'a' }, traffic: i, screeningProgress: { i } });
+  }
+  assert.equal(page.webScriptsRevision, 1);
+  assert.equal(render(), initial);
+  for (const change of [{ documentStartScripts: ['fp', 'defaults'] }, { activeProfile: { id: 'b' } }, { webMountKey: '2' }]) {
+    const revision = page.webScriptsRevision, cache = render();
+    page.syncComposedStartScripts(Object.assign(snapshot, change));
+    assert.equal(page.webScriptsRevision, revision + 1);
+    assert.notEqual(render(), cache);
+    assert.deepEqual(render(), ['fp', 'defaults', 'host']);
+  }
+});
+
+test('bootstrap, profile changes and bench switches apply the right scripts before navigation', () => {
+  const { page, publish, render, loads, flush } = webProbe();
+  publish({ activeProfile: { id: '' }, webMountKey: 'placeholder', documentStartScripts: [] });
+  render();
+  for (const id of ['a', 'b']) {
+    publish({ activeProfile: { id, lastUrl: id }, webMountKey: id, proxyGateReady: true,
+      documentStartScripts: [`fp-${id}`, `restore-${id}`, 'defaults'] });
+    assert.ok(!loads.includes(id));
+    assert.deepEqual(render(), [`fp-${id}`, `restore-${id}`, 'defaults', 'host']);
+    assert.ok(!loads.includes(id));
+    flush();
+    assert.equal(loads.at(-1), id);
+  }
+  page.benchModeFlag = true;
+  page.onBenchModeFlagChanged();
+  assert.deepEqual(render(), ['bench']);
+  flush();
+  page.benchModeFlag = false;
+  page.onBenchModeFlagChanged();
+  assert.deepEqual(render(), ['fp-b', 'restore-b', 'defaults', 'host']);
+  flush();
+  assert.deepEqual(loads, ['a', 'b', 'local', 'home']);
+});
+
+test('an explicit first target survives bootstrap and obsolete profile loads are dropped', () => {
+  const { page, publish, render, loads, flush } = webProbe();
+  const snapshot = id => ({ activeProfile: { id, lastUrl: id }, webMountKey: id,
+    proxyGateReady: true, documentStartScripts: [`fp-${id}`] });
+  publish(snapshot('boot'));
+  render();
+  page.coldStartUrl = page.currentUrl = 'deep-link';
+  publish(snapshot('a'));
+  page.tryStartInitialNavigation();
+  assert.deepEqual(loads, []);
+  render();
+  flush();
+  assert.deepEqual(loads, ['deep-link']);
+  publish(snapshot('b'));
+  render();
+  publish(snapshot('c'));
+  flush();
+  assert.deepEqual(loads, ['deep-link']);
+  assert.deepEqual(render(), ['fp-c', 'host']);
+  flush();
+  assert.deepEqual(loads, ['deep-link', 'c']);
+});
+
+// ---------------------------------------------------------------------------
+// P2-2: touchmove checks scroll state once and keeps the long-pull ring working.
+// ---------------------------------------------------------------------------
+
+test('pull-to-refresh has no repeated scroll/layout reads and preserves the ring and refresh gesture', () => {
+  const harness = createPullHarness(0);
+  harness.touch('touchstart', 100);
+  assert.equal(harness.counters.scrollTop, 0, 'touchstart remains DOM-layout free');
+
+  harness.touch('touchmove', 130);
+  assert.ok(harness.appendedBar, 'the visual ring is created for a valid downward pull');
+  assert.ok(Number(harness.attributes['stroke-dashoffset']) < 113.1,
+    'the ring shows pull progress');
+  const readsAfterFirstEligibleMove = { ...harness.counters };
+
+  for (let y = 131; y <= 280; y++) harness.touch('touchmove', y, 20, false);
+  assert.equal(harness.frames.size, 1, 'progress writes coalesce into one frame');
+  harness.touch('touchmove', 280);
+  assert.equal(harness.attributes.stroke, '#0ac97f');
+  assert.equal(harness.attributes['stroke-dashoffset'], '0.0');
+  assert.deepEqual(harness.counters, readsAfterFirstEligibleMove,
+    'later touchmoves do not re-read scrollTop, scrollHeight, clientHeight or computed style');
+  harness.touch('touchend');
+  assert.equal(harness.refreshes, 1, 'the existing long-pull threshold still refreshes');
+  assert.equal(harness.appendedBar.style.opacity, '0');
+  harness.touch('touchstart', 100);
+  harness.touch('touchmove', 300);
+  harness.touch('touchend');
+  assert.equal(harness.refreshes, 1, 'cooldown suppresses consecutive refreshes');
+});
+
+test('pull-to-refresh immediately abandons a gesture that starts below the top', () => {
+  const harness = createPullHarness(12);
+  harness.touch('touchstart', 100);
+  harness.touch('touchmove', 103);
+  const readsAfterTopCheck = { ...harness.counters };
+  assert.equal(readsAfterTopCheck.scrollTop, 1, 'reject a non-top start before the ring threshold');
+  harness.touch('touchmove', 300);
+  assert.deepEqual(harness.counters, readsAfterTopCheck,
+    'the non-top path is latched and does not walk the DOM again');
+  harness.touch('touchend');
+  assert.equal(harness.refreshes, 0);
+  assert.equal(harness.appendedBar, null, 'a non-top gesture does not create the ring');
+});
+
+test('upward, sideways and interactive starts do not walk the DOM or rearm', () => {
+  for (const [y, x, interactive] of [[95, 20, false], [130, 180, false], [140, 20, true]]) {
+    const harness = createPullHarness(0, interactive);
+    harness.touch('touchstart', 100);
+    harness.touch('touchmove', y, x);
+    harness.touch('touchmove', 310);
+    harness.touch('touchend');
+    assert.ok(Object.values(harness.counters).every(value => value === 0));
+    assert.equal(harness.appendedBar, null);
+    assert.equal(harness.refreshes, 0);
+  }
+});
+
+test('short, cancelled and retracted pulls leave no outstanding frame or refresh', () => {
+  for (const [y, end] of [[279, 'touchend'], [300, 'touchcancel'], [110, 'touchend']]) {
+    const harness = createPullHarness(0);
+    harness.touch('touchstart', 100);
+    harness.touch('touchmove', 300, 20, false);
+    harness.touch('touchmove', y, 20, false);
+    harness.touch(end);
+    assert.equal(harness.frames.size, 0);
+    assert.equal(harness.refreshes, 0);
+    assert.equal(harness.appendedBar, null);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// P2-4 / P2-5: handle transient window teardown and cap network image payloads.
+// ---------------------------------------------------------------------------
+
+test('theme update catches rejected system-bar promises during window teardown', async () => {
+  const errors = [];
+  const bridge = probe(['applyThemeToWindow'], { console: { error: msg => errors.push(msg) } });
+  const win = {
+    setWindowSystemBarProperties: () => Promise.reject({ code: 17100001, message: 'window destroyed' }),
+    setWindowBackgroundColor: () => {}
+  };
+  Object.assign(bridge, { cachedWindow: win, lastIsDark: true, applied: true });
+  bridge.applyThemeToWindow(win, true);
+  await Promise.resolve();
+  assert.equal(bridge.cachedWindow, null);
+  assert.equal(bridge.applied, false, 'the same theme can be retried on the next window');
+  const replacement = {};
+  bridge.applyThemeToWindow(win, true);
+  bridge.cachedWindow = replacement;
+  await Promise.resolve();
+  assert.equal(bridge.cachedWindow, replacement, 'late rejection leaves the new window intact');
+  assert.equal(errors.length, 2);
+
+  assert.match(abilitySource, /setWindowLayoutFullScreen\(true\)\.catch\(/);
+  assert.match(abilitySource, /setSpecificSystemBarEnabled\('status', true, false\)\.catch\(/);
+  assert.match(abilitySource, /setWindowSystemBarProperties\(barProperties\)\.catch\(/);
+  assert.match(indexSource, /window\.getLastWindow\(ctx\)\.then\([\s\S]*?\.catch\(/);
+});
+
+test('network image request limits the buffer, preserves proxy routing and releases failed requests', async () => {
+  let options, destroyed = false;
+  const http = {
+    RequestMethod: { GET: 'GET' }, HttpDataType: { ARRAY_BUFFER: 'buffer' },
+    createHttp: () => ({
+      request: async (_, opts) => { options = opts; throw new Error('response too large'); },
+      destroy: () => { destroyed = true; }
+    })
+  };
+  const page = probe(['saveNetworkImageToGallery'], { http, ProxyRuntimeState: { RUNNING: 1 }, console: { error() {} } });
+  page.ui = { proxySnapshot: { state: 1, mixedPort: 7890 } };
+  assert.equal(await page.saveNetworkImageToGallery('https://example.invalid/image'), false);
+  assert.equal(options.expectDataType, 'buffer');
+  assert.equal(options.maxLimit, 20 * 1024 * 1024);
+  assert.equal(options.usingProxy.port, 7890);
+  assert.equal(destroyed, true);
+});
+
+test('existing input, drag, ANR and picker-return invariants remain intact', () => {
+  assert.match(indexSource, /\.keyboardAvoidMode\(WebKeyboardAvoidMode\.RESIZE_CONTENT\)/);
+  assert.match(abilitySource, /setKeyboardAvoidMode\(KeyboardAvoidMode\.NONE\)/);
+  assert.match(indexSource, /\.enableDrag\(false\)/);
+  assert.match(indexSource, /frameBoostStartDistanceVp: number = 8;/);
+  assert.match(indexSource, /deltaX < this\.frameBoostStartDistanceVp && deltaY < this\.frameBoostStartDistanceVp/);
+  assert.match(read('web/RenderAnrPolicy.ets'), /ANR_GRACE_PERIOD_MS: number = 15000/);
+  assert.match(indexSource, /if \(this\.filePickerLifecycleSkipped\)/);
+  assert.doesNotMatch(indexSource + abilitySource, /\.bypassVsyncCondition\s*\(/);
+});
