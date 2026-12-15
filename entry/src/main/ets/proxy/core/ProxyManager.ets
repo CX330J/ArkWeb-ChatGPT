@@ -74,6 +74,7 @@ import {
   PROBE_TIMEOUT_MS
 } from './ProxyConstants';
 import {
+  computeEffectiveConfigDigest,
   computePoolSignature,
   formatBatchRefreshSummary,
   isEmergencyFailoverReason,
@@ -81,8 +82,7 @@ import {
   isPortConflictError,
   resetRouteProjection,
   shouldAutoRecoverKernel,
-  shouldCloseConnectionsOnSwitch,
-  shouldDeferPoolChangedNotification
+  shouldCloseConnectionsOnSwitch
 } from './ProxyRecoveryPolicy';
 import {
   AutoScheduleSnapshot,
@@ -342,6 +342,8 @@ interface ActiveConfigResult {
   controllerPort: number;
   /** Signature of the real candidate pool baked into this config. */
   signature: string;
+  digest: string;
+  standardYamlDigest: string;
   /**
    * CHAINED fast-boot seed: the exact strict 2-hop landing chains the chain
    * composer just baked into the `自动容灾优选` group. Empty unless EVERY
@@ -2336,6 +2338,12 @@ export class ProxyManagerImpl implements IProxyManager {
   private lastTimedPoolRefreshAt: number = 0;
   /** Signature of the pool last written into the live kernel config. */
   private lastPoolSignature: string = '';
+  private appliedConfigDigest: string = '';
+  private appliedStandardYamlDigest: string = '';
+  // Downloads can finish during a manual switch or network handoff. Only
+  // the newest outstanding revision needs to be rebuilt from local caches.
+  private downloadedPoolVersion: number = 0;
+  private pendingPoolVersion: number = 0;
   /** Single-flight guard for the silent timed pool refresh. */
   private timedRefreshRunning: boolean = false;
   /** Re-entrancy guard: one sticky heartbeat at a time (P1-PROXY-5). */
@@ -2610,6 +2618,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.networkHandoffEpoch++;
     this.pendingAutomationEval = false;
     this.pendingPoolChanged = false;
+    this.pendingPoolVersion = 0;
     this.networkObservationSettled = false;
     if (this.networkRetryTimer >= 0) {
       clearTimeout(this.networkRetryTimer);
@@ -2768,12 +2777,17 @@ export class ProxyManagerImpl implements IProxyManager {
    * change) was dropped while the boot completed on the wrong network. The
    * pending flags stay set until the kernel is genuinely idle.
    */
+  private isKernelLifecycleBusy(includeTimedRefresh: boolean = true): boolean {
+    return this.routeWriting || this.probeAdmissionRunning ||
+      isLifecycleKernelOwned(this.busy, this.autoSelecting, this.replenishingPool,
+        includeTimedRefresh && this.timedRefreshRunning, this.silentScreenRunning);
+  }
+
   private drainPendingLifecycleWork(): void {
     if (this.shutDown) {
       return;
     }
-    if (this.routeWriting || isLifecycleKernelOwned(this.busy, this.autoSelecting, this.replenishingPool,
-      this.timedRefreshRunning, this.silentScreenRunning)) {
+    if (this.isKernelLifecycleBusy()) {
       // Still owned: keep the flags and retry from the next owner's finally.
       // Every owner (including the auto-select race and the silent timed
       // refresh) now schedules this drain when it settles.
@@ -2792,10 +2806,18 @@ export class ProxyManagerImpl implements IProxyManager {
       return;
     }
     if (this.pendingPoolChanged) {
+      if (this.state === ProxyRuntimeState.RUNNING && (!this.networkObservationSettled ||
+        this.snapshot.networkTransitionPending || this.snapshot.verifiedExitReady !== true)) { return; }
       this.pendingPoolChanged = false;
       this.logInfo('draining deferred pool-change notification');
       this.notifyPoolChanged().catch((err: Object): void => {
         this.logWarn('deferred pool-change notification failed: ' + this.errText(err));
+      });
+      return;
+    }
+    if (this.pendingPoolVersion !== 0) {
+      this.applyPendingPoolRefresh().catch((err: Object): void => {
+        this.logWarn('deferred pool refresh failed: ' + this.errText(err));
       });
     }
   }
@@ -2935,6 +2957,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.stopStandbyProbeKernel();
     this.busy = true;
     if (isManual) { this.networkHandoffEpoch++; }
+    this.pendingPoolVersion = 0;
     const stopEpoch: number = this.networkHandoffEpoch;
     const stopId: number = NetworkWatcher.currentNetId();
     const stopKey: string = NetworkWatcher.queryCurrentEnvironment().networkKey;
@@ -3038,7 +3061,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.shutDown) {
       return false;
     }
-    if (this.busy) {
+    if (this.poolTasksStopped || this.isKernelLifecycleBusy()) {
       return false;
     }
     if (this.state !== ProxyRuntimeState.RUNNING) {
@@ -4188,7 +4211,6 @@ export class ProxyManagerImpl implements IProxyManager {
         this.logWarn('preferred rebuild: hot reload rejected; falling back to a verified restart');
         return this.restartLiveConfigForSelection('正在重建链式候选池…');
       }
-      this.lastPoolSignature = cfg.signature;
       const members: Array<string> = filterLandingChainCandidates(
         await this.fetchGroupMembers(GROUP_FALLBACK));
       if (members.length > 0) {
@@ -4430,7 +4452,6 @@ export class ProxyManagerImpl implements IProxyManager {
         this.state !== ProxyRuntimeState.RUNNING) {
         return '';
       }
-      this.lastPoolSignature = cfg.signature;
       const members: Array<string> = filterLandingChainCandidates(
         await this.fetchGroupMembers(GROUP_FALLBACK));
       if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) { return ''; }
@@ -5543,27 +5564,43 @@ export class ProxyManagerImpl implements IProxyManager {
     return snap.automation;
   }
 
-  /**
-   * Subscription pool changed (provider added / deleted / refreshed).
-   *
-   * The live mihomo config embeds the pooled proxy list at start time, so a
-   * pool edit is invisible to the kernel until it reloads. When the proxy is
-   * RUNNING and idle, restart cleanly so the new airports join the pool (and
-   * the sticky topology) immediately; otherwise the change is simply picked
-   * up by the next enable()/restart.
-   */
-  async notifyPoolChanged(): Promise<void> {
+  hasAppliedNodePool(): boolean {
+    return this.lastPoolSignature.length > 0 && computePoolSignature(this.getLoadedNodes()) === this.lastPoolSignature;
+  }
+
+  private recordAppliedPool(cfg: ActiveConfigResult): void {
+    this.lastPoolSignature = cfg.signature;
+    this.appliedConfigDigest = cfg.digest;
+    this.appliedStandardYamlDigest = cfg.standardYamlDigest;
+  }
+
+  getLoadedConfigDigest(signature: string = computePoolSignature(this.getLoadedNodes())): string {
+    const mode: ProxyMode = this.poolViewMode();
+    const data: ParsedSubscriptionData | null = mode === ProxyMode.STANDARD && this.subs !== null
+      ? this.subs.getActiveLoadedData() : null;
+    return computeEffectiveConfigDigest(mode, signature, data);
+  }
+
+  /** Registry edits that remove nodes still require the verified restart.
+   * A policy-only change can use the same guarded PUT as a timed refresh. */
+  async notifyPoolChanged(): Promise<boolean> {
+    if (this.poolTasksStopped) { return false; }
+    if (this.state === ProxyRuntimeState.STARTING) {
+      // The boot may already have read the previous subscription snapshot.
+      this.pendingPoolChanged = true;
+      return false;
+    }
     if (this.state !== ProxyRuntimeState.RUNNING) {
       // A standby PROBE kernel embeds the OLD pool. Drop it so the next probe
       // trigger rebuilds from the fresh subscriptions instead of measuring
       // rows that no longer exist.
-      if (this.standbyProbeActive) {
+      if (this.standbyProbeActive || this.standbyProbeStartPromise !== null) {
         this.stopStandbyProbeKernel();
       }
-      return;
+      return true;
     }
-    if (shouldDeferPoolChangedNotification(this.busy, this.autoSelecting,
-      this.replenishingPool, this.timedRefreshRunning)) {
+    if (this.isKernelLifecycleBusy() || !this.networkObservationSettled || this.pendingAutomationEval ||
+      this.snapshot.networkTransitionPending || this.snapshot.verifiedExitReady !== true) {
       // P1-11: do NOT silently drop the change. Remember it and drain it once
       // the owning op releases the kernel, so a disabled provider stops
       // routing immediately instead of waiting for the next manual enable.
@@ -5571,24 +5608,22 @@ export class ProxyManagerImpl implements IProxyManager {
       // it is mid-build/mid-hot-reload gives the config two concurrent writers.
       this.pendingPoolChanged = true;
       this.logInfo('pool changed while busy; deferring live restart until the op finishes');
-      return;
+      return false;
     }
     this.pendingPoolChanged = false;
     // P2-PROXY-13 / P2-APP-5: a zero-diff notification (provider metadata
     // touched, identical candidate pool) must NOT restart a healthy kernel.
     const signature: string = computePoolSignature(this.getLoadedNodes());
-    if (signature === this.lastPoolSignature) {
-      this.logInfo('pool changed notification ignored: candidate pool unchanged');
-      return;
+    if (this.getLoadedConfigDigest(signature) === this.appliedConfigDigest) {
+      this.pendingPoolVersion = 0;
+      return true;
+    }
+    if (this.mode === ProxyMode.STANDARD && signature === this.lastPoolSignature && signature.length > 0) {
+      this.pendingPoolVersion = ++this.downloadedPoolVersion;
+      return this.applyPendingPoolRefresh();
     }
     this.logInfo('subscription pool changed; restarting live kernel to refresh the proxy pool');
-    const restarted: boolean = await this.restartIfRunning();
-    // Only claim the new signature when the kernel actually took it. A
-    // failed restart leaves the OLD config live, so the next notification
-    // must still see a difference and retry.
-    if (restarted) {
-      this.lastPoolSignature = signature;
-    }
+    return this.restartIfRunning();
   }
 
   async saveAutomationConfig(cfg: NetworkAutomationConfig): Promise<void> {
@@ -5908,6 +5943,8 @@ export class ProxyManagerImpl implements IProxyManager {
         mixedPort: DEFAULT_MIXED_PORT,
         controllerPort: DEFAULT_CONTROLLER_PORT,
         signature: '',
+        digest: '',
+        standardYamlDigest: '',
         preseededFallbackChains: [],
         timing: timing
       };
@@ -6060,13 +6097,16 @@ export class ProxyManagerImpl implements IProxyManager {
       this.mode === ProxyMode.CHAINED
       ? extractPreseededFallbackChains(chain.extraGroupsYaml, chain.primaryExitGroupName)
       : [];
+    const signature: string = computePoolSignature(data.proxies);
     const result: ActiveConfigResult = {
       ok: true,
       configPath: configPath,
       exitGroup: chain !== null ? chain.primaryExitGroupName : STANDARD_EXIT_GROUP,
       mixedPort: snap.mixedPort,
       controllerPort: snap.controllerPort,
-      signature: computePoolSignature(data.proxies),
+      signature: signature,
+      digest: computeEffectiveConfigDigest(this.mode, signature, data),
+      standardYamlDigest: this.mode === ProxyMode.STANDARD ? poolFingerprint(yaml) : '',
       preseededFallbackChains: preseededFallbackChains,
       timing: timing
     };
@@ -6185,7 +6225,6 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     const configPath: string = cfg.configPath;
     const exitGroup: string = cfg.exitGroup;
-    this.lastPoolSignature = cfg.signature;
     this.snapshot.state = ProxyRuntimeState.STARTING;
     this.snapshot.mode = this.mode;
     this.snapshot.activeGroup = exitGroup;
@@ -6433,6 +6472,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return { ok: false, error: 'start canceled' };
     }
     if (verified) {
+      this.recordAppliedPool(cfg);
       // Immediate gate-open marker, right BEFORE the fail-closed state
       // transition the next publish carries to snapshot listeners. Guarded so
       // a pipelined boot logs only its FIRST (fast-gate) open.
@@ -7911,6 +7951,9 @@ export class ProxyManagerImpl implements IProxyManager {
    * The next completed check adopts the current foreground/background cadence.
    */
   setAppForeground(foreground: boolean): void {
+    if (foreground && this.pendingPoolVersion !== 0) {
+      this.schedulePendingLifecycleDrain();
+    }
     if (this.appForeground === foreground) {
       return;
     }
@@ -8394,7 +8437,11 @@ export class ProxyManagerImpl implements IProxyManager {
       this.subs === null || this.busy || this.autoSelecting || this.replenishingPool) {
       return;
     }
+    if (this.routeWriting || this.probeAdmissionRunning || this.snapshot.networkTransitionPending) { return; }
     const now: number = Date.now();
+    if (this.pendingPoolVersion !== 0 && this.hotReloadSupported && now >= this.hotReloadCooldownUntil) {
+      this.schedulePendingLifecycleDrain();
+    }
     if (now - this.lastTimedPoolRefreshAt < TIMED_POOL_REFRESH_MS) {
       return;
     }
@@ -8404,91 +8451,86 @@ export class ProxyManagerImpl implements IProxyManager {
     });
   }
 
-  /**
-   * Silent low-load refresh of every due subscription, followed by a
-   * signature comparison of the real candidate pool:
-   *  - unchanged  -> ZERO reload (no disconnect, no kernel churn);
-   *  - changed    -> Mihomo hot-reload (`PUT /configs?force=false`) so live
-   *                  connections survive;
-   *  - hot reload rejected -> ZERO restart: a healthy running kernel is never
-   *                  torn down for a background pool refresh. The rebuilt
-   *                  config stays on disk and is picked up on the next start.
-   */
+  /** Download once. A displaced apply resumes from the latest local data. */
   private async silentTimedPoolRefresh(generation: number): Promise<void> {
     const subs: Subscriptions | null = this.subs;
-    if (subs === null) {
+    if (subs === null || !this.appForeground || this.timedRefreshRunning || this.poolTasksStopped ||
+      generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) {
       return;
     }
     this.timedRefreshRunning = true;
     const tap: number = this.manualSelectionRevision;
     const epoch: number = this.networkHandoffEpoch;
-    const current = (): boolean => generation === this.lifecycleGeneration && tap === this.manualSelectionRevision &&
-      epoch === this.networkHandoffEpoch && this.state === ProxyRuntimeState.RUNNING && !this.poolTasksStopped;
     try {
-      const signatureBefore: string = this.lastPoolSignature.length > 0
-        ? this.lastPoolSignature
-        : computePoolSignature(this.getLoadedNodes());
       const summary: BatchRefreshSummary =
         await subs.refreshAllSubscriptions(TIMED_REFRESH_CONCURRENCY);
-      if (summary.succeeded <= 0) {
-        return;
-      }
-      if (!current()) {
-        return;
-      }
-      const nodes: Array<ProxyNode> = this.getLoadedNodes();
-      const signatureAfter: string = computePoolSignature(nodes);
-      if (signatureAfter === signatureBefore) {
-        this.logInfo('timed pool refresh: provider data refreshed, candidate pool unchanged (no reload)');
-        return;
-      }
-      // A tap supersedes the preparation phase, including a slow provider fetch.
-      if (this.busy || this.autoSelecting || this.replenishingPool ||
-        this.probeAdmissionRunning) {
-        this.logInfo('timed pool refresh: kernel busy; deferring the reload');
-        return;
-      }
-      // Real pool change: rebuild + atomically rewrite the config so the hot
-      // reload actually sees the new nodes (startCore() is not re-run here).
-      const cfg: ActiveConfigResult = await this.buildActiveConfig(false, true);
-      if (!cfg.ok) {
-        this.logWarn('timed pool refresh: config rebuild failed: ' +
-          (cfg.error !== undefined ? cfg.error : 'unknown'));
-        return;
-      }
-      if (!current()) {
-        return;
-      }
-      // Re-check AFTER the awaited build: a manual op that arrived mid-build
-      // must win — abort before the reload re-asserts the old leaf over it.
-      if (this.busy || this.autoSelecting || this.replenishingPool ||
-        this.probeAdmissionRunning) {
-        this.logInfo('timed pool refresh: kernel became busy during rebuild; deferring the reload');
-        return;
-      }
-      // Apply without dropping live connections.
-      const reloaded: boolean = await this.hotReloadConfig(cfg, true);
-      if (!current()) {
-        return;
-      }
-      if (reloaded) {
-        this.lastPoolSignature = cfg.signature;
-        this.logInfo('timed pool refresh: candidate pool changed; kernel hot-reloaded');
-        return;
-      }
-      // Hot reload rejected: NEVER restart a healthy, running kernel for a
-      // background pool refresh. Restarting here caused a 20 s-after-startup
-      // teardown of a perfectly good proxy (Defect A). The rebuilt config is
-      // already written to disk and will be used on the next start; the live
-      // kernel keeps serving existing and new connections (zero disconnect).
-      this.logInfo('timed pool refresh: candidate not committed');
-      return;
+      if (summary.succeeded <= 0 || generation !== this.lifecycleGeneration || this.poolTasksStopped) { return; }
+      this.pendingPoolVersion = ++this.downloadedPoolVersion;
     } finally {
       this.timedRefreshRunning = false;
-      // A pool-change notification that arrived during the refresh was
-      // deferred (the refresh owns the config build/hot reload). Drain it now
-      // that the kernel is free, so a disabled/added provider is applied
-      // immediately instead of on some later, unrelated lifecycle op.
+      this.schedulePendingLifecycleDrain();
+    }
+    if (tap === this.manualSelectionRevision && epoch === this.networkHandoffEpoch) {
+      await this.applyPendingPoolRefresh();
+    }
+  }
+
+  private poolRefreshReady(): boolean {
+    return !this.poolTasksStopped && this.state === ProxyRuntimeState.RUNNING && this.appForeground &&
+      this.networkObservationSettled && !this.pendingAutomationEval && !this.snapshot.networkTransitionPending &&
+      this.snapshot.verifiedExitReady === true && !this.pendingPoolChanged && !this.isKernelLifecycleBusy(false);
+  }
+
+  private async applyPendingPoolRefresh(): Promise<boolean> {
+    const version: number = this.pendingPoolVersion;
+    if (version === 0 || this.timedRefreshRunning || !this.hotReloadSupported || !this.poolRefreshReady() ||
+      Date.now() < this.hotReloadCooldownUntil) { return false; }
+    const generation: number = this.lifecycleGeneration;
+    const tap: number = this.manualSelectionRevision;
+    const epoch: number = this.networkHandoffEpoch;
+    const current = (): boolean => generation === this.lifecycleGeneration && tap === this.manualSelectionRevision &&
+      epoch === this.networkHandoffEpoch && version === this.pendingPoolVersion && this.poolRefreshReady();
+    this.timedRefreshRunning = true;
+    try {
+      if (this.getLoadedConfigDigest() === this.appliedConfigDigest) {
+        this.pendingPoolVersion = 0;
+        return true;
+      }
+      const cfg: ActiveConfigResult = await this.buildActiveConfig(false, true);
+      // A tap during the build invalidates the candidate, not the download.
+      if (!current()) { return false; }
+      if (!cfg.ok) {
+        this.hotReloadCooldownUntil = Date.now() + HOT_RELOAD_FAILURE_COOLDOWN_MS;
+        this.logWarn('timed pool refresh: config rebuild failed: ' +
+          (cfg.error !== undefined ? cfg.error : 'unknown'));
+        return false;
+      }
+      // The builder strips unsafe rules, remote providers and dangling
+      // members. Different inputs can therefore emit exactly the live YAML.
+      if (cfg.digest === this.appliedConfigDigest ||
+        (cfg.standardYamlDigest.length > 0 && cfg.standardYamlDigest === this.appliedStandardYamlDigest)) {
+        this.recordAppliedPool(cfg);
+        this.pendingPoolVersion = 0;
+        return true;
+      }
+      // Only the verified candidate commit advances appliedConfigDigest.
+      // Never restart a healthy kernel after a rejected background PUT.
+      const reloaded: boolean = await this.hotReloadConfig(cfg, true);
+      if (version === this.pendingPoolVersion) {
+        if (reloaded) {
+          this.pendingPoolVersion = 0;
+        } else if (current()) {
+          this.hotReloadCooldownUntil = Date.now() + HOT_RELOAD_FAILURE_COOLDOWN_MS;
+        }
+      }
+      return reloaded;
+    } catch (err) {
+      // A deterministic build failure must not spin the microtask drain.
+      if (current()) { this.hotReloadCooldownUntil = Date.now() + HOT_RELOAD_FAILURE_COOLDOWN_MS; }
+      this.logWarn('pool refresh apply failed: ' + this.errText(err));
+      return false;
+    } finally {
+      this.timedRefreshRunning = false;
       this.schedulePendingLifecycleDrain();
     }
   }
@@ -8578,7 +8620,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.applyChainPolicy(snap.chainAdvanced);
       this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec, snap.autoSwitchEnabled);
       this.restoreValidatedPool(nodes, this.mode);
-      this.lastPoolSignature = cfg.signature;
+      this.recordAppliedPool(cfg);
       if (leaf !== old) { this.recordMeasuredDelay(leaf, leafDelay); }
       this.updateActiveSnapshot(leaf, leafDelay);
       this.stickyHealth.observeActive(leaf, this.tierForName(leaf));
@@ -9021,6 +9063,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (this.state === ProxyRuntimeState.IDLE || this.snapshot.verifiedExitReady) {
         this.approvedNetworkKey = env.networkKey;
         this.snapshot.approvedDirectNetworkId = networkId;
+        if (this.pendingPoolChanged || this.pendingPoolVersion !== 0) { this.schedulePendingLifecycleDrain(); }
         this.publish(this.state);
       }
       return decision;
@@ -9068,6 +9111,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.networkTransitionPending = false;
     this.approvedNetworkKey = env.networkKey;
     this.snapshot.approvedDirectNetworkId = networkId;
+    if (this.pendingPoolChanged || this.pendingPoolVersion !== 0) { this.schedulePendingLifecycleDrain(); }
     this.logInfo('handoff approved epoch=' + epoch.toString()
       + ' verified=' + (this.snapshot.verifiedExitReady === true ? '1' : '0'));
     this.publish(this.state);

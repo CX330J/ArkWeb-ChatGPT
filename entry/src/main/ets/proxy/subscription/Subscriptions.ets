@@ -1501,22 +1501,22 @@ export class Subscriptions {
    * provider's airports can never leak into the standard node list.
    */
   getActiveLoadedNodes(): Array<ProxyNode> {
+    const data: ParsedSubscriptionData | null = this.getActiveLoadedData();
+    return data !== null ? data.proxies : [];
+  }
+
+  /** Loaded policy for synchronous change detection without I/O. */
+  getActiveLoadedData(): ParsedSubscriptionData | null {
     const active: SubscriptionRecord | null = this.getActive();
-    if (active === null) {
-      return [];
-    }
+    if (active === null) { return null; }
     const data: ParsedSubscriptionData | undefined = this.dataCache.get(active.id);
-    return data !== undefined ? data.proxies : [];
+    return data !== undefined ? data : null;
   }
 
   /** STANDARD-mode group view: ONLY the active subscription's groups. */
   getActiveLoadedGroups(): Array<ProxyGroup> {
-    const active: SubscriptionRecord | null = this.getActive();
-    if (active === null) {
-      return [];
-    }
-    const data: ParsedSubscriptionData | undefined = this.dataCache.get(active.id);
-    return data !== undefined ? data.groups : [];
+    const data: ParsedSubscriptionData | null = this.getActiveLoadedData();
+    return data !== null ? data.groups : [];
   }
 
   /**

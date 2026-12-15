@@ -15,6 +15,7 @@ import {
   ProxyRuntimeState,
   ProxySnapshot
 } from '../../contracts/ProxyContracts';
+import { ParsedSubscriptionData } from '../subscription/SubscriptionLoader';
 
 /**
  * UI projection of the fail-closed proxy gate.
@@ -156,7 +157,7 @@ export function isEmergencyFailoverReason(reason: string): boolean {
  * a no-op refresh and the kernel kept serving the OLD credentials until the
  * next cold start.
  */
-function hashNodeLines(lines: Array<string>): string {
+function hashLines(lines: Array<string>): string {
   let hash: number = 2166136261;
   for (let i = 0; i < lines.length; i++) {
     const line: string = lines[i];
@@ -174,8 +175,7 @@ function hashNodeLines(lines: Array<string>): string {
 /**
  * Deterministic signature of the real candidate pool
  * (`name|server|port|type|linesHash`).
- * A timed silent refresh compares this before touching the kernel: an
- * identical node list means ZERO reload (and therefore zero disconnect).
+ * Ping and validation caches depend only on nodes, independently of routing.
  * The line hash makes rotated passwords/UUIDs/SNIs trigger the reload.
  */
 export function computePoolSignature(nodes: Array<ProxyNode>): string {
@@ -183,10 +183,25 @@ export function computePoolSignature(nodes: Array<ProxyNode>): string {
   for (let i = 0; i < nodes.length; i++) {
     const node: ProxyNode = nodes[i];
     rows.push(node.name + '|' + node.server + '|' + node.port.toString() + '|' + node.type +
-      '|' + hashNodeLines(node.lines));
+      '|' + hashLines(node.lines));
   }
   rows.sort();
   return rows.join('\n');
+}
+
+/** STANDARD embeds ordered subscription policy. Live selections and probe
+ * samples are runtime observations and must not cause a config reload. */
+export function computeEffectiveConfigDigest(mode: ProxyMode, poolSignature: string,
+  data: ParsedSubscriptionData | null): string {
+  if (mode !== ProxyMode.STANDARD || data === null) {
+    return mode + '|' + poolSignature;
+  }
+  const policy: Array<string> = [];
+  for (const group of data.groups) {
+    policy.push(JSON.stringify([group.name, group.type].concat(group.members)));
+  }
+  policy.push(JSON.stringify(data.rules), JSON.stringify(data.ruleProviders));
+  return mode + '|' + hashLines(policy) + '|' + poolSignature;
 }
 
 /**
