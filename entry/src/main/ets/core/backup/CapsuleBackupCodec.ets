@@ -39,6 +39,8 @@ export interface CapsuleSubscriptionCopy {
 }
 
 export interface CapsuleSnapshot {
+  /** Optional extension keeps all v1-v3 field IDs readable by older clients. */
+  minGainMs?: number;
   settings: Array<CapsuleSetting>;
   subscriptions: Array<CapsuleSubscriptionCopy>;
   activeSubscription: string;
@@ -171,5 +173,14 @@ export function readCapsuleSnapshot(snapshot: CapsuleSnapshot | undefined, legac
   if (snapshot.activeSubscription.length > 0 && !subscriptionIds.has(snapshot.activeSubscription)) {
     throw invalidCapsule();
   }
-  return { settings: settings, subscriptions: snapshot.subscriptions, activeSubscription: snapshot.activeSubscription };
+  const result: CapsuleSnapshot = {
+    settings: settings, subscriptions: snapshot.subscriptions, activeSubscription: snapshot.activeSubscription
+  };
+  if (snapshot.minGainMs !== undefined) {
+    if (!Number.isInteger(snapshot.minGainMs) || snapshot.minGainMs < 5 || snapshot.minGainMs > 500) {
+      throw invalidCapsule();
+    }
+    result.minGainMs = snapshot.minGainMs;
+  }
+  return result;
 }

@@ -8,6 +8,7 @@ import { CoreServices } from '../CoreServices';
 import { HUKS_PAYLOAD_PREFIX } from '../security/HuksVault';
 import { PREFS_FILE_NAME } from '../storage/PreferencesStore';
 import { ChainAdvancedConfig } from '../../contracts/ProxyContracts';
+import { AutoScheduleSnapshot, KEY_AUTO_SCHEDULE, readAutoSchedule, DEFAULT_AUTO_GAIN_MS } from '../../proxy/core/ProxySettings';
 import { KEY_ACTIVE_ID, KEY_REGISTRY, SUB_DIR, redactUrlSecrets } from '../../proxy/subscription/Subscriptions';
 import {
   CAPSULE_FIELDS, CAPSULE_FORMAT, CAPSULE_VERSION, LEGACY_PLAINTEXT_CAPSULE_VERSION, ENCRYPTED_CAPSULE_VERSION,
@@ -374,15 +375,28 @@ async function capture(context: common.Context): Promise<CapsuleSnapshot> {
   }
   const prefs: preferences.Preferences = getStore(context);
   const settings: Array<CapsuleSetting> = [];
+  let schedule: AutoScheduleSnapshot | null = null;
+  try {
+    const raw: preferences.ValueType = prefsGet(prefs, KEY_AUTO_SCHEDULE, '');
+    if (typeof raw === 'string') { schedule = readAutoSchedule(raw); }
+  } catch (err) {
+    throw new Error('无法读取自动切换设置');
+  }
   for (const field of CAPSULE_FIELDS) {
     let value: CapsuleValue = null;
     if (prefsHas(prefs, field.key)) {
-      const saved: preferences.ValueType = prefsGet(prefs, field.key, '');
+      const fallback: preferences.ValueType = field.type === 'boolean' ? false : field.type === 'number' ? 0 : '';
+      const saved: preferences.ValueType = prefsGet(prefs, field.key, fallback);
       if (typeof saved === 'string' || typeof saved === 'number' || typeof saved === 'boolean') {
         value = saved;
       } else {
         throw invalidCapsule();
       }
+    }
+    if (schedule !== null) {
+      if (field.id === 'probeInterval') { value = schedule.probeIntervalSec; }
+      if (field.id === 'switchCooldown') { value = schedule.switchCooldownSec; }
+      if (field.id === 'autoSwitch') { value = schedule.autoSwitchEnabled; }
     }
     settings.push({ id: field.id, value: value });
   }
@@ -428,7 +442,8 @@ async function capture(context: common.Context): Promise<CapsuleSnapshot> {
   if (chain) {
     await transferLandingCredentials(chain, false);
   }
-  return { settings: settings, subscriptions: copied, activeSubscription: active };
+  return { settings: settings, subscriptions: copied, activeSubscription: active,
+    minGainMs: schedule?.minGainMs ?? DEFAULT_AUTO_GAIN_MS };
 }
 
 export async function exportCapsule(context: common.Context): Promise<boolean> {
@@ -531,6 +546,16 @@ export async function applyPendingCapsuleRestore(context: common.Context): Promi
     } else {
       prefsDelete(prefs, field.key);
     }
+  }
+  const probe: CapsuleValue = snapshot.settings.find((item: CapsuleSetting): boolean => item.id === 'probeInterval')?.value ?? null;
+  const cooldown: CapsuleValue = snapshot.settings.find((item: CapsuleSetting): boolean => item.id === 'switchCooldown')?.value ?? null;
+  const enabled: CapsuleValue = snapshot.settings.find((item: CapsuleSetting): boolean => item.id === 'autoSwitch')?.value ?? null;
+  if (typeof probe === 'number' && typeof cooldown === 'number' && typeof enabled === 'boolean') {
+    const schedule: AutoScheduleSnapshot = { probeIntervalSec: probe, switchCooldownSec: cooldown,
+      autoSwitchEnabled: enabled, minGainMs: snapshot.minGainMs ?? DEFAULT_AUTO_GAIN_MS };
+    prefsPut(prefs, KEY_AUTO_SCHEDULE, JSON.stringify(schedule));
+  } else {
+    prefsDelete(prefs, KEY_AUTO_SCHEDULE);
   }
   prefsPut(prefs, KEY_REGISTRY, JSON.stringify(registry));
   prefsPut(prefs, KEY_ACTIVE_ID, snapshot.activeSubscription);

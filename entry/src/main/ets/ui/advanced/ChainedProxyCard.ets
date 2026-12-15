@@ -1349,14 +1349,6 @@ export struct ChainedProxyCard {
             }
           })
 
-          NumberFieldRow({
-            label: '切换冷却时间',
-            fieldValue: this.config.switchCooldownSeconds.toString(),
-            onFieldChange: (value: string) => {
-              this.config.switchCooldownSeconds = clampInt(value, 60, 3600, 180);
-              this.emitConfig();
-            }
-          })
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)

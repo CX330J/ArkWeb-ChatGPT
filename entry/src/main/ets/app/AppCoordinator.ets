@@ -159,6 +159,9 @@ import {
 import { appLogger, redactSensitiveText } from '../core/logging/SafeLogger';
 import {
   AutoScheduleSnapshot,
+  DEFAULT_AUTO_PROBE_INTERVAL_SEC,
+  DEFAULT_AUTO_SWITCH_COOLDOWN_SEC,
+  DEFAULT_AUTO_GAIN_MS,
   ProxySettingsStore,
   ProxySettingsSnapshot
 } from '../proxy/core/ProxySettings';
@@ -430,6 +433,8 @@ export interface AppUiSnapshot {
   autoProbeIntervalSec: number;
   autoSwitchCooldownSec: number;
   autoSwitchEnabled: boolean;
+  autoSwitchGainMs: number;
+  autoScheduleSaving: boolean;
   chainSaving: boolean;
   filterSaving: boolean;
   chainError: string;
@@ -683,8 +688,10 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     screeningActive: false,
     screeningTopNodes: [],
     hasPendingScreeningResult: false,
-    autoProbeIntervalSec: 60,
-    autoSwitchCooldownSec: 180,
+    autoProbeIntervalSec: DEFAULT_AUTO_PROBE_INTERVAL_SEC,
+    autoSwitchCooldownSec: DEFAULT_AUTO_SWITCH_COOLDOWN_SEC,
+    autoSwitchGainMs: DEFAULT_AUTO_GAIN_MS,
+    autoScheduleSaving: false,
     autoSwitchEnabled: true,
     chainSaving: false,
     filterSaving: false,
@@ -1240,8 +1247,10 @@ export class AppCoordinator {
   private screeningTopNodes: Array<ScreenedNodeBrief> = [];
   private screeningToken: CancellationToken | null = null;
   private screeningReport: ScreeningReport | null = null;
-  private autoProbeIntervalSec: number = 60;
-  private autoSwitchCooldownSec: number = 180;
+  private autoProbeIntervalSec: number = DEFAULT_AUTO_PROBE_INTERVAL_SEC;
+  private autoSwitchCooldownSec: number = DEFAULT_AUTO_SWITCH_COOLDOWN_SEC;
+  private autoSwitchGainMs: number = DEFAULT_AUTO_GAIN_MS;
+  private autoScheduleSaving: boolean = false;
   private autoSwitchEnabled: boolean = true;
   private hasPendingScreeningResult: boolean = false;
   private chainSaving: boolean = false;
@@ -2034,6 +2043,7 @@ export class AppCoordinator {
     this.autoProbeIntervalSec = schedule.probeIntervalSec;
     this.autoSwitchCooldownSec = schedule.switchCooldownSec;
     this.autoSwitchEnabled = schedule.autoSwitchEnabled;
+    this.autoSwitchGainMs = schedule.minGainMs;
     const loadedNodes: Array<ProxyNode> = this.proxyManager.getLoadedNodes();
     // Preserve measured latencies across every refresh: the raw subscription
     // nodes carry delayMs=0, which would otherwise wipe the speed-test column
@@ -5793,14 +5803,27 @@ export class AppCoordinator {
    * re-arms only the heartbeat timer (zero kernel restart / disconnect).
    */
   async updateAutoSchedule(probeIntervalSec: number, switchCooldownSec: number,
-    autoSwitchEnabled: boolean): Promise<void> {
-    await this.proxyManager.updateAutoSchedule(probeIntervalSec, switchCooldownSec,
-      autoSwitchEnabled);
-    const schedule: AutoScheduleSnapshot = this.proxyManager.getAutoSchedule();
-    this.autoProbeIntervalSec = schedule.probeIntervalSec;
-    this.autoSwitchCooldownSec = schedule.switchCooldownSec;
-    this.autoSwitchEnabled = schedule.autoSwitchEnabled;
+    autoSwitchEnabled: boolean, minGainMs: number = this.autoSwitchGainMs): Promise<void> {
+    if (this.disposed || this.autoScheduleSaving) { return; }
+    if (probeIntervalSec === this.autoProbeIntervalSec && switchCooldownSec === this.autoSwitchCooldownSec &&
+      autoSwitchEnabled === this.autoSwitchEnabled && minGainMs === this.autoSwitchGainMs) { return; }
+    this.autoScheduleSaving = true;
     this.publish();
+    try {
+      await this.proxyManager.updateAutoSchedule(probeIntervalSec, switchCooldownSec, autoSwitchEnabled, minGainMs);
+      if (this.disposed) { return; }
+      const schedule: AutoScheduleSnapshot = this.proxyManager.getAutoSchedule();
+      this.autoProbeIntervalSec = schedule.probeIntervalSec;
+      this.autoSwitchCooldownSec = schedule.switchCooldownSec;
+      this.autoSwitchEnabled = schedule.autoSwitchEnabled;
+      this.autoSwitchGainMs = schedule.minGainMs;
+      this.chainConfig.switchCooldownSeconds = schedule.switchCooldownSec;
+    } catch (err) {
+      if (!this.disposed) { this.toast('自动切换设置未保存，请重试'); }
+    } finally {
+      this.autoScheduleSaving = false;
+      if (!this.disposed) { this.publish(); }
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -6944,6 +6967,8 @@ export class AppCoordinator {
       autoProbeIntervalSec: this.autoProbeIntervalSec,
       autoSwitchCooldownSec: this.autoSwitchCooldownSec,
       autoSwitchEnabled: this.autoSwitchEnabled,
+      autoSwitchGainMs: this.autoSwitchGainMs,
+      autoScheduleSaving: this.autoScheduleSaving,
       chainSaving: this.chainSaving,
       filterSaving: this.filterSaving,
       chainError: this.chainError,

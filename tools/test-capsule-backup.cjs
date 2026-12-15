@@ -106,7 +106,10 @@ function createApp(name, documents) {
   const from = (relative) => constants(path.join(source, relative));
   const sub = from('proxy/subscription/Subscriptions.ets');
   const dock = from('core/constants/StorageKeys.ets');
-  const proxy = from('proxy/core/ProxySettings.ets');
+  const proxy = compile(path.join(source, 'proxy/core/ProxySettings.ets'), {
+    '../../core/logging/SafeLogger': {appLogger:{}}, '../../contracts/ProxyContracts':{},
+    '../../contracts/NetworkAutomationContracts':{}, './NetworkAutoRuleEngine':{}, './ProxyConstants':{}
+  });
   const codec = compile(path.join(source, 'core/backup/CapsuleBackupCodec.ets'), {
     '../constants/StorageKeys': dock, '../../proxy/core/ProxySettings': proxy
   });
@@ -143,6 +146,7 @@ function createApp(name, documents) {
     '../security/HuksVault': { HUKS_PAYLOAD_PREFIX: 'huks1:' },
     '../storage/PreferencesStore': { PREFS_FILE_NAME: 'fixture' },
     '../../proxy/subscription/Subscriptions': { ...sub, redactUrlSecrets: () => '<redacted>' },
+    '../../proxy/core/ProxySettings': proxy,
     './CapsuleBackupCodec': codec
   });
   return { name, prefs, context, service, dock, proxy, sub, vault };
@@ -151,7 +155,8 @@ function createApp(name, documents) {
 const archivePath = '/share/test.arkwebbackup';
 const accountSetting = 'fixture-local-account';
 const profileFile = '/profiles/current.json';
-const apps = ['ChatGPT', 'Muse', 'Gemini'];
+const apps = ['ChatGPT', 'Muse', 'Gemini', 'Omni'];
+const liveSchedule = {probeIntervalSec: 30, switchCooldownSec: 120, autoSwitchEnabled: false, minGainMs: 50};
 
 async function seedProxy(source, files) {
   const url = 'https://example.test/sub?token=fixture-' + source.name;
@@ -160,6 +165,10 @@ async function seedProxy(source, files) {
     urlEncrypted: await source.vault.encryptString(url), updatedAt: 1234, nodeCount: 12,
     updateIntervalHours: 4, active: true, enabled: false };
   source.prefs.set(source.proxy.KEY_PROXY_ENABLED, false);
+  source.prefs.set(source.proxy.KEY_AUTO_PROBE_INTERVAL_SEC, 60);
+  source.prefs.set(source.proxy.KEY_AUTO_SWITCH_COOLDOWN_SEC, 180);
+  source.prefs.set(source.proxy.KEY_AUTO_SWITCH_ENABLED, true);
+  source.prefs.set(source.proxy.KEY_AUTO_SCHEDULE, JSON.stringify(liveSchedule));
   source.prefs.set(source.proxy.KEY_MIXED_PORT, 10301);
   source.prefs.set(source.proxy.KEY_GROUP_SELECTIONS, JSON.stringify({ Proxy: '节点 ' + source.name }));
   source.prefs.set(source.proxy.KEY_CHAIN_ADVANCED, JSON.stringify({ enabled: true, landing: {
@@ -193,6 +202,7 @@ async function verifyRestore(source, target, snapshot, expected, files) {
   await target.service.applyPendingCapsuleRestore(target.context);
   verifyLocal();
   assert.equal(target.prefs.get(target.proxy.KEY_PROXY_ENABLED), false);
+  assert.deepEqual(target.proxy.readAutoSchedule(target.prefs.get(target.proxy.KEY_AUTO_SCHEDULE)), liveSchedule);
   assert.equal(target.prefs.get(target.proxy.KEY_MIXED_PORT), 10301);
   assert.equal(target.prefs.get(target.proxy.KEY_GROUP_SELECTIONS), source.prefs.get(source.proxy.KEY_GROUP_SELECTIONS));
   assert.ok(!target.prefs.has(target.proxy.KEY_AUTO_SELECT_ON_START));
@@ -256,6 +266,7 @@ async function verifyOlderVersions(source, expected, envelope, files) {
     const envelope = JSON.parse(archive);
     assert.equal(envelope.format, 'arkweb-capsule');
     assert.equal(envelope.version, 3);
+    assert.equal(envelope.snapshot.minGainMs, liveSchedule.minGainMs);
     assert.equal(envelope.snapshot.subscriptions[0].record.url, expected.url);
     assert.equal(envelope.snapshot.subscriptions[0].record.urlEncrypted, '');
     assert.doesNotMatch(archive, /dockSide|dockPosition|"language"|fingerprint|local-account|huks1:/);
@@ -269,7 +280,7 @@ async function verifyOlderVersions(source, expected, envelope, files) {
     }
     if (name === 'ChatGPT') await verifyOlderVersions(source, expected, envelope, files);
   }
-  console.log('Capsule backup passed all six cross-app paths, vault re-encryption, and legacy V1/V2 imports.');
+  console.log('Capsule backup passed all twelve cross-app paths, live patrol schedules, vault re-encryption, and legacy V1/V2 imports.');
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

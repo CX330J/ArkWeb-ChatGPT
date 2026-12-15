@@ -74,6 +74,7 @@ export const KEY_CONTROLLER_PORT: string = 'chatgpt.proxy.controller_port';
 export const KEY_AUTO_PROBE_INTERVAL_SEC: string = 'chatgpt.proxy.auto_probe_interval_sec';
 export const KEY_AUTO_SWITCH_COOLDOWN_SEC: string = 'chatgpt.proxy.auto_switch_cooldown_sec';
 export const KEY_AUTO_SWITCH_ENABLED: string = 'chatgpt.proxy.auto_switch_enabled';
+export const KEY_AUTO_SCHEDULE: string = 'chatgpt.proxy.auto_schedule.v2';
 
 /** User-adjustable auto-probe / auto-switch schedule. */
 export interface AutoScheduleSnapshot {
@@ -81,14 +82,34 @@ export interface AutoScheduleSnapshot {
   probeIntervalSec: number;
   /** Proactive / fast-upgrade switch cooldown (30..3600 s). */
   switchCooldownSec: number;
-  /** Proactive fast-upgrade switching; emergency failover always stays on. */
+  /** False keeps the selected node fixed, including during emergencies. */
   autoSwitchEnabled: boolean;
+  minGainMs: number;
 }
 
-export const DEFAULT_AUTO_PROBE_INTERVAL_SEC: number = 60;
-export const DEFAULT_AUTO_SWITCH_COOLDOWN_SEC: number = 180;
+export const DEFAULT_AUTO_PROBE_INTERVAL_SEC: number = 20;
+export const DEFAULT_AUTO_SWITCH_COOLDOWN_SEC: number = 60;
+export const DEFAULT_AUTO_GAIN_MS: number = 30;
 
-/** Clamp a probe interval into 15..1800 s (fallback = 60). */
+export function clampAutoGainMs(value: number): number {
+  return Number.isFinite(value) ? Math.max(5, Math.min(500, Math.round(value))) : DEFAULT_AUTO_GAIN_MS;
+}
+
+export function readAutoSchedule(raw: string): AutoScheduleSnapshot | null {
+  if (!raw) { return null; }
+  try {
+    const parsed: AutoScheduleSnapshot = JSON.parse(raw) as AutoScheduleSnapshot;
+    if (!parsed || !Number.isFinite(parsed.probeIntervalSec) || !Number.isFinite(parsed.switchCooldownSec) ||
+      typeof parsed.autoSwitchEnabled !== 'boolean' || !Number.isFinite(parsed.minGainMs)) { return null; }
+    return { probeIntervalSec: clampAutoProbeIntervalSec(parsed.probeIntervalSec),
+      switchCooldownSec: clampAutoSwitchCooldownSec(parsed.switchCooldownSec),
+      autoSwitchEnabled: parsed.autoSwitchEnabled, minGainMs: clampAutoGainMs(parsed.minGainMs) };
+  } catch (err) {
+    return null;
+  }
+}
+
+/** Clamp a probe interval into 15..1800 s (fallback = 20). */
 export function clampAutoProbeIntervalSec(value: number): number {
   if (!Number.isFinite(value)) {
     return DEFAULT_AUTO_PROBE_INTERVAL_SEC;
@@ -96,7 +117,7 @@ export function clampAutoProbeIntervalSec(value: number): number {
   return Math.max(15, Math.min(1800, Math.round(value)));
 }
 
-/** Clamp a switch cooldown into 30..3600 s (fallback = 180). */
+/** Clamp a switch cooldown into 30..3600 s (fallback = 60). */
 export function clampAutoSwitchCooldownSec(value: number): number {
   if (!Number.isFinite(value)) {
     return DEFAULT_AUTO_SWITCH_COOLDOWN_SEC;
@@ -126,12 +147,13 @@ export interface ProxySettingsSnapshot {
   autoSelectOnStart: boolean;
   mixedPort: number;
   controllerPort: number;
-  /** Live foreground heartbeat interval (default 60 s). */
+  /** Live foreground heartbeat interval (default 20 s). */
   autoProbeIntervalSec: number;
-  /** Proactive / fast-upgrade switch cooldown (default 180 s). */
+  /** Proactive / fast-upgrade switch cooldown (default 60 s). */
   autoSwitchCooldownSec: number;
-  /** Proactive fast-upgrade switching (emergency failover is never disabled). */
+  /** User's fixed-node or automatic mode. */
   autoSwitchEnabled: boolean;
+  autoSwitchGainMs: number;
 }
 
 /** Default chain config matching ProxyContracts defaults. */
@@ -154,7 +176,7 @@ function defaultChainAdvanced(): ChainAdvancedConfig {
     },
     probeTransitSeparately: true,
     consecutiveFailThreshold: 3,
-    switchCooldownSeconds: 180,
+    switchCooldownSeconds: DEFAULT_AUTO_SWITCH_COOLDOWN_SEC,
     fallbackPoolSize: DEFAULT_CANDIDATE_POOL_SIZE,
     maxSlotsPerSharedHost: DEFAULT_MAX_SLOTS_PER_HOST,
     strictProtocolGate: true,
@@ -211,6 +233,7 @@ function defaultSnapshot(): ProxySettingsSnapshot {
     controllerPort: DEFAULT_CONTROLLER_PORT,
     autoProbeIntervalSec: DEFAULT_AUTO_PROBE_INTERVAL_SEC,
     autoSwitchCooldownSec: DEFAULT_AUTO_SWITCH_COOLDOWN_SEC,
+    autoSwitchGainMs: DEFAULT_AUTO_GAIN_MS,
     autoSwitchEnabled: true
   };
 }
@@ -511,6 +534,13 @@ export class ProxySettingsStore {
       snap.autoSwitchCooldownSec = clampAutoSwitchCooldownSec(
         prefs.getNumber(KEY_AUTO_SWITCH_COOLDOWN_SEC, snap.chainAdvanced.switchCooldownSeconds));
       snap.autoSwitchEnabled = prefs.getBoolean(KEY_AUTO_SWITCH_ENABLED, true);
+      const savedSchedule: AutoScheduleSnapshot | null = readAutoSchedule(prefs.getString(KEY_AUTO_SCHEDULE, ''));
+      if (savedSchedule !== null) {
+        snap.autoProbeIntervalSec = savedSchedule.probeIntervalSec;
+        snap.autoSwitchCooldownSec = savedSchedule.switchCooldownSec;
+        snap.autoSwitchEnabled = savedSchedule.autoSwitchEnabled;
+        snap.autoSwitchGainMs = savedSchedule.minGainMs;
+      }
       // Keep the two cooldown representations coherent even on first load.
       snap.chainAdvanced.switchCooldownSeconds = snap.autoSwitchCooldownSec;
       snap.nodeFilter = defaultNodeFilter();
@@ -659,18 +689,22 @@ export class ProxySettingsStore {
    * load cannot resurrect a stale cooldown.
    */
   async saveAutoSchedule(probeIntervalSec: number, switchCooldownSec: number,
-    autoSwitchEnabled: boolean): Promise<void> {
-    const probe: number = clampAutoProbeIntervalSec(probeIntervalSec);
-    const cooldown: number = clampAutoSwitchCooldownSec(switchCooldownSec);
-    this.cached.autoProbeIntervalSec = probe;
-    this.cached.autoSwitchCooldownSec = cooldown;
-    this.cached.autoSwitchEnabled = autoSwitchEnabled;
-    this.cached.chainAdvanced.switchCooldownSeconds = cooldown;
-    await this.putNumber(KEY_AUTO_PROBE_INTERVAL_SEC, probe);
-    await this.putNumber(KEY_AUTO_SWITCH_COOLDOWN_SEC, cooldown);
-    await this.putBoolean(KEY_AUTO_SWITCH_ENABLED, autoSwitchEnabled);
-    // loadAll overlays the schedule. Rewriting the whole chain here could
-    // overwrite a concurrent, already confirmed landing configuration.
+    autoSwitchEnabled: boolean, minGainMs: number = this.cached.autoSwitchGainMs): Promise<void> {
+    const prefs: IPreferencesStore | null = this.prefs;
+    if (!prefs || prefs.putStringDurable === undefined) { throw new Error('自动切换设置存储尚未就绪'); }
+    const schedule: AutoScheduleSnapshot = {
+      probeIntervalSec: clampAutoProbeIntervalSec(probeIntervalSec),
+      switchCooldownSec: clampAutoSwitchCooldownSec(switchCooldownSec),
+      autoSwitchEnabled: autoSwitchEnabled,
+      minGainMs: clampAutoGainMs(minGainMs)
+    };
+    await prefs.putStringDurable(KEY_AUTO_SCHEDULE, JSON.stringify(schedule));
+    this.cached.autoProbeIntervalSec = schedule.probeIntervalSec;
+    this.cached.autoSwitchCooldownSec = schedule.switchCooldownSec;
+    this.cached.autoSwitchEnabled = schedule.autoSwitchEnabled;
+    this.cached.autoSwitchGainMs = schedule.minGainMs;
+    this.cached.chainAdvanced.switchCooldownSeconds = schedule.switchCooldownSec;
+    this.markPersisted();
   }
 
   /** Current auto schedule (in-memory mirror, never null). */
@@ -678,7 +712,8 @@ export class ProxySettingsStore {
     const schedule: AutoScheduleSnapshot = {
       probeIntervalSec: this.cached.autoProbeIntervalSec,
       switchCooldownSec: this.cached.autoSwitchCooldownSec,
-      autoSwitchEnabled: this.cached.autoSwitchEnabled
+      autoSwitchEnabled: this.cached.autoSwitchEnabled,
+      minGainMs: this.cached.autoSwitchGainMs
     };
     return schedule;
   }

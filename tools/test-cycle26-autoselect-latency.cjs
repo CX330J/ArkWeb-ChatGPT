@@ -83,6 +83,90 @@ async function fixture(delays, active, chained = false) {
 }
 
 (async () => {
+  await test('automatic schedule is durable, shared across stores and backwards compatible', async () => {
+    const policy = load('core/ProxySettings');
+    const log = { info() {}, warn() {}, error() {}, debug() {} };
+    const disk = new Map();
+    const get = (key, def) => disk.has(key) ? disk.get(key) : def;
+    let refused = false, writes = 0;
+    const prefs = { getString: get, getNumber: get, getBoolean: get, async putStringDurable(key, value) {
+      if (refused) throw Error('flush failed');
+      assert.equal(key, policy.KEY_AUTO_SCHEDULE);
+      writes++;
+      disk.set(key, value);
+    }};
+    const a = new policy.ProxySettingsStore(prefs, log);
+    const b = new policy.ProxySettingsStore(prefs, log);
+    await a.loadAll();
+    assert.deepEqual(a.getAutoSchedule(), { probeIntervalSec: 20, switchCooldownSec: 60, autoSwitchEnabled: true,
+      minGainMs: 30 });
+    disk.set(policy.KEY_AUTO_PROBE_INTERVAL_SEC, 300);
+    disk.set(policy.KEY_AUTO_SWITCH_COOLDOWN_SEC, 120);
+    disk.set(policy.KEY_AUTO_SWITCH_ENABLED, false);
+    await b.loadAll();
+    assert.deepEqual(b.getAutoSchedule(), { probeIntervalSec: 300, switchCooldownSec: 120, autoSwitchEnabled: false,
+      minGainMs: 30 });
+    const { m } = await fixture({ JP: 120, US: 60 }, 'JP');
+    m.settings = a;
+    m.applyAutoScheduleValues(20, 60, true, 30);
+    let resets = 0;
+    m.stopStickyHeartbeat = () => { resets++; };
+    m.startStickyHeartbeat = () => { resets++; };
+    const original = m.getAutoSchedule();
+    refused = true;
+    await assert.rejects(m.updateAutoSchedule(600, 300, false, 80));
+    assert.deepEqual(m.getAutoSchedule(), original);
+    assert.deepEqual(a.getAutoSchedule(), original);
+    assert.equal(resets, 0);
+    refused = false;
+    await m.updateAutoSchedule(20, 180, false, 50);
+    assert.equal(writes, 1);
+    assert.equal(resets, 0);
+    assert.equal(m.stickyHealth.isAutoSwitchEnabled(), false);
+    assert.equal((await b.loadAll()).chainAdvanced.switchCooldownSeconds, 180);
+    assert.deepEqual(b.getAutoSchedule(), m.getAutoSchedule());
+    await m.updateAutoSchedule(60, 60, true, 10);
+    assert.equal(resets, 2);
+    assert.equal(writes, 2);
+    assert.equal(m.stickyHealth.isAutoSwitchEnabled(), true);
+    assert.equal(m.stickyHealth.getProactiveCooldownSec(), 60);
+    assert.deepEqual(policy.readAutoSchedule(disk.get(policy.KEY_AUTO_SCHEDULE)), m.getAutoSchedule());
+    assert.equal(policy.readAutoSchedule('broken'), null);
+    assert.equal(policy.readAutoSchedule('{"autoSwitchEnabled":"false"}'), null);
+    assert.equal(policy.clampAutoGainMs(NaN), 30);
+    assert.equal(policy.clampAutoGainMs(0), 5);
+    assert.equal(policy.clampAutoGainMs(9999), 500);
+  });
+  for (const chained of [false, true]) {
+    await test('patrol uses configured improvement immediately and enforces it at the final probe, chain=' + chained,
+      async () => {
+        const route = name => chained ? chain(name) : name;
+        const { m, writes } = await fixture({ JP: 200, US: 165 }, 'JP', chained);
+        for (let i = 0; i < 6; i++) {
+          m.stickyHealth.recordChainProbe(route('JP'), 200);
+          m.stickyHealth.recordChainProbe(route('US'), 165);
+          now += 18000;
+        }
+        m.applyAutoScheduleValues(20, 60, true, 50);
+        await m.stickyTick();
+        assert.deepEqual(writes, []);
+        m.applyAutoScheduleValues(20, 60, true, 30);
+        now += 20000;
+        await m.stickyTick();
+        assert.deepEqual(writes, [route('US')]);
+        for (const threshold of [10, 20, 30, 50, 80]) {
+          assert.equal(upgradeAllowed(200, 200 - threshold + 1, 120, 60, false, threshold), false);
+          assert.equal(upgradeAllowed(200, 200 - threshold, 120, 60, false, threshold), true);
+          assert.equal(upgradeAllowed(200, 200 - threshold, 20, 60, false, threshold), false);
+        }
+        const late = await fixture({ JP: 200, US: 180 }, 'JP', chained);
+        late.m.applyAutoScheduleValues(20, 60, true, 30);
+        now += 120000;
+        assert.equal(await late.m.stickySwitch(route('US'), late.m.tierForName(route('US')), 'latency upgrade'), false);
+        assert.deepEqual(late.writes, []);
+      });
+  }
+
   for (const chained of [false, true]) {
     for (const boot of [false, true]) {
       await test('actual weighted route write changes for identical samples, chain=' + chained + ', boot=' + boot, async () => {
@@ -137,11 +221,11 @@ async function fixture(delays, active, chained = false) {
     now++;
     assert.equal(m.stickyHealth.isAbandoned('US'), false);
   });
-  await test('upgrade boundaries use delta RTT, both ratio and ms, cooldown cap and floor', () => {
+  await test('upgrade boundaries use the default RTT gain, dramatic cooldown cap and floor', () => {
     for (const [current, candidate, elapsed, cooldown, allowed] of [
-      [280, 220, 180, 180, true], [280, 221, 180, 180, false],
-      [400, 320, 180, 180, true], [400, 321, 180, 180, false],
-      [279, 199, 180, 180, true], [279, 200, 180, 180, false],
+      [280, 250, 180, 180, true], [280, 251, 180, 180, false],
+      [400, 370, 180, 180, true], [400, 371, 180, 180, false],
+      [279, 249, 180, 180, true], [279, 250, 180, 180, false],
       [375, 225, 60, 300, true], [375, 226, 60, 300, false],
       [500, 301, 60, 300, false], [500, 300, 60, 300, true],
       [450, 60, 29, 1, false], [450, 60, 30, 1, true],

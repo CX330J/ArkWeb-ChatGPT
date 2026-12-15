@@ -125,8 +125,10 @@ export struct ProxyTabHost {
       autoProbeIntervalSec: this.ui.autoProbeIntervalSec,
       autoSwitchCooldownSec: this.ui.autoSwitchCooldownSec,
       autoSwitchEnabled: this.ui.autoSwitchEnabled,
-      onAutoScheduleChange: (probeSec: number, cooldownSec: number, enabled: boolean): void => {
-        this.coordinator?.updateAutoSchedule(probeSec, cooldownSec, enabled);
+      autoSwitchGainMs: this.ui.autoSwitchGainMs,
+      autoScheduleSaving: this.ui.autoScheduleSaving,
+      onAutoScheduleChange: (probeSec: number, cooldownSec: number, enabled: boolean, gainMs: number): void => {
+        this.coordinator?.updateAutoSchedule(probeSec, cooldownSec, enabled, gainMs);
       },
       onToggleProxy: (): void => {
         this.coordinator?.toggleProxy(

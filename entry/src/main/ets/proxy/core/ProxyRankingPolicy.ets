@@ -5,6 +5,7 @@ import {
   StickyHealthController, StickyPersistedState, StickyPersistedTimestamp, StickyProbeFn, StickySwitchFn,
   StickyTickDecision
 } from '../chain/StickyHealthController';
+import { DEFAULT_AUTO_GAIN_MS, clampAutoGainMs } from './ProxySettings';
 
 const FAILOVER_COMPARE_MS: number = 500;
 const FAILOVER_COMMIT_MARGIN_MS: number = 100;
@@ -107,14 +108,11 @@ export function rankLiveRoutes(rows: Array<RouteSample>, active: string): Array<
 }
 
 export function upgradeAllowed(active: number, candidate: number, elapsed: number, cooldown: number,
-  promotion: boolean): boolean {
+  promotion: boolean, minGainMs: number = DEFAULT_AUTO_GAIN_MS): boolean {
   if (!validLatency(active) || !validLatency(candidate) || candidate >= active) { return false; }
   const gain: number = active - candidate;
   const policy = DEFAULT_MOBILE_STICKY_POLICY;
-  const degraded: boolean = active >= policy.proactiveDegradedMedianMs;
-  const minimum: number = degraded ? policy.proactiveMinAdvantageMs : policy.fastUpgradeMinAdvantageMs;
-  const ratio: number = degraded ? policy.proactiveMinAdvantageRatio : policy.fastUpgradeMinAdvantageRatio;
-  if (gain < Math.max(minimum, active * ratio)) { return false; }
+  if (gain < clampAutoGainMs(minGainMs)) { return false; }
   const gate: number = promotion ? policy.emergencyMinGapSec :
     (dramaticGain(active, candidate) ? Math.min(cooldown, DRAMATIC_UPGRADE_COOLDOWN_SEC) : cooldown);
   return elapsed >= Math.max(policy.emergencyMinGapSec, gate);
@@ -128,6 +126,11 @@ export function upgradeAllowed(active: number, candidate: number, elapsed: numbe
  */
 export class LatencyHealthController extends StickyHealthController {
   private changedAt: number = Date.now();
+  private minGainMs: number = DEFAULT_AUTO_GAIN_MS;
+
+  setUpgradeThreshold(minGainMs: number): void {
+    this.minGainMs = clampAutoGainMs(minGainMs);
+  }
   private readonly held: Map<string, number> = new Map<string, number>();
   private emergency: boolean = false;
   private compared: boolean = false;
@@ -194,7 +197,7 @@ export class LatencyHealthController extends StickyHealthController {
 
   canUpgrade(active: string, baseline: number, row: RouteSample, promotion: boolean): boolean {
     if (active === row.name || !this.eligible(row.name) ||
-      !upgradeAllowed(baseline, row.delay, this.elapsedSeconds(), this.getProactiveCooldownSec(), promotion)) {
+      !upgradeAllowed(baseline, row.delay, this.elapsedSeconds(), this.getProactiveCooldownSec(), promotion, this.minGainMs)) {
       return false;
     }
     const policy = DEFAULT_MOBILE_STICKY_POLICY;
