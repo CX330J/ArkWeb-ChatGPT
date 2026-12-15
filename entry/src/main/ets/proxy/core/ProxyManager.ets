@@ -65,6 +65,7 @@ import {
 } from '../../contracts/NetworkAutomationContracts';
 import { MihomoCore } from './MihomoCore';
 import { WebEgressGate } from './WebEgressGate';
+import { ListenerPair, proxyListeners } from './ProxyListenerPorts';
 import {
   DEFAULT_CONTROLLER_PORT,
   DEFAULT_MIXED_PORT,
@@ -2241,6 +2242,7 @@ export class ProxyManagerImpl implements IProxyManager {
   // ---- injected dependencies ----
   private logger: ILogger | null = null;
   private settings: ProxySettingsStore | null = null;
+  private listenerPrefs: IPreferencesStore | null = null;
   private subs: Subscriptions | null = null;
   private filesDir: string = '';
   private bundleCodeDir: string = '';
@@ -2539,6 +2541,10 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.logger = logger;
     this.settings = new ProxySettingsStore(prefs, logger);
+    this.listenerPrefs = prefs;
+    // Overlap the loopback-only check with provider load. The first config
+    // awaits the same result, including the direct standby probe kernel.
+    proxyListeners.prepare(prefs);
     // P2-18: an idle-tap preference persisted by a previous session must be
     // live BEFORE the first config build. CHAINED mints it as a real 2-hop
     // landing chain through the chain composer; STANDARD re-probes the plain
@@ -3395,6 +3401,9 @@ export class ProxyManagerImpl implements IProxyManager {
         this.liveChainMembers = chains.slice();
       } else {
         this.liveChainMembers = [];
+      }
+      if (this.listenerPrefs !== null) {
+        proxyListeners.confirm(this.listenerPrefs, { mixedPort: cfg.mixedPort, controllerPort: cfg.controllerPort });
       }
       this.standbyProbeActive = true;
       this.standbyLastProbeAt = Date.now();
@@ -6098,9 +6107,16 @@ export class ProxyManagerImpl implements IProxyManager {
     for (let i = 0; i < snap.groupSelections.length; i++) {
       selections.set(snap.groupSelections[i].group, snap.groupSelections[i].node);
     }
+    let ports: ListenerPair = { mixedPort: snap.mixedPort, controllerPort: snap.controllerPort };
+    if (this.listenerPrefs !== null) {
+      const selected: ListenerPair | null = await proxyListeners.forConfig(this.listenerPrefs, candidate);
+      if (this.poolTasksStopped || buildGeneration !== this.lifecycleGeneration) { return fail('config build canceled'); }
+      if (selected === null) { return fail('本地端口检查失败，代理未启动'); }
+      ports = selected;
+    }
     const input: BuildConfigInput = {
-      mixedPort: snap.mixedPort,
-      controllerPort: snap.controllerPort,
+      mixedPort: ports.mixedPort,
+      controllerPort: ports.controllerPort,
       controllerSecret: this.secret,
       filesDir: this.filesDir,
       parsed: data,
@@ -6154,8 +6170,8 @@ export class ProxyManagerImpl implements IProxyManager {
       ok: true,
       configPath: configPath,
       exitGroup: chain !== null ? chain.primaryExitGroupName : STANDARD_EXIT_GROUP,
-      mixedPort: snap.mixedPort,
-      controllerPort: snap.controllerPort,
+      mixedPort: ports.mixedPort,
+      controllerPort: ports.controllerPort,
       signature: signature,
       digest: computeEffectiveConfigDigest(this.mode, signature, data),
       standardYamlDigest: this.mode === ProxyMode.STANDARD ? poolFingerprint(yaml) : '',
@@ -6388,6 +6404,9 @@ export class ProxyManagerImpl implements IProxyManager {
         return { ok: false, error: 'start canceled' };
       }
       return this.failEnable('controller not ready; retry');
+    }
+    if (this.listenerPrefs !== null) {
+      proxyListeners.confirm(this.listenerPrefs, { mixedPort: cfg.mixedPort, controllerPort: cfg.controllerPort });
     }
     const readyMs: number = Date.now() - readyStartedAt;
     // Fail-closed default: the exit is NOT verified yet. Keep the gate shut

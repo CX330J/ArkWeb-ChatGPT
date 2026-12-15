@@ -1,4 +1,5 @@
 import { PillFadeCard } from './PillFadeCard';
+import { ListenerPortCard } from './ListenerPortCard';
 import { DropdownLabel } from '../proxy/ProxyUiWidgets';
 import { curves } from '@kit.ArkUI';
 import { ProxyUiColors } from '../proxy/ProxyUiModels';
@@ -528,6 +529,7 @@ export struct CapsuleBackupPanel {
             .clip(true)
             .transition(dropdownExpandTransition())
           }
+          ListenerPortCard({ isDark: this.isDark })
           this.additionalSettings()
           // 本地诊断日志: collapsed by default, on-demand sanitized events.
           this.diagnosticsCard()
