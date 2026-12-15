@@ -12,6 +12,7 @@
  * bare promptAction — toasts go through UIContext.getPromptAction().
  */
 
+import { PILL_FADE_KEY } from '../core/storage/PillFadeSettings';
 import { applyPendingCapsuleRestore } from '../core/backup/CapsuleBackupService';
 import { AbilityConstant, bundleManager, common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -1508,6 +1509,7 @@ export class AppCoordinator {
       this.edgePillSide = prefs.getString(EDGE_PILL_SIDE, 'right') === 'left' ? 'left' : 'right';
       this.edgePillYRatio = this.clampEdgePillYRatio(
         prefs.getNumber(EDGE_PILL_Y_RATIO, 0.24));
+      AppStorage.setOrCreate<string>(PILL_FADE_KEY, prefs.getString(PILL_FADE_KEY, ''));
 
       // Iter 16D Phase A: the two independent cold-start chains run in
       // PARALLEL. Branch 1 restores the profile identity + HUKS session;

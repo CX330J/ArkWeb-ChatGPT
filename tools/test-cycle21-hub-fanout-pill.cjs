@@ -218,12 +218,15 @@ function checkIme() {
   const view = Object.assign(new Pill(), {
     lifecycleEpoch: 0, imeBooster: null, fabTopVp: 400, ime: 0,
     restorePersistedPosition() {}, clearAutoCollapse() {},
+    onPillFadeChanged() { this.fadeMounted = true; },
+    cancelPillFade() { this.fadeMounted = false; },
     imeHeightVp() { assert.ok(!this.disposed); return this.ime; },
     renderedTop(y) { assert.ok(!this.disposed); return y - this.ime; },
     getUIContext: () => ({ animateTo: (_, apply) => pending.push(apply) })
   });
   Object.defineProperty(view, 'displayTopVp', { get: () => top, set(value) { top = value; writes++; } });
   view.aboutToAppear();
+  assert.equal(view.fadeMounted, true);
   view.ime = 100;
   view.onImeHeightChanged();
   view.onImeHeightChanged();
@@ -234,6 +237,7 @@ function checkIme() {
   view.onImeHeightChanged();
   view.onImeHeightChanged();
   view.aboutToDisappear();
+  assert.equal(view.fadeMounted, false);
   assert.equal(view.imeBooster, null);
   assert.equal(view.imeWasVisible, false);
   assert.equal(disposals, 1);

@@ -1,3 +1,4 @@
+import { PillFadeCard } from './PillFadeCard';
 import { DropdownLabel } from '../proxy/ProxyUiWidgets';
 import { curves } from '@kit.ArkUI';
 import { ProxyUiColors } from '../proxy/ProxyUiModels';
@@ -517,6 +518,7 @@ export struct CapsuleBackupPanel {
 
       Scroll() {
         Column({ space: CARD_GAP }) {
+          PillFadeCard({ isDark: this.isDark })
           this.backupRow()
           if (this.legacyArchive.length > 0) {
             Column() {
