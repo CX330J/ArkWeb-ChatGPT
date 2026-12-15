@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require(process.argv[2] || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
-const workspace = path.resolve(__dirname, '../..');
+const workspace = process.env.ARKWEB_WORKSPACE_ROOT || path.resolve(__dirname, '../..');
 
 const encoding = {
   TextEncoder: class {

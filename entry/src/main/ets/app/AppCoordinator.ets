@@ -1288,6 +1288,16 @@ export class AppCoordinator {
     return this.snapshot;
   }
 
+  /** Read the live network identity without running foreground recovery work. */
+  getCurrentNetworkKey(): string {
+    try {
+      return this.proxyManager.getCurrentNetwork().networkKey;
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'current network read failed: ' + this.errText(err));
+      return '';
+    }
+  }
+
   /**
    * Control Hub visibility (Index pushes this from its `hubVisible` watch).
    *

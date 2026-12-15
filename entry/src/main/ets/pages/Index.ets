@@ -570,7 +570,7 @@ struct WebComponent {
   private readonly frameBoostStartDistanceVp: number = 8;
   private frameBoostGestureActive: boolean = false;
   // ===== 渲染进程 ANR（Stage 2 / B.9.4）=====
-  // onRenderProcessNotResponding -> 3s 宽限期 -> 仍无响应才终止一次；
+  // onRenderProcessNotResponding -> 15s 宽限期 -> 仍无响应才终止一次；
   // 重载仍由既有 onRenderExited 退避逻辑负责。
   private anrPolicy: RenderAnrPolicy = new RenderAnrPolicy();
   private anrTimerId: number = -1;
@@ -619,7 +619,6 @@ struct WebComponent {
   @StorageProp('insets.bottom') insetsBottomPx: number = 0;
   @StorageProp('win.widthPx') winWidthPx: number = 0;
   @StorageProp('win.heightPx') winHeightPx: number = 0;
-  @StorageProp('ime.heightPx') imeHeightPx: number = 0;
   // 系统深浅色。浮窗 / 三页签面板 / 半模态都叠在网页之上，
   // 若写死浅色，在深色模式的 ChatGPT 页面上会非常刺眼（实测过）。
   @StorageProp('sys.isDark') @Watch('onSysDarkChanged') sysIsDark: boolean = false;
@@ -664,6 +663,12 @@ struct WebComponent {
   private firstShowDone: boolean = false;
   /** 页面当前是否可见。下拉刷新/自动重载只在可见时执行。 */
   private pageVisible: boolean = true;
+  /** System camera/photo/document pickers keep the Web surface warm. */
+  private filePickerActiveCount: number = 0;
+  private filePickerSafetyTimerId: number = -1;
+  private filePickerLifecycleSkipped: boolean = false;
+  private filePickerNetworkKey: string = '';
+  private readonly filePickerSafetyTimeoutMs: number = 120000;
 
   // ===== 冷启动加速：Blankless 两阶段 + post-gate 精简预连接 =====
   /**
@@ -1262,10 +1267,6 @@ struct WebComponent {
     return vp > 0 ? vp : 800;
   }
 
-  private imeHeightVp(): number {
-    return this.pxToVp(this.imeHeightPx);
-  }
-
   private palette(): Palette {
     return getPalette(this.sysIsDark);
   }
@@ -1597,6 +1598,60 @@ struct WebComponent {
     } catch (err) {
       console.error('handleFileList(空)异常:', JSON.stringify(err));
     }
+  }
+
+  /** Keep the renderer alive across a short system picker hop. */
+  private beginFilePicker(): void {
+    if (this.filePickerActiveCount === 0) {
+      this.filePickerNetworkKey = this.coordinator.getCurrentNetworkKey();
+    }
+    this.filePickerActiveCount++;
+    if (this.filePickerSafetyTimerId >= 0) {
+      clearTimeout(this.filePickerSafetyTimerId);
+    }
+    this.filePickerSafetyTimerId = setTimeout((): void => {
+      this.filePickerSafetyTimerId = -1;
+      this.filePickerActiveCount = 0;
+      this.filePickerNetworkKey = '';
+      const lifecycleWasSkipped: boolean = this.filePickerLifecycleSkipped;
+      this.filePickerLifecycleSkipped = false;
+      // A crashed picker must not leave the coordinator in the foreground
+      // state forever if onPageHide skipped its normal handoff.
+      if (!this.pageVisible && lifecycleWasSkipped) {
+        this.setWebActive(false);
+        this.coordinator.onPageHide();
+      }
+    }, this.filePickerSafetyTimeoutMs);
+  }
+
+  /** Finish one picker request, including cancellation and rejection paths. */
+  private endFilePicker(): void {
+    if (this.filePickerActiveCount > 0) {
+      this.filePickerActiveCount--;
+    }
+    if (this.filePickerActiveCount === 0 && this.filePickerSafetyTimerId >= 0) {
+      clearTimeout(this.filePickerSafetyTimerId);
+      this.filePickerSafetyTimerId = -1;
+    }
+    if (this.filePickerActiveCount === 0) {
+      if (this.pageVisible || !this.filePickerLifecycleSkipped) {
+        this.filePickerNetworkKey = '';
+      }
+      if (this.pageVisible) {
+        this.filePickerLifecycleSkipped = false;
+      }
+      this.reloadDeferredRenderExit();
+    }
+  }
+
+  /** Complete a renderer exit only after the picker hop has fully returned. */
+  private reloadDeferredRenderExit(): void {
+    if (!this.needReloadWhenVisible || this.filePickerActiveCount > 0 || this.pageDisposed ||
+      !this.pageVisible || !this.webIsVisible || !this.webAttached) {
+      return;
+    }
+    this.needReloadWhenVisible = false;
+    this.reloadAfterRenderExitChecked();
   }
 
   // 【已移除：启动后预申请权限】
@@ -2154,10 +2209,32 @@ struct WebComponent {
   // 注意：这里只做 controller 的一次轻量调用（内核侧挂起/恢复），不在回调里做任何耗时操作。
   onPageShow(): void {
     this.perfMark('pageShow');
+    // Camera/photo/document pickers briefly hide the page without a real app
+    // background transition. Keep the already-live Web surface and proxy
+    // session untouched so the returned frame can paint immediately.
+    if (this.filePickerLifecycleSkipped) {
+      this.pageVisible = true;
+      this.firstShowDone = true;
+      const pickerNetworkKey: string = this.filePickerNetworkKey;
+      const networkUnchanged: boolean = pickerNetworkKey.length > 0 &&
+        this.coordinator.getCurrentNetworkKey() === pickerNetworkKey;
+      // Preserve the cheap picker return when its verified route is still
+      // live; a network/gate transition still gets the normal foreground path.
+      if (!networkUnchanged || !this.ui.proxyGateReady || !WebEgressGate.isOpen()) {
+        this.coordinator.onPageShow();
+      }
+      if (this.filePickerActiveCount === 0) {
+        this.filePickerLifecycleSkipped = false;
+        this.filePickerNetworkKey = '';
+      }
+      this.reloadDeferredRenderExit();
+      return;
+    }
     this.pageVisible = true;
     this.setWebActive(true);
     // Stage 3: coordinator 负责代理恢复 / 后台保活释放 / 流量轮询重启。
     this.coordinator.onPageShow();
+    this.reloadDeferredRenderExit();
     // 通知权限不在这里请求：本移植版没有接入 museNotifyBridge（网页通知桥），
     // 申请通知权限只会弹一个无用的系统框并挡住首屏交互。等真正接入通知桥后再开启。
     // 回到前台先重建到主站的连接：后台期间原有 socket 多半已被系统回收或 NAT 超时，
@@ -2210,6 +2287,7 @@ struct WebComponent {
   onPageHide(): void {
     this.perfMark('pageHide');
     this.pageVisible = false;
+    const pickerHop: boolean = this.filePickerActiveCount > 0;
     if (this.postGatePrewarmTimerId >= 0) {
       clearTimeout(this.postGatePrewarmTimerId);
       this.postGatePrewarmTimerId = -1;
@@ -2228,9 +2306,15 @@ struct WebComponent {
     this.frameBoostGestureActive = false;
     this.lastTouchDownXvp = -1;
     this.lastTouchDownYvp = -1;
-    this.setWebActive(false);
     // 页面不可见后不再需要 120Hz：立即停泵，不等 1.6s 空闲超时（省电）。
     this.frameBooster?.stop();
+    if (pickerHop) {
+      // Do not suspend Chromium or churn the coordinator for a short picker
+      // hop. The safety timer handles a picker that never returns.
+      this.filePickerLifecycleSkipped = true;
+      return;
+    }
+    this.setWebActive(false);
     // coordinator：停流量轮询 / 健康探测，按需申请后台保活。
     this.coordinator.onPageHide();
   }
@@ -2392,6 +2476,13 @@ struct WebComponent {
       clearTimeout(this.anrTimerId);
       this.anrTimerId = -1;
     }
+    if (this.filePickerSafetyTimerId >= 0) {
+      clearTimeout(this.filePickerSafetyTimerId);
+      this.filePickerSafetyTimerId = -1;
+    }
+    this.filePickerActiveCount = 0;
+    this.filePickerLifecycleSkipped = false;
+    this.filePickerNetworkKey = '';
     // 120Hz 泵永久拆除：dispose 之后即使有迟到的异步续体也无法再启动。
     this.frameBooster?.dispose();
     this.frameBooster = null;
@@ -2818,6 +2909,7 @@ struct WebComponent {
               if (!event) {
                 return false;
               }
+              let pickerStarted: boolean = false;
               try {
                 const acceptTypes: Array<string> = event.fileSelector.getAcceptType();
                 let hasImage: boolean = false;
@@ -2849,19 +2941,29 @@ struct WebComponent {
                   // 网页带 capture 属性：直接拉起系统相机拍照（无需相机权限，安全控件机制）
                   const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
                   const profile: cameraPicker.PickerProfile = new cameraPicker.PickerProfile();
+                  this.beginFilePicker();
+                  pickerStarted = true;
                   cameraPicker.pick(context, [cameraPicker.PickerMediaType.PHOTO], profile).then((result: cameraPicker.PickerResult) => {
                     try {
                       if (result.resultCode === 0 && result.resultUri && result.resultUri.length > 0) {
                         event.result.handleFileList([result.resultUri]);
+                      } else {
+                        // Cancel/empty URI must release the web input's
+                        // pending file-selection state.
+                        this.notifyFileSelectorAbort(event);
                       }
                     } catch (err) {
                       console.error('相机结果回填异常:', JSON.stringify(err));
+                      this.notifyFileSelectorAbort(event);
+                    } finally {
+                      this.endFilePicker();
                     }
                   }).catch((err: BusinessError) => {
                     console.error('相机拍照失败: ' + err.code + ', ' + err.message);
                     // 拍照异常必须回填空列表：否则网页的 <input type=file> 会一直处于"等待选择"状态，
                     // 后续点击再无反应（观感就是"点上传没反应/卡死"）
                     this.notifyFileSelectorAbort(event);
+                    this.endFilePicker();
                   });
                 } else if (hasImage || hasVideo) {
                   // 图片/视频选择：PhotoViewPicker（系统相册，含图片+视频混合列表）
@@ -2871,34 +2973,58 @@ struct WebComponent {
                     ? photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE
                     : photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
                   photoOptions.maxSelectNumber = 9;
+                  this.beginFilePicker();
+                  pickerStarted = true;
                   photoPicker.select(photoOptions).then((result: photoAccessHelper.PhotoSelectResult) => {
                     try {
-                      event.result.handleFileList(result.photoUris);
+                      if (result.photoUris.length > 0) {
+                        event.result.handleFileList(result.photoUris);
+                      } else {
+                        this.notifyFileSelectorAbort(event);
+                      }
                     } catch (e) {
                       console.error('handleFileList异常:', JSON.stringify(e));
+                      this.notifyFileSelectorAbort(event);
+                    } finally {
+                      this.endFilePicker();
                     }
                   }).catch((err: BusinessError) => {
                     console.error('图片选择失败: ' + err.code + ', ' + err.message);
                     this.notifyFileSelectorAbort(event);
+                    this.endFilePicker();
                   });
                 } else {
                   // 文档选择：DocumentViewPicker
                   const docPicker = new picker.DocumentViewPicker();
                   const docOptions = new picker.DocumentSelectOptions();
                   docOptions.maxSelectNumber = 9;
+                  this.beginFilePicker();
+                  pickerStarted = true;
                   docPicker.select(docOptions).then((uris: Array<string>) => {
                     try {
-                      event.result.handleFileList(uris);
+                      if (uris.length > 0) {
+                        event.result.handleFileList(uris);
+                      } else {
+                        this.notifyFileSelectorAbort(event);
+                      }
                     } catch (e) {
                       console.error('handleFileList异常:', JSON.stringify(e));
+                      this.notifyFileSelectorAbort(event);
+                    } finally {
+                      this.endFilePicker();
                     }
                   }).catch((err: BusinessError) => {
                     console.error('文档选择失败: ' + err.code + ', ' + err.message);
                     this.notifyFileSelectorAbort(event);
+                    this.endFilePicker();
                   });
                 }
               } catch (error) {
                 console.error('文件选择器异常:', JSON.stringify(error));
+                if (pickerStarted) {
+                  this.endFilePicker();
+                }
+                this.notifyFileSelectorAbort(event);
                 return false;
               }
               return true;  // 同步返回 true，异步回填选择结果
@@ -2913,10 +3039,10 @@ struct WebComponent {
                 this.frameBooster?.stop();
               }
               // 可见性变化回调里不能保证 controller 已绑定：未绑定就 loadUrl 会抛 17100001
-              if (isVisible && this.needReloadWhenVisible && this.webAttached) {
-                this.needReloadWhenVisible = false;
+              if (isVisible && this.needReloadWhenVisible && this.webAttached &&
+                this.filePickerActiveCount === 0) {
                 // 与 onRenderExited 走同一入口：重载前复核代理（网络栈可能已随渲染进程重建）
-                this.reloadAfterRenderExitChecked();
+                this.reloadDeferredRenderExit();
               }
             })
             .onRenderExited((event) => {
@@ -2924,6 +3050,12 @@ struct WebComponent {
                 return;
               }
               try {
+                if (this.filePickerActiveCount > 0) {
+                  // A picker may transiently tear down the render surface;
+                  // defer recovery until the picker has returned.
+                  this.needReloadWhenVisible = true;
+                  return;
+                }
                 // 崩溃/被杀后的重载上限，防止渲染进程持续崩溃时无限重载把应用拖死。
                 // 关键点：计数必须在校验通过后、真正重载前推进，并且用户手动导航成功后清零，
                 // 否则计数只增不减，用久了就再也无法从渲染进程退出中恢复（表现为页面永久白屏）。
@@ -2957,12 +3089,16 @@ struct WebComponent {
               }
             })
             // ==================== 渲染进程 ANR（Stage 2 / B.9.4）====================
-            // 引擎判定渲染进程无响应 -> 给 3s 宽限期（短暂卡顿可能自行恢复）->
+            // 引擎判定渲染进程无响应 -> 给 15s 宽限期（短暂卡顿可能自行恢复）->
             // 仍然无响应才终止一次渲染进程；重载仍由上面 onRenderExited 的退避逻辑负责。
             // 策略层还有 30s 冷却 + 5 分钟窗口内最多 3 次的防抖，
             // 页面持续卡死时不会陷入 terminate/reload 风暴。
             .onRenderProcessNotResponding((data: RenderProcessNotRespondingData) => {
               try {
+                if (this.filePickerActiveCount > 0 || this.pageDisposed || !this.pageVisible) {
+                  this.anrPolicy.onResponding();
+                  return;
+                }
                 if (!this.anrPolicy.onNotResponding(data.reason)) {
                   return;
                 }
@@ -2971,7 +3107,8 @@ struct WebComponent {
                 }
                 this.anrTimerId = setTimeout(() => {
                   this.anrTimerId = -1;
-                  if (this.pageDisposed || !this.pageVisible) {
+                  if (this.pageDisposed || !this.pageVisible || this.filePickerActiveCount > 0) {
+                    this.anrPolicy.onResponding();
                     return;
                   }
                   if (!this.anrPolicy.onGraceElapsed()) {
@@ -3169,7 +3306,6 @@ struct WebComponent {
           bottomInsetVp: this.bottomInsetVp(),
           screenHeightVp: this.screenHeightVp(),
           screenWidthVp: this.screenWidthVp(),
-          imeHeightVp: this.imeHeightVp(),
           initialSide: this.ui.edgePillSide,
           initialYRatio: this.ui.edgePillYRatio,
           onPositionCommitted: (side: string, yRatio: number): void => {

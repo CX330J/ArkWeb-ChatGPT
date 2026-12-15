@@ -118,12 +118,19 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 写入 window.__ohosInteractionAt）。
   // 同时自己被动跟踪触摸/滚动/输入/组合输入：这些期间既不扫描 DOM，
   // 也不做整文档节点计数（isLarge）。
-  + 'var INTERACT_GATE=300;'
-  + 'var busyUntil=0;'
+  + 'var INTERACT_GATE=300,IME_INTERACTION_GATE=400;'
+  + 'var busyUntil=0,interactionUntil=0;'
   + 'function markBusy(){busyUntil=now()+INTERACT_GATE;}'
+  + 'function markImeInteraction(){interactionUntil=now()+IME_INTERACTION_GATE;busyUntil=interactionUntil;}'
   + 'if(d.addEventListener){["beforeinput","input","compositionstart","compositionupdate","compositionend",'
   + '"touchstart","touchmove","pointerdown","scroll","wheel"].forEach(function(type){'
   + 'd.addEventListener(type,markBusy,{capture:true,passive:true});});}'
+  // Keyboard open/close resizes the Web surface while the composer is laying
+  // out. Defer measurement and observer flushes for the animation window.
+  + 'if(window.addEventListener){window.addEventListener("focusin",markImeInteraction,{capture:true,passive:true});'
+  + 'window.addEventListener("resize",markImeInteraction,{passive:true});}'
+  + 'if(window.visualViewport&&window.visualViewport.addEventListener){'
+  + 'window.visualViewport.addEventListener("resize",markImeInteraction,{passive:true});}'
   + 'var host=d.head||d.documentElement;if(!host)return;window.__ohosMeasuredRender=1;'
   + 'var style=d.createElement("style");style.id="ohos-measured-render";'
   // contain-intrinsic-size 用 auto，浏览器会记住上次真实高度，回滚时不会跳。
@@ -178,7 +185,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // GENERAL_FULL_INTERVAL 是轻量提示未命中时整文档节点计数的最小间隔。
   + 'var BUDGET=4,GENERAL_MIN_HEIGHT=10000,GENERAL_MIN_NODES=6000,GENERAL_MIN_BLOCK=160,'
   + 'GENERAL_MIN_TURNS=24,GENERAL_FULL_INTERVAL=20000;'
-  + 'var queue=[],removed=[],scheduled=0,fullScan=0,budgetStart=0;'
+  + 'var queue=[],removed=[],resizePending=[],scheduled=0,fullScan=0,budgetStart=0;'
   + 'var general=false,lastGeneralCheck=-1,lastFullCount=-1;'
   + 'function now(){return window.performance&&window.performance.now?window.performance.now():Date.now();}'
   // 高度只有在真正变化时才写变量：ResizeObserver 在滚动中也会触发，
@@ -201,6 +208,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 这样占位高度始终跟着真实高度走，骨架 -> 正文的替换不会再留下错误估高。
   + 'var resize=new ResizeObserver(function(entries){'
   + 'for(var i=0;i<entries.length;i++){var e=entries[i],el=e.target;'
+  + 'if(now()<interactionUntil){if(resizePending.indexOf(el)<0)resizePending.push(el);schedule();continue;}'
   + 'if(!el.isConnected){resize.unobserve(el);sizes.delete(el);el.removeAttribute(mark);continue;}'
   + 'var h=e.contentRect.height;if(h<=0)continue;'
   // 通用模式的小块（按钮行、单行代码、短表格）跳过收益极低，观察一次后直接出列，
@@ -304,11 +312,14 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'function flush(){scheduled=0;'
   // fullScan 也必须算作"有活要干"：队列超过上限时会清空并只留 fullScan 标记，
   // 若这里只看 queue/removed，全量扫描会被永久跳过。
-  + 'if(!queue.length&&!removed.length&&!fullScan){budgetStart=0;return;}'
+  + 'if(!queue.length&&!removed.length&&!resizePending.length&&!fullScan){budgetStart=0;return;}'
   + 'var t=now();'
-  + 'if(t<busyUntil||window.__ohosInteractionAt&&t-window.__ohosInteractionAt<INTERACT_GATE){'
+  + 'if(t<busyUntil||t<interactionUntil||window.__ohosInteractionAt&&t-window.__ohosInteractionAt<INTERACT_GATE){'
   + 'scheduled=1;setTimeout(function(){scheduled=0;schedule();},INTERACT_GATE);return;}'
   + 'budgetStart=now();'
+  + 'if(resizePending.length){var pendingResize=resizePending;resizePending=[];'
+  + 'for(var rp=0;rp<pendingResize.length;rp++){var pendingEl=pendingResize[rp];'
+  + 'if(pendingEl.isConnected){resize.unobserve(pendingEl);resize.observe(pendingEl);}}}'
   + 'if(removed.length){var gone=removed;removed=[];'
   + 'for(var r=0;r<gone.length;r++){forget(gone[r]);'
   + 'if(now()-budgetStart>=BUDGET){'

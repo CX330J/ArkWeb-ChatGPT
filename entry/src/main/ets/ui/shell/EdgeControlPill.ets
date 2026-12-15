@@ -27,7 +27,7 @@
  * intrusive while still communicating proxy health at a glance.
  */
 import { curves } from '@kit.ArkUI';
-import { FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import { DisplaySync120HzBooster, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import { ProxyMode, ProxyRuntimeState } from '../../contracts/ProxyContracts';
 import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
@@ -514,7 +514,8 @@ export struct EdgeControlPill {
    * keyboard glides the rendered pill above it (and back) at 120Hz without
    * ever touching the docked top or the persisted yRatio.
    */
-  @Prop @Watch('onImeHeightChanged') imeHeightVp: number = 0;
+  /** Localize IME updates so the root Web host never rebuilds. */
+  @StorageProp('ime.heightPx') @Watch('onImeHeightChanged') imeHeightPx: number = 0;
   /** Persisted dock side from the last cold start (`left` | `right`). */
   @Prop @Watch('onInitialPositionChanged') initialSide: string = PILL_SIDE_RIGHT;
   /** Persisted vertical ratio from the last cold start (0.10..0.84). */
@@ -553,6 +554,8 @@ export struct EdgeControlPill {
   private dragStartTopVp: number = 120;
   private dragStartSide: string = PILL_SIDE_RIGHT;
   private autoCollapseTimer: number = -1;
+  private imeBooster: DisplaySync120HzBooster | null = null;
+  private imeWasVisible: boolean = false;
 
   aboutToAppear(): void {
     this.restorePersistedPosition();
@@ -560,6 +563,8 @@ export struct EdgeControlPill {
 
   aboutToDisappear(): void {
     this.clearAutoCollapse();
+    this.imeBooster?.dispose();
+    this.imeBooster = null;
   }
 
   /** Restore the persisted dock side + vertical ratio (cold launch). */
@@ -584,8 +589,19 @@ export struct EdgeControlPill {
 
   /** Rendered top: the docked top lifted above the open soft keyboard. */
   private renderedTop(dockedTop: number): number {
-    return liftTopAboveIme(dockedTop, this.screenHeightVp, this.imeHeightVp,
+    return liftTopAboveIme(dockedTop, this.screenHeightVp, this.imeHeightVp(),
       this.topInsetVp, PILL_HEIGHT_VP);
+  }
+
+  private imeHeightVp(): number {
+    if (!Number.isFinite(this.imeHeightPx) || this.imeHeightPx <= 0) {
+      return 0;
+    }
+    try {
+      return this.getUIContext().px2vp(this.imeHeightPx);
+    } catch (err) {
+      return this.imeHeightPx / 3;
+    }
   }
 
   private palette(): Palette {
@@ -609,6 +625,18 @@ export struct EdgeControlPill {
    * and the persisted yRatio are never touched here.
    */
   private onImeHeightChanged(): void {
+    const visible: boolean = this.imeHeightVp() > 0;
+    if (visible !== this.imeWasVisible) {
+      this.imeWasVisible = visible;
+      if (this.imeBooster === null) {
+        try {
+          this.imeBooster = new DisplaySync120HzBooster();
+        } catch (err) {
+          this.imeBooster = null;
+        }
+      }
+      this.imeBooster?.boostFor(450);
+    }
     this.getUIContext().animateTo({
       duration: PILL_ANIM_MS,
       curve: Curve.EaseOut,

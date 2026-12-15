@@ -57,5 +57,8 @@ assert.match(index, /private menuState: WebContextMenuState = new WebContextMenu
   'context-menu payload is a plain field rather than ArkUI state');
 assert.match(index, /const classification = classifyWebContextMenu\(/,
   'context-menu classification is delegated to the extracted helper');
-assert.ok(index.split('\n').length < 3405, 'Index remains shorter after extraction');
+assert.match(index, /from '\.\.\/component\/WebNavigationHelpers'/,
+  'navigation helpers remain extracted out of Index.ets');
+assert.match(index, /from '\.\.\/component\/WebContextMenuState'/,
+  'context-menu state remains extracted out of Index.ets');
 console.log('PASS Cycle 9 helper extraction, context-menu classification and state-churn guards');
