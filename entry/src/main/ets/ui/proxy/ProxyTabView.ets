@@ -66,6 +66,7 @@ import {
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
 import { DEFAULT_LANDING_NAME } from '../../proxy/chain/ChainModel';
+import { SELECTION_BUSY_ERROR } from '../../proxy/core/ProxyManager';
 import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../../proxy/core/ProxyConstants';
 import { NodeExplorerView, NodePurityEntry } from './NodeExplorerView';
 import { NetworkAutomationCard, defaultAutomationState, defaultNetworkEnv } from './NetworkAutomationCard';
@@ -536,7 +537,7 @@ export struct ProxyTabView {
       : ProxyUiColors.neutralText(dark);
     const busy: boolean = this.autoSelecting || this.batchTesting;
     const showErrorBanner: boolean = snapshot.lastError.length > 0 &&
-      !(busy && snapshot.lastError === '正在测速或切换中，请稍候再试');
+      !(busy && snapshot.lastError === SELECTION_BUSY_ERROR);
     const model: HeroCardModel = {
       showStatusPill: !idleDirect,
       statusText: statusText,

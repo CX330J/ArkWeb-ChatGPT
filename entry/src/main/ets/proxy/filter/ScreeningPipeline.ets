@@ -18,6 +18,8 @@ import {
   ScreeningPhase,
   ScreeningProgress
 } from '../../contracts/ProxyContracts';
+import { STICKY_PROBE_OFFLINE } from '../chain/StickyHealthController';
+import { validLatency } from '../core/ProxyRankingPolicy';
 import { applyStaticFilters, StaticFilterReport } from './FilterEngine';
 import { CompositeScoreInput, computeCompositeScore, defaultScoreWeights, tierRank } from './SmartScorer';
 
@@ -57,7 +59,7 @@ export function isMultiVerifyEnabled(config: NodeFilterConfig): boolean {
 
 /**
  * True only when the caller explicitly opted into composite weighted-score
- * ranking. Default `false` = preferred region tier, then lowest latency.
+ * scoring. Within a safety tier, the score breaks equal-latency ties.
  */
 export function isScoringEnabled(config: NodeFilterConfig): boolean {
   return config.enableScoring === true;
@@ -178,6 +180,18 @@ export class ScreeningPipeline {
       ? fallbackProbeUrl : PROBE_URL;
   }
 
+  /** A thrown or rejected probe counts as one failed sample, just like a timeout. */
+  private async sampleDelay(nodeName: string, url: string): Promise<number> {
+    try {
+      const delay: number = await this.probeDelay(nodeName, url, PROBE_TIMEOUT_MS);
+      // Screening accepts a real sub-millisecond sample rounded to zero.
+      if (delay === STICKY_PROBE_OFFLINE || delay === 0) { return delay; }
+      return validLatency(delay) ? delay : -1;
+    } catch (err) {
+      return -1;
+    }
+  }
+
   /**
    * Network-phase probe with ONE retry on a transient timeout.
    *
@@ -187,20 +201,8 @@ export class ScreeningPipeline {
    * real delay in ms.
    */
   private async probeWithFallback(nodeName: string): Promise<number> {
-    let primary: number = -1;
-    try {
-      primary = await this.probeDelay(nodeName, PROBE_URL, PROBE_TIMEOUT_MS);
-    } catch (err) {
-      primary = -1;
-    }
-    if (primary !== -1) {
-      return primary;
-    }
-    try {
-      return await this.probeDelay(nodeName, this.fallbackProbeUrl, PROBE_TIMEOUT_MS);
-    } catch (err) {
-      return -1;
-    }
+    const primary: number = await this.sampleDelay(nodeName, PROBE_URL);
+    return primary === -1 ? this.sampleDelay(nodeName, this.fallbackProbeUrl) : primary;
   }
 
   isCancelled(): boolean {
@@ -283,6 +285,7 @@ export class ScreeningPipeline {
     const multiVerify: boolean = isMultiVerifyEnabled(this.config);
     const verifyMessage: string = multiVerify ? '多重复核' : '快速复核';
     const verified: Array<ScreeningVerdict> = [];
+    const safety: Map<string, number> = new Map<string, number>();
     let vDone = 0;
     this.emit(ScreeningPhase.VERIFY, 0, shortlist.length, 0, verifyMessage);
     for (const node of shortlist) {
@@ -294,12 +297,7 @@ export class ScreeningPipeline {
       if (multiVerify) {
         // 3-sample verification (source: candidate verification 3 probes).
         for (let sample = 0; sample < 3; sample++) {
-          let d: number = -1;
-          try {
-            d = await this.probeDelay(node.name, PROBE_URL, PROBE_TIMEOUT_MS);
-          } catch (err) {
-            d = -1;
-          }
+          const d: number = await this.sampleDelay(node.name, PROBE_URL);
           if (d >= 0) {
             oks++;
             totalMs += d;
@@ -366,8 +364,17 @@ export class ScreeningPipeline {
       // Verification gate: with multi-verify ON, 2/3 samples must pass (a
       // single lucky probe never qualifies); with it OFF the network-phase
       // success already qualified the node.
-      const qualified: boolean = multiVerify ? oks >= 2 : true;
+      const veto: boolean = purity !== null && (purity.isolated ||
+        purity.ipure?.hardVeto === true || purity.ipcece?.hardVeto === true);
+      const risk: boolean = purity !== null &&
+        (purity.ipure?.riskFlag === true || purity.ipcece?.riskFlag === true);
+      const unknown: boolean = scored.estimated || purity?.ipure?.estimated === true ||
+        purity?.ipcece?.estimated === true;
+      const qualified: boolean = !veto && (!multiVerify || oks >= 2);
       if (qualified) {
+        const reachability: number = this.probeChatGpt !== undefined && !chatgptReachable ? 3 : 0;
+        safety.set(node.name, reachability + (risk ? 2 :
+          (this.config.requireStrictUnknownNotClean && unknown ? 1 : 0)));
         verified.push({
           node: node,
           status: 'qualified',
@@ -383,33 +390,19 @@ export class ScreeningPipeline {
     if (this.isCancelled()) {
       return this.cancelledReport();
     }
-    if (isScoringEnabled(this.config)) {
-      // Composite weighted score: higher is better.
-      verified.sort((a: ScreeningVerdict, b: ScreeningVerdict): number => {
-        if (a.compositeScore !== b.compositeScore) {
-          return b.compositeScore - a.compositeScore;
-        }
-        return compareNames(a.node.name, b.node.name);
-      });
-    } else {
-      // Default ranking: preferred region tier (US > JP > SG > other),
-      // then lowest latency, then name. `compositeScore` becomes a clean
-      // latency-derived display score (the weighted score is not used).
+    const weighted: boolean = isScoringEnabled(this.config);
+    if (!weighted) {
       for (const verdict of verified) {
         verdict.compositeScore = latencyDerivedScore(verdict.node.delayMs);
       }
-      verified.sort((a: ScreeningVerdict, b: ScreeningVerdict): number => {
-        const ta: number = tierRank(a.node.regionTier);
-        const tb: number = tierRank(b.node.regionTier);
-        if (ta !== tb) {
-          return ta - tb;
-        }
-        if (a.node.delayMs !== b.node.delayMs) {
-          return a.node.delayMs - b.node.delayMs;
-        }
-        return compareNames(a.node.name, b.node.name);
-      });
     }
+    verified.sort((a: ScreeningVerdict, b: ScreeningVerdict): number => {
+      const tier: number = (safety.get(a.node.name) ?? 0) - (safety.get(b.node.name) ?? 0);
+      if (tier !== 0) { return tier; }
+      if (a.node.delayMs !== b.node.delayMs) { return a.node.delayMs - b.node.delayMs; }
+      if (weighted && a.compositeScore !== b.compositeScore) { return b.compositeScore - a.compositeScore; }
+      return tierRank(a.node.regionTier) - tierRank(b.node.regionTier) || compareNames(a.node.name, b.node.name);
+    });
     if (verified.length === 0 && previousVetted.length > 0) {
       this.emit(ScreeningPhase.EVALUATED, shortlist.length, shortlist.length, 0,
         '无合格节点，保留既有名单');
@@ -443,7 +436,7 @@ export class ScreeningPipeline {
       if (ta !== tb) {
         return ta - tb;
       }
-      return a.name < b.name ? -1 : 1;
+      return compareNames(a.name, b.name);
     });
     return ranked;
   }
