@@ -3,10 +3,10 @@
  *
  * Implements `IPreferencesStore` from the locked Phase 0 contracts using
  * `@kit.ArkData` preferences (`getPreferencesSync`, API 26 signature
- * verified). Every write updates the in-memory instance synchronously and
- * flushes to disk asynchronously (fire-and-forget, failures logged).
+ * verified). Durable edits expose the previous value until disk acknowledges
+ * the write. Ordinary preference edits retain the shared flush pump.
  *
- * Before `init(context)` completes, every accessor is a safe no-op that
+ * Before `init(context)` completes, non-durable access is a safe no-op that
  * logs a warning and returns the caller's fallback — it must never crash.
  */
 import { preferences } from '@kit.ArkData';
@@ -21,6 +21,11 @@ const TAG: string = 'PrefsStore';
 /** Preferences file name (appears as `arkweb_chatgpt_prefs` under app data). */
 export const PREFS_FILE_NAME: string = 'arkweb_chatgpt_prefs';
 
+interface DurableStringWrite {
+  previous: string | null;
+  flushed: Promise<number>;
+}
+
 /**
  * Key-value persistent store facade over the preferences module.
  */
@@ -32,17 +37,12 @@ export class PreferencesStore implements IPreferencesStore {
    */
   private readonly initGate: RetryableInit = new RetryableInit();
   /**
-   * Single-flight flush pump for all writers. Synchronous bursts
-   * of putString/putNumber/putBoolean/remove coalesce into ONE disk flush
-   * (the first request defers one microtask so same-tick siblings join it),
-   * and a write that lands while a flush is in flight marks the loop dirty so
-   * one follow-up flush covers it. This prevents overlapping native flush
-   * calls and cuts cold-start / settings-save disk I/O without changing the
-   * awaited contract (every non-durable put still resolves after its write
-   * has been flushed, or after the flush failure has been logged).
+   * All writers share one pump. Its result identifies the last successful
+   * snapshot so a later failed flush cannot invalidate an earlier durable write.
    */
-  private flushInFlight: Promise<void> | null = null;
-  private flushDirty: boolean = false;
+  private flushInFlight: Promise<number> | null = null;
+  private writeRevision: number = 0;
+  private readonly durableWrites: Map<string, DurableStringWrite> = new Map();
 
   /**
    * Idempotent async init. Accepts the broad `common.Context` contract type
@@ -81,16 +81,44 @@ export class PreferencesStore implements IPreferencesStore {
   async putStringDurable(key: string, value: string): Promise<void> {
     const store: preferences.Preferences | null = this.store;
     if (store === null) { throw new Error('存储尚未就绪，已中止操作，请重试'); }
+    let pending: DurableStringWrite | undefined = this.durableWrites.get(key);
+    while (pending !== undefined) {
+      await pending.flushed;
+      pending = this.durableWrites.get(key);
+    }
     try {
+      // ArkData returns the fallback when its type differs from the stored
+      // value. Keep an explicitly saved empty string distinct from a miss.
+      const prior: preferences.ValueType | undefined = store.getSync?.(key, '');
+      const previous: string | null = typeof prior === 'string' &&
+        (prior.length > 0 || store.hasSync?.(key) === true) ? prior : null;
       store.putSync(key, value);
-      await this.queueFlush();
+      const write: DurableStringWrite = { previous: previous, flushed: this.scheduleFlush() };
+      const revision: number = this.writeRevision;
+      this.durableWrites.set(key, write);
+      if ((await write.flushed) < revision) {
+        // ArkData retains failed writes in memory. A later unrelated flush
+        // must not silently commit the rejected draft.
+        if (previous === null) {
+          store.deleteSync(key);
+        } else {
+          store.putSync(key, previous);
+        }
+        throw new Error('Preferences flush failed');
+      }
     } catch (err) {
       appLogger.error(TAG, 'durable string write failed; key=' + key);
       throw new Error('关键状态保存失败，已中止操作，请重试');
+    } finally {
+      this.durableWrites.delete(key);
     }
   }
 
   getString(key: string, fallback: string): string {
+    const pending: DurableStringWrite | undefined = this.durableWrites.get(key);
+    if (pending !== undefined) {
+      return pending.previous !== null ? pending.previous : fallback;
+    }
     const store: preferences.Preferences | null = this.store;
     if (store === null) {
       this.warnNotReady('getString', key);
@@ -192,54 +220,34 @@ export class PreferencesStore implements IPreferencesStore {
     await this.scheduleFlush();
   }
 
-  /**
-   * Queue a non-durable flush. The first caller owns the pump; concurrent
-   * callers join the same promise and mark it dirty so their write is
-   * covered by the next pass. Failures are logged, never thrown.
-   */
-  private scheduleFlush(): Promise<void> {
-    return this.queueFlush().catch((): void => {
-      appLogger.warn(TAG, 'non-durable flush was not confirmed');
-    });
-  }
-
-  /** All writers share the pump, including failure-observing durable writes. */
-  private queueFlush(): Promise<void> {
-    if (this.flushInFlight !== null) {
-      this.flushDirty = true;
-      return this.flushInFlight;
+  private scheduleFlush(): Promise<number> {
+    this.writeRevision++;
+    if (this.flushInFlight === null) {
+      this.flushInFlight = this.drainFlush();
     }
-    const loop: Promise<void> = this.drainFlush();
-    this.flushInFlight = loop;
-    return loop;
+    return this.flushInFlight;
   }
 
-  /** Serialized flush pump: coalesces a microtask burst and dirty follow-ups. */
-  private async drainFlush(): Promise<void> {
+  private async drainFlush(): Promise<number> {
     // Defer one microtask so synchronous putX bursts join the same flush.
     await Promise.resolve();
-    let failed: boolean = false;
+    let persisted: number = 0;
     try {
-      while (true) {
-        this.flushDirty = false;
-        const store: preferences.Preferences | null = this.store;
-        if (store === null) {
-          return;
-        }
+      let snapshot: number;
+      do {
+        snapshot = this.writeRevision;
         try {
+          const store: preferences.Preferences | null = this.store;
+          if (store === null) { return persisted; }
           await store.flush();
+          persisted = snapshot;
         } catch (err) {
-          failed = true;
           appLogger.errorObject(TAG, 'flush failed', err as Object);
         }
-        if (!this.flushDirty) {
-          if (failed) {
-            throw new Error('flush failed');
-          }
-          return;
-        }
-      }
+      } while (snapshot !== this.writeRevision);
+      return persisted;
     } finally {
+      // Retire synchronously with the last revision check so no writer joins a settled pump.
       this.flushInFlight = null;
     }
   }

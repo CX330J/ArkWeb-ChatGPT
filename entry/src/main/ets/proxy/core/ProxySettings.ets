@@ -11,9 +11,8 @@
  * `chainAdvanced.landing.*Encrypted`, which is the single secret path
  * (P2-04 removed the unused second storage path).
  *
- * All getters return safe defaults when a key is missing or corrupt; setters
- * never throw (failures are logged and swallowed) so a broken preferences
- * file cannot take the settings UI down.
+ * Getters return safe defaults for missing or corrupt keys. Critical saves
+ * propagate errors so the editor can retain the draft for a retry.
  *
  * Structured objects (ChainAdvancedConfig, NodeFilterConfig,
  * NetworkAutomationConfig, group selections) are stored as JSON strings via
@@ -562,9 +561,15 @@ export class ProxySettingsStore {
    * a clone) shows exactly what was persisted.
    */
   async saveChainAdvanced(cfg: ChainAdvancedConfig): Promise<void> {
+    const prefs: IPreferencesStore | null = this.prefs;
+    if (prefs === null || prefs.putStringDurable === undefined) {
+      throw new Error('链式配置存储尚未就绪，请重试');
+    }
+    cfg.switchCooldownSeconds = this.cached.autoSwitchCooldownSec;
+    await prefs.putStringDurable(KEY_CHAIN_ADVANCED, JSON.stringify(cfg));
     cfg.switchCooldownSeconds = this.cached.autoSwitchCooldownSec;
     this.cached.chainAdvanced = cfg;
-    await this.putString(KEY_CHAIN_ADVANCED, JSON.stringify(cfg));
+    this.markPersisted();
   }
 
   /** Persist automation config. */
@@ -658,7 +663,8 @@ export class ProxySettingsStore {
     await this.putNumber(KEY_AUTO_PROBE_INTERVAL_SEC, probe);
     await this.putNumber(KEY_AUTO_SWITCH_COOLDOWN_SEC, cooldown);
     await this.putBoolean(KEY_AUTO_SWITCH_ENABLED, autoSwitchEnabled);
-    await this.putString(KEY_CHAIN_ADVANCED, JSON.stringify(this.cached.chainAdvanced));
+    // loadAll overlays the schedule. Rewriting the whole chain here could
+    // overwrite a concurrent, already confirmed landing configuration.
   }
 
   /** Current auto schedule (in-memory mirror, never null). */
