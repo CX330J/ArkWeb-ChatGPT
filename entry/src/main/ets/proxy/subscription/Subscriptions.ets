@@ -759,9 +759,16 @@ export function mergeSubscriptionPools(inputs: Array<PooledSubscriptionInput>): 
   return merged;
 }
 
+/** One timed batch can span several foreground sessions. Manual refreshes are independent. */
+export interface TimedRefreshControl {
+  canFetch: () => boolean;
+  started: Set<string>;
+}
+
 /** Shared cursor for the bounded batch-refresh worker pool. */
 class BatchRefreshState {
   cursor: number = 0;
+  generations: Array<number> = [];
 }
 
 export class Subscriptions {
@@ -775,6 +782,9 @@ export class Subscriptions {
   private encryptedUrls: Map<string, string> = new Map();
   /** id -> parsed data memory cache (populated by local reads and fetches). */
   private dataCache: Map<string, ParsedSubscriptionData> = new Map();
+  private registrationSequence: number = 0;
+  private requestSequence: number = 0;
+  private requestGenerations: Map<string, number> = new Map();
   /** Merged view over ALL saved subscriptions (redundant pool). */
   private pooledNodes: Array<ProxyNode> = [];
   private pooledGroups: Array<ProxyGroup> = [];
@@ -1000,7 +1010,8 @@ export class Subscriptions {
     if (active === null) {
       return null;
     }
-    return this.loadCached(active.id);
+    const data: ParsedSubscriptionData | null = await this.loadCached(active.id);
+    return this.getActive() === active ? data : null;
   }
 
   /**
@@ -1095,7 +1106,8 @@ export class Subscriptions {
       if (inputs.length > 0) {
         merged = mergeSubscriptionPools(inputs);
       }
-      if (this.poolGeneration !== generation && attempt < 2) {
+      if (this.poolGeneration !== generation) {
+        if (attempt >= 2) { return null; }
         attempt++;
         continue;
       }
@@ -1180,13 +1192,17 @@ export class Subscriptions {
     // records are compared through their DECRYPTED form, legacy plaintext
     // records through `url` directly.
     for (let i = 0; i < this.records.length; i++) {
-      const existingUrl: string = await this.resolveRecordUrl(this.records[i]);
+      const existing: SubscriptionRecord = this.records[i];
+      const existingUrl: string = await this.resolveRecordUrl(existing);
       if (existingUrl.length > 0 && existingUrl === trimmed) {
         await this.getPooledData();
-        return { ok: true, record: this.records[i] };
+        if (this.records.indexOf(existing) < 0) {
+          return { ok: false, error: '订阅已删除，请重新添加' };
+        }
+        return { ok: true, record: existing };
       }
     }
-    const id: string = Date.now().toString() + '_' + Math.floor(Math.random() * 1000).toString();
+    const id: string = this.nextRegistrationId();
     const displayName: string = name.trim().length > 0 ? name.trim() : nameFromUrl(trimmed);
     let storedUrl: string = trimmed;
     let urlEncrypted: string = '';
@@ -1214,9 +1230,15 @@ export class Subscriptions {
       this.encryptedUrls.set(id, urlEncrypted);
     }
     // Fetch first: a registration without data is useless to the user.
-    const fetched: SubscriptionOpResult = await this.fetchInto(record);
+    const generation: number = this.beginRequest(id);
+    const fetched: SubscriptionOpResult = await this.fetchInto(record, generation);
+    if (this.requestGenerations.get(id) !== generation) {
+      return { ok: false, error: '订阅已删除或刷新请求已被替代' };
+    }
     if (!fetched.ok) {
+      this.requestGenerations.delete(id);
       this.encryptedUrls.delete(id);
+      this.dataCache.delete(id);
       return fetched;
     }
     this.records.push(record);
@@ -1241,7 +1263,7 @@ export class Subscriptions {
     if (!parsed.ok) {
       return { ok: false, error: parsed.error !== undefined ? parsed.error : 'parse failed' };
     }
-    const id: string = Date.now().toString() + '_' + Math.floor(Math.random() * 1000).toString();
+    const id: string = this.nextRegistrationId();
     const record: SubscriptionRecord = {
       id: id,
       name: name.trim().length > 0 ? name.trim() : 'pasted-' + id.substring(id.length - 4),
@@ -1252,7 +1274,15 @@ export class Subscriptions {
       active: true,
       enabled: true
     };
-    await this.writeRawYaml(id, parsed.rawYaml, parsed.data);
+    const generation: number = this.beginRequest(id);
+    const cached: boolean = await this.writeRawYaml(id, parsed.rawYaml, parsed.data);
+    if (this.requestGenerations.get(id) !== generation) {
+      return { ok: false, error: '订阅已删除或导入已被替代' };
+    }
+    if (!cached) {
+      this.requestGenerations.delete(id);
+      return { ok: false, error: '订阅缓存未能保存，请检查可用空间后重试' };
+    }
     this.dataCache.set(id, parsed.data);
     this.records.push(record);
     // New provider + fresh node data: invalidate the merged pool cache.
@@ -1283,12 +1313,16 @@ export class Subscriptions {
     if (target === null) {
       return { ok: false, error: 'subscription not found' };
     }
-    const result: SubscriptionOpResult = await this.fetchInto(target);
+    const generation: number = this.beginRequest(target.id);
+    const result: SubscriptionOpResult = await this.fetchInto(target, generation);
     if (result.ok) {
       await this.persist();
     }
     // Cache may have changed (or fallen back to disk): refresh the pool.
     await this.getPooledData();
+    if (this.requestGenerations.get(id) !== generation) {
+      return { ok: false, error: '订阅已删除或刷新请求已被替代' };
+    }
     return result;
   }
 
@@ -1303,15 +1337,18 @@ export class Subscriptions {
    * redundant pool is rebuilt exactly ONCE at the end, and only when at
    * least one fetch actually succeeded.
    */
-  async refreshAllSubscriptions(concurrency?: number): Promise<BatchRefreshSummary> {
+  async refreshAllSubscriptions(concurrency?: number, timed?: TimedRefreshControl): Promise<BatchRefreshSummary> {
     await this.init();
+    if (timed !== undefined && !timed.canFetch()) {
+      return { total: 0, succeeded: 0, failed: 0, failedNames: [] };
+    }
     const targets: Array<SubscriptionRecord> = [];
     for (let i = 0; i < this.records.length; i++) {
       const record: SubscriptionRecord = this.records[i];
       // Pasted entries and unrecoverable redacted-only records have no
       // fetchable source; counting them would guarantee a failed batch every
       // round (and a misleading 订阅刷新失败 toast).
-      if (this.hasRefreshableSource(record.id)) {
+      if ((timed === undefined || !timed.started.has(record.id)) && this.hasRefreshableSource(record.id)) {
         targets.push(record);
       }
     }
@@ -1332,9 +1369,13 @@ export class Subscriptions {
       results.push(null);
     }
     const state: BatchRefreshState = new BatchRefreshState();
+    // Claim queued slots now so an older batch cannot supersede a later manual refresh.
+    for (const target of targets) {
+      state.generations.push(this.beginRequest(target.id));
+    }
     const workers: Array<Promise<void>> = [];
     for (let w = 0; w < workerCount; w++) {
-      workers.push(this.refreshBatchWorker(targets, results, state));
+      workers.push(this.refreshBatchWorker(targets, results, state, timed));
     }
     await Promise.all(workers);
     const outcomes: Array<SubscriptionOpResult> = [];
@@ -1354,16 +1395,16 @@ export class Subscriptions {
 
   /** Worker body: claim the next index, refresh it, record the result. */
   private async refreshBatchWorker(targets: Array<SubscriptionRecord>,
-    results: Array<SubscriptionOpResult | null>, state: BatchRefreshState): Promise<void> {
+    results: Array<SubscriptionOpResult | null>, state: BatchRefreshState, timed?: TimedRefreshControl): Promise<void> {
     while (true) {
       const index: number = state.cursor;
-      if (index >= targets.length) {
+      if (index >= targets.length || (timed !== undefined && !timed.canFetch())) {
         return;
       }
       state.cursor = index + 1;
       let result: SubscriptionOpResult;
       try {
-        result = await this.fetchInto(targets[index]);
+        result = await this.fetchInto(targets[index], state.generations[index], timed);
       } catch (err) {
         // Last-resort isolation: fetchInto is defensive, but one provider
         // must never be able to reject the whole batch.
@@ -1376,6 +1417,7 @@ export class Subscriptions {
   /** Remove a subscription: registry entry, disk cache, memory cache. */
   async remove(id: string): Promise<void> {
     await this.init();
+    this.requestGenerations.delete(id);
     const next: Array<SubscriptionRecord> = [];
     for (let i = 0; i < this.records.length; i++) {
       if (this.records[i].id !== id) {
@@ -1384,6 +1426,8 @@ export class Subscriptions {
     }
     this.records = next;
     this.dataCache.delete(id);
+    this.pooledNodes = [];
+    this.pooledGroups = [];
     this.encryptedUrls.delete(id);
     // Registry changed: the merged enabled pool must be recomputed.
     this.invalidatePoolCache();
@@ -1549,17 +1593,51 @@ export class Subscriptions {
     return record.url;
   }
 
-  /** Fetch + cache one record; updates record metadata in place on success. */
-  private async fetchInto(record: SubscriptionRecord): Promise<SubscriptionOpResult> {
+  // URL encryption and pasted-text parsing can finish in the same clock
+  // tick. Never let two concurrent registrations own the same cache path.
+  private nextRegistrationId(): string {
+    const prefix: string = Date.now().toString() + '_';
+    let id: string;
+    do {
+      id = prefix + (++this.registrationSequence).toString();
+    } while (this.requestGenerations.has(id) || this.records.some((row: SubscriptionRecord): boolean => row.id === id));
+    return id;
+  }
+
+  private beginRequest(id: string): number {
+    const generation: number = ++this.requestSequence;
+    this.requestGenerations.set(id, generation);
+    return generation;
+  }
+
+  /** Each id has one current writer, including while URL decryption is pending. */
+  private async fetchInto(record: SubscriptionRecord, reserved?: number,
+    timed?: TimedRefreshControl): Promise<SubscriptionOpResult> {
+    // A worker can be dequeued after deletion. Only new registrations and
+    // batch slots reserved before dispatch may lack a published record.
+    if (reserved === undefined && this.records.indexOf(record) < 0) {
+      return { ok: false, error: '订阅已删除或刷新请求已被替代' };
+    }
+    const generation: number = reserved ?? this.beginRequest(record.id);
+    const current = (): boolean => this.requestGenerations.get(record.id) === generation;
+    const stale: SubscriptionOpResult = { ok: false, error: '订阅已删除或刷新请求已被替代' };
+    if (!current()) { return stale; }
     const sourceUrl: string = await this.resolveRecordUrl(record);
+    if (!current() || (timed !== undefined && !timed.canFetch())) { return stale; }
     if (sourceUrl.length === 0) {
       // Pasted subscriptions have no source URL; nothing to refresh.
       return { ok: false, error: 'subscription has no source url (pasted content)' };
     }
+    if (timed !== undefined) { timed.started.add(record.id); }
     const parsed: SubscriptionParseResult = await SubscriptionLoader.fetchAndParse(sourceUrl);
+    if (!current()) { return stale; }
     if (!parsed.ok) {
+      if (this.records.indexOf(record) < 0) {
+        return { ok: false, error: parsed.error !== undefined ? parsed.error : '订阅下载失败' };
+      }
       // Network/parse failure: fall back to whatever cache still exists.
       const cached: ParsedSubscriptionData | null = await this.loadCached(record.id);
+      if (!current()) { return stale; }
       if (cached !== null && cached.proxies.length > 0) {
         return {
           ok: true,
@@ -1572,6 +1650,10 @@ export class Subscriptions {
       return { ok: false, error: parsed.error !== undefined ? parsed.error : 'fetch failed' };
     }
     const cacheWritten: boolean = await this.writeRawYaml(record.id, parsed.rawYaml, parsed.data);
+    if (!current()) { return stale; }
+    if (!cacheWritten && this.records.indexOf(record) < 0) {
+      return { ok: false, error: '订阅缓存未能保存，请检查可用空间后重试' };
+    }
     this.dataCache.set(record.id, parsed.data);
     // Fresh node data for this provider: immediately invalidate the merge.
     this.invalidatePoolCache();
