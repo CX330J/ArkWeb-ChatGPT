@@ -163,13 +163,14 @@ test('NetworkAutomationCard guards lifecycle, animations and rendered state writ
   assert.match(disappear, /this\.disposed = true;/);
   assert.match(disappear, /this\.lifecycleEpoch\+\+;/);
   for (const setter of [
-    'setExpanded', 'setFormVisible', 'setEditingRuleId', 'setFormPattern',
+    'setExpanded', 'setRulesExpanded', 'setFormVisible', 'setEditingRuleId', 'setFormPattern',
     'setFormMatchMode', 'setFormAction', 'setFormNote', 'setFormError'
   ]) {
     assert.match(source, new RegExp('private ' + setter + '\\('));
   }
   for (const [field, setter] of [
     ['expanded', 'setExpanded'],
+    ['rulesExpanded', 'setRulesExpanded'],
     ['formVisible', 'setFormVisible'],
     ['editingRuleId', 'setEditingRuleId'],
     ['formPattern', 'setFormPattern'],
@@ -196,7 +197,7 @@ test('NetworkAutomationCard preserves accessibility labels and predicate placeme
   const source = read('ui/proxy/NetworkAutomationCard.ets');
   for (const label of [
     '网络自动切换总开关', '网络切换状态 ', '展开网络自动切换规则',
-    '收起网络自动切换设置', '+ 添加当前 Wi-Fi', '+ 新建 Wi-Fi 规则',
+    '收起网络自动切换设置', '添加当前 Wi-Fi 为直连规则', '新建 Wi-Fi 规则', '自定义 Wi-Fi 规则', '收起规则编辑',
     '删除规则 ', '规则备注', 'Wi-Fi 名称或通配符', '手动操作优先', '立即执行一次'
   ]) {
     assert.ok(source.includes(label), 'missing accessibility label ' + label);

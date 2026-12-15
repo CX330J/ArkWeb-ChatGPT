@@ -29,6 +29,7 @@ import {
 } from './ProxyUiModels';
 import {
   DropdownLabel,
+  DropdownChevron,
   SegmentedBar,
   SegmentOption,
   ToggleRow,
@@ -41,6 +42,7 @@ import {
   DROPDOWN_ANIM_MS,
   dropdownExpandTransition,
   SPACE_XS,
+  SPACE_SM,
   SPACE_MD,
   CARD_RADIUS,
   CARD_BORDER,
@@ -145,6 +147,7 @@ export struct NetworkAutomationCard {
 
   // ---- local state --------------------------------------------------------
   @State expanded: boolean = false;
+  @State private rulesExpanded: boolean = false;
   @State formVisible: boolean = false;
   @State editingRuleId: string = '';
   @State formPattern: string = '';
@@ -181,6 +184,10 @@ export struct NetworkAutomationCard {
     if (this.expanded !== value) {
       this.expanded = value;
     }
+  }
+
+  private setRulesExpanded(value: boolean): void {
+    if (this.rulesExpanded !== value) { this.rulesExpanded = value; }
   }
 
   private setFormVisible(value: boolean): void {
@@ -852,73 +859,76 @@ export struct NetworkAutomationCard {
             .strokeWidth(CARD_BORDER)
 
           // ---- Wi-Fi rules -------------------------------------------------
-          Row({ space: 8 }) {
+          Row({ space: SPACE_SM }) {
             Text('Wi-Fi 规则')
               .fontSize(TITLE_SECTION)
               .fontWeight(WEIGHT_SEMI)
               .fontColor(ProxyUiColors.text(this.darkMode))
               .layoutWeight(1)
-            if (this.isOnWifi()) {
-              Text('+ 自定义规则')
-                .fontSize(BUTTON_COMPACT)
-                .fontWeight(WEIGHT_MEDIUM)
-                .fontColor(ProxyUiColors.primary(this.darkMode))
-                .height(BUTTON_COMPACT_HEIGHT)
-                .borderRadius(BUTTON_COMPACT_RADIUS)
-                .padding(COMPACT_INSETS)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .textAlign(TextAlign.Center)
-                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-                .responseRegion({
-                  x: 0,
-                  y: touchBandOffsetY(BUTTON_COMPACT_HEIGHT),
-                  width: '100%',
-                  height: touchBandHeight(BUTTON_COMPACT_HEIGHT)
-                })
-                .onClick(() => this.beginAddRule())
-                .accessibilityText('自定义 Wi-Fi 规则')
-            }
             Text(this.state.ssidRules.length.toString() + ' 条')
               .fontSize(CAPTION)
               .fontWeight(WEIGHT_REGULAR)
-              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+            DropdownChevron({ isOpen: this.rulesExpanded, ink: ProxyUiColors.primary(this.darkMode) })
           }
           .width('100%')
+          .constraintSize({ minHeight: BUTTON_COMPACT_HEIGHT })
+          .alignItems(VerticalAlign.Center)
+          .accessibilityGroup(true)
+          .accessibilityText('Wi-Fi 规则，' + this.state.ssidRules.length + ' 条，' + (this.rulesExpanded ? '收起' : '展开'))
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+          .onClick(() => {
+            this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
+              this.setRulesExpanded(!this.rulesExpanded);
+            });
+          })
 
-          // 1-tap shortcut when currently on Wi-Fi
-          if (this.isOnWifi()) {
-            Button('+ 添加当前 Wi-Fi', { type: ButtonType.Normal })
-              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-              .fontSize(BUTTON_PRIMARY)
-              .fontWeight(WEIGHT_MEDIUM)
-              .fontColor(ProxyUiColors.primary(this.darkMode))
-              .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+          if (this.rulesExpanded) {
+            Column({ space: SPACE_SM }) {
+              Row({ space: SPACE_SM }) {
+                if (this.isOnWifi()) {
+                  Button('当前 Wi-Fi 直连', { type: ButtonType.Normal })
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .fontSize(BUTTON_PRIMARY)
+                    .fontWeight(WEIGHT_MEDIUM)
+                    .fontColor(ProxyUiColors.primary(this.darkMode))
+                    .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+                    .layoutWeight(1)
+                    .height(BUTTON_PRIMARY_HEIGHT)
+                    .borderRadius(BUTTON_PRIMARY_RADIUS)
+                    .padding(PRIMARY_INSETS)
+                    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                    .accessibilityText('添加当前 Wi-Fi 为直连规则')
+                    .onClick(() => this.addCurrentWifiRule())
+                }
+                Button({ type: ButtonType.Normal }) {
+                  Row({ space: SPACE_XS }) {
+                    Text(this.formVisible ? '收起编辑' : (this.isOnWifi() ? '自定义规则' : '新建 Wi-Fi 规则'))
+                      .fontSize(BUTTON_PRIMARY)
+                      .fontWeight(WEIGHT_MEDIUM)
+                      .fontColor(ProxyUiColors.primary(this.darkMode))
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    DropdownChevron({ isOpen: this.formVisible, ink: ProxyUiColors.primary(this.darkMode) })
+                  }
+                  .justifyContent(FlexAlign.Center)
+                  .alignItems(VerticalAlign.Center)
+                }
+                .layoutWeight(1)
+                .height(BUTTON_PRIMARY_HEIGHT)
+                .borderRadius(BUTTON_PRIMARY_RADIUS)
+                .padding(PRIMARY_INSETS)
+                .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .accessibilityText(this.formVisible ? '收起规则编辑' : (this.isOnWifi() ? '自定义 Wi-Fi 规则' : '新建 Wi-Fi 规则'))
+                .onClick(() => {
+                  if (this.formVisible) { this.closeForm(); } else { this.beginAddRule(); }
+                })
+              }
               .width('100%')
-              .height(BUTTON_PRIMARY_HEIGHT)
-              .borderRadius(BUTTON_PRIMARY_RADIUS)
-              .padding(PRIMARY_INSETS)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-              .accessibilityText('添加当前 Wi-Fi 为直连规则')
-              .onClick(() => this.addCurrentWifiRule())
-          } else {
-            Button('+ 新建 Wi-Fi 规则', { type: ButtonType.Normal })
-              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-              .fontSize(BUTTON_PRIMARY)
-              .fontWeight(WEIGHT_MEDIUM)
-              .fontColor(ProxyUiColors.primary(this.darkMode))
-              .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-              .width('100%')
-              .height(BUTTON_PRIMARY_HEIGHT)
-              .borderRadius(BUTTON_PRIMARY_RADIUS)
-              .padding(PRIMARY_INSETS)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-              .accessibilityText('新建 Wi-Fi 规则')
-              .onClick(() => this.beginAddRule())
-          }
-
-          if (this.state.ssidRules.length > 0) {
-            Column({ space: 6 }) {
+              if (this.formVisible) {
+                this.ruleForm()
+              }
               ForEach(this.state.ssidRules, (rule: UiWifiSsidRule) => {
                 this.ssidRuleRow(rule)
               }, (rule: UiWifiSsidRule) => rule.id + '_' + rule.pattern + '_'
@@ -927,16 +937,6 @@ export struct NetworkAutomationCard {
             .width('100%')
             .clip(true)
             .transition(dropdownExpandTransition())
-          } else {
-            Text('暂无 Wi-Fi 规则')
-              .fontSize(CAPTION)
-              .fontWeight(WEIGHT_REGULAR)
-              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-          }
-
-          // Inline add/edit form (shows after tapping the shortcut / 编辑)
-          if (this.formVisible) {
-            this.ruleForm()
           }
 
           Divider()

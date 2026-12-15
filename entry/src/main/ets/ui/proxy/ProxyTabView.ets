@@ -76,8 +76,7 @@ import {
   DropdownLabel,
   ErrorBanner,
   GhostButton,
-  StatusPill,
-  ToggleRow
+  StatusPill
 } from './ProxyUiWidgets';
 import {
   animateAt120Hz,
@@ -257,7 +256,7 @@ export function autoSchedulePresetLabel(seconds: number): string {
 }
 
 /**
- * One-line status for the collapsed 自动优选巡检 card.
+ * One-line status for the collapsed 自动切换 card.
  * `固定当前节点与 IP` when the 自动切换 switch is OFF: the runtime keeps the
  * user's chosen route strictly fixed (no proactive upgrade AND no failover).
  */
@@ -277,12 +276,7 @@ export function autoScheduleStatusText(probeIntervalSec: number, switchCooldownS
     + autoScheduleLongLabel(switchCooldownSec) + '切换冷却';
 }
 
-/** Concise helper caption under the 自动切换 switch (strict fixed-IP copy). */
-export function autoSwitchCaption(autoSwitchEnabled: boolean): string {
-  return autoSwitchEnabled
-    ? '延迟过高或断线时自动优选切换'
-    : '已关闭自动切换，严格固定当前节点与 IP';
-}
+const HERO_ACTION_INSETS: Padding = { left: SPACE_XS, right: SPACE_XS };
 
 /** Precomputed subscription-bar labels (one tally per rebuild). */
 interface SubscriptionBarModel {
@@ -324,7 +318,6 @@ interface HeroCardModel {
 /** Precomputed auto-schedule card labels. */
 interface AutoScheduleModel {
   statusText: string;
-  caption: string;
 }
 
 @Component
@@ -402,7 +395,7 @@ export struct ProxyTabView {
   onManageSubscriptions: () => void = () => {};
 
   // ---- local state --------------------------------------------------------
-  /** 自动优选巡检 expanded? Collapsed by default (one calm line). */
+  /** 自动切换 expanded? Collapsed by default (one calm line). */
   @State private scheduleExpanded: boolean = false;
 
   /**
@@ -546,7 +539,7 @@ export struct ProxyTabView {
         && snapshot.state !== ProxyRuntimeState.STOPPING,
       toggleLabel: running ? '关闭代理' : '开启代理',
       toggleInk: running ? readableForegroundOn(ProxyUiColors.danger(dark)) : '#FFFFFF',
-      autoSelectLabel: this.autoSelecting ? '选优中' : '自动选优',
+      autoSelectLabel: this.autoSelecting ? '选优中' : '立即选优',
       autoSelectAccessibility: this.autoSelecting ? '正在自动选优' : '自动选优',
       batchLabel: this.batchTesting ? '测速中' : '测速',
       batchAccessibility: this.batchTesting ? '正在测速' : '测速',
@@ -636,7 +629,7 @@ export struct ProxyTabView {
         ErrorBanner({ message: model.errorMessage })
       }
 
-      // Reserve more width for the power label and its larger insets.
+      // Keep the three actions equal at every supported font scale.
       Row({ space: SPACE_XS }) {
         Button({ type: ButtonType.Normal, stateEffect: true }) {
           Row({ space: 3 }) {
@@ -646,6 +639,8 @@ export struct ProxyTabView {
             Text(model.toggleLabel)
               .fontSize(BUTTON_PRIMARY)
               .fontWeight(WEIGHT_MEDIUM)
+              .minFontSize(BADGE)
+              .maxFontSize(BUTTON_PRIMARY)
               .fontColor(model.toggleInk)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -656,11 +651,12 @@ export struct ProxyTabView {
         .backgroundColor(model.running
           ? ProxyUiColors.danger(this.darkMode)
           : ProxyUiColors.chipSelected(this.darkMode))
-        .layoutWeight(10)
+        .layoutWeight(1)
         .enabled(model.canToggle)
         .height(BUTTON_PRIMARY_HEIGHT)
         .borderRadius(BUTTON_PRIMARY_RADIUS)
-        .padding(PRIMARY_INSETS)
+        .padding(HERO_ACTION_INSETS)
+        .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .accessibilityText(model.toggleLabel)
         .onClick(() => this.onToggleProxy())
@@ -668,11 +664,13 @@ export struct ProxyTabView {
         Button({ type: ButtonType.Normal, stateEffect: true }) {
           Row({ space: 3 }) {
             SymbolGlyph($r('sys.symbol.wand_and_stars'))
-              .fontSize(BUTTON_COMPACT)
+              .fontSize(BUTTON_PRIMARY)
               .fontColor([ProxyUiColors.primary(this.darkMode)])
             Text(model.autoSelectLabel)
-              .fontSize(BUTTON_COMPACT)
+              .fontSize(BUTTON_PRIMARY)
               .fontWeight(WEIGHT_MEDIUM)
+              .minFontSize(BADGE)
+              .maxFontSize(BUTTON_PRIMARY)
               .fontColor(ProxyUiColors.primary(this.darkMode))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -681,14 +679,14 @@ export struct ProxyTabView {
           .justifyContent(FlexAlign.Center)
         }
         .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-        .layoutWeight(8)
+        .layoutWeight(1)
         // Never run two selection passes at once.
         .enabled(model.canAutoSelect)
         .stateEffect(true)
-        .height(BUTTON_COMPACT_HEIGHT)
-        .borderRadius(BUTTON_COMPACT_RADIUS)
-        .padding(COMPACT_INSETS)
-        .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
+        .height(BUTTON_PRIMARY_HEIGHT)
+        .borderRadius(BUTTON_PRIMARY_RADIUS)
+        .padding(HERO_ACTION_INSETS)
+        .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .accessibilityText(model.autoSelectAccessibility)
         .onClick(() => this.onSmartSelect())
@@ -696,11 +694,13 @@ export struct ProxyTabView {
         Button({ type: ButtonType.Normal, stateEffect: true }) {
           Row({ space: 3 }) {
             SymbolGlyph($r('sys.symbol.stopwatch'))
-              .fontSize(BUTTON_COMPACT)
+              .fontSize(BUTTON_PRIMARY)
               .fontColor([ProxyUiColors.primary(this.darkMode)])
             Text(model.batchLabel)
-              .fontSize(BUTTON_COMPACT)
+              .fontSize(BUTTON_PRIMARY)
               .fontWeight(WEIGHT_MEDIUM)
+              .minFontSize(BADGE)
+              .maxFontSize(BUTTON_PRIMARY)
               .fontColor(ProxyUiColors.primary(this.darkMode))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -709,13 +709,13 @@ export struct ProxyTabView {
           .justifyContent(FlexAlign.Center)
         }
         .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-        .layoutWeight(7)
+        .layoutWeight(1)
         .enabled(model.canBatchTest)
         .stateEffect(true)
-        .height(BUTTON_COMPACT_HEIGHT)
-        .borderRadius(BUTTON_COMPACT_RADIUS)
-        .padding(COMPACT_INSETS)
-        .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
+        .height(BUTTON_PRIMARY_HEIGHT)
+        .borderRadius(BUTTON_PRIMARY_RADIUS)
+        .padding(HERO_ACTION_INSETS)
+        .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .accessibilityText(model.batchAccessibility)
         .onClick(() => this.onBatchTest())
@@ -864,86 +864,67 @@ export struct ProxyTabView {
   private autoScheduleModel(): AutoScheduleModel {
     const model: AutoScheduleModel = {
       statusText: autoScheduleStatusText(this.autoProbeIntervalSec,
-        this.autoSwitchCooldownSec, this.autoSwitchEnabled),
-      caption: autoSwitchCaption(this.autoSwitchEnabled)
+        this.autoSwitchCooldownSec, this.autoSwitchEnabled)
     };
     return model;
   }
 
   /**
-   * 自动优选巡检 — one collapsed status line; expands into the proactive
+   * 自动切换 — one collapsed status line; expands into the proactive
    * switch toggle + two preset chip rows. Every tap applies LIVE (heartbeat
    * re-arm only, zero kernel restart / zero disconnect).
    */
   @Builder
   autoScheduleCard(model: AutoScheduleModel) {
     Column({ space: 0 }) {
-      Row({ space: 8 }) {
-        Text('自动优选巡检')
+      Row({ space: SPACE_SM }) {
+        Text('自动切换')
           .fontSize(TITLE_SECTION)
           .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
           .maxLines(1)
-        Text(model.statusText)
+        Text(this.autoSwitchEnabled ? '每 ' + autoScheduleLongLabel(this.autoProbeIntervalSec) : '固定节点')
           .fontSize(CAPTION)
           .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
           .maxLines(1)
-          .textAlign(TextAlign.End)
           .layoutWeight(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Toggle({ type: ToggleType.Switch, isOn: this.autoSwitchEnabled })
+          .selectedColor(ProxyUiColors.primary(this.darkMode))
+          .accessibilityText('自动选优切换')
+          .onChange((on: boolean) => {
+            if (this.disposed || on === this.autoSwitchEnabled) { return; }
+            this.onAutoScheduleChange(this.autoProbeIntervalSec, this.autoSwitchCooldownSec, on);
+          })
         DropdownLabel({ isOpen: this.scheduleExpanded, closedLabel: '调整',
           ink: ProxyUiColors.primary(this.darkMode) })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+          .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
+          .onClick(() => {
+            if (this.disposed) { return; }
+            const epoch: number = this.lifecycleEpoch;
+            animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS,
+              curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+                if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
+                this.scheduleExpanded = !this.scheduleExpanded;
+              });
+          })
+          .accessibilityText('自动切换，' + model.statusText + (this.scheduleExpanded ? '，收起' : '，调整'))
       }
       .width('100%')
       .constraintSize({ minHeight: BUTTON_COMPACT_HEIGHT })
       .alignItems(VerticalAlign.Center)
-      // Press feedback lands on touch-down; the drawer flips on the same
-      // tap frame inside the 120 Hz animator.
-      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
-      .onClick(() => {
-        if (this.disposed) { return; }
-        const epoch: number = this.lifecycleEpoch;
-        animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS,
-          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-            if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
-            this.scheduleExpanded = !this.scheduleExpanded;
-          });
-      })
-      .accessibilityText('自动优选巡检，' + model.statusText
-        + (this.scheduleExpanded ? '，已展开' : '，点按调整'))
 
       if (this.scheduleExpanded) {
-        Column({ space: 8 }) {
-          ToggleRow({
-            label: '自动切换',
-            isOn: this.autoSwitchEnabled,
-            onToggle: (on: boolean) => {
-              if (on === this.autoSwitchEnabled) {
-                return;
-              }
-              this.onAutoScheduleChange(this.autoProbeIntervalSec,
-                this.autoSwitchCooldownSec, on);
-            }
-          })
-
-          // Reassurance caption: OFF = strict fixed node/IP (no proactive
-          // upgrade, no failover jump); ON = automatic preferred switching.
-          Text(model.caption)
-            .fontSize(CAPTION)
-            .fontWeight(WEIGHT_REGULAR)
-            .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-            .maxLines(2)
-            .width('100%')
-            .accessibilityText(model.caption)
-
+        Column({ space: SPACE_SM }) {
           Column({ space: 5 }) {
             Text('自动测速间隔')
               .fontSize(TITLE_ROW)
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(ProxyUiColors.textSecondary(this.darkMode))
               .width('100%')
-            Row({ space: 6 }) {
+            Row({ space: SPACE_XS }) {
               ForEach(PROBE_INTERVAL_PRESETS, (seconds: number) => {
                 this.probePresetChip(seconds, autoSchedulePresetLabel(seconds))
               }, (seconds: number) => 'p_' + seconds.toString()
@@ -960,7 +941,7 @@ export struct ProxyTabView {
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(ProxyUiColors.textSecondary(this.darkMode))
               .width('100%')
-            Row({ space: 6 }) {
+            Row({ space: SPACE_XS }) {
               ForEach(SWITCH_COOLDOWN_PRESETS, (seconds: number) => {
                 this.cooldownPresetChip(seconds, autoSchedulePresetLabel(seconds))
               }, (seconds: number) => 'c_' + seconds.toString()
@@ -983,6 +964,7 @@ export struct ProxyTabView {
     .backgroundColor(ProxyUiColors.card(this.darkMode))
     .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
     .borderRadius(CARD_RADIUS)
+    .clip(true)
   }
 
   build() {
@@ -1017,7 +999,7 @@ export struct ProxyTabView {
             onRunOnceNow: () => this.onAutomationRunOnce()
           })
 
-          // 自动优选巡检 sits between network automation and the node list:
+          // 自动切换 sits between network automation and the node list:
           // collapsed to one line by default, live-tuning when expanded.
           this.autoScheduleCard(this.autoScheduleModel())
 
