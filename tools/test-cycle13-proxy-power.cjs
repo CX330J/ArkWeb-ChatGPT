@@ -1,0 +1,30 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const root = path.resolve(__dirname, '..');
+const manager = fs.readFileSync(path.join(root, 'entry/src/main/ets/proxy/core/ProxyManager.ets'), 'utf8');
+const hub = fs.readFileSync(path.join(root, 'entry/src/main/ets/ui/hub/ControlHubSheet.ets'), 'utf8');
+const proxyTab = fs.readFileSync(path.join(root, 'entry/src/main/ets/ui/proxy/ProxyTabView.ets'), 'utf8');
+
+assert.match(manager, /ensureStandbyProbeKernelReady\(\): Promise<boolean> \{\s*if \(this\.shutDown \|\| !this\.appForeground \|\| this\.poolTasksStopped\)/);
+assert.match(manager, /if \(!foreground\) \{\s*this\.stopStandbyProbeKernel\(\)/);
+assert.match(manager, /backgroundFloorMs: number = 15000/);
+assert.match(manager, /effectiveDelayMs: number = this\.appForeground \? delayMs : Math\.max\(backgroundFloorMs, delayMs\)/);
+assert.match(manager, /this\.shutDown \|\| this\.poolTasksStopped \|\| generation !== this\.lifecycleGeneration[\s\S]{0,100}this\.state !== ProxyRuntimeState\.RUNNING/);
+assert.match(manager, /schedulePostBootPoolReplenish\(this\.lifecycleGeneration\)/);
+assert.match(manager, /stickyTick\(\)\.then\(\(\): void => \{[\s\S]{0,200}this\.state !== ProxyRuntimeState\.RUNNING[\s\S]{0,100}this\.stopStickyHeartbeat\(\)/);
+assert.match(manager, /if \(this\.shutDown \|\| this\.poolTasksStopped \|\| this\.state !== ProxyRuntimeState\.RUNNING\) \{\s*this\.stopStickyHeartbeat\(\)/);
+assert.match(manager, /if \(!this\.appForeground\) \{ this\.persistValidatedPool\(\); return; \}/);
+assert.match(manager, /this\.shutDown \|\| this\.poolTasksStopped \|\| !this\.appForeground \|\| generation !== this\.lifecycleGeneration/);
+assert.match(hub, /if \(!this\.visitedAccounts\) \{ this\.visitedAccounts = true; \}/);
+assert.match(hub, /if \(!this\.visitedProxy\) \{ this\.visitedProxy = true; \}/);
+assert.match(hub, /if \(!this\.visitedAdvanced\) \{ this\.visitedAdvanced = true; \}/);
+assert.match(hub, /private setUpdateDrawerOpen\(open: boolean\): void \{\s*if \(this\.updateDrawerOpen !== open\)/);
+assert.doesNotMatch(hub, /this\.updateDrawerOpen = (?:true|false);/);
+assert.ok(proxyTab.includes('export struct ProxyTabView'));
+assert.doesNotMatch(proxyTab, /export function (?:modeLabel|heroModeColor|heroModePillBackground)\(/);
+
+console.log('Cycle 13 proxy power/hub invariants passed.');

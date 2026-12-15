@@ -3080,7 +3080,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * `verifiedExitReady` stays false, so the UI honestly shows 直连 / 未开启.
    */
   async ensureStandbyProbeKernelReady(): Promise<boolean> {
-    if (this.shutDown) {
+    if (this.shutDown || !this.appForeground || this.poolTasksStopped) {
       return false;
     }
     if (this.state === ProxyRuntimeState.RUNNING) {
@@ -6374,13 +6374,21 @@ export class ProxyManagerImpl implements IProxyManager {
    * for a kernel that no longer exists.
    */
   private schedulePostBootPoolReplenish(generation: number): void {
+    if (this.shutDown || this.poolTasksStopped || generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING) {
+      return;
+    }
     if (this.mode !== ProxyMode.CHAINED) {
+      return;
+    }
+    if (!this.appForeground) {
+      this.clearPostBootPoolReplenish();
       return;
     }
     this.clearPostBootPoolReplenish();
     this.postBootReplenishTimerId = setTimeout((): void => {
       this.postBootReplenishTimerId = -1;
-      if (generation !== this.lifecycleGeneration ||
+      if (this.shutDown || this.poolTasksStopped || generation !== this.lifecycleGeneration ||
         this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.CHAINED) {
         return;
       }
@@ -6409,7 +6417,8 @@ export class ProxyManagerImpl implements IProxyManager {
    * headroom for the missing nodes, and stops at the alive floor or exhaustion.
    */
   private schedulePostBootSilentWarmup(generation: number): void {
-    if (!this.autoSilentScreenEnabled) {
+    if (this.shutDown || this.poolTasksStopped || generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING || !this.autoSilentScreenEnabled) {
       return;
     }
     if (this.mode !== ProxyMode.CHAINED && this.mode !== ProxyMode.STANDARD) {
@@ -6428,14 +6437,18 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Arm the next staggered warm-up pass (generation/state guarded). */
   private armPostBootSilentWarmup(generation: number, delayMs: number): void {
+    if (this.shutDown || this.poolTasksStopped || generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING) { return; }
+    const backgroundFloorMs: number = 15000;
+    const effectiveDelayMs: number = this.appForeground ? delayMs : Math.max(backgroundFloorMs, delayMs);
     this.postBootWarmupTimerId = setTimeout((): void => {
       this.postBootWarmupTimerId = -1;
-      if (generation !== this.lifecycleGeneration ||
+      if (this.shutDown || this.poolTasksStopped || generation !== this.lifecycleGeneration ||
         this.state !== ProxyRuntimeState.RUNNING) {
         return;
       }
       this.maybeRunSilentPoolScreen('post-boot').then((probes: number): void => {
-        if (!this.autoSilentScreenEnabled || generation !== this.lifecycleGeneration ||
+        if (this.shutDown || this.poolTasksStopped || !this.autoSilentScreenEnabled || generation !== this.lifecycleGeneration ||
           this.state !== ProxyRuntimeState.RUNNING) {
           return;
         }
@@ -6452,7 +6465,7 @@ export class ProxyManagerImpl implements IProxyManager {
       }).catch((err: Object): void => {
         this.logWarn('post-boot silent warm-up failed: ' + this.errText(err));
       });
-    }, delayMs);
+    }, effectiveDelayMs);
   }
 
   /** Cancel a pending staggered warm-up (disable / restart / teardown). */
@@ -7635,6 +7648,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Arm (or re-arm) the single pending heartbeat timeout. */
   private scheduleStickyHeartbeat(delayMs: number): void {
+    if (this.shutDown || this.poolTasksStopped || !this.stickyHeartbeatActive) { return; }
     if (this.stickyTimerId !== -1) {
       clearTimeout(this.stickyTimerId);
       this.stickyTimerId = -1;
@@ -7654,17 +7668,33 @@ export class ProxyManagerImpl implements IProxyManager {
    * as soon as the active recovers).
    */
   private runStickyHeartbeatCycle(): void {
+    if (this.shutDown || this.poolTasksStopped || this.state !== ProxyRuntimeState.RUNNING) {
+      this.stopStickyHeartbeat();
+      return;
+    }
     const generation: number = this.stickyHeartbeatGeneration;
     this.stickyTick().then((): void => {
-      if (generation === this.stickyHeartbeatGeneration) { this.rescheduleStickyHeartbeat(); }
+      if (generation === this.stickyHeartbeatGeneration) {
+        if (this.shutDown || this.poolTasksStopped || this.state !== ProxyRuntimeState.RUNNING) {
+          this.stopStickyHeartbeat();
+        } else { this.rescheduleStickyHeartbeat(); }
+      }
     }).catch((err: Object): void => {
       this.logWarn('sticky heartbeat failed: ' + this.errText(err));
-      if (generation === this.stickyHeartbeatGeneration) { this.rescheduleStickyHeartbeat(); }
+      if (generation === this.stickyHeartbeatGeneration) {
+        if (this.shutDown || this.poolTasksStopped || this.state !== ProxyRuntimeState.RUNNING) {
+          this.stopStickyHeartbeat();
+        } else { this.rescheduleStickyHeartbeat(); }
+      }
     });
   }
 
   /** Pure scheduling seam (unit-tested via computeStickyRescheduleDelayMs). */
   private rescheduleStickyHeartbeat(): void {
+    if (this.shutDown || this.poolTasksStopped) {
+      this.stopStickyHeartbeat();
+      return;
+    }
     if (!this.stickyHeartbeatActive) {
       return;
     }
@@ -7676,7 +7706,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Start the adaptive heartbeat (idempotent). */
   private startStickyHeartbeat(): void {
-    if (this.shutDown || this.stickyHeartbeatActive) {
+    if (this.shutDown || this.poolTasksStopped || this.stickyHeartbeatActive) {
       return;
     }
     this.stickyHeartbeatActive = true;
@@ -7715,7 +7745,20 @@ export class ProxyManagerImpl implements IProxyManager {
       return;
     }
     this.appForeground = foreground;
-    if (!foreground) { this.persistValidatedPool(); }
+    if (!foreground) {
+      this.stopStandbyProbeKernel();
+      this.persistValidatedPool();
+      this.clearPostBootPoolReplenish();
+      if (this.postBootWarmupTimerId !== -1) {
+        clearTimeout(this.postBootWarmupTimerId);
+        this.postBootWarmupTimerId = -1;
+        if (this.state === ProxyRuntimeState.RUNNING && !this.poolTasksStopped && !this.shutDown) {
+          this.armPostBootSilentWarmup(this.lifecycleGeneration, 15000);
+        }
+      }
+    } else if (this.state === ProxyRuntimeState.RUNNING && !this.shutDown && !this.poolTasksStopped) {
+      this.schedulePostBootPoolReplenish(this.lifecycleGeneration);
+    }
     if (!this.stickyHeartbeatActive) {
       return;
     }
@@ -8100,7 +8143,8 @@ export class ProxyManagerImpl implements IProxyManager {
    * heartbeat never awaits network fetches or a kernel reload.
    */
   private maybeStartTimedPoolRefresh(generation: number): void {
-    if (this.state !== ProxyRuntimeState.RUNNING || this.timedRefreshRunning ||
+    if (this.shutDown || this.poolTasksStopped || !this.appForeground || generation !== this.lifecycleGeneration ||
+      this.state !== ProxyRuntimeState.RUNNING || this.timedRefreshRunning ||
       this.subs === null || this.busy || this.autoSelecting || this.replenishingPool) {
       return;
     }
@@ -8414,7 +8458,9 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private scheduleValidatedPoolSave(): void {
-    if (this.poolTasksStopped || this.poolPersistTimer >= 0) { return; }
+    if (this.poolTasksStopped) { return; }
+    if (!this.appForeground) { this.persistValidatedPool(); return; }
+    if (this.poolPersistTimer >= 0) { return; }
     this.poolPersistTimer = setTimeout((): void => {
       this.poolPersistTimer = -1;
       this.persistValidatedPool();

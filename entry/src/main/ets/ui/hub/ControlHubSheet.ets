@@ -341,12 +341,16 @@ export struct ControlHubSheet {
 
   private markTabVisited(tab: HubTab): void {
     if (tab === HubTab.ACCOUNTS) {
-      this.visitedAccounts = true;
+      if (!this.visitedAccounts) { this.visitedAccounts = true; }
     } else if (tab === HubTab.PROXY) {
-      this.visitedProxy = true;
+      if (!this.visitedProxy) { this.visitedProxy = true; }
     } else {
-      this.visitedAdvanced = true;
+      if (!this.visitedAdvanced) { this.visitedAdvanced = true; }
     }
+  }
+
+  private setUpdateDrawerOpen(open: boolean): void {
+    if (this.updateDrawerOpen !== open) { this.updateDrawerOpen = open; }
   }
 
   private palette(): Palette {
@@ -607,7 +611,7 @@ export struct ControlHubSheet {
     .alignItems(VerticalAlign.Center)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onClick(() => {
-      this.updateDrawerOpen = true;
+      this.setUpdateDrawerOpen(true);
     })
     .accessibilityText('发现新版本 ' + tagName + '，点击查看更新内容')
   }
@@ -645,7 +649,7 @@ export struct ControlHubSheet {
           this.onCheckAppUpdate();
         } else if (action === UpdateAction.DISMISS) {
           this.onDismissAppUpdate(this.updateTagName());
-          this.updateDrawerOpen = false;
+          this.setUpdateDrawerOpen(false);
         } else if (action === UpdateAction.DOWNLOAD) {
           this.onOpenUpdateUrl(this.updateDownloadTarget());
         } else if (action === UpdateAction.OPEN_GITHUB) {
@@ -674,7 +678,7 @@ export struct ControlHubSheet {
           .padding({ left: SPACE_SM, right: SPACE_XS, top: 2, bottom: 2 })
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
-            this.updateDrawerOpen = false;
+            this.setUpdateDrawerOpen(false);
           })
           .accessibilityText('收起更新面板')
       }
@@ -998,7 +1002,7 @@ export struct ControlHubSheet {
         .margin({ right: SPACE_XS })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .onClick(() => {
-          this.updateDrawerOpen = !this.updateDrawerOpen;
+          this.setUpdateDrawerOpen(!this.updateDrawerOpen);
         })
         .accessibilityText(shouldShowUpdateBadge(this.updateState)
           ? '有新版本 ' + this.updateTagName() + '，查看更新'

@@ -75,20 +75,6 @@ import { APP_FOREGROUND_KEY } from '../../core/notifications/NotificationModels'
 const DRAWER_ANIM_MS: number = 180;
 
 /**
- * Human label for a proxy mode. CHAINED must always read `链式出口` — the
- * hero card must never degrade to `直连` while a chain is active.
- */
-export function modeLabel(mode: ProxyMode): string {
-  if (mode === ProxyMode.STANDARD) {
-    return '普通';
-  }
-  if (mode === ProxyMode.CHAINED) {
-    return '链式出口';
-  }
-  return '直连';
-}
-
-/**
  * Hero-card mode pill label — state-aware dual-mode parity with the Control
  * Hub status line:
  *   RUNNING + CHAINED  → `链式 · <landingName>` (amber) or `链式代理`
@@ -129,35 +115,6 @@ export function heroModeLabel(mode: ProxyMode, state: ProxyRuntimeState,
     return '普通代理';
   }
   return '直连';
-}
-
-/** True when the hero pill must render with the chained amber treatment. */
-function heroModeIsChained(mode: ProxyMode, isChainedMode: boolean): boolean {
-  return isChainedMode || mode === ProxyMode.CHAINED;
-}
-
-/** Hero mode pill ink: chained amber, standard blue, direct neutral. */
-export function heroModeColor(mode: ProxyMode, state: ProxyRuntimeState,
-  isChainedMode: boolean, dark: boolean): string {
-  if (heroModeIsChained(mode, isChainedMode)) {
-    return ProxyUiColors.warn(dark);
-  }
-  if (mode === ProxyMode.STANDARD) {
-    return ProxyUiColors.primary(dark);
-  }
-  return ProxyUiColors.textTertiary(dark);
-}
-
-/** Hero mode pill background: amber-soft, blue-soft or neutral chip rest. */
-export function heroModePillBackground(mode: ProxyMode, state: ProxyRuntimeState,
-  isChainedMode: boolean, dark: boolean): string {
-  if (heroModeIsChained(mode, isChainedMode)) {
-    return ProxyUiColors.warnSoft(dark);
-  }
-  if (mode === ProxyMode.STANDARD) {
-    return ProxyUiColors.primarySoft(dark);
-  }
-  return ProxyUiColors.chipRest(dark);
 }
 
 /** Runtime snapshot to hero status dot color (green only on verified exit). */
