@@ -449,18 +449,18 @@ export function pillRouteSummary(state: ProxyRuntimeState, mode: ProxyMode, acti
  * - STARTING / unverified RUNNING → amber   (启动/切网/验证中)
  * - RUNNING + CHAINED (verified)  → cyan    (链式两跳代理)
  * - RUNNING + STANDARD (verified) → green   (普通代理已连接)
- * - RUNNING + DIRECT / IDLE       → slate   (直连 — never green)
+ * - RUNNING + DIRECT / IDLE       → clear   (direct)
  */
 export function pillRingColor(state: ProxyRuntimeState, mode: ProxyMode,
   verifiedExitReady: boolean = true, networkTransitionPending: boolean = false): string {
   if (state === ProxyRuntimeState.ERROR) {
     return '#EF4444';
   }
-  if (state === ProxyRuntimeState.STARTING) {
+  if (networkTransitionPending || state === ProxyRuntimeState.STARTING || state === ProxyRuntimeState.STOPPING) {
     return '#F59E0B';
   }
   if (state === ProxyRuntimeState.RUNNING) {
-    if (mode !== ProxyMode.DIRECT && (networkTransitionPending || !verifiedExitReady)) {
+    if (mode !== ProxyMode.DIRECT && !verifiedExitReady) {
       return '#F59E0B';
     }
     if (mode === ProxyMode.CHAINED) {
@@ -469,9 +469,8 @@ export function pillRingColor(state: ProxyRuntimeState, mode: ProxyMode,
     if (mode === ProxyMode.STANDARD) {
       return '#22C55E';
     }
-    return '#64748B';
   }
-  return '#64748B';
+  return '#00000000';
 }
 
 @Component
@@ -1063,22 +1062,7 @@ export struct EdgeControlPill {
     .padding(this.capsulePadding())
     .alignItems(VerticalAlign.Center)
     .borderRadius(this.capsuleRadius())
-    .backgroundColor(this.pillSurfaceColor())
-    .border({
-      width: this.dragging ? 1 : this.dockSide === PILL_SIDE_LEFT
-        ? { left: 0, top: 1, bottom: 1, right: 1 }
-        : { left: 1, top: 1, bottom: 1, right: 0 },
-      color: this.palette().border
-    })
-    .shadow({
-      radius: 8,
-      color: this.isDark ? '#66000000' : '#1F000000',
-      offsetX: this.dockSide === PILL_SIDE_LEFT ? 2 : -2,
-      offsetY: 2
-    })
-    // NOTE: no `.clip(true)` — clipping the capsule also clipped its drop
-    // shadow, leaving a harsh square halo on the page background.
-    // Dock to the persisted edge; the live drag offset rides on translate.
+    .backgroundColor(this.expanded ? this.pillSurfaceColor() : Color.Transparent)
     .position(this.dockPosition())
     .markAnchor(this.dockAnchor())
     .translate({ x: this.dragDxVp, y: 0 })

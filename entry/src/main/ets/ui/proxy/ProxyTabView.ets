@@ -88,25 +88,7 @@ import {
 } from '../../core/performance/FrameRateHelper';
 import { APP_FOREGROUND_KEY } from '../../core/notifications/NotificationModels';
 
-/**
- * Hero-card mode pill label — state-aware dual-mode parity with the Control
- * Hub status line:
- *   RUNNING + CHAINED  → `链式 · <landingName>` (amber) or `链式代理`
- *   RUNNING + STANDARD → `普通 · Clash`         (blue)
- *   RUNNING + DIRECT   → `直连`                 (neutral)
- *   not RUNNING + chained configured → `链式待启` (calm amber — NEVER 直连)
- *   not RUNNING + STANDARD           → `普通代理`
- *   not RUNNING + DIRECT             → `直连`
- *
- * `landingName` is the user's configured `landing.name` with the legacy
- * `落地出口` filler already stripped (a blank name resolves to the landing
- * server IP upstream), so the pill reads `链式 · 203.0.113.7` or
- * `链式 · Webshare` and never the noisy `落地出口` prefix.
- *
- * `isChainedMode` mirrors the hub's `chainedConfigured` (mode CHAINED or a
- * saved chain config), so an idle app with a configured chain can never show
- * a contradictory `直连` badge next to the hub's `未开启 · 链式出口`.
- */
+// Show the active route, without a second badge for a saved, inactive chain.
 export function heroModeLabel(mode: ProxyMode, state: ProxyRuntimeState,
   isChainedMode: boolean, landingName?: string): string {
   if (state === ProxyRuntimeState.RUNNING) {
@@ -123,7 +105,7 @@ export function heroModeLabel(mode: ProxyMode, state: ProxyRuntimeState,
     return '直连';
   }
   if (isChainedMode || mode === ProxyMode.CHAINED) {
-    return '链式待启';
+    return '';
   }
   if (mode === ProxyMode.STANDARD) {
     return '普通代理';
@@ -574,7 +556,7 @@ export struct ProxyTabView {
       progressText: busy ? this.progressStatusText() : '',
       showIdleSummary: !busy && this.batchTestStatusText.length > 0,
       rootAccessibility: '代理主控卡片' + (idleDirect ? '' : '，状态' + statusText)
-        + '，模式' + modeText
+        + (modeText.length > 0 ? '，模式' + modeText : '')
     };
     return model;
   }
@@ -582,29 +564,31 @@ export struct ProxyTabView {
   @Builder
   heroCard(model: HeroCardModel) {
     Column({ space: 6 }) {
-      // Status line: status pill + mode pill
-      Row({ space: 8 }) {
-        if (model.showStatusPill) {
-          StatusPill({
-            text: model.statusText,
-            dotColor: model.statusDotColor,
-            solid: model.statusSolid
-          })
+      if (model.showStatusPill || model.modeText.length > 0) {
+        Row({ space: 8 }) {
+          if (model.showStatusPill) {
+            StatusPill({
+              text: model.statusText,
+              dotColor: model.statusDotColor,
+              solid: model.statusSolid
+            })
+          }
+          if (model.modeText.length > 0) {
+            Text(model.modeText)
+              .layoutWeight(1)
+              .textAlign(TextAlign.End)
+              .fontSize(BADGE)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+              .borderRadius(8)
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
         }
-        Text(model.modeText)
-          .layoutWeight(1)
-          .textAlign(TextAlign.End)
-          .fontSize(BADGE)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-          .borderRadius(8)
-          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
       }
-      .width('100%')
-      // Status pill (dot + label) and the mode badge share one center line.
-      .alignItems(VerticalAlign.Center)
 
       // Active exit node (CHAINED never renders a 直连 fallback). Display-only
       // strip: the CN ROM paints a raw 🇹🇼 pair as a blank gap, so composite

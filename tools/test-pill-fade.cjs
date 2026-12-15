@@ -9,6 +9,30 @@ const read = file => fs.readFileSync(path.join(__dirname, '../entry/src/main/ets
 const policy = read('core/storage/PillFadeSettings');
 const shell = read('ui/shell/EdgeControlPill');
 const card = read('ui/hub/PillFadeCard');
+
+const ringScript = shell.match(/export function pillRingColor\([^]*?\n}/)[0].replace('export ', '');
+const runRing = Function('ProxyRuntimeState', 'ProxyMode', ts.transpileModule(ringScript +
+  '\nreturn pillRingColor;', {compilerOptions:{target:ts.ScriptTarget.ES2021}}).outputText)(
+  { IDLE:'idle', RUNNING:'running', STARTING:'starting', STOPPING:'stopping', ERROR:'error' },
+  { DIRECT:'direct', STANDARD:'standard', CHAINED:'chained' });
+assert.equal(runRing('idle','direct'), '#00000000');
+assert.equal(runRing('running','direct'), '#00000000');
+assert.equal(runRing('idle','direct',false,true), '#F59E0B');
+assert.equal(runRing('running','chained',false), '#F59E0B');
+assert.equal(runRing('running','standard',true), '#22C55E');
+assert.notEqual(runRing('running','chained',true), '#00000000');
+assert.equal(runRing('error','direct'), '#EF4444');
+assert.doesNotMatch(shell, /\.shadow\(/);
+assert.doesNotMatch(read('ui/proxy/ProxyTabView'), /链式待启/);
+if (shell.includes('private badgeCircle(')) {
+  assert.match(shell, /\.backgroundColor\(this\.expanded \? this\.pillSurfaceColor\(\) : Color\.Transparent\)/);
+  const surface = shell.slice(shell.indexOf('.width(this.capsuleWidthVp())'));
+  assert.doesNotMatch(surface.slice(0,surface.indexOf('.position(this.dockPosition())')), /\.border\(/);
+} else {
+  assert.match(shell, /sys\.symbol\.gearshape[\s\S]*?\.fontColor\(\[Color\.White\]\)[\s\S]*?\.backgroundColor\(this\.palette\(\)\.accentSolid\)/);
+  assert.match(shell, /\.width\(BUBBLE_SIZE_VP\)\.height\(BUBBLE_SIZE_VP\).padding\(0\)\s*\.backgroundColor\(Color\.Transparent\)/);
+}
+
 const extract = (source, names) => names.map(name => {
   const start = source.search(new RegExp('^  private (?:async )?' + name + '\\(', 'm'));
   assert.ok(start >= 0, name);
