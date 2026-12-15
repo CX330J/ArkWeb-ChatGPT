@@ -131,9 +131,8 @@ async function live() {
     m.evaluateAndApply = async env => { keys.push(env.networkKey); return { action: 'keep' }; };
     wifi(3, 'previous');
     callbacks.netAvailable({});
-    flush();
     assert.deepEqual(keys, []);
-    assert.equal(timers.get(watcher.pendingTimer).delay, 180);
+    assert.equal(timers.get(watcher.pendingTimer).delay, 500);
     wifi(3, 'new');
     await settle(m);
     assert.deepEqual(keys, ['wifi:new']);

@@ -70,7 +70,7 @@ const OFFLINE_DEBOUNCE_MS: number = 1200;
 /** Delay before retrying an unreadable Wi-Fi SSID (once per transition). */
 const SSID_RETRY_MS: number = 600;
 /** Short second read for a stale SSID reported during bearer replacement. */
-const WIFI_SETTLE_RECHECK_MS: number = 180;
+const WIFI_SETTLE_RECHECK_MS: number = 500;
 
 interface BearerProbe {
   transport: NetworkTransportType;
@@ -84,6 +84,7 @@ export class NetworkWatcher {
   private static wifiRegistered: boolean = false;
   private static listener: NetworkEnvironmentListener | null = null;
   private static pendingTimer: number = -1;
+  private static confirmingWifiId: number = 0;
   // Compatibility alias for diagnostics/tests that used the old timer name;
   // both fields always reference the same single timer, never two timers.
   private static debounceTimer: number = 0;
@@ -240,6 +241,11 @@ export class NetworkWatcher {
    */
   static refreshNow(): void {
     if (!NetworkWatcher.started || NetworkWatcher.evaluating) { return; }
+    // A foreground refresh must not skip the identity check on a new handle.
+    if (NetworkWatcher.reusedWifiHandle(NetworkWatcher.queryCurrentEnvironment()) > 0) {
+      NetworkWatcher.handleSystemEvent();
+      return;
+    }
     NetworkWatcher.cancelPending();
     NetworkWatcher.evaluateAndNotify(true, false);
   }
@@ -254,6 +260,14 @@ export class NetworkWatcher {
     } catch (err) {
       return 0;
     }
+  }
+
+  /** Wi-Fi metadata can still describe the previous network after netAvailable. */
+  private static reusedWifiHandle(env: NetworkEnvironmentSnapshot): number {
+    if (env.transport !== NetworkTransportType.WIFI || isUnknownWifiSsid(env.ssid) ||
+      env.networkKey !== NetworkWatcher.lastWifiKey) { return 0; }
+    const id: number = NetworkWatcher.currentNetId();
+    return id > 0 && id !== NetworkWatcher.lastNetId ? id : 0;
   }
 
   private static handleSystemEvent(forceBarrier: boolean = false, wifiSignal: boolean = false): void {
@@ -278,6 +292,21 @@ export class NetworkWatcher {
     }
     // The synchronous barrier can stop, restart or force-refresh the watcher.
     if (!NetworkWatcher.started || generation !== NetworkWatcher.pendingGeneration) { return; }
+    const replacement: number = NetworkWatcher.reusedWifiHandle(env);
+    if (replacement > 0) {
+      // One deadline per handle. Duplicate metadata neither shortens nor
+      // extends it. A different handle must undergo its own confirmation.
+      if (replacement !== NetworkWatcher.confirmingWifiId || NetworkWatcher.pendingTimer < 0) {
+        NetworkWatcher.cancelPending();
+        NetworkWatcher.confirmingWifiId = replacement;
+        NetworkWatcher.burstAt = Date.now();
+        NetworkWatcher.armTimer(WIFI_SETTLE_RECHECK_MS, true);
+      }
+      return;
+    }
+    if (NetworkWatcher.confirmingWifiId > 0) {
+      NetworkWatcher.cancelPending();
+    }
     // A Wi-Fi callback storm must not continually replace the final read.
     if (NetworkWatcher.retryPending && env.transport === NetworkTransportType.WIFI) { return; }
     if (staleWifi) { NetworkWatcher.wifiRecheckPending = true; }
@@ -333,12 +362,19 @@ export class NetworkWatcher {
       NetworkWatcher.pendingTimer = -1;
       NetworkWatcher.debounceTimer = 0;
       NetworkWatcher.retryPending = false;
+      const confirming: number = NetworkWatcher.confirmingWifiId;
+      NetworkWatcher.confirmingWifiId = 0;
+      if (confirming > 0 && confirming !== NetworkWatcher.currentNetId()) {
+        NetworkWatcher.handleSystemEvent();
+        return;
+      }
       NetworkWatcher.evaluateAndNotify(false, retry);
     }, delay);
     NetworkWatcher.debounceTimer = NetworkWatcher.pendingTimer;
   }
 
   private static cancelPending(): void {
+    NetworkWatcher.confirmingWifiId = 0;
     NetworkWatcher.pendingGeneration++;
     if (NetworkWatcher.debounceTimer !== 0) { clearTimeout(NetworkWatcher.debounceTimer); }
     NetworkWatcher.pendingTimer = -1;
