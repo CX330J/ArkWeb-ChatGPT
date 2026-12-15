@@ -462,6 +462,21 @@ export class NodeExplorerDataSource implements IDataSource {
   }
 }
 
+export function nodePoolSummary(nodes: Array<ProxyNode>, names: Array<string>, chained: boolean): string {
+  const members: Set<string> = new Set<string>();
+  if (chained) {
+    for (const name of names) { members.add(name); }
+  }
+  let available: number = 0;
+  for (const node of nodes) {
+    if (Number.isFinite(node.delayMs) && node.delayMs > 0 && (members.size === 0 || members.has(node.name))) {
+      available++;
+    }
+  }
+  if (members.size > 0) { return '池内 ' + members.size + ' · 可用 ' + available; }
+  return available > 0 ? '已测可用 ' + available : '暂无可用测速结果';
+}
+
 @Component
 export struct NodeExplorerView {
   // ---- data ---------------------------------------------------------------
@@ -506,6 +521,10 @@ export struct NodeExplorerView {
   @State private expanded: boolean = false;
   @State @Watch('onFilterChanged') availableOnly: boolean = false;
   /** Row count after filtering, mirrored from the data source for the empty state. */
+  private summaryNodes: Array<ProxyNode> | null = null;
+  private summaryMembers: Array<string> | null = null;
+  private summaryChained: boolean = false;
+  private summaryValue: string = '';
   @State resultCount: number = 0;
   /** Number of primary rows currently rendered (grows by NODE_PAGE_STEP). */
   @State visibleCount: number = NODE_PAGE_INITIAL;
@@ -1050,6 +1069,21 @@ export struct NodeExplorerView {
     return this.pendingActiveName.length > 0 && node === this.pendingActiveName;
   }
 
+  // The standby kernel drops its live membership on idle teardown. Keep
+  // displaying valid measurements without granting cached nodes live status.
+  private poolSummary(): string {
+    const nodes: Array<ProxyNode> = this.nodes;
+    const members: Array<string> = this.chainedEligibleNames;
+    const chained: boolean = this.isChainedMode;
+    if (this.summaryNodes !== nodes || this.summaryMembers !== members || this.summaryChained !== chained) {
+      this.summaryNodes = nodes;
+      this.summaryMembers = members;
+      this.summaryChained = chained;
+      this.summaryValue = nodePoolSummary(nodes, members, chained);
+    }
+    return this.summaryValue;
+  }
+
   /** True when the chained-pool badges are meaningful for this snapshot. */
   private showPoolBadges(): boolean {
     return this.isChainedMode && this.chainedEligibleNames.length > 0;
@@ -1447,9 +1481,7 @@ export struct NodeExplorerView {
           .borderRadius(8)
           .padding({ left: 7, right: 7, top: 2, bottom: 2 })
           .maxLines(1)
-        Text(this.isChainedMode && this.chainedEligibleNames.length > 0
-          ? '池内 ' + this.chainedEligibleNames.length.toString()
-          : '筛选后 ' + this.resultCount.toString())
+        Text(this.poolSummary())
           .fontSize(CAPTION)
           .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textTertiary(this.darkMode))
@@ -1490,9 +1522,7 @@ export struct NodeExplorerView {
         .width('100%')
 
       Row({ space: 8 }) {
-        Text(this.isChainedMode
-          ? '池内 ' + this.chainedEligibleNames.length.toString() + ' · 按延迟排序'
-          : '按延迟排序')
+        Text('筛选后 ' + this.resultCount.toString())
           .fontSize(TITLE_ROW)
           .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))

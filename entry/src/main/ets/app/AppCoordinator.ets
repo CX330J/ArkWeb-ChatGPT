@@ -145,7 +145,6 @@ import {
   proxyTransitionFailed
 } from './ProxyLifecycleQueue';
 import {
-  AUTO_SCREEN_TARGET_ALIVE,
   buildNodeLookupIndexes,
   DIRECT_PREWARM_BATCH_GAP_MS,
   DIRECT_PREWARM_MAX_ROUNDS,
@@ -1319,6 +1318,7 @@ export class AppCoordinator {
   private directPrewarmGeneration: number = 0;
   /** True while the paced DIRECT pre-warm loop owns the probe kernel. */
   private directPrewarmRunning: boolean = false;
+  private directPrewarmQueued: boolean = false;
 
   private listeners: Array<(snap: AppUiSnapshot) => void> = [];
 
@@ -1931,6 +1931,7 @@ export class AppCoordinator {
 
   private handleProxySnapshot(snap: ProxySnapshot): void {
     const previousState: ProxyRuntimeState = this.proxySnapshot.state;
+    const wasChanging: boolean = this.proxySnapshot.networkTransitionPending === true;
     this.proxySnapshot = this.withActiveSubscription(snap);
     if (snap.state === ProxyRuntimeState.RUNNING &&
       previousState !== ProxyRuntimeState.RUNNING) {
@@ -1959,7 +1960,7 @@ export class AppCoordinator {
     // runtime has settled (short delay, latest state re-read at fire time).
     if (snap.state !== ProxyRuntimeState.IDLE) {
       this.cancelDirectPrewarm();
-    } else if (previousState !== ProxyRuntimeState.IDLE) {
+    } else if (previousState !== ProxyRuntimeState.IDLE || (wasChanging && !snap.networkTransitionPending)) {
       this.scheduleDirectPrewarm(DIRECT_PREWARM_TRANSITION_DELAY_MS);
     }
     this.syncProxyRequirementFromRuntime();
@@ -2415,6 +2416,12 @@ export class AppCoordinator {
     this.proxyManager.setAutoSelectScoreWeights(config.autoSelectWeights);
     this.proxyManager.setAutoSilentScreenEnabled(config.autoSilentScreen !== false,
       this.clampMinAliveThreshold(config.minAliveThreshold));
+    if (!this.initialized || this.disposed) { return; }
+    if (config.autoSilentScreen === false) {
+      this.cancelDirectPrewarm();
+    } else if (this.pageVisible && this.proxySnapshot.state === ProxyRuntimeState.IDLE) {
+      this.scheduleDirectPrewarm(120);
+    }
   }
 
   /** Recompute the gate projection from the live snapshot + policy. */
@@ -3990,7 +3997,7 @@ export class AppCoordinator {
    *
    * True only when the silent-screen toggle is ON, the runtime is genuinely
    * IDLE (never a STARTING/STOPPING/ERROR transition), a non-empty loaded
-   * pool exists, and fewer than AUTO_SCREEN_TARGET_ALIVE (12) nodes are
+   * pool exists, and fewer than the configured number of nodes are
    * CONFIRMED alive. The 10-node `MIN_ALIVE_AUTO_SCREEN_THRESHOLD` stays the
    * automatic-screening trigger; 12 is the DIRECT pre-warm's stop target
    * (inside the requested 10–15 usable-node band).
@@ -4001,7 +4008,7 @@ export class AppCoordinator {
       this.proxySnapshot.state,
       this.proxyManager.getLoadedNodes().length,
       this.proxyManager.getLiveAliveNodeCount(),
-      AUTO_SCREEN_TARGET_ALIVE);
+      this.clampMinAliveThreshold(this.filterConfig.minAliveThreshold));
   }
 
   /**
@@ -4014,20 +4021,24 @@ export class AppCoordinator {
     if (this.disposed || !this.initialized || !this.pageVisible) {
       return;
     }
-    if (this.directPrewarmTimerId !== -1 || this.directPrewarmRunning) {
+    if (this.directPrewarmRunning) {
+      this.directPrewarmQueued = true;
       return;
     }
+    if (this.directPrewarmTimerId !== -1) { return; }
     if (!this.shouldStartDirectPrewarm()) {
       return;
     }
     const generation: number = ++this.directPrewarmGeneration;
-    this.directPrewarmTimerId = setTimeout((): void => {
+    const timer: number = setTimeout((): void => {
+      if (generation !== this.directPrewarmGeneration || timer !== this.directPrewarmTimerId) { return; }
       this.directPrewarmTimerId = -1;
       this.runDirectStandbyPrewarm(generation).catch((err: Object): void => {
         CoreServices.logger.warn(TAG,
           'direct standby pre-warm failed: ' + this.errText(err));
       });
     }, delayMs);
+    this.directPrewarmTimerId = timer;
   }
 
   /**
@@ -4037,6 +4048,7 @@ export class AppCoordinator {
    * the 60 s standby idle timer own that teardown).
    */
   private cancelDirectPrewarm(): void {
+    this.directPrewarmQueued = false;
     this.directPrewarmGeneration++;
     if (this.directPrewarmTimerId !== -1) {
       clearTimeout(this.directPrewarmTimerId);
@@ -4050,7 +4062,7 @@ export class AppCoordinator {
    * Boots the probe-only mihomo kernel via `ensureStandbyProbeKernelReady()`
    * (ArkWeb is NEVER pointed at it — browsing stays 100% direct), then steps
    * gentle ≤2-probe silent batches every ~1.5 s until
-   * AUTO_SCREEN_TARGET_ALIVE (12) nodes are confirmed alive or the bounded
+   * the configured number of nodes are confirmed alive or the bounded
    * round budget is spent. Each batch re-projects `measuredDelays` and
    * publishes, so NodeExplorerView lights up live. Once the last batch
    * finishes, the 60 s standby idle timer tears the probe kernel down
@@ -4081,15 +4093,14 @@ export class AppCoordinator {
           return;
         }
         if (!shouldContinueDirectPrewarm(this.proxyManager.getLiveAliveNodeCount(),
-          AUTO_SCREEN_TARGET_ALIVE, round, DIRECT_PREWARM_MAX_ROUNDS)) {
+          this.clampMinAliveThreshold(this.filterConfig.minAliveThreshold), round, DIRECT_PREWARM_MAX_ROUNDS)) {
           break;
         }
         if (!this.shouldStartDirectPrewarm()) {
           break;
         }
         if (round > 0) {
-          // ~1.5 s between batches: the probe kernel and the live route are
-          // never hammered, and a user action has a full window to cancel.
+          // Yield between batches and re-read the target after the pause.
           await this.pauseProxyTransition(DIRECT_PREWARM_BATCH_GAP_MS);
           if (this.disposed || generation !== this.directPrewarmGeneration ||
             !this.pageVisible) {
@@ -4100,7 +4111,8 @@ export class AppCoordinator {
           }
         }
         const probes: number = await this.proxyManager.runDirectPrewarmBatch(
-          AUTO_SCREEN_TARGET_ALIVE);
+          this.clampMinAliveThreshold(this.filterConfig.minAliveThreshold));
+        if (this.disposed || generation !== this.directPrewarmGeneration || !this.pageVisible) { return; }
         probed += probes;
         // Live refresh: the manager already mirrored every sample into
         // `measuredDelays`; re-project and publish so the node rows repaint
@@ -4114,12 +4126,16 @@ export class AppCoordinator {
       }
     } finally {
       this.directPrewarmRunning = false;
+      if (this.directPrewarmQueued) {
+        this.directPrewarmQueued = false;
+        this.scheduleDirectPrewarm(DIRECT_PREWARM_BATCH_GAP_MS);
+      }
     }
     if (probed > 0) {
       CoreServices.logger.info(TAG, 'direct standby pre-warm: probed=' +
         probed.toString() + ' alive=' +
         this.proxyManager.getLiveAliveNodeCount().toString() + '/' +
-        AUTO_SCREEN_TARGET_ALIVE.toString());
+        this.clampMinAliveThreshold(this.filterConfig.minAliveThreshold).toString());
     }
   }
 
@@ -5000,18 +5016,26 @@ export class AppCoordinator {
    * 保存偏好. The kernel is untouched (zero disconnect).
    */
   async setAutoSilentScreenEnabled(enabled: boolean): Promise<void> {
-    const draft: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
-    draft.autoSilentScreen = enabled;
-    this.filterDraft = draft;
+    if (this.disposed || this.filterSaving) { return; }
     const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterConfig);
     committed.autoSilentScreen = enabled;
-    this.filterConfig = committed;
-    this.syncSilentScreenPolicy(committed);
+    this.filterSaving = true;
+    this.filterError = '';
     this.publish();
     try {
-      await CoreServices.prefs.putString(FILTER_CONFIG_JSON, JSON.stringify(committed));
+      await CoreServices.prefs.putStringDurable(FILTER_CONFIG_JSON, JSON.stringify(committed));
+      if (this.disposed) { return; }
+      this.filterConfig = committed;
+      const draft: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
+      draft.autoSilentScreen = enabled;
+      this.filterDraft = draft;
+      this.syncSilentScreenPolicy(committed);
     } catch (err) {
-      CoreServices.logger.warn(TAG, 'persist auto-silent toggle failed');
+      this.filterError = '自动补池设置未保存，请重试';
+      this.toast(this.filterError);
+    } finally {
+      this.filterSaving = false;
+      if (!this.disposed) { this.publish(); }
     }
   }
 
@@ -6660,6 +6684,10 @@ export class AppCoordinator {
     // providers. Both are fire-and-forget and never block the page show.
     if (repeated && this.proxySnapshot.networkTransitionPending !== true) { return; }
     this.lastNetworkResumeAt = Date.now();
+    if (this.initialized && this.proxySnapshot.state === ProxyRuntimeState.IDLE &&
+      !this.proxySnapshot.networkTransitionPending) {
+      this.scheduleDirectPrewarm(DIRECT_PREWARM_TRANSITION_DELAY_MS);
+    }
     this.healKernelOnForeground();
     this.maybeAutoUpdateSubscriptions();
     // P0-APP-1: a network handoff that happened while the app was backgrounded

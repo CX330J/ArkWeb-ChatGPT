@@ -1678,31 +1678,14 @@ export function resolveChainedSelectionTarget(requestedNode: string,
  * candidate of the cycle has been probed.
  */
 export const MIN_ALIVE_AUTO_SCREEN_THRESHOLD: number = 10;
-/**
- * Stop target for the AUTOMATIC DIRECT (直连) standby pre-warm.
- *
- * `MIN_ALIVE_AUTO_SCREEN_THRESHOLD` stays the TRIGGER floor (and keeps the
- * iter51 heartbeat behavior + its unit tests unchanged). Once a DIRECT
- * pre-warm is active it keeps stepping gentle ≤2-probe batches until this
- * many nodes are CONFIRMED alive — 12 sits inside the requested 10–15
- * usable-node band — or the screening cycle is exhausted.
- */
-export const AUTO_SCREEN_TARGET_ALIVE: number = 12;
-/** Gap between two automatic DIRECT pre-warm probe batches (ms). */
-export const DIRECT_PREWARM_BATCH_GAP_MS: number = 1500;
-/**
- * Max gentle probe batches ONE automatic DIRECT pre-warm run may issue.
- * 20 batches = at most 40 low-traffic probes, enough headroom for real 2-hop
- * timeouts while still chasing the 12-alive target (a healthy pool reaches
- * it in far fewer batches; the loop stops the moment the target is met).
- */
-export const DIRECT_PREWARM_MAX_ROUNDS: number = 20;
-/**
- * HARD cap on probes issued in parallel by ONE silent screening pass.
- * Foreground passes use at most 2, background passes exactly 1, so a depleted
- * pool can never turn into a probe storm that starves the live route.
- */
-export const SILENT_SCREEN_MAX_CONCURRENCY: number = 2;
+// All automatic paths use the committed target. Keep a shared default only
+// for callers without a loaded configuration.
+export const AUTO_SCREEN_TARGET_ALIVE: number = MIN_ALIVE_AUTO_SCREEN_THRESHOLD;
+export const DIRECT_PREWARM_BATCH_GAP_MS: number = 400;
+export const DIRECT_PREWARM_MAX_ROUNDS: number = 60;
+// Match the existing startup comparison limit. Never probe more nodes than
+// are missing, and allow only one background probe at a time.
+export const SILENT_SCREEN_MAX_CONCURRENCY: number = STARTUP_PROBE_CONCURRENCY;
 /** Per-probe budget for silent screening (real 2-hop dial + TLS wall clock). */
 const SILENT_SCREEN_PROBE_TIMEOUT_MS: number = PROBE_TIMEOUT_MS;
 /** Minimum gap between two automatic silent screening passes (ms). */
@@ -1727,9 +1710,9 @@ const SILENT_SCREEN_REPLENISH_PROBE_MAX: number = 4;
  */
 export const SILENT_SCREEN_CYCLE_RESTART_MS: number = 5 * 60 * 1000;
 /**
- * HARD cap on the ≤2-concurrency passes ONE manual screen tap (including the
+ * HARD cap on the bounded passes ONE manual screen tap (including the
  * DIRECT-mode standby entry point) may chain together to chase the alive
- * floor. 6 passes = at most 12 probes, so a single tap populates the list
+ * floor. At most six passes, so a single tap populates the list
  * without ever becoming a probe storm.
  */
 const SILENT_SCREEN_MANUAL_MAX_PASSES: number = 6;
@@ -1828,8 +1811,7 @@ export function shouldAutoPrewarmDirectStandby(autoSilentScreen: boolean,
 /**
  * Pure: must the automatic DIRECT pre-warm keep stepping probe batches?
  *
- * Stops the moment the confirmed-alive count reaches the target (12 by
- * default), when the bounded round budget is spent, or on a malformed
+ * Stops the moment the confirmed-alive count reaches the configured target, when the bounded round budget is spent, or on a malformed
  * counter — a broken sample must never keep a probe loop alive.
  */
 export function shouldContinueDirectPrewarm(aliveCount: number,
@@ -1850,7 +1832,7 @@ export function shouldContinueDirectPrewarm(aliveCount: number,
 
 /**
  * Pure: how many probes ONE silent screening pass may issue.
- * Foreground ≤ `SILENT_SCREEN_MAX_CONCURRENCY` (2), background exactly 1, and
+ * Foreground ≤ `SILENT_SCREEN_MAX_CONCURRENCY`, background exactly 1, and
  * never more than the remaining candidate count.
  */
 export function silentScreenBatchSize(candidateCount: number, background: boolean,
@@ -4538,6 +4520,9 @@ export class ProxyManagerImpl implements IProxyManager {
     if (minAliveThreshold !== undefined && Number.isFinite(minAliveThreshold)) {
       this.autoSilentScreenMinAlive = normalizePoolTargetCount(minAliveThreshold);
     }
+    if (enabled && (!wasEnabled || this.autoSilentScreenMinAlive > previousTarget)) {
+      this.resetSilentScreenCycle();
+    }
     if (!enabled) {
       this.clearPostBootSilentWarmup();
     } else if ((!wasEnabled || previousTarget !== this.autoSilentScreenMinAlive) &&
@@ -4588,7 +4573,7 @@ export class ProxyManagerImpl implements IProxyManager {
   async triggerSilentPoolScreenNow(targetAlive?: number): Promise<number> {
     const target: number = this.resolveSilentScreenTarget(targetAlive);
     // A manual tap (including the DIRECT-mode standby empty-state CTA) chains
-    // the SAME gentle ≤2-concurrency pass until the alive floor is met
+    // the SAME gentle bounded pass until the alive floor is met
     // or the current cycle runs out of candidates. Bounded to 6 passes so one
     // tap can never become a probe storm; the automatic heartbeat keeps the
     // existing one-pass-per-tick cadence.
@@ -4614,7 +4599,7 @@ export class ProxyManagerImpl implements IProxyManager {
   /**
    * ONE automatic DIRECT (直连) pre-warm batch: at most two low-traffic 204
    * probes (one while backgrounded), chasing `targetAlive` confirmed-alive
-   * nodes. The caller paces the batches (AppCoordinator: ≤2 nodes every
+   * nodes. The caller paces the bounded batches (in the foreground, every
    * ~1.5 s, bounded rounds) and refreshes the UI after each one.
    *
    * Fail closed: no standby kernel, a non-IDLE runtime, a backgrounded app, a
@@ -4623,8 +4608,8 @@ export class ProxyManagerImpl implements IProxyManager {
    * WITHOUT probing.
    */
   async runDirectPrewarmBatch(
-    targetAlive: number = AUTO_SCREEN_TARGET_ALIVE): Promise<number> {
-    if (!this.autoSilentScreenEnabled || !this.appForeground) {
+    targetAlive: number = this.autoSilentScreenMinAlive): Promise<number> {
+    if (!this.autoSilentScreenEnabled || !this.appForeground || this.snapshot.networkTransitionPending) {
       return 0;
     }
     if (this.state !== ProxyRuntimeState.IDLE || !this.standbyProbeActive) {
@@ -4675,7 +4660,7 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private async maybeRunSilentPoolScreen(source: string,
     manual: boolean = false, targetAlive?: number): Promise<number> {
-    if (!this.autoSilentScreenEnabled && !manual) {
+    if (this.snapshot.networkTransitionPending || (!this.autoSilentScreenEnabled && !manual)) {
       return 0;
     }
     const target: number = this.resolveSilentScreenTarget(targetAlive);
@@ -4740,7 +4725,7 @@ export class ProxyManagerImpl implements IProxyManager {
   /**
    * CHAINED silent screening pass: refresh the live chain pool, top it up
    * when confirmed-dead slots can be replaced, then probe the newest/unprobed
-   * chains at ≤2 concurrency (1 in background).
+   * chains at bounded concurrency (1 in background).
    */
   private async silentScreenChainedPass(generation: number,
     targetAlive?: number): Promise<number> {
@@ -4766,9 +4751,9 @@ export class ProxyManagerImpl implements IProxyManager {
       this.getLiveAliveNodeCount(), target);
     // Top up depleted slots FIRST (single-flight + anti-loop cooldown live in
     // replenishDepletedChainedPool). Two independent triggers converge here:
-    //  - the alive floor (`alive < 10`, or the DIRECT pre-warm's 12 target), and
+    //  - the user-selected available-node target, and
     //  - the existing chained-pool depletion policy (dead slots / shrunken
-    //    pool), so a pool that lost slots is refilled even while >= 10 alive.
+    //    pool), even when the requested number is still available.
     // Only a pass that actually admitted new chains probes them immediately;
     // otherwise the unprobed/stale members of the current pool are screened.
     const health: ChainedPoolHealth | null = await this.inspectChainedPoolHealth();
@@ -4805,7 +4790,8 @@ export class ProxyManagerImpl implements IProxyManager {
           SILENT_SCREEN_REPLENISH_PROBE_MAX
           ? replenish.newlyAddedChains.slice(0, SILENT_SCREEN_REPLENISH_PROBE_MAX)
           : replenish.newlyAddedChains;
-        return await this.probeSilentCandidates(fresh, generation, true);
+        const slots: number = Math.max(0, target - this.getLiveAliveNodeCount());
+        return await this.probeSilentCandidates(fresh.slice(0, slots), generation, true);
       }
     }
     if (!belowFloor) {
@@ -4815,16 +4801,21 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     const ordered: Array<string> = orderSilentScreenCandidates(members,
       this.getMeasuredDelays(), this.silentScreenCycleProbed);
-    const batch: number = silentScreenBatchSize(ordered.length, !this.appForeground);
+    // Exclude the live route before slicing, or it can consume the last
+    // remaining slot and make a non-empty pass report zero probes.
+    const waiting: Array<string> = ordered.filter((name: string): boolean =>
+      name !== this.snapshot.activeNode && !validLatency(this.measuredDelays.get(name) ?? 0));
+    const deficit: number = Math.max(0, target - this.getLiveAliveNodeCount());
+    const batch: number = silentScreenBatchSize(Math.min(waiting.length, deficit), !this.appForeground);
     if (batch === 0) {
-      this.markSilentScreenCycleDone();
+      if (deficit > 0) { this.markSilentScreenCycleDone(); }
       return 0;
     }
-    return await this.probeSilentCandidates(ordered.slice(0, batch), generation, true);
+    return await this.probeSilentCandidates(waiting.slice(0, batch), generation, true);
   }
 
   /**
-   * STANDARD silent screening pass: probe unprobed/stale loaded nodes at ≤2
+   * STANDARD silent screening pass: probe unprobed/stale loaded nodes at bounded
    * concurrency (1 in background) until the alive floor is restored or every
    * candidate of the cycle has been probed.
    */
@@ -4842,12 +4833,17 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     const ordered: Array<string> = orderSilentScreenCandidates(candidates,
       this.getMeasuredDelays(), this.silentScreenCycleProbed);
-    const batch: number = silentScreenBatchSize(ordered.length, !this.appForeground);
+    // Exclude the live route before slicing, or it can consume the last
+    // remaining slot and make a non-empty pass report zero probes.
+    const waiting: Array<string> = ordered.filter((name: string): boolean =>
+      name !== this.snapshot.activeNode && !validLatency(this.measuredDelays.get(name) ?? 0));
+    const deficit: number = Math.max(0, target - this.getLiveAliveNodeCount());
+    const batch: number = silentScreenBatchSize(Math.min(waiting.length, deficit), !this.appForeground);
     if (batch === 0) {
-      this.markSilentScreenCycleDone();
+      if (deficit > 0) { this.markSilentScreenCycleDone(); }
       return 0;
     }
-    return await this.probeSilentCandidates(ordered.slice(0, batch), generation, false);
+    return await this.probeSilentCandidates(waiting.slice(0, batch), generation, false);
   }
 
   /**
@@ -6637,7 +6633,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * The verified boot race opens the ArkWeb gate as soon as ONE route is
    * proven, which routinely leaves the rest of the pool unprobed. Once the
    * gate is open and the first page load has its TLS handshake, a few
-   * low-concurrency 204 passes fill missing pool measurements (≤2 probes per
+   * low-concurrency 204 passes fill missing pool measurements (bounded probes per
    * pass, one in background, 2.5 s apart). The bounded budget includes retry
    * headroom for the missing nodes, and stops at the alive floor or exhaustion.
    */
@@ -6674,7 +6670,7 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       this.maybeRunSilentPoolScreen('post-boot').then((probes: number): void => {
         if (this.shutDown || this.poolTasksStopped || !this.autoSilentScreenEnabled || generation !== this.lifecycleGeneration ||
-          this.state !== ProxyRuntimeState.RUNNING) {
+          this.state !== ProxyRuntimeState.RUNNING || this.postBootWarmupTimerId !== -1) {
           return;
         }
         this.postBootWarmupPass++;
@@ -8125,7 +8121,7 @@ export class ProxyManagerImpl implements IProxyManager {
         if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) { return; }
       }
       // SILENT <10-ALIVE SCREEN (iter51): when the confirmed-alive pool drops
-      // below the floor, run a gentle ≤2-concurrency 204 screening pass
+      // below the floor, run a gentle bounded 204 screening pass
       // (CHAINED tops the pool up first when dead slots can be replaced).
       // It runs AFTER this tick's active/failover probes (never concurrently)
       // and is skipped on a switch tick so the fresh route can settle; the
