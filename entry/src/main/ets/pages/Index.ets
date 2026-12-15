@@ -31,6 +31,8 @@ import { CHAT_INPUT_FOCUS_JS, HOVER_FIX_JS, PULL_REFRESH_JS } from '../component
 import { PASSIVE_ROOT_LISTENERS_JS, MEASURED_RENDER_JS, SCROLL_PERF_JS, SIDEBAR_SCROLL_CSS, HAS_INVALIDATION_GUARD_JS } from '../component/WebPerformanceScripts';
 import { SVG_EVENODD_FIX_JS } from '../component/WebRenderingFixes';
 import { WEB_OVERLAY_NAVIGATION_JS, DISMISS_WEB_OVERLAY_JS } from '../component/WebOverlayNavigation';
+import { canonicalHandoffUrl, isHttpOrHttpsUrl, mayBeExternalScheme } from '../component/WebNavigationHelpers';
+import { WebContextMenuState, WebContextMenuType, classifyWebContextMenu } from '../component/WebContextMenuState';
 // 120Hz 交互窗口：onTouch 采样驱动的 displaySync 泵（零 onScroll IPC）。
 // 该模块只依赖 displaySync 与 UIContext 两个类型，直接 import 不会拉长冷启动。
 import { DisplaySync120HzBooster, FRAME_BOOST_FLING_MS, isFrameBoostReleaseTouch, shouldRearmFrameBoost, TOUCH_KIND_DOWN, TOUCH_KIND_MOVE } from '../core/performance/FrameRateHelper';
@@ -383,16 +385,6 @@ function resolveUserAgent(widthVp: number): string {
   return widthVp >= DESKTOP_MIN_WIDTH_VP ? pcUserAgent : mobileUserAgent;
 }
 
-// 用首字母做一层预判：ChatGPT 的绝大多数导航都以 h(H)、r、b 等开头，直接在第一步就被挡掉，
-// 不再对每个 URL 逐条跑 6 次 indexOf（每次 indexOf 命中失败都要扫一遍字符串）。
-function mayBeExternalScheme(requestUrl: string): boolean {
-  if (requestUrl.length < 5) {
-    return false;
-  }
-  const first: string = requestUrl.charAt(0);
-  return first === 'm' || first === 't' || first === 's' || first === 'w' || first === 'h';
-}
-
 // 冷启动首帧底色兜底：EntryAbility 若因异常没写入 'sys.isDark'，深色模式下会先画一帧白色（启动白闪）。
 // 链路：AppStorage('sys.isDark') → resourceManager 当前配置的 colorMode → 白色。
 // 注意：Context 基类上没有 config 字段、ApplicationContext 也没有 getConfigurationSync()；
@@ -526,23 +518,6 @@ const IMAGE_EXTS: Set<string> = new Set<string>(['tif', 'pjp', 'pjpeg', 'jfif', 
 const VIDEO_EXTS: Set<string> = new Set<string>(['avi', 'mov', 'ogv', 'mpe', 'webm', 'm4v', 'mpg', 'mp4', 'mpeg', 'ogm', 'mkv', '3gp', 'wmv', 'asf', 'qt']);
 
 // 定义菜单类型枚举
-enum MenuType {
-  IMAGE = "IMAGE",
-  LINK = "LINK",
-  EDITABLE = "EDITABLE",
-  SELECTION = "SELECTION"
-}
-
-// 上下文菜单的一次性状态：原先散在 6 个 @State 里，长按时会触发 6 次独立的状态更新 -> 6 次 UI 刷新。
-// 收成一个对象后，赋值一次只触发 1 次刷新；对象本身不加 @Observed（菜单内容只按 currentMenuType 分发）。
-// 注意：菜单位置不放这里 —— 它必须是 @State 才能驱动 popup 的 offset，见 WebComponent.menuOffsetX/Y。
-class ContextMenuState {
-  currentType: MenuType = MenuType.IMAGE;
-  menuHeight: number = 0;
-  linkUrl: string = '';
-  imageUrl: string = '';
-}
-
 /** Empty WebLoadState used before the first navigation callback lands. */
 function buildEmptyWebLoadState(): WebLoadState {
   const state: WebLoadState = {
@@ -559,40 +534,9 @@ const PHONE_BREAKPOINT_VP: number = 700;
 // 只有"已有可见文档 + 原生入口已接管"才保留；保留成功时绝不重载、绝不在
 // 入口等待新路由期间向网页发布离线错误；保留文档也绝不覆盖全屏加载遮罩。
 
-/** True for main-frame targets that can reach the network through the native ingress. */
-function isHttpOrHttpsUrl(target: string): boolean {
-  return target.startsWith('https://') || target.startsWith('http://');
-}
-
 /** Transient main-frame net errors: navigation cancelled / cache miss. Never an error page. */
 const ERR_ABORTED: number = -3;
 const ERR_CACHE_MISS: number = -400;
-
-/**
- * 引擎回调里上报的 URL 是规范化形式（空路径补 "/"）。宿主 loadUrl 传入的裸串先补齐，
- * 否则 `https://chatgpt.com` 与回调里的 `https://chatgpt.com/` 永远匹配不上。
- */
-function canonicalHandoffUrl(target: string): string {
-  const schemeEnd: number = target.indexOf('://');
-  if (schemeEnd < 0) {
-    return target;
-  }
-  let cursor: number = schemeEnd + 3;
-  while (cursor < target.length) {
-    const ch: string = target.charAt(cursor);
-    if (ch === '/' || ch === '?' || ch === '#') {
-      break;
-    }
-    cursor++;
-  }
-  if (cursor === target.length) {
-    return target + '/';
-  }
-  if (target.charAt(cursor) === '/') {
-    return target;
-  }
-  return target.substring(0, cursor) + '/' + target.substring(cursor);
-}
 
 /** Dock width of the tablet/2in1 Control Hub panel (vp). */
 const TABLET_HUB_WIDTH_VP: number = 380;
@@ -659,7 +603,7 @@ struct WebComponent {
   // 网页内容的滚动/长按不会因为它们变化而重建 Web 组件。
   @State menuOffsetX: number = 0;
   @State menuOffsetY: number = 0;
-  private menuState: ContextMenuState = new ContextMenuState();
+  private menuState: WebContextMenuState = new WebContextMenuState();
   // 【不是 @State】currentUrl 只在方法里读写（loadUrl / 深链 / 重载），从未出现在 build() 的组件树中。
   // 声明成 @State 时，每次赋值都会走一遍"标记脏 + 通知订阅者 + 触发重建检查"的流程，
   // 却没有任何 UI 依赖它 —— 纯属开销。改成普通字段即可。
@@ -897,7 +841,9 @@ struct WebComponent {
       return;
     }
     const resumed: boolean = this.retainedNetworkDocument;
-    this.retainedNetworkDocument = false;
+    if (this.retainedNetworkDocument) {
+      this.retainedNetworkDocument = false;
+    }
     if (resumed || this.webNetworkSuspended) {
       this.publishWebNetwork(true);
       if (!homeRequested) {
@@ -933,7 +879,9 @@ struct WebComponent {
     }
     const retain: boolean = shouldPreserveDocumentAcrossHandoff(this.handoffNav.hasContent,
       WebEgressGate.isProtected());
-    this.retainedNetworkDocument = retain;
+    if (this.retainedNetworkDocument !== retain) {
+      this.retainedNetworkDocument = retain;
+    }
     if (retain) {
       this.needsReloadOnGateOpen = false;
       this.handoffReloadUrl = '';
@@ -1015,7 +963,9 @@ struct WebComponent {
    * http(s) 目标按当前 epoch 登记；本地页（resource://）只清空。
    */
   private markHandoffLoadStarted(target: string): void {
-    this.retainedNetworkDocument = false;
+    if (this.retainedNetworkDocument) {
+      this.retainedNetworkDocument = false;
+    }
     this.resumeWebNetworkIfSuspended();
     this.handoffNav.clear();
     if (isHttpOrHttpsUrl(target)) {
@@ -1142,10 +1092,16 @@ struct WebComponent {
       prepared = this.blanklessSession.prepareBeforeLoad(input,
         (key: string): BlanklessInfoLike => queryBlanklessInfoSafe(this.controller, key));
     }
-    if (this.failedTarget.length > 0) { this.firstPaintSeen = false; }
-    this.dispatchFailed = false;
+    if (this.failedTarget.length > 0 && this.firstPaintSeen) {
+      this.firstPaintSeen = false;
+    }
+    if (this.dispatchFailed) {
+      this.dispatchFailed = false;
+    }
     this.failedTarget = '';
-    this.showingPreview = false;
+    if (this.showingPreview) {
+      this.showingPreview = false;
+    }
     this.markStartupPhase(StartupPhase.LOAD_DISPATCH);
     try {
       this.markHandoffLoadStarted(target);
@@ -1153,7 +1109,9 @@ struct WebComponent {
     } catch (error) {
       this.handoffNav.clear();
       this.initialNavigationStarted = false;
-      this.dispatchFailed = true;
+      if (!this.dispatchFailed) {
+        this.dispatchFailed = true;
+      }
       this.failedTarget = target;
       console.error('loadUrl dispatch failed');
       return;
@@ -1185,7 +1143,9 @@ struct WebComponent {
     const profile: MuseAccountProfile = this.ui.activeProfile;
     if (shouldDeferSpinnerForActivatedBlankless(commit.activated,
       profile.isIncognito, this.ui.proxyGateReady)) {
-      this.showingPreview = true;
+      if (!this.showingPreview) {
+        this.showingPreview = true;
+      }
       this.perfMark('blanklessActivated', 'gen=' + prepared.generation.toString());
     }
   }
@@ -1213,15 +1173,21 @@ struct WebComponent {
     // 账号/指纹切换 = 新的 Web 会话：旧账号的保留文档与待执行的主页命令一律作废。
     this.handoffNav.clear();
     this.failedTarget = '';
-    this.dispatchFailed = false;
+    if (this.dispatchFailed) {
+      this.dispatchFailed = false;
+    }
     this.retriedInitialGet = false;
     this.pendingHandoffHome = false;
-    this.retainedNetworkDocument = false;
+    if (this.retainedNetworkDocument) {
+      this.retainedNetworkDocument = false;
+    }
     this.needsReloadOnGateOpen = false;
     this.handoffReloadUrl = '';
     this.resumeWebNetworkIfSuspended();
     // Tear down every overlay belonging to the OUTGOING account.
-    this.oauthVisible = false;
+    if (this.oauthVisible) {
+      this.oauthVisible = false;
+    }
     this.popupController = undefined;
     this.webOverlayOpen = false;
     this.hideMenu();
@@ -1334,7 +1300,15 @@ struct WebComponent {
       hasError: hasError,
       errorDescription: description !== undefined ? description : ''
     };
-    this.webLoadState = state;
+    const previous: WebLoadState = this.webLoadState;
+    const changed: boolean = previous.currentUrl !== state.currentUrl ||
+      previous.title !== state.title || previous.progress !== state.progress ||
+      previous.isLoading !== state.isLoading || previous.canGoBack !== state.canGoBack ||
+      previous.canGoForward !== state.canGoForward || previous.hasError !== state.hasError ||
+      previous.errorDescription !== state.errorDescription;
+    if (changed) {
+      this.webLoadState = state;
+    }
     try {
       this.coordinator.noteWebLoadState(state);
     } catch (err) {
@@ -1980,13 +1954,13 @@ struct WebComponent {
   // 动态菜单构建器
   @Builder
   MenuBuilder() {
-    if (this.menuState.currentType === MenuType.IMAGE) {
+    if (this.menuState.currentType === WebContextMenuType.IMAGE) {
       this.ImageMenuBuilder();
-    } else if (this.menuState.currentType === MenuType.LINK) {
+    } else if (this.menuState.currentType === WebContextMenuType.LINK) {
       this.LinkMenuBuilder();
-    } else if (this.menuState.currentType === MenuType.EDITABLE) {
+    } else if (this.menuState.currentType === WebContextMenuType.EDITABLE) {
       this.EditableMenuBuilder();
-    } else if (this.menuState.currentType === MenuType.SELECTION) {
+    } else if (this.menuState.currentType === WebContextMenuType.SELECTION) {
       this.SelectionMenuBuilder();
     }
   }
@@ -2054,7 +2028,9 @@ struct WebComponent {
         }
       }
       if (!wentBack) {
-        this.oauthVisible = false;
+        if (this.oauthVisible) {
+          this.oauthVisible = false;
+        }
       }
       return true;
     }
@@ -2085,7 +2061,9 @@ struct WebComponent {
       this.needsReloadOnGateOpen = false;
       this.handoffReloadUrl = '';
       this.failedTarget = failUrl;
-      this.firstPaintSeen = true;
+      if (!this.firstPaintSeen) {
+        this.firstPaintSeen = true;
+      }
       this.controller.loadUrl(errorUrl);
     } catch (error) {
       console.error('加载错误页异常:', JSON.stringify(error));
@@ -2112,7 +2090,9 @@ struct WebComponent {
     // 网络切换状态从干净状态开始（页面重建 = 新的 Web 会话）。
     this.handoffNav.clear();
     this.pendingHandoffHome = false;
-    this.retainedNetworkDocument = false;
+    if (this.retainedNetworkDocument) {
+      this.retainedNetworkDocument = false;
+    }
     this.needsReloadOnGateOpen = false;
     this.handoffReloadUrl = '';
     this.webNetworkSuspended = false;
@@ -2566,28 +2546,21 @@ struct WebComponent {
                 }
                 // 先在普通字段里算好全部内容，最后一次 showMenu=true 触发唯一一次 UI 刷新。
                 // 原实现逐项写 6 个 @State，长按一次要触发 6 轮状态通知与重建。
-                const st: ContextMenuState = this.menuState;
+                const st: WebContextMenuState = this.menuState;
                 st.linkUrl = event.param.getLinkUrl();
                 const srcUrl: string = event.param.getSourceUrl();
                 if (srcUrl) {
                   st.imageUrl = srcUrl;
                 }
-                if (event.param.isEditable()) {
-                  st.currentType = MenuType.EDITABLE;
-                  st.menuHeight = 200;
-                } else if (event.param.getMediaType() === 1) {
-                  st.currentType = MenuType.IMAGE;
-                  st.menuHeight = 100;
-                } else if (event.param.getSelectionText().length > 0) {
-                  st.currentType = MenuType.SELECTION;
-                  st.menuHeight = 50;
-                } else if (event.param.getUnfilteredLinkUrl().length > 0) {
-                  st.currentType = MenuType.LINK;
-                  st.menuHeight = 100;
-                } else {
+                const classification = classifyWebContextMenu(event.param.isEditable(),
+                  event.param.getMediaType(), event.param.getSelectionText(),
+                  event.param.getUnfilteredLinkUrl());
+                if (classification === null) {
                   // 空白处长按：交给系统默认菜单，不弹自定义菜单（也就不触发任何状态更新）
                   return false;
                 }
+                st.currentType = classification.type;
+                st.menuHeight = classification.height;
                 this.result = event.result;
                 const winWidth: number = AppStorage.get<number>('win.widthPx') ?? 0;
                 const winHeight: number = AppStorage.get<number>('win.heightPx') ?? 0;
@@ -2702,7 +2675,9 @@ struct WebComponent {
               this.markStartupPhase(StartupPhase.PAGE_END);
               // 首屏绘制完成：本 gate-open epoch 允许排程一次精简 CDN 预连接
               // （FCP 通常已经排过；predicate 保证每个 epoch 最多一次）。
-              this.firstPaintSeen = true;
+              if (!this.firstPaintSeen) {
+                this.firstPaintSeen = true;
+              }
               this.schedulePostPaintPrewarm();
               this.refreshWebLoadState(false, false);
               // 为"未来才打开的页面"预取：首屏已结束，此时预取的网络开销不占关键路径，
@@ -2724,7 +2699,9 @@ struct WebComponent {
               this.perfMark('FCP', 'fcp=' + event.firstContentfulPaintMs + 'ms navTick=' + event.navigationStartTick);
               this.markStartupPhase(StartupPhase.FCP);
               // 首屏已绘制：主文档连接已建立，允许排程 post-gate 精简预连接。
-              this.firstPaintSeen = true;
+              if (!this.firstPaintSeen) {
+                this.firstPaintSeen = true;
+              }
               this.schedulePostPaintPrewarm();
               // FCP 兜底装配下载委托：它一定早于任何用户交互，也覆盖了"主框架 onPageEnd 未触发"
               // （例如页面一直有资源在加载）这一边界。与 onPageEnd 那条路径互为补充，
@@ -2829,8 +2806,12 @@ struct WebComponent {
               // 必须在 onWindowNew 内立即关联尚未挂载的 controller。
               // 等到 onControllerAttached 才关联会卡住新窗口，连带阻塞网页弹窗。
               event.handler.setWebController(this.previewController);
-              this.oauthUrl = event.targetUrl;
-              this.oauthVisible = true;
+              if (this.oauthUrl !== event.targetUrl) {
+                this.oauthUrl = event.targetUrl;
+              }
+              if (!this.oauthVisible) {
+                this.oauthVisible = true;
+              }
             })
             // 文件/图片/拍照选择器
             .onShowFileSelector((event) => {
