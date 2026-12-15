@@ -85,6 +85,8 @@ export interface NetworkAutomationConfig {
 
 /** Deterministic verdict of one policy evaluation. */
 export interface AutomationDecision {
+  /** KEEP can retain a verified tunnel but cannot grant a new DIRECT route. */
+  holdDirect?: boolean;
   matched: boolean;
   ruleLabel: string;
   action: NetworkAutoAction;

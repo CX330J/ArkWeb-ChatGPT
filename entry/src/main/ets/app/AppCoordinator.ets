@@ -2080,8 +2080,8 @@ export class AppCoordinator {
     this.automationBootsProxy = false;
     // A manual DIRECT intent is scoped to the network it was made on: leaving
     // that network (Wi-Fi -> cellular) re-arms automation for the new one.
-    if (this.manualDirectIntent && this.manualDirectNetworkKey.length > 0 &&
-      this.manualDirectNetworkKey !== this.networkEnv.networkKey) {
+    if (this.manualDirectIntent && (this.manualDirectNetworkKey !== this.networkEnv.networkKey ||
+      !this.proxyManager.hasCurrentManualOverride(this.manualDirectNetworkKey))) {
       this.manualDirectIntent = false;
       this.manualDirectNetworkKey = '';
     }
@@ -2185,8 +2185,10 @@ export class AppCoordinator {
       return false;
     }
     if (requirement.targetMode === ProxyMode.DIRECT) {
-      this.manualDirectIntent = true;
-      this.manualDirectNetworkKey = this.networkEnv.networkKey;
+      // A persisted preference is not a user action on this network. The
+      // manager still has to approve DIRECT after resolving current policy.
+      this.manualDirectIntent = false;
+      this.manualDirectNetworkKey = '';
       this.proxyRequired = false;
       this.targetMode = ProxyMode.DIRECT;
       return true;

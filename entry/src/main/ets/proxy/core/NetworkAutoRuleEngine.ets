@@ -48,6 +48,7 @@ const UNKNOWN_SSID_LABEL: string = '<unknown ssid>';
 
 /** Label reported when automation holds because the Wi-Fi SSID is unreadable. */
 export const UNKNOWN_WIFI_HOLD_LABEL: string = 'Wi-Fi SSID 待识别';
+export const UNKNOWN_BEARER_HOLD_LABEL: string = '等待确认网络类型';
 
 /**
  * Normalize a raw SSID/pattern: trim whitespace and strip ONE pair of
@@ -270,6 +271,12 @@ export function evaluateNetworkPolicy(config: NetworkAutomationConfig,
   if (!config.enabled) {
     return base;
   }
+  // A positive netId without bearer capabilities is not a network identity.
+  if (env.transport === NetworkTransportType.UNKNOWN) {
+    base.holdDirect = true;
+    base.ruleLabel = UNKNOWN_BEARER_HOLD_LABEL;
+    return base;
+  }
   // Manual override protection: the user acted on THIS network; their choice
   // stands until the device leaves it. Returning KEEP (with the flag set)
   // tells the caller to do nothing this round.
@@ -285,6 +292,7 @@ export function evaluateNetworkPolicy(config: NetworkAutomationConfig,
     // the generic defaultWifiAction on an identity we cannot verify yet.
     if (shouldHoldUnknownWifi(config, env)) {
       const hold: AutomationDecision = base;
+      hold.holdDirect = true;
       hold.ruleLabel = UNKNOWN_WIFI_HOLD_LABEL;
       return hold;
     }
@@ -320,7 +328,9 @@ export function evaluateNetworkPolicy(config: NetworkAutomationConfig,
     offline.action = config.offlineAction;
     return offline;
   }
-  // UNKNOWN transport: conservative KEEP.
+  // Future transport values cannot inherit a DIRECT grant either.
+  base.holdDirect = true;
+  base.ruleLabel = UNKNOWN_BEARER_HOLD_LABEL;
   return base;
 }
 
