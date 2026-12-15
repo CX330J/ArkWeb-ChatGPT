@@ -304,6 +304,7 @@ const DOWNLOAD_STATE_SUCCESS: number = 2;
 const DOWNLOAD_STATE_FAILED: number = 3;
 /** Smart screening slots / batch ping cap. */
 const SCREENING_SLOTS: number = 5;
+const SCREENING_PUBLISH_INTERVAL_MS: number = 180;
 const BATCH_PING_LIMIT: number = 60;
 /** Live traffic/connection counter refresh cadence while RUNNING + visible. */
 const TRAFFIC_REFRESH_INTERVAL_MS: number = 5000;
@@ -1184,6 +1185,7 @@ export class AppCoordinator {
   /** P1-APP-2: plain rows backing the live chained pool. */
   private chainedEligibleNames: Array<string> = [];
   private screeningProgress: ScreeningProgress = buildIdleScreeningProgress();
+  private screeningPublishTimerId: number = -1;
   private screeningActive: boolean = false;
   private screeningTopNodes: Array<ScreenedNodeBrief> = [];
   private screeningToken: CancellationToken | null = null;
@@ -5320,8 +5322,49 @@ export class AppCoordinator {
     return out;
   }
 
+  private clearScreeningPublishTimer(): void {
+    if (this.screeningPublishTimerId !== -1) {
+      clearTimeout(this.screeningPublishTimerId);
+      this.screeningPublishTimerId = -1;
+    }
+  }
+
+  private updateScreeningProgress(progress: ScreeningProgress): void {
+    const phaseChanged: boolean = progress.phase !== this.screeningProgress.phase;
+    this.screeningProgress = progress;
+    // SCREEN and PLANNING only emit start and result. Their final filtered count
+    // can be smaller than the input total, so keep both updates immediate.
+    const probing: boolean = progress.phase === ScreeningPhase.NETWORK || progress.phase === ScreeningPhase.VERIFY;
+    if (phaseChanged || !probing || (progress.total > 0 && progress.completed >= progress.total)) {
+      this.clearScreeningPublishTimer();
+      this.publish();
+      return;
+    }
+    // Keep the latest counters live without restarting the window on every probe.
+    if (this.screeningPublishTimerId === -1) {
+      this.screeningPublishTimerId = setTimeout((): void => {
+        this.screeningPublishTimerId = -1;
+        if (!this.disposed && this.screeningActive && this.snapshot.screeningProgress !== this.screeningProgress) {
+          this.publish();
+        }
+      }, SCREENING_PUBLISH_INTERVAL_MS);
+    }
+  }
+
+  private setScreeningError(message: string): void {
+    this.filterError = message;
+    this.screeningProgress = {
+      phase: ScreeningPhase.ERROR,
+      completed: this.screeningProgress.completed,
+      total: this.screeningProgress.total,
+      qualifiedCount: this.screeningProgress.qualifiedCount,
+      message: message
+    };
+    // The enclosing finally publishes the error together with screeningActive=false.
+  }
+
   async startSmartScreening(overrideConfig?: NodeFilterConfig): Promise<void> {
-    if (this.screeningActive) {
+    if (this.disposed || this.screeningActive) {
       return;
     }
     // P1-APP-2: every screening phase probes the live kernel. A stopped
@@ -5333,7 +5376,7 @@ export class AppCoordinator {
     }
     // A concurrent tap may have started screening while the standby kernel
     // booted: never run two pipelines at once.
-    if (this.screeningActive) {
+    if (this.disposed || this.screeningActive) {
       return;
     }
     // Iter 51: screen the EXACT draft the user is looking at (including the
@@ -5372,8 +5415,9 @@ export class AppCoordinator {
       undefined,
       undefined,
       (progress: ScreeningProgress): void => {
-        this.screeningProgress = progress;
-        this.publish();
+        if (!this.disposed && this.screeningToken === token && !token.isCancelled()) {
+          this.updateScreeningProgress(progress);
+        }
       },
       SCREENING_SLOTS,
       DEFAULT_CONCURRENCY);
@@ -5388,7 +5432,7 @@ export class AppCoordinator {
         const targets: Array<string> = await this.proxyManager.getProbeTargets();
         inputs = this.buildChainedScreeningInputs(targets);
         if (inputs.length === 0) {
-          this.filterError = '链式候选池尚未就绪，请稍后再试';
+          this.setScreeningError('链式候选池尚未就绪，请稍后再试');
           return;
         }
       }
@@ -5460,8 +5504,9 @@ export class AppCoordinator {
         this.publishScreeningNotification(report.evaluated.length);
       }
     } catch (err) {
-      this.filterError = '筛查失败：' + this.errText(err);
+      this.setScreeningError('筛查失败：' + this.errText(err));
     } finally {
+      this.clearScreeningPublishTimer();
       this.screeningActive = false;
       this.screeningToken = null;
       this.publish();
@@ -5486,6 +5531,7 @@ export class AppCoordinator {
     const token: CancellationToken | null = this.screeningToken;
     if (token !== null) {
       token.cancel();
+      this.clearScreeningPublishTimer();
       const progress: ScreeningProgress = {
         phase: ScreeningPhase.IDLE,
         completed: 0,
@@ -6693,6 +6739,9 @@ export class AppCoordinator {
       return;
     }
     this.disposed = true;
+    if (this.screeningPublishTimerId >= 0) {
+      this.clearScreeningPublishTimer();
+    }
     // A silent update check must never fire after teardown.
     this.clearUpdateCheckTimer();
     // No DIRECT standby pre-warm may outlive the coordinator either.

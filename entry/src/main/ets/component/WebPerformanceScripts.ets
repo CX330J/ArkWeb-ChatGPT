@@ -235,23 +235,31 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(el.parentElement&&el.parentElement.closest(selector))return;'
   + 'if(isGeneral)el.setAttribute("data-ohos-general","1");'
   + 'el.setAttribute(mark,"pending");resize.observe(el);}'
-  // scan 的循环里检查 4ms 预算：一个超大子树 querySelectorAll 出的结果如果太多，
-  // 剩余元素先塞回队列，下一帧继续 —— 单帧绝不长时间占住主线程。
+  // NodeIterator keeps its position even if the last visited turn is removed
+  // between frames. Charge non-matches to the same budget as message rows.
+  + 'function resumeScan(cursor){var el;if(!cursor.root.isConnected)return;'
+  + 'while((el=cursor.nextNode())){'
+  + 'if(el.matches(selector)&&!el.closest(OVERLAY_SEL))enroll(el,isGeneralEl(el));'
+  + 'if(now()-budgetStart>=BUDGET){queue.push(cursor);return;}}}'
   // 入口处再挡一次浮层子树（P0-3）：observer 已经过滤，这里兜住 fullScan / 未来
   // 新增调用路径，保证任何扫描都不会走进 popover / dialog / composer。
   // 侧栏同理：扫描入口直接返回，nav/aside 下的任何节点都不会被登记。
   // Mutation records and an older scan batch can both contain nodes that have
   // since been removed by SPA navigation. Never enroll their descendants.
-  + 'function scan(root){if(root.nodeType!==1||!root.isConnected)return;'
+  + 'function scan(root){if(!root.nodeType){resumeScan(root);return;}'
+  + 'if(root.nodeType!==1||!root.isConnected)return;'
   + 'if(root.closest&&root.closest(OVERLAY_SEL))return;'
   + 'if(root.closest&&root.closest(SIDEBAR_SEL))return;'
   + 'if(root.matches(selector)){enroll(root,isGeneralEl(root));return;}'
   // 流式回复内部新增的段落不遍历；外层消息已由 ResizeObserver 跟踪。
   + 'if(root.parentElement&&root.parentElement.closest(selector))return;'
+  + 'if(root===d.documentElement||root===d.body||root.tagName==="MAIN"){'
+  + 'resumeScan(d.createNodeIterator(root,1));return;}'
+  // Keep the native selector fast path for ordinary mutation subtrees.
   + 'var list=root.querySelectorAll(selector);'
   + 'for(var i=0;i<list.length;i++){'
   + 'enroll(list[i],isGeneralEl(list[i]));'
-  + 'if(budgetStart&&now()-budgetStart>=BUDGET){'
+  + 'if(now()-budgetStart>=BUDGET){'
   + 'for(var j=i+1;j<list.length;j++)queue.push(list[j]);return;}}}'
   + 'function forget(root){if(root.nodeType!==1||root.isConnected)return;'
   + 'function drop(el){resize.unobserve(el);sizes.delete(el);'
@@ -289,8 +297,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(now()-budgetStart>=BUDGET){for(var j=i+1;j<list.length;j++)queue.push(list[j]);return;}}}'
   + 'function enableGeneral(){if(general)return;general=true;'
   + 'selector=msgSel+","+genSel;'
-  + 'var prev=budgetStart;budgetStart=now();scanRoots();budgetStart=prev;'
-  + 'if(queue.length)schedule();}'
+  + 'scanRoots();if(queue.length)schedule();}'
   + 'function maybeEnableGeneral(checkHeight){if(general)return;'
   // 触摸/滚动/输入/组合输入期间直接返回（不推进 lastGeneralCheck，
   // 下次空闲时的 flush 或 boot 再检查）。
@@ -316,7 +323,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'var t=now();'
   + 'if(t<busyUntil||t<interactionUntil||window.__ohosInteractionAt&&t-window.__ohosInteractionAt<INTERACT_GATE){'
   + 'scheduled=1;setTimeout(function(){scheduled=0;schedule();},INTERACT_GATE);return;}'
-  + 'budgetStart=now();'
+  + 'budgetStart=t;'
   + 'if(resizePending.length){var pendingResize=resizePending;resizePending=[];'
   + 'for(var rp=0;rp<pendingResize.length;rp++){var pendingEl=pendingResize[rp];'
   + 'if(pendingEl.isConnected){resize.unobserve(pendingEl);resize.observe(pendingEl);}}}'
@@ -324,12 +331,13 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'for(var r=0;r<gone.length;r++){forget(gone[r]);'
   + 'if(now()-budgetStart>=BUDGET){'
   + 'if(r+1<gone.length){removed=gone.slice(r+1).concat(removed);}if(removed.length||queue.length||fullScan)schedule();return;}}}'
-  + 'if(fullScan){fullScan=0;scan(d.documentElement);}'
+  // A fresh document scan covers every root queued before this flush.
+  + 'if(fullScan){fullScan=0;queue=[d.documentElement];}'
   + 'if(queue.length){var batch=queue;queue=[];'
   + 'for(var i=0;i<batch.length;i++){try{scan(batch[i]);}catch(e){}'
-  + 'if(now()-budgetStart>=BUDGET){'
+  + 'if(queue.length||now()-budgetStart>=BUDGET){'
   + 'if(i+1<batch.length){queue=batch.slice(i+1).concat(queue);}if(queue.length)schedule();return;}}}'
-  + 'budgetStart=0;maybeEnableGeneral(false);}'
+  + 'maybeEnableGeneral(false);budgetStart=0;}'
   + 'function schedule(){if(scheduled)return;scheduled=1;'
   + 'if(window.requestAnimationFrame){window.requestAnimationFrame(flush);}else{setTimeout(flush,16);}}'
   // 只观察 childList：属性变化（滚动中高频发生）不需要惊动这里。
