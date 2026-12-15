@@ -59,6 +59,7 @@ struct Gate {
     std::mutex mutex;
     int listener = -1;
     int port = 0;
+    bool watchdogStarted = false;
     Route route;
     bool waitingForRoute = false;
     int pausedProxyPort = -1;
@@ -102,14 +103,14 @@ bool CurrentLocked(const Gate &gate, const Route &route)
 // No sends while approval is pending. Only an already proxied route can wait.
 bool AwaitRoute(Gate &gate, std::unique_lock<std::mutex> &lock, const Route &route)
 {
-    if (route.upstreamPort > 0 && gate.waitingForRoute && gate.route.epoch == route.epoch &&
+    while (route.upstreamPort > 0 && gate.waitingForRoute && gate.route.epoch == route.epoch &&
         gate.pausedProxyPort == route.upstreamPort) {
         const int64_t remaining = gate.resumeBy - NowMs();
-        if (remaining <= 0 || !gate.routeChanged.wait_for(lock, std::chrono::milliseconds(remaining), [&] {
-            return !gate.waitingForRoute || gate.route.epoch != route.epoch;
-        })) {
+        if (remaining <= 0) {
             return false;
         }
+        // A repeated pause can extend the deadline while this worker sleeps.
+        gate.routeChanged.wait_for(lock, std::chrono::milliseconds(remaining));
     }
     return CurrentLocked(gate, route) && gate.route.upstreamPort == route.upstreamPort;
 }
@@ -392,6 +393,24 @@ std::string Lower(std::string text)
     return text;
 }
 
+bool HasHeaderToken(const std::string &value, const std::string &token)
+{
+    size_t start = 0;
+    while ((start = value.find_first_not_of(" \t,", start)) != std::string::npos) {
+        const size_t comma = value.find(',', start);
+        std::string item = value.substr(start, comma - start);
+        item.resize(item.find_last_not_of(" \t") + 1);
+        if (Lower(item) == token) {
+            return true;
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return false;
+}
+
 bool DirectRequest(const std::string &request, size_t headerEnd, std::string &host,
     int &port, bool &tunnel, std::string &forward)
 {
@@ -423,6 +442,8 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
         resource = "/" + resource;
     }
     forward = method + " " + resource + " HTTP/1.1\r\n";
+    bool connectionUpgrade = false;
+    bool websocket = false;
     size_t start = lineEnd + 2;
     while (start < headerEnd - 2) {
         const size_t end = request.find("\r\n", start);
@@ -435,13 +456,18 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
             return false;
         }
         const std::string name = Lower(line.substr(0, colon));
-        if (name != "connection" && name != "proxy-connection" && name != "proxy-authorization") {
+        if (name == "connection") {
+            connectionUpgrade = connectionUpgrade || HasHeaderToken(line.substr(colon + 1), "upgrade");
+        } else if (name == "upgrade") {
+            websocket = websocket || HasHeaderToken(line.substr(colon + 1), "websocket");
+        } else if (name != "proxy-connection" && name != "proxy-authorization") {
             forward += line + "\r\n";
         }
         start = end + 2;
     }
     // One destination per plain HTTP connection; prevent cross-host reuse.
-    forward += "Connection: close\r\n\r\n";
+    forward += connectionUpgrade && websocket
+        ? "Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n" : "Connection: close\r\n\r\n";
     forward += request.substr(headerEnd);
     return true;
 }
@@ -450,39 +476,60 @@ void Relay(int client, int upstream, const Route &route)
 {
     char buffer[16384];
     bool observedReply = false;
+    const int sockets[2] = {client, upstream};
+    pollfd pending[2] = {{client, POLLIN, 0}, {upstream, POLLIN, 0}};
     int64_t idleDeadline = NowMs() + RELAY_IDLE_TIMEOUT_MS;
-    while (Current(route)) {
+    while ((pending[0].fd >= 0 || pending[1].fd >= 0) && Current(route)) {
         const int64_t remaining = idleDeadline - NowMs();
         if (remaining <= 0) {
             return;
         }
-        pollfd pending[2] = {{client, POLLIN, 0}, {upstream, POLLIN, 0}};
         const int timeout = static_cast<int>(remaining < INT_MAX ? remaining : INT_MAX);
         const int count = poll(pending, 2, timeout);
         if (count < 0 && errno != EINTR) {
             return;
         }
         if (count == 0) {
-            return;
+            Gate &gate = State();
+            std::unique_lock<std::mutex> lock(gate.mutex);
+            if (!gate.waitingForRoute || !AwaitRoute(gate, lock, route)) {
+                return;
+            }
+            // The pause watchdog owns the deadline while a route is held.
+            idleDeadline = NowMs() + RELAY_IDLE_TIMEOUT_MS;
+            continue;
         }
         for (size_t i = 0; i < 2 && count > 0; i++) {
-            if ((pending[i].revents & POLLIN) != 0) {
+            if ((pending[i].revents & (POLLIN | POLLHUP)) != 0) {
                 const ssize_t read = recv(pending[i].fd, buffer, sizeof(buffer), 0);
-                if (read < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                const bool wouldBlock = read < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+                if ((read < 0 && errno == EINTR) || (wouldBlock && !(pending[i].revents & POLLHUP))) {
                     continue;
                 }
-                if (read <= 0) {
+                const int peer = sockets[1 - i];
+                if (read == 0 || wouldBlock) {
+                    // Stop polling this read half. The peer may still have a full response to send.
+                    pending[i].fd = -1;
+                    Gate &gate = State();
+                    std::unique_lock<std::mutex> lock(gate.mutex);
+                    if (!AwaitRoute(gate, lock, route)) {
+                        return;
+                    }
+                    shutdown(peer, SHUT_WR);
+                    continue;
+                }
+                if (read < 0) {
+                    return;
+                }
+                if (!SendAll(peer, buffer, static_cast<size_t>(read), route)) {
                     return;
                 }
                 idleDeadline = NowMs() + RELAY_IDLE_TIMEOUT_MS;
-                if (!SendAll(pending[1 - i].fd, buffer, static_cast<size_t>(read), route)) {
-                    return;
-                }
                 if (i == 1 && !observedReply) {
                     observedReply = true;
                     TraceIo(route, IoStage::RECEIVED, 0);
                 }
-            } else if ((pending[i].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            } else if ((pending[i].revents & (POLLERR | POLLNVAL)) != 0) {
                 return;
             }
         }
@@ -497,9 +544,14 @@ void Serve(int client, Route route)
     if (route.upstreamPort < 0) {
         Gate &gate = State();
         std::unique_lock<std::mutex> lock(gate.mutex);
-        gate.routeChanged.wait_for(lock, std::chrono::milliseconds(HANDOFF_WAIT_MS), [&] {
-            return !gate.waitingForRoute || gate.route.epoch != route.epoch;
-        });
+        const int64_t deadline = NowMs() + HANDOFF_WAIT_MS;
+        while (gate.waitingForRoute && gate.route.epoch == route.epoch) {
+            const int64_t remaining = (gate.pausedProxyPort > 0 ? gate.resumeBy : deadline) - NowMs();
+            if (remaining <= 0) {
+                break;
+            }
+            gate.routeChanged.wait_for(lock, std::chrono::milliseconds(remaining));
+        }
         if (CurrentLocked(gate, route)) {
             route = gate.route;
         }
@@ -529,6 +581,9 @@ void Serve(int client, Route route)
         }
         if (upstream >= 0 && SendAll(upstream, forward.data(), forward.size(), route)) {
             Relay(client, upstream, route);
+            // Signal the end of the response even if the upstream reset while
+            // the browser was still uploading a request.
+            shutdown(client, SHUT_WR);
         }
     }
     CloseSocket(upstream);
@@ -550,56 +605,79 @@ void *RelayThreadMain(void *argument)
     return nullptr;
 }
 
-bool StartRelayThread(int client, const Route &route)
+bool StartDetachedThread(void *(*entry)(void *), void *argument)
 {
-    RelayJob *job = new (std::nothrow) RelayJob{client, route};
-    if (job == nullptr) {
-        return false;
-    }
     pthread_attr_t attributes;
     if (pthread_attr_init(&attributes) != 0) {
-        delete job;
         return false;
     }
     bool started = false;
     if (pthread_attr_setstacksize(&attributes, RelayThreadStackBytes()) == 0 &&
         pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED) == 0) {
         pthread_t thread;
-        if (pthread_create(&thread, &attributes, RelayThreadMain, job) == 0) {
-            started = true;
-        }
+        started = pthread_create(&thread, &attributes, entry, argument) == 0;
     }
     pthread_attr_destroy(&attributes);
-    if (!started) {
-        delete job;
-    }
     return started;
 }
+
+bool StartRelayThread(int client, const Route &route)
+{
+    RelayJob *job = new (std::nothrow) RelayJob{client, route};
+    if (job == nullptr || !StartDetachedThread(RelayThreadMain, job)) {
+        delete job;
+        return false;
+    }
+    return true;
+}
+
+void BlockLocked(Gate &gate);
 
 void AcceptLoop(int listener)
 {
     while (true) {
         pollfd pending{listener, POLLIN, 0};
-        if (poll(&pending, 1, -1) <= 0) {
+        const int ready = poll(&pending, 1, -1);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (ready == 0) {
             continue;
+        }
+        if ((pending.revents & (POLLERR | POLLNVAL | POLLHUP)) != 0) {
+            break;
         }
         Gate &gate = State();
         Route route;
         int client = -1;
         bool accepted = false;
+        int acceptError = 0;
         {
             std::lock_guard<std::mutex> lock(gate.mutex);
             client = accept(listener, nullptr, nullptr);
             if (client < 0) {
-                continue;
-            }
-            if ((gate.route.upstreamPort >= 0 || gate.waitingForRoute) && gate.clients < MAX_CLIENTS &&
+                acceptError = errno;
+            } else if ((gate.route.upstreamPort >= 0 || gate.waitingForRoute) && gate.clients < MAX_CLIENTS &&
                 ConfigureSocket(client)) {
                 route = gate.route;
                 gate.sockets.insert(client);
                 gate.clients++;
                 accepted = true;
             }
+        }
+        if (client < 0) {
+            if (acceptError == EBADF || acceptError == ENOTSOCK) {
+                break;
+            }
+            if (acceptError != EINTR && acceptError != EAGAIN && acceptError != EWOULDBLOCK) {
+                // Resource exhaustion (EMFILE/ENFILE) leaves the listener readable.
+                // Back off outside the mutex so a synchronous cut can still run.
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            continue;
         }
         if (!accepted) {
             close(client);
@@ -610,6 +688,14 @@ void AcceptLoop(int listener)
             std::lock_guard<std::mutex> lock(gate.mutex);
             gate.clients--;
         }
+    }
+    Gate &gate = State();
+    std::lock_guard<std::mutex> lock(gate.mutex);
+    if (gate.listener == listener) {
+        gate.listener = -1;
+        gate.port = 0;
+        BlockLocked(gate);
+        close(listener);
     }
 }
 
@@ -655,6 +741,25 @@ void PauseWatchdog()
         }
     }
 }
+
+void *AcceptThreadMain(void *)
+{
+    Gate &gate = State();
+    int listener;
+    {
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        listener = gate.listener;
+    }
+    AcceptLoop(listener);
+    return nullptr;
+}
+
+void *PauseWatchdogThreadMain(void *)
+{
+    PauseWatchdog();
+    return nullptr;
+}
+
 } // namespace
 
 #ifndef MUSE_OHOS_NETWORK_BINDING
@@ -703,15 +808,25 @@ int EnsureWebEgressGate()
         close(fd);
         return 0;
     }
-    try {
-        std::thread(AcceptLoop, fd).detach();
-        std::thread(PauseWatchdog).detach();
-    } catch (...) {
-        close(fd);
-        return 0;
+    // Start the process-lifetime watchdog first. A listener is never exposed
+    // unless its pause deadline owner exists, so startup failure stays closed.
+    if (!gate.watchdogStarted) {
+        if (!StartDetachedThread(PauseWatchdogThreadMain, nullptr)) {
+            close(fd);
+            return 0;
+        }
+        gate.watchdogStarted = true;
     }
     gate.listener = fd;
     gate.port = ntohs(address.sin_port);
+    // A failed accept worker has not acquired ownership, so this thread may
+    // safely close the listener. Once started, only AcceptLoop closes it.
+    if (!StartDetachedThread(AcceptThreadMain, nullptr)) {
+        gate.listener = -1;
+        gate.port = 0;
+        close(fd);
+        return 0;
+    }
     return gate.port;
 }
 
@@ -719,10 +834,16 @@ void BlockWebEgressGate(bool handoff)
 {
     Gate &gate = State();
     std::lock_guard<std::mutex> lock(gate.mutex);
-    if (handoff && gate.route.upstreamPort > 0) {
-        gate.pausedProxyPort = gate.route.upstreamPort;
+    if (handoff && (gate.route.upstreamPort > 0 || gate.pausedProxyPort > 0)) {
+        // A repeated raw network callback can arrive while the first handoff
+        // is still waiting for its replacement route. Keep the original
+        // tunnel and only extend the bounded pause window; BlockLocked() here
+        // would tear down every active stream during a normal bearer switch.
+        if (gate.route.upstreamPort > 0) {
+            gate.pausedProxyPort = gate.route.upstreamPort;
+            gate.route.upstreamPort = -1;
+        }
         gate.resumeBy = NowMs() + HANDOFF_WAIT_MS;
-        gate.route.upstreamPort = -1;
         gate.waitingForRoute = true;
         gate.routeChanged.notify_all();
         return;

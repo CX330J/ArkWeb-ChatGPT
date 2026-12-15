@@ -5,17 +5,55 @@
 #include <fcntl.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <atomic>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
+// Linux-only fault injection. Link with -Wl,--wrap=pthread_create,--wrap=poll,--wrap=accept.
+std::atomic<int> failCreateAt{0};
+std::atomic<int> pollFailure{0};
+std::atomic<bool> exhaustDescriptors{false};
+extern "C" int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+extern "C" int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+    void *(*entry)(void *), void *arg)
+{
+    if (failCreateAt > 0 && --failCreateAt == 0) {
+        return EAGAIN;
+    }
+    return __real_pthread_create(thread, attr, entry, arg);
+}
+
+extern "C" int __real_poll(pollfd *, nfds_t, int);
+extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout)
+{
+    if (count == 1 && timeout == -1 && pollFailure != 0) {
+        fds[0].revents = static_cast<short>(pollFailure.exchange(0));
+        return 1;
+    }
+    return __real_poll(fds, count, timeout);
+}
+
+extern "C" int __real_accept(int, sockaddr *, socklen_t *);
+extern "C" int __wrap_accept(int fd, sockaddr *addr, socklen_t *size)
+{
+    if (exhaustDescriptors && (fcntl(fd, F_GETFL, 0) & O_NONBLOCK) && exhaustDescriptors.exchange(false)) {
+        errno = EMFILE;
+        return -1;
+    }
+    return __real_accept(fd, addr, size);
+}
+#endif
 
 namespace {
 void Require(bool condition, const char *name)
@@ -56,6 +94,19 @@ bool Send(int fd, const std::string &text)
     return send(fd, text.data(), text.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(text.size());
 }
 
+std::string ReadUntil(int fd, const std::string &marker)
+{
+    std::string result;
+    while (result.find(marker) == std::string::npos && result.size() < 32768) {
+        const std::string part = Read(fd);
+        if (part.empty()) {
+            break;
+        }
+        result += part;
+    }
+    return result;
+}
+
 bool SendAll(int fd, const char *data, size_t length)
 {
     size_t sent = 0;
@@ -88,13 +139,15 @@ bool ReceiveExact(int fd, char *data, size_t length)
     return true;
 }
 
+const std::string HALF_CLOSE_REPLY(128 * 1024, 'r');
+
 struct FixtureServer {
     int port = 0;
     std::atomic<int> accepted{0};
     std::atomic<bool> releaseReset{false};
     std::atomic<bool> resetIssued{false};
     // Lives until test process exits, like the production gate owner.
-    explicit FixtureServer(bool proxy, bool resetAfterHandshake = false)
+    explicit FixtureServer(bool proxy, bool resetAfterHandshake = false, bool responseAfterEof = false)
     {
         const int listener = socket(AF_INET, SOCK_STREAM, 0);
         sockaddr_in addr{};
@@ -106,14 +159,14 @@ struct FixtureServer {
             getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &size) == 0,
             "fixture listener");
         port = ntohs(addr.sin_port);
-        std::thread([this, listener, proxy, resetAfterHandshake]() {
+        std::thread([this, listener, proxy, resetAfterHandshake, responseAfterEof]() {
             while (true) {
                 const int client = accept(listener, nullptr, nullptr);
                 if (client < 0) {
                     continue;
                 }
                 accepted++;
-                std::thread([this, client, proxy, resetAfterHandshake]() {
+                std::thread([this, client, proxy, resetAfterHandshake, responseAfterEof]() {
                     if (proxy) {
                         std::string header;
                         while (header.find("\r\n\r\n") == std::string::npos) {
@@ -144,9 +197,12 @@ struct FixtureServer {
                     }
                     while (true) {
                         const std::string part = Read(client);
-                        if (part.empty() || !Send(client, part)) {
+                        if (part.empty() || (!responseAfterEof && !Send(client, part))) {
                             break;
                         }
+                    }
+                    if (responseAfterEof) {
+                        SendAll(client, HALF_CLOSE_REPLY.data(), HALF_CLOSE_REPLY.size());
                     }
                     close(client);
                 }).detach();
@@ -185,6 +241,22 @@ int main()
         "gate sockets enable TCP_NODELAY and nonblocking close-on-exec");
     close(optionProbe);
 
+#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
+    failCreateAt = 1;
+    Require(muse::EnsureWebEgressGate() == 0, "watchdog startup failure leaves no listener");
+    failCreateAt = 2;
+    Require(muse::EnsureWebEgressGate() == 0, "accept startup failure releases the unowned listener");
+    for (int fault : {POLLERR, POLLNVAL}) {
+        pollFailure = fault;
+        Require(muse::EnsureWebEgressGate() > 0, "listener can restart after startup failure");
+        bool stopped = false;
+        for (int i = 0; i < 100 && !stopped; ++i) {
+            usleep(10000);
+            stopped = !muse::OpenWebEgressGate(0, 1);
+        }
+        Require(stopped && pollFailure == 0, "fatal poll event retires the listener and blocks the gate");
+    }
+#endif
     FixtureServer *echo = new FixtureServer(false);
     FixtureServer *proxy = new FixtureServer(true);
     const int gate = muse::EnsureWebEgressGate();
@@ -193,6 +265,49 @@ int main()
     Require(Tunnel(gate, authority) < 0 && echo->accepted == 0, "starts blocked");
     Require(!muse::OpenWebEgressGate(0, 0), "unknown direct network fails closed");
     Require(muse::OpenWebEgressGate(0, 1), "open intentional direct");
+#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
+    const auto start = std::chrono::steady_clock::now();
+    exhaustDescriptors = true;
+    const int recoveredClient = Tunnel(gate, authority);
+    Require(recoveredClient >= 0 && !exhaustDescriptors &&
+        std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(90),
+        "EMFILE backs off and then accepts the queued client");
+    close(recoveredClient);
+#endif
+    int client = Dial(gate);
+    const std::string websocketRequest = "GET http://127.0.0.1:" + std::to_string(echo->port) +
+        "/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive,\tUpGrAdE \r\n"
+        "Upgrade: WebSocket\r\nSec-WebSocket-Version: 13\r\nProxy-Authorization: discarded\r\n\r\n";
+    Require(client >= 0 && Send(client, websocketRequest), "send direct-mode WebSocket upgrade request");
+    const std::string websocketForwarded = ReadUntil(client, "\r\n\r\n");
+    Require(websocketForwarded.find("GET /ws HTTP/1.1\r\n") != std::string::npos &&
+        websocketForwarded.find("Connection: Upgrade\r\n") != std::string::npos &&
+        websocketForwarded.find("Upgrade: websocket\r\n") != std::string::npos &&
+        websocketForwarded.find("Sec-WebSocket-Version: 13\r\n") != std::string::npos &&
+        websocketForwarded.find("Connection: close") == std::string::npos &&
+        websocketForwarded.find("Proxy-Authorization:") == std::string::npos,
+        "direct HTTP preserves WebSocket upgrade headers and filters proxy credentials");
+    close(client);
+    client = Dial(gate);
+    Require(client >= 0 && Send(client, "GET http://" + authority + "/plain HTTP/1.1\r\n"
+        "Connection: no-upgrade\r\nUpgrade: websocket\r\nProxy-Connection: keep-alive\r\n\r\n") &&
+        ReadUntil(client, "\r\n\r\n") == "GET /plain HTTP/1.1\r\nConnection: close\r\n\r\n",
+        "ordinary HTTP cannot upgrade on a partial token or reuse a direct connection");
+    close(client);
+
+    FixtureServer *halfClose = new FixtureServer(false, false, true);
+    client = Tunnel(gate, "127.0.0.1:" + std::to_string(halfClose->port));
+    const std::string halfCloseBody = "request-body-before-half-close";
+    Require(client >= 0 && SendAll(client, halfCloseBody.data(), halfCloseBody.size()) &&
+        shutdown(client, SHUT_WR) == 0, "client half-closes request after sending its body");
+    std::string drainedReply(HALF_CLOSE_REPLY.size(), '\0');
+    Require(ReceiveExact(client, drainedReply.data(), drainedReply.size()) && drainedReply == HALF_CLOSE_REPLY,
+        "relay drains the complete response after forwarding SHUT_WR");
+    char halfCloseEof = 0;
+    Require(recv(client, &halfCloseEof, sizeof(halfCloseEof), 0) == 0,
+        "half-close response ends with a clean EOF");
+    close(client);
+
     int constrained[2] = {-1, -1};
     Require(socketpair(AF_UNIX, SOCK_STREAM, 0, constrained) == 0,
         "create constrained send-loop test sockets");
@@ -222,7 +337,7 @@ int main()
     close(constrained[1]);
     Require(pressuredSent && pressuredReceived == pressuredPayload,
         "production send loop completes a large write through constrained socket backpressure");
-    int client = Tunnel(gate, authority);
+    client = Tunnel(gate, authority);
     Require(client >= 0 && Send(client, "direct") && Read(client) == "direct", "direct CONNECT relay");
     close(client);
     client = Tunnel(gate, authority);
@@ -262,6 +377,23 @@ int main()
     Require(poll(&held, 1, 100) == 0, "no forwarding while revalidation is pending");
     Require(muse::OpenWebEgressGate(proxy->port, 0) && Read(waiting) == "hold" &&
         proxy->accepted == oldProxyCount + 1, "same approved proxy resumes original tunnel");
+    muse::BlockWebEgressGate(true);
+    Require(Send(waiting, "hold-through-repeated-pause"), "queue bytes before repeated pause");
+#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
+    // Park a sender on the first 12 s deadline, then resume past that
+    // original deadline but well inside the second pause's window.
+    usleep(3000000);
+#endif
+    muse::BlockWebEgressGate(true);
+    pollfd repeatedPause{waiting, POLLIN, 0};
+#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
+    Require(poll(&repeatedPause, 1, 9600) == 0, "repeat pause refreshes sleeping workers' deadline");
+#endif
+    Require(poll(&repeatedPause, 1, 100) == 0 && proxy->accepted == oldProxyCount + 1,
+        "second handoff pause preserves the paused tunnel without forwarding");
+    Require(muse::OpenWebEgressGate(proxy->port, 0) && Read(waiting) == "hold-through-repeated-pause" &&
+        proxy->accepted == oldProxyCount + 1,
+        "idempotent second pause resumes the original tunnel without redial");
     muse::BlockWebEgressGate(true);
     Require(muse::OpenWebEgressGate(0, 1) && Read(waiting).empty(), "a direct route cannot inherit a proxy stream");
     close(waiting);

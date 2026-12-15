@@ -1,0 +1,314 @@
+// Execute the real watcher, queue, hot reload and gate against the existing
+// loopback/native mocks. The C++ socket tests run separately under WSL.
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+const file = path.join(__dirname, 'test-network-handoff.cjs');
+const source = fs.readFileSync(file, 'utf8');
+const end = source.indexOf('(async () => {');
+assert.ok(end > 0);
+const harness = new Module(file, module);
+harness.filename = file;
+harness.paths = Module._nodeModulePaths(__dirname);
+harness._compile(source.slice(0, end) + `
+  module.exports = { NetworkWatcher, WebEgressGate, ProxyMode, ProxyRuntimeState,
+    managerFixture, test, timers, callbacks, flush, ticks, cellular, kit, root,
+    setNet: next => { environment = next; },
+    stats: () => ({ nativeBlocks, lastNativeRoute, lastPauseFlag }) };
+`, file);
+const { NetworkWatcher: watcher, WebEgressGate: gate, ProxyMode: mode, ProxyRuntimeState: state,
+  managerFixture, test, timers, callbacks, flush, ticks, cellular, kit, root, setNet, stats } = harness.exports;
+const { MihomoCore } = require(path.join(root, 'proxy/core/MihomoCore.ets'));
+const { UNKNOWN_WIFI_HOLD_LABEL } = require(path.join(root, 'proxy/core/NetworkAutoRuleEngine.ets'));
+const wifi = (netId, ssid) => setNet({ netId, bearer: 1, ssid });
+const offline = () => setNet({ netId: 0, bearer: 0, ssid: '' });
+const settle = async m => {
+  flush();
+  await m.networkEvaluationTail;
+  await ticks();
+};
+function blocked(m) {
+  assert.equal(m.snapshot.verifiedExitReady, false);
+  assert.ok(!m.snapshot.approvedDirectNetworkId);
+  assert.equal(gate.isOpen(), false);
+  assert.equal(stats().lastNativeRoute, -1);
+}
+function terminal(m) {
+  blocked(m);
+  assert.equal(m.snapshot.networkTransitionPending, false);
+  assert.equal(m.pendingAutomationEval, false);
+  assert.equal(m.networkRetryTimer, -1);
+  assert.equal(gate.isWaitingForRoute(), false);
+}
+async function live() {
+  const m = await managerFixture();
+  m.snapshot.activeGroup = 'G';
+  m.snapshot.activeNode = 'A';
+  assert.ok(gate.open(true, m.snapshot.mixedPort, 0, m.protectedRouteKey()));
+  return m;
+}
+
+(async () => {
+  await gate.initialize();
+  await test('offline gap and duplicate raw cuts share a single pause and proof', async () => {
+    const m = await live();
+    const before = stats().nativeBlocks;
+    let proofs = 0;
+    m.verifyAndSelectInitialExit = async () => { proofs++; return true; };
+    offline();
+    callbacks.netLost({ netId: 1 });
+    const epoch = m.networkHandoffEpoch;
+    cellular();
+    m.beginNetworkChange(false);
+    callbacks.netCapabilitiesChange({});
+    assert.equal(stats().nativeBlocks, before + 1);
+    assert.equal(stats().lastPauseFlag, true);
+    assert.equal(m.networkHandoffEpoch, epoch);
+    assert.equal(m.networkObservationSettled, false);
+    blocked(m);
+    await settle(m);
+    assert.equal(proofs, 1);
+    assert.equal(m.snapshot.networkTransitionPending, false);
+    assert.equal(m.snapshot.approvedDirectNetworkId, 2);
+    m.stopNetworkWatcher();
+  });
+  await test('real hot reload resumes an identical route and cuts a changed route', async () => {
+    const m = await live();
+    const io = kit['@kit.CoreFileKit'].fileIo;
+    Object.assign(io, { openSync: () => ({ fd: 1 }), closeSync() {}, writeSync() {}, renameSync() {} });
+    m.fetchGroupMembersDetailed = async () => ({ ok: true, members: ['A'] });
+    m.applyKernelConfig = async () => gate.isWaitingForRoute() && !m.snapshot.verifiedExitReady;
+    m.writeRoute = async () => 32;
+    m.applyChainPolicy = m.applyAutoScheduleValues = m.restoreValidatedPool = () => {};
+    const key = m.protectedRouteKey();
+    const before = stats().nativeBlocks;
+    assert.ok(await m.hotReloadConfig({ candidateSettings: { chainAdvanced: {} }, candidateNodes: [],
+      candidateYaml: 'fixture', candidateRevision: m.selectionRevision, exitGroup: 'G',
+      mixedPort: m.snapshot.mixedPort, controllerPort: m.snapshot.controllerPort, signature: 'updated' }));
+    assert.equal(m.configRevision, 1);
+    assert.equal(m.protectedRouteKey(), key);
+    assert.ok(gate.open(true, m.snapshot.mixedPort, 0, m.protectedRouteKey()));
+    assert.equal(stats().nativeBlocks, before + 1, 'no hard block on same-route reopen');
+    for (const [object, field, value] of [[m, 'mode', mode.STANDARD], [m.snapshot, 'mixedPort', 1234],
+      [m, 'approvedNetworkKey', 'cellular'], [m.snapshot, 'activeGroup', 'H'], [m.snapshot, 'activeNode', 'B']]) {
+      const old = object[field];
+      object[field] = value;
+      assert.notEqual(m.protectedRouteKey(), key, field);
+      object[field] = old;
+    }
+    gate.beginHandoff();
+    m.snapshot.activeNode = 'B';
+    assert.ok(gate.open(true, m.snapshot.mixedPort, 0, m.protectedRouteKey()));
+    assert.equal(stats().lastPauseFlag, false);
+    assert.equal(stats().nativeBlocks, before + 3);
+    m.stopNetworkWatcher();
+  });
+  await test('unreadable SSID settles after one retry even under a callback storm', async () => {
+    const m = await live();
+    m.mode = mode.DIRECT;
+    m.publish(state.IDLE);
+    m.evaluateAndApply = async () => ({ action: 'keep', ruleLabel: UNKNOWN_WIFI_HOLD_LABEL });
+    wifi(3, '<unknown ssid>');
+    callbacks.netAvailable({});
+    flush();
+    const retry = watcher.pendingTimer;
+    assert.equal(timers.get(retry).delay, 600);
+    for (let i = 0; i < 20; i++) callbacks.netCapabilitiesChange({});
+    assert.equal(watcher.pendingTimer, retry);
+    await settle(m);
+    assert.equal(watcher.transitionPending, false);
+    assert.equal(m.networkObservationSettled, true);
+    assert.equal(watcher.pendingTimer, -1);
+    terminal(m);
+    m.stopNetworkWatcher();
+  });
+  await test('replacement Wi-Fi rechecks the previous SSID before policy approval', async () => {
+    wifi(1, 'previous');
+    const m = await live();
+    const keys = [];
+    m.evaluateAndApply = async env => { keys.push(env.networkKey); return { action: 'keep' }; };
+    wifi(3, 'previous');
+    callbacks.netAvailable({});
+    flush();
+    assert.deepEqual(keys, []);
+    assert.equal(timers.get(watcher.pendingTimer).delay, 180);
+    wifi(3, 'new');
+    await settle(m);
+    assert.deepEqual(keys, ['wifi:new']);
+    assert.equal(m.snapshot.networkTransitionPending, false);
+    assert.equal(m.approvedNetworkKey, 'wifi:new');
+    m.stopNetworkWatcher();
+  });
+  await test('same-handle Wi-Fi signal settles even when the stale name becomes unknown', async () => {
+    wifi(1, 'old');
+    const m = await live();
+    callbacks.wifiConnectionChange(1);
+    blocked(m);
+    flush();
+    wifi(1, '<unknown ssid>');
+    await settle(m);
+    assert.equal(m.approvedNetworkKey, 'wifi:<unknown>');
+    assert.equal(m.snapshot.networkTransitionPending, false);
+    assert.equal(m.snapshot.verifiedExitReady, true);
+    assert.equal(timers.size, 0);
+    m.stopNetworkWatcher();
+  });
+  await test('foreground recovery after settled offline requires a fresh exit proof', async () => {
+    const m = await live();
+    offline();
+    callbacks.netUnavailable();
+    await settle(m);
+    terminal(m);
+    let proofs = 0;
+    m.verifyAndSelectInitialExit = async () => { proofs++; return true; };
+    setNet({ netId: 4, bearer: 2, ssid: '' });
+    m.reconcileNetwork();
+    await ticks();
+    await m.networkEvaluationTail;
+    assert.equal(proofs, 1);
+    assert.equal(m.snapshot.approvedDirectNetworkId, 4);
+    assert.equal(m.snapshot.networkTransitionPending, false);
+    m.stopNetworkWatcher();
+  });
+  for (const succeeds of [false, true]) {
+    await test('a single scheduled exit retry ' + (succeeds ? 'recovers' : 'fails closed and releases UI'), async () => {
+      const m = await live();
+      let proofs = 0;
+      m.verifyAndSelectInitialExit = async () => ++proofs === 2 && succeeds;
+      cellular();
+      await settle(m);
+      blocked(m);
+      assert.equal(m.snapshot.networkTransitionPending, true);
+      assert.equal(timers.get(m.networkRetryTimer).delay, 600);
+      await settle(m);
+      assert.equal(proofs, 2);
+      assert.equal(m.snapshot.networkTransitionPending, false);
+      if (succeeds) {
+        assert.equal(m.snapshot.verifiedExitReady, true);
+        assert.equal(m.snapshot.approvedDirectNetworkId, 2);
+        assert.equal(m.state, state.RUNNING);
+      } else {
+        terminal(m);
+        assert.equal(m.state, state.ERROR);
+        assert.equal(timers.size, 0);
+      }
+      m.stopNetworkWatcher();
+    });
+  }
+  for (const reason of ['offline', 'error', 'policy rejection', 'proof rejection', 'stop', 'shutdown', 'disable']) {
+    await test(reason + ' releases the transition without retaining direct approval', async () => {
+      const m = await live();
+      if (reason === 'offline') {
+        offline();
+        callbacks.netLost({ netId: 1 });
+      } else {
+        cellular();
+      }
+      if (reason === 'error') m.evaluateAndApply = async () => { m.fail('test'); return { action: 'keep' }; };
+      if (reason === 'policy rejection') m.evaluateAndApply = async () => { throw Error('test'); };
+      if (reason === 'proof rejection') m.verifyAndSelectInitialExit = async () => { throw Error('test'); };
+      const stop = MihomoCore.stop;
+      try {
+        MihomoCore.stop = () => ({ ok: true });
+        if (reason === 'stop') m.stopNetworkWatcher();
+        else if (reason === 'shutdown') m.shutdown();
+        else if (reason === 'disable') await m.disable();
+        else await settle(m);
+        terminal(m);
+      } finally {
+        MihomoCore.stop = stop;
+        m.stopNetworkWatcher();
+      }
+    });
+  }
+  await test('a manual selection preempts a scheduled retry and ignores its late callback', async () => {
+    const m = await live();
+    m.verifyAndSelectInitialExit = async () => false;
+    cellular();
+    await settle(m);
+    const stale = timers.get(m.networkRetryTimer);
+    let recoveries = 0;
+    m.mode = mode.STANDARD;
+    m.recoverFromErrorForSelection = async () => { recoveries++; return false; };
+    assert.equal(await m.selectNode('G', 'B'), false);
+    assert.equal(recoveries, 1);
+    assert.equal(timers.size, 0);
+    stale.callback();
+    await ticks();
+    terminal(m);
+    m.stopNetworkWatcher();
+  });
+  await test('orphaned STARTING is bounded, STOPPING releases the transition immediately', async () => {
+    for (const next of [state.STARTING, state.STOPPING]) {
+      wifi(1, 'start');
+      const m = await live();
+      m.evaluateAndApply = async () => { m.state = m.snapshot.state = next; return { action: 'keep' }; };
+      cellular();
+      await settle(m);
+      if (next === state.STARTING) {
+        assert.ok(timers.has(m.networkRetryTimer));
+        await settle(m);
+      }
+      terminal(m);
+      m.stopNetworkWatcher();
+    }
+  });
+  await test('only a confirmed manual stop can authorize the settled direct network', async () => {
+    const stop = MihomoCore.stop;
+    try {
+      for (const ok of [false, true]) {
+        const m = await live();
+        MihomoCore.stop = () => ({ ok });
+        await m.disable();
+        assert.equal(m.snapshot.networkTransitionPending, false);
+        assert.equal(m.snapshot.verifiedExitReady, false);
+        if (ok) {
+          assert.equal(m.snapshot.state, state.IDLE);
+          assert.equal(m.snapshot.approvedDirectNetworkId, watcher.currentNetId());
+        } else {
+          assert.equal(m.snapshot.state, state.ERROR);
+          terminal(m);
+        }
+        m.stopNetworkWatcher();
+      }
+    } finally { MihomoCore.stop = stop; }
+  });
+  await test('new raw event invalidates old proof even on a same-key bounce', async () => {
+    const m = await live();
+    let rejectProof;
+    m.verifyAndSelectInitialExit = () => new Promise((resolve, reject) => { rejectProof = reject; });
+    cellular();
+    flush();
+    await ticks();
+    const epoch = m.networkHandoffEpoch;
+    callbacks.netLost({ netId: 2 });
+    assert.ok(m.networkHandoffEpoch > epoch);
+    rejectProof(Error('obsolete proof'));
+    await m.networkEvaluationTail;
+    assert.equal(m.networkObservationSettled, false);
+    assert.equal(m.snapshot.networkTransitionPending, true);
+    assert.equal(m.state, state.RUNNING);
+    blocked(m);
+    m.verifyAndSelectInitialExit = async () => true;
+    await settle(m);
+    assert.equal(m.snapshot.networkTransitionPending, false);
+    assert.equal(m.snapshot.verifiedExitReady, true);
+    m.stopNetworkWatcher();
+  });
+  await test('a stopped watcher cannot commit queued work or a late proof', async () => {
+    const m = await live();
+    let finish;
+    m.verifyAndSelectInitialExit = () => new Promise(resolve => { finish = resolve; });
+    cellular();
+    flush();
+    await ticks();
+    watcher.refreshNow();
+    m.stopNetworkWatcher();
+    finish(true);
+    await m.networkEvaluationTail;
+    terminal(m);
+  });
+  console.log('Cycle 20 handoff tests passed.');
+})().catch(error => { console.error(error); process.exitCode = 1; });
