@@ -373,7 +373,7 @@ export struct AccountTabView {
         }
       }
     };
-    // The action sheet is still dismissing when its action callback fires;
+    // The native menu may still be closing when the promise resolves;
     // present the alert on the next beat so the two surfaces never race.
     this.clearConfirmTimer();
     const timerId: number = setTimeout(() => {
@@ -458,67 +458,44 @@ export struct AccountTabView {
     return accountCardKey(profile, this.activeProfileId, this.isDark);
   }
 
-  private openQuickMenu(profile: MuseAccountProfile): void {
-    if (this.disposed || profile === undefined || profile === null) {
+  private async openQuickMenu(profile: MuseAccountProfile): Promise<void> {
+    if (this.disposed || this.isSwitchInProgress() || !profile) { return; }
+    const epoch: number = this.lifecycleEpoch;
+    let index: number = -1;
+    try {
+      // A native menu gives each action a separate touch target. Keep account
+      // management first and destructive actions last, behind confirmation.
+      const choice = await this.getUIContext().getPromptAction().showActionMenu({
+        title: profile.name,
+        buttons: [
+          { text: '重命名', color: this.palette().textPrimary },
+          { text: '指纹详情与修改', color: this.palette().textPrimary },
+          { text: '随机新指纹', color: this.palette().textPrimary },
+          { text: '清空会话', color: this.palette().danger },
+          { text: '删除账号', color: this.palette().danger }
+        ]
+      });
+      index = choice.index;
+    } catch (err) {
+      // Dismissing the menu rejects the promise.
       return;
     }
-    const epoch: number = this.lifecycleEpoch;
-    try {
-      this.getUIContext().showActionSheet({
-        title: profile.name,
-        message: '指纹与会话管理',
-        sheets: [
-          {
-            title: '指纹详情与修改',
-            action: (): void => {
-              if (!this.disposed && epoch === this.lifecycleEpoch) {
-                this.onEditFingerprint(profile.id);
-              }
-            }
-          },
-          {
-            title: '重命名',
-            action: (): void => {
-              if (this.disposed || epoch !== this.lifecycleEpoch) {
-                return;
-              }
-              this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
-                this.setRenamingProfileId(profile.id);
-                this.setRenameDraftText(profile.name);
-              });
-              this.revealRenameBar();
-            }
-          },
-          {
-            title: '随机新指纹',
-            action: (): void => {
-              if (!this.disposed && epoch === this.lifecycleEpoch) {
-                this.onRegenerateFingerprint(profile.id);
-              }
-            }
-          },
-          {
-            title: '清空会话',
-            action: (): void => {
-              if (!this.disposed && epoch === this.lifecycleEpoch) {
-                this.confirmClearSession(profile);
-              }
-            }
-          },
-          {
-            title: '删除账号',
-            action: (): void => {
-              if (!this.disposed && epoch === this.lifecycleEpoch) {
-                this.confirmDeleteProfile(profile);
-              }
-            }
-          }
-        ],
-        cancel: (): void => {
-        }
+    if (this.disposed || epoch !== this.lifecycleEpoch || this.isSwitchInProgress() ||
+      !this.profiles.some((item: MuseAccountProfile): boolean => item.id === profile.id)) { return; }
+    if (index === 0) {
+      this.animateGuarded(DROPDOWN_ANIM_MS, (): void => {
+        this.setRenamingProfileId(profile.id);
+        this.setRenameDraftText(profile.name);
       });
-    } catch (err) {
-      // UIContext torn down while the sheet was opening — menu dropped.
+      this.revealRenameBar();
+    } else if (index === 1) {
+      this.onEditFingerprint(profile.id);
+    } else if (index === 2) {
+      this.onRegenerateFingerprint(profile.id);
+    } else if (index === 3) {
+      this.confirmClearSession(profile);
+    } else if (index === 4) {
+      this.confirmDeleteProfile(profile);
     }
   }
 
