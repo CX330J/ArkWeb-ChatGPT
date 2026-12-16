@@ -44,6 +44,7 @@ import { appLogger } from '../../core/logging/SafeLogger';
 import {
   AutoSelectScoreWeights,
   ChainAdvancedConfig,
+  TransitSelectionMode,
   HopAttributionResult,
   IProxyManager,
   HopAttributionStatus,
@@ -2444,6 +2445,9 @@ export class ProxyManagerImpl implements IProxyManager {
   private silentScreenCycleSignature: string = '';
   /** When the current cycle exhausted every candidate (0 = not exhausted). */
   private silentScreenCycleDoneAt: number = 0;
+  private standbyRotationKey: string = '';
+  private standbyRotationAt: number = 0;
+  private silentPolicyRevision: number = 0;
   /** Pending staggered post-boot warm-up timer id (-1 = none). */
   private postBootWarmupTimerId: number = -1;
   /** Post-boot warm-up passes already run this boot cycle. */
@@ -3439,6 +3443,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.standbyProbeActive = false;
     this.standbyProbeMode = ProxyMode.DIRECT;
     this.standbyLastProbeAt = 0;
+    this.standbyRotationKey = '';
     if (this.state === ProxyRuntimeState.RUNNING) {
       // A real tunnel owns the kernel and the live chain pool: leave both.
       return;
@@ -4517,6 +4522,9 @@ export class ProxyManagerImpl implements IProxyManager {
     if (minAliveThreshold !== undefined && Number.isFinite(minAliveThreshold)) {
       this.autoSilentScreenMinAlive = normalizePoolTargetCount(minAliveThreshold);
     }
+    if (enabled !== wasEnabled || previousTarget !== this.autoSilentScreenMinAlive) {
+      this.silentPolicyRevision++;
+    }
     if (enabled && (!wasEnabled || this.autoSilentScreenMinAlive > previousTarget)) {
       this.resetSilentScreenCycle();
     }
@@ -4547,7 +4555,10 @@ export class ProxyManagerImpl implements IProxyManager {
     const measured: Map<string, number> = this.getMeasuredDelays();
     if (this.effectiveProbeMode() === ProxyMode.CHAINED) {
       if (this.liveChainMembers.length === 0) {
-        return 0;
+        // When the probe kernel has left, use only context-validated
+        // measurements for deciding whether another boot is necessary.
+        return this.state === ProxyRuntimeState.IDLE && !this.standbyProbeActive
+          ? countAliveLoadedNodes(this.getLoadedNodes(), measured) : 0;
       }
       const live: Set<string> = new Set<string>(this.liveChainMembers);
       let count: number = 0;
@@ -4605,8 +4616,12 @@ export class ProxyManagerImpl implements IProxyManager {
    * WITHOUT probing.
    */
   async runDirectPrewarmBatch(
-    targetAlive: number = this.autoSilentScreenMinAlive): Promise<number> {
-    if (!this.autoSilentScreenEnabled || !this.appForeground || this.snapshot.networkTransitionPending) {
+    targetAlive: number = this.autoSilentScreenMinAlive, owns?: () => boolean): Promise<number> {
+    const revision: number = this.silentPolicyRevision;
+    const current = (): boolean => revision === this.silentPolicyRevision && this.autoSilentScreenEnabled &&
+      this.appForeground && !this.snapshot.networkTransitionPending && !this.poolTasksStopped &&
+      this.state === ProxyRuntimeState.IDLE && (owns === undefined || owns());
+    if (!current() || this.isKernelLifecycleBusy() || this.isNetworkOffline()) {
       return 0;
     }
     if (this.state !== ProxyRuntimeState.IDLE || !this.standbyProbeActive) {
@@ -4626,11 +4641,68 @@ export class ProxyManagerImpl implements IProxyManager {
         return 0;
       }
     }
+    targetAlive = Math.min(this.resolveSilentScreenTarget(targetAlive), this.autoSilentScreenMinAlive);
     if (!shouldContinueDirectPrewarm(this.getLiveAliveNodeCount(), targetAlive,
       0, 1)) {
       return 0;
     }
-    return await this.maybeRunSilentPoolScreen('direct-prewarm', true, targetAlive);
+    const probed: number = await this.maybeRunSilentPoolScreen('direct-prewarm', false, targetAlive, current);
+    if (probed !== 0 || !current() || !this.standbyRotationKey ||
+      this.standbyRotationKey !== this.screeningRunKey()) { return probed; }
+    if (!await this.rotateStandbyCandidates(targetAlive) || !current() || !this.standbyProbeActive ||
+      this.getLiveAliveNodeCount() >= targetAlive) { return 0; }
+    return await this.maybeRunSilentPoolScreen('direct-prewarm', false, targetAlive, current);
+  }
+
+  /** Rotate only an exhausted probe-only pool. The live proxy and its
+   * verified route are never stopped for a standby refill. */
+  private async rotateStandbyCandidates(target: number): Promise<boolean> {
+    const now: number = Date.now();
+    const chain: ChainAdvancedConfig | undefined = this.settings?.getCached().chainAdvanced;
+    if (!chain || chain.transitMode === TransitSelectionMode.SINGLE_NODE ||
+      !this.autoSilentScreenEnabled || !this.appForeground || this.poolTasksStopped ||
+      this.state !== ProxyRuntimeState.IDLE || !this.standbyProbeActive ||
+      this.standbyProbeMode !== ProxyMode.CHAINED || this.isKernelLifecycleBusy() ||
+      this.snapshot.networkTransitionPending || this.isNetworkOffline() ||
+      this.getLiveAliveNodeCount() >= target || !this.standbyRotationKey ||
+      this.standbyRotationKey !== this.screeningRunKey() ||
+      (this.standbyRotationAt > 0 && now - this.standbyRotationAt < POOL_REPLENISH_COOLDOWN_MS)) { return false; }
+    const prior: Set<string> = new Set<string>(this.liveChainMembers);
+    const source: string = this.screeningSourceKey();
+    const generation: number = this.lifecycleGeneration;
+    const tap: number = this.manualSelectionRevision;
+    const revision: number = this.silentPolicyRevision;
+    this.standbyRotationAt = now;
+    this.standbyRotationKey = '';
+    this.stopStandbyProbeKernel();
+    if (!await this.ensureStandbyProbeKernelReady() || this.state !== ProxyRuntimeState.IDLE ||
+      !this.standbyProbeActive || this.standbyProbeMode !== ProxyMode.CHAINED || !this.appForeground ||
+      generation !== this.lifecycleGeneration || tap !== this.manualSelectionRevision ||
+      revision !== this.silentPolicyRevision || !source || source !== this.screeningSourceKey()) { return false; }
+    if (!this.liveChainMembers.some((name: string): boolean => !prior.has(name))) {
+      this.markSilentScreenCycleDone();
+      return false;
+    }
+    this.resetSilentScreenCycle();
+    return true;
+  }
+
+  directRefillRetryMs(): number {
+    if (this.state !== ProxyRuntimeState.IDLE || !this.autoSilentScreenEnabled ||
+      !this.appForeground || this.poolTasksStopped || this.snapshot.networkTransitionPending ||
+      this.isNetworkOffline() || this.getLoadedNodes().length === 0 ||
+      (this.settings?.getCached().chainAdvanced.transitMode === TransitSelectionMode.SINGLE_NODE &&
+        this.poolViewMode() === ProxyMode.CHAINED) ||
+      this.getLiveAliveNodeCount() >= this.autoSilentScreenMinAlive) { return 0; }
+    if (this.standbyRotationKey && this.standbyRotationAt > 0) {
+      return Math.max(500, POOL_REPLENISH_COOLDOWN_MS - (Date.now() - this.standbyRotationAt) + 100);
+    }
+    if (this.silentScreenCycleDoneAt > 0) {
+      return Math.max(1000, SILENT_SCREEN_CYCLE_RESTART_MS - (Date.now() - this.silentScreenCycleDoneAt) + 100);
+    }
+    if (this.isKernelLifecycleBusy()) { return SILENT_SCREEN_MIN_GAP_MS; }
+    // A failed boot can mean the device has no compatible native core.
+    return this.standbyProbeActive ? 30000 : SILENT_SCREEN_CYCLE_RESTART_MS;
   }
 
   /** Clamp an explicit screen target; malformed values use the live floor. */
@@ -4656,8 +4728,12 @@ export class ProxyManagerImpl implements IProxyManager {
    * use it, and the pass publishes once at the end.
    */
   private async maybeRunSilentPoolScreen(source: string,
-    manual: boolean = false, targetAlive?: number): Promise<number> {
-    if (this.snapshot.networkTransitionPending || (!this.autoSilentScreenEnabled && !manual)) {
+    manual: boolean = false, targetAlive?: number, owns?: () => boolean): Promise<number> {
+    const policy: number = this.silentPolicyRevision;
+    const current = (): boolean => !this.poolTasksStopped && !this.snapshot.networkTransitionPending &&
+      (manual || (this.autoSilentScreenEnabled && this.silentPolicyRevision === policy)) &&
+      (owns === undefined || owns());
+    if (!current()) {
       return 0;
     }
     const target: number = this.resolveSilentScreenTarget(targetAlive);
@@ -4666,9 +4742,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (!canProbeInCurrentState(this.state, this.standbyProbeActive)) {
       return 0;
     }
-    if (this.busy || this.autoSelecting || this.replenishingPool ||
-      this.timedRefreshRunning || this.silentScreenRunning ||
-      this.probeAdmissionRunning) {
+    if (this.isKernelLifecycleBusy()) {
       return 0;
     }
     if (shouldSkipSilentScreenForOffline(this.isNetworkOffline(),
@@ -4677,7 +4751,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return 0;
     }
     const now: number = Date.now();
-    if (!manual && now - this.lastSilentScreenAt < SILENT_SCREEN_MIN_GAP_MS) {
+    if (!manual && source !== 'direct-prewarm' && now - this.lastSilentScreenAt < SILENT_SCREEN_MIN_GAP_MS) {
       return 0;
     }
     if (this.silentScreenCycleDoneAt > 0) {
@@ -4694,9 +4768,9 @@ export class ProxyManagerImpl implements IProxyManager {
     try {
       let probes: number = 0;
       if (this.effectiveProbeMode() === ProxyMode.CHAINED) {
-        probes = await this.silentScreenChainedPass(generation, target);
+        probes = await this.silentScreenChainedPass(generation, target, current);
       } else if (this.effectiveProbeMode() === ProxyMode.STANDARD) {
-        probes = await this.silentScreenStandardPass(generation, target);
+        probes = await this.silentScreenStandardPass(generation, target, current);
       }
       if (probes > 0) {
         // Publish the ACTUAL state: a standby pass must notify listeners
@@ -4725,12 +4799,14 @@ export class ProxyManagerImpl implements IProxyManager {
    * chains at bounded concurrency (1 in background).
    */
   private async silentScreenChainedPass(generation: number,
-    targetAlive?: number): Promise<number> {
+    targetAlive?: number, owns?: () => boolean): Promise<number> {
     const target: number = this.resolveSilentScreenTarget(targetAlive);
+    const run: string = this.screeningRunKey();
+    const current = (): boolean => !!run && run === this.screeningRunKey() &&
+      generation === this.lifecycleGeneration && (owns === undefined || owns());
     const read: GroupMembersFetchResult =
       await this.fetchGroupMembersDetailed(GROUP_FALLBACK);
-    if (generation !== this.lifecycleGeneration ||
-      !canProbeInCurrentState(this.state, this.standbyProbeActive)) {
+    if (!current()) {
       return 0;
     }
     if (!read.ok) {
@@ -4753,17 +4829,16 @@ export class ProxyManagerImpl implements IProxyManager {
     //    pool), even when the requested number is still available.
     // Only a pass that actually admitted new chains probes them immediately;
     // otherwise the unprobed/stale members of the current pool are screened.
-    const health: ChainedPoolHealth | null = await this.inspectChainedPoolHealth();
-    if (generation !== this.lifecycleGeneration ||
-      !canProbeInCurrentState(this.state, this.standbyProbeActive)) {
+    const health: ChainedPoolHealth | null = await this.inspectChainedPoolHealth(members);
+    if (!current()) {
       return 0;
     }
     let policyDepleted: boolean = false;
     if (health !== null && health.unusedSpareCount > 0) {
       const configuredTarget: number = this.settings !== null
         ? this.settings.getCached().chainAdvanced.fallbackPoolSize : 0;
-      const poolTarget: number = configuredTarget > 0
-        ? configuredTarget : DEFAULT_CANDIDATE_POOL_SIZE;
+      const poolTarget: number = Math.max(target,
+        configuredTarget > 0 ? configuredTarget : DEFAULT_CANDIDATE_POOL_SIZE);
       policyDepleted = shouldReplenishChainedPool(this.effectiveProbeMode(), poolTarget,
         members.length, health.aliveCount, health.deadCount, health.unusedSpareCount);
     }
@@ -4776,9 +4851,12 @@ export class ProxyManagerImpl implements IProxyManager {
         wantTopUp = policyDepleted && health.unusedSpareCount > 0;
       }
     }
-    if (wantTopUp && health !== null) {
-      const replenish: PoolReplenishResult = await this.replenishDepletedChainedPool();
-      if (generation !== this.lifecycleGeneration ||
+    const pinned: boolean = this.settings?.getCached().chainAdvanced.transitMode === TransitSelectionMode.SINGLE_NODE;
+    if (wantTopUp && health !== null && !pinned && this.state === ProxyRuntimeState.RUNNING) {
+      const ratio: number = members.length > 0 ? Math.min(1, target / members.length) : 1;
+      const replenish: PoolReplenishResult = await this.replenishDepletedChainedPool(ratio,
+        members.length < target && health.unusedSpareCount > 0, owns);
+      if ((owns !== undefined && !owns()) || generation !== this.lifecycleGeneration ||
         !canProbeInCurrentState(this.state, this.standbyProbeActive)) {
         return 0;
       }
@@ -4788,7 +4866,7 @@ export class ProxyManagerImpl implements IProxyManager {
           ? replenish.newlyAddedChains.slice(0, SILENT_SCREEN_REPLENISH_PROBE_MAX)
           : replenish.newlyAddedChains;
         const slots: number = Math.max(0, target - this.getLiveAliveNodeCount());
-        return await this.probeSilentCandidates(fresh.slice(0, slots), generation, true);
+        return await this.probeSilentCandidates(fresh.slice(0, slots), generation, true, owns);
       }
     }
     if (!belowFloor) {
@@ -4805,10 +4883,17 @@ export class ProxyManagerImpl implements IProxyManager {
     const deficit: number = Math.max(0, target - this.getLiveAliveNodeCount());
     const batch: number = silentScreenBatchSize(Math.min(waiting.length, deficit), !this.appForeground);
     if (batch === 0) {
-      if (deficit > 0) { this.markSilentScreenCycleDone(); }
+      if (deficit > 0) {
+        this.markSilentScreenCycleDone();
+        if (!pinned && health !== null && health.unusedSpareCount > 0 &&
+          (health.deadCount > 0 || members.length < target) &&
+          this.state === ProxyRuntimeState.IDLE && this.standbyProbeActive) {
+          this.standbyRotationKey = this.screeningRunKey();
+        }
+      }
       return 0;
     }
-    return await this.probeSilentCandidates(waiting.slice(0, batch), generation, true);
+    return await this.probeSilentCandidates(waiting.slice(0, batch), generation, true, owns);
   }
 
   /**
@@ -4817,7 +4902,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * candidate of the cycle has been probed.
    */
   private async silentScreenStandardPass(generation: number,
-    targetAlive?: number): Promise<number> {
+    targetAlive?: number, owns?: () => boolean): Promise<number> {
     const target: number = this.resolveSilentScreenTarget(targetAlive);
     const candidates: Array<string> = this.standardProbePool(true);
     if (candidates.length === 0) {
@@ -4840,7 +4925,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (deficit > 0) { this.markSilentScreenCycleDone(); }
       return 0;
     }
-    return await this.probeSilentCandidates(waiting.slice(0, batch), generation, false);
+    return await this.probeSilentCandidates(waiting.slice(0, batch), generation, false, owns);
   }
 
   /**
@@ -4850,14 +4935,14 @@ export class ProxyManagerImpl implements IProxyManager {
    * failure.
    */
   private async probeSilentCandidates(candidates: Array<string>, generation: number,
-    chainProbes: boolean): Promise<number> {
+    chainProbes: boolean, owns?: () => boolean): Promise<number> {
     if (candidates.length === 0) {
       return 0;
     }
     const context: string = this.poolProbeContext();
     const revision: number = this.selectionRevision;
     const current = (): boolean => generation === this.lifecycleGeneration && !this.poolTasksStopped &&
-      context === this.poolProbeContext() && revision === this.selectionRevision &&
+      (owns === undefined || owns()) && context === this.poolProbeContext() && revision === this.selectionRevision &&
       canProbeInCurrentState(this.state, this.standbyProbeActive) && !this.autoSelecting && !this.routeWriting;
     const targets: Array<string> = candidates.filter((name: string): boolean => name !== this.snapshot.activeNode);
     const concurrency: number = this.appForeground ? SILENT_SCREEN_MAX_CONCURRENCY : 1;
@@ -4904,6 +4989,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** The alive floor was restored: the next depletion starts a fresh cycle. */
   private resetSilentScreenCycle(): void {
+    this.standbyRotationKey = '';
     this.silentScreenCycleProbed = new Set<string>();
     this.silentScreenCycleSignature = '';
     this.silentScreenCycleDoneAt = 0;
@@ -5091,7 +5177,8 @@ export class ProxyManagerImpl implements IProxyManager {
    *  - fail closed: a failed rebuild or a rejected reload keeps the OLD
    *    verified config live — never a direct route, never plain 1-hop nodes.
    */
-  async replenishDepletedChainedPool(minHealthyRatio?: number, measuredAdmission: boolean = false): Promise<PoolReplenishResult> {
+  async replenishDepletedChainedPool(minHealthyRatio?: number, measuredAdmission: boolean = false,
+    owns?: () => boolean): Promise<PoolReplenishResult> {
     const empty: PoolReplenishResult = {
       replenished: false,
       replacedCount: 0,
@@ -5111,14 +5198,16 @@ export class ProxyManagerImpl implements IProxyManager {
       return empty;
     }
     const configuredTarget: number = settings.getCached().chainAdvanced.fallbackPoolSize;
-    const poolTarget: number = configuredTarget > 0
-      ? configuredTarget : DEFAULT_CANDIDATE_POOL_SIZE;
+    if (settings.getCached().chainAdvanced.transitMode === TransitSelectionMode.SINGLE_NODE) { return empty; }
+    const poolTarget: number = Math.max(this.autoSilentScreenEnabled ? this.autoSilentScreenMinAlive : 1,
+      configuredTarget > 0 ? configuredTarget : DEFAULT_CANDIDATE_POOL_SIZE);
     this.replenishingPool = true;
     const generation: number = this.lifecycleGeneration;
     const tap: number = this.manualSelectionRevision;
     const epoch: number = this.networkHandoffEpoch;
     const current = (): boolean => generation === this.lifecycleGeneration && tap === this.manualSelectionRevision &&
-      epoch === this.networkHandoffEpoch && this.state === ProxyRuntimeState.RUNNING && !this.poolTasksStopped;
+      epoch === this.networkHandoffEpoch && this.state === ProxyRuntimeState.RUNNING && !this.poolTasksStopped &&
+      !this.snapshot.networkTransitionPending && (owns === undefined || owns());
     try {
       const health: ChainedPoolHealth | null = await this.inspectChainedPoolHealth();
       if (!current() || health === null) {
@@ -5181,6 +5270,12 @@ export class ProxyManagerImpl implements IProxyManager {
       // Zero-disconnect hot reload. The active chain is re-asserted when it is
       // still a pool member; a rejected reload keeps the OLD verified config
       // live (fail closed — never a downgrade or a direct route).
+      // Do not pause an established tunnel for a rebuild that would
+      // re-admit the identical set of routes (e.g. filtered-out spares).
+      if (cfg.preseededFallbackChains.length > 0 &&
+        cfg.preseededFallbackChains.every((name: string): boolean => health.members.indexOf(name) >= 0)) {
+        return unchanged;
+      }
       const reloaded: boolean = await this.hotReloadConfig(cfg, true);
       if (!reloaded) {
         this.logWarn('pool replenish: candidate not committed');
@@ -5239,8 +5334,8 @@ export class ProxyManagerImpl implements IProxyManager {
    * Spares are real loaded transit nodes outside the live pool that are NOT
    * confirmed dead, so a rebuild can always admit one of them.
    */
-  private async inspectChainedPoolHealth(): Promise<ChainedPoolHealth | null> {
-    const members: Array<string> = filterLandingChainCandidates(
+  private async inspectChainedPoolHealth(knownMembers?: Array<string>): Promise<ChainedPoolHealth | null> {
+    const members: Array<string> = knownMembers ?? filterLandingChainCandidates(
       await this.fetchGroupMembers(GROUP_FALLBACK));
     if (members.length === 0) {
       return null;

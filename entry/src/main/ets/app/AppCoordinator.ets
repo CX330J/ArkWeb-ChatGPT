@@ -1331,6 +1331,7 @@ export class AppCoordinator {
   /** True while the paced DIRECT pre-warm loop owns the probe kernel. */
   private directPrewarmRunning: boolean = false;
   private directPrewarmQueued: boolean = false;
+  private directPrewarmDueAt: number = 0;
 
   private listeners: Array<(snap: AppUiSnapshot) => void> = [];
 
@@ -2948,6 +2949,12 @@ export class AppCoordinator {
       return null;
     }
     const filter: NodeFilterConfig = this.filterConfig;
+    // The requested number of usable routes is a lower bound on the
+    // automatic candidate pool. An explicit single transit stays pinned.
+    if (filter.autoSilentScreen !== false && chain.transitMode !== TransitSelectionMode.SINGLE_NODE) {
+      chain.fallbackPoolSize = Math.max(chain.fallbackPoolSize,
+        this.clampMinAliveThreshold(filter.minAliveThreshold));
+    }
     const rawNodes: Array<ProxyNode> = this.proxyManager.getLoadedNodes();
     const candidates: Array<ProxyNode> = [];
     for (let i = 0; i < rawNodes.length; i++) {
@@ -4014,9 +4021,7 @@ export class AppCoordinator {
    * True only when the silent-screen toggle is ON, the runtime is genuinely
    * IDLE (never a STARTING/STOPPING/ERROR transition), a non-empty loaded
    * pool exists, and fewer than the configured number of nodes are
-   * CONFIRMED alive. The 10-node `MIN_ALIVE_AUTO_SCREEN_THRESHOLD` stays the
-   * automatic-screening trigger; 12 is the DIRECT pre-warm's stop target
-   * (inside the requested 10–15 usable-node band).
+   * confirmed alive.
    */
   private shouldStartDirectPrewarm(): boolean {
     return shouldAutoPrewarmDirectStandby(
@@ -4041,7 +4046,12 @@ export class AppCoordinator {
       this.directPrewarmQueued = true;
       return;
     }
-    if (this.directPrewarmTimerId !== -1) { return; }
+    const due: number = Date.now() + delayMs;
+    if (this.directPrewarmTimerId !== -1) {
+      if (this.directPrewarmDueAt <= due) { return; }
+      clearTimeout(this.directPrewarmTimerId);
+      this.directPrewarmTimerId = -1;
+    }
     if (!this.shouldStartDirectPrewarm()) {
       return;
     }
@@ -4055,6 +4065,7 @@ export class AppCoordinator {
       });
     }, delayMs);
     this.directPrewarmTimerId = timer;
+    this.directPrewarmDueAt = due;
   }
 
   /**
@@ -4077,7 +4088,7 @@ export class AppCoordinator {
    *
    * Boots the probe-only mihomo kernel via `ensureStandbyProbeKernelReady()`
    * (ArkWeb is NEVER pointed at it — browsing stays 100% direct), then steps
-   * gentle ≤2-probe silent batches every ~1.5 s until
+   * bounded batches with a short yield between them until
    * the configured number of nodes are confirmed alive or the bounded
    * round budget is spent. Each batch re-projects `measuredDelays` and
    * publishes, so NodeExplorerView lights up live. Once the last batch
@@ -4127,7 +4138,9 @@ export class AppCoordinator {
           }
         }
         const probes: number = await this.proxyManager.runDirectPrewarmBatch(
-          this.clampMinAliveThreshold(this.filterConfig.minAliveThreshold));
+          this.clampMinAliveThreshold(this.filterConfig.minAliveThreshold),
+          (): boolean => !this.disposed && this.pageVisible && !this.screeningActive &&
+            generation === this.directPrewarmGeneration && this.filterConfig.autoSilentScreen !== false);
         if (this.disposed || generation !== this.directPrewarmGeneration || !this.pageVisible) { return; }
         probed += probes;
         // Live refresh: the manager already mirrored every sample into
@@ -4145,6 +4158,10 @@ export class AppCoordinator {
       if (this.directPrewarmQueued) {
         this.directPrewarmQueued = false;
         this.scheduleDirectPrewarm(DIRECT_PREWARM_BATCH_GAP_MS);
+      } else if (!this.disposed && this.pageVisible && generation === this.directPrewarmGeneration &&
+        this.shouldStartDirectPrewarm()) {
+        const retryMs: number = this.proxyManager.directRefillRetryMs();
+        if (retryMs > 0) { this.scheduleDirectPrewarm(retryMs); }
       }
     }
     if (probed > 0) {
