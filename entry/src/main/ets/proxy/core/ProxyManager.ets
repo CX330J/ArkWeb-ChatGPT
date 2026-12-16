@@ -190,6 +190,7 @@ interface ControlResult {
 
 interface EnableResult {
   ok: boolean;
+  superseded?: boolean;
   error?: string;
 }
 
@@ -2863,6 +2864,9 @@ export class ProxyManagerImpl implements IProxyManager {
       if (this.shutDown || generation !== this.lifecycleGeneration) {
         return false;
       }
+      // The new bearer owns the next decision. Do not persist false or
+      // publish a failure for an otherwise healthy local kernel.
+      if (result.superseded) { return false; }
       if (result.ok) {
         if (this.snapshot.networkTransitionPending === true) { this.pendingAutomationEval = true; }
         await this.settings.saveEnabled(true);
@@ -6246,6 +6250,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.shutDown || generation !== this.lifecycleGeneration) {
       return { ok: false, error: 'start canceled' };
     }
+    const watcherAtStart: number = this.watcherGeneration;
     const networkEpochAtStart: number = this.networkHandoffEpoch;
     const bootNetId: number = NetworkWatcher.currentNetId();
     const bootKey: string = NetworkWatcher.queryCurrentEnvironment().networkKey;
@@ -6478,6 +6483,10 @@ export class ProxyManagerImpl implements IProxyManager {
       await this.removeWebProxy();
       return { ok: false, error: 'start canceled' };
     }
+    if (watcherAtStart !== this.watcherGeneration) {
+      this.stopStickyHeartbeat();
+      return { ok: false, superseded: true };
+    }
     this.snapshot.state = ProxyRuntimeState.RUNNING;
     // The runtime must be RUNNING for probeDelay()/auto-select to issue
     // controller probes. This does NOT open the ArkWeb gate: `verifiedExitReady`
@@ -6491,11 +6500,31 @@ export class ProxyManagerImpl implements IProxyManager {
     // Overlap the remembered route's web proof with the controller RTT race.
     // A different winner needs its own proof before ArkWeb can use the route.
     const verifyStartedAt: number = Date.now();
+    // A background start can outlive an entire cellular interval. Never
+    // capture a replacement bearer in a fallback belonging to this boot.
+    const currentBoot = (): boolean => generation === this.lifecycleGeneration && !this.poolTasksStopped &&
+      watcherAtStart === this.watcherGeneration &&
+      (!this.watcherStarted || (this.networkObservationSettled &&
+        this.sameNetwork(networkEpochAtStart, bootNetId, bootKey)));
+    const yieldBoot = (): EnableResult => {
+      if (generation === this.lifecycleGeneration && !this.poolTasksStopped && this.watcherStarted &&
+        watcherAtStart === this.watcherGeneration && this.snapshot.networkTransitionPending === true) {
+        this.snapshot.verifiedExitReady = false;
+        this.pendingAutomationEval = true;
+        this.recordAppliedPool(cfg);
+        this.publish(ProxyRuntimeState.RUNNING);
+        this.logInfo('handoff boot superseded');
+      }
+      return { ok: false, superseded: true };
+    };
+    if (!currentBoot()) { return yieldBoot(); }
     const fastGate: boolean = await this.tryPipelinedRememberedBoot(generation);
+    if (!currentBoot()) { return yieldBoot(); }
     let verifyMs: number = Date.now() - verifyStartedAt;
     let verified: boolean = fastGate;
     if (!fastGate) {
       verified = await this.verifyAndSelectInitialExit(generation);
+      if (!currentBoot()) { return yieldBoot(); }
       verifyMs = Date.now() - verifyStartedAt;
     }
     // P2-18: the pending idle-tap preference is one-shot. The config build
@@ -6507,6 +6536,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.markFastGateOpen(fastGate ? fastSource : 'verified');
     }
     await this.consumePendingPreferredNode();
+    if (!currentBoot()) { return yieldBoot(); }
     // Single-line boot telemetry: phase durations, the config sub-phases, the
     // full applyProxyOverride latency vs its residual join wait, and the
     // numeric slot-0/probe-wall/gate-open markers only (no node names, URLs
@@ -6715,14 +6745,17 @@ export class ProxyManagerImpl implements IProxyManager {
    * shut (never direct, never a plain 1-hop node in chained mode).
    */
   private async verifyAndSelectInitialExit(generation: number): Promise<boolean> {
+    const epoch: number = this.networkHandoffEpoch;
+    const id: number = NetworkWatcher.currentNetId();
+    const current = (): boolean => this.routeCurrent(generation, epoch, id) &&
+      (!this.watcherStarted || this.networkObservationSettled);
+    if (!current()) { return false; }
     // Defaults come from `fastBootRaceConfig(true)` (the same pure contract
     // pinned by ProxyGatePolicy.test.ets).
     if (this.snapshot.networkTransitionPending && this.snapshot.activeNode.length > 0) {
       const group: string = this.stickyTargetGroup.length > 0 ? this.stickyTargetGroup : this.snapshot.activeGroup;
-      const epoch: number = this.networkHandoffEpoch;
-      const id: number = NetworkWatcher.currentNetId();
       const delay: number = await this.writeRoute(group, this.snapshot.activeNode, generation, epoch, id);
-      if (!this.routeCurrent(generation, epoch, id)) { return false; }
+      if (!current()) { return false; }
       if (delay > 0) {
         // This is a web-route proof. The next controller probe supplies the comparable RTT.
         this.updateActiveSnapshot(this.snapshot.activeNode, 0);
@@ -6740,17 +6773,14 @@ export class ProxyManagerImpl implements IProxyManager {
     // The pure policy decides EVERY re-probe: at most ONE, never offline and
     // never after a non-transient failure. A cancelled lifecycle exits the
     // loop too, so a stale retry can never outlive its boot.
-    while (!verified && generation === this.lifecycleGeneration &&
+    while (!verified && current() &&
       shouldRetryColdBootVerification(attempt, COLD_BOOT_VERIFY_MAX_RETRIES,
         transient, this.isNetworkOffline())) {
       attempt++;
       this.logWarn('cold-boot exit verification failed; bounded retry ' +
         attempt.toString() + '/' + COLD_BOOT_VERIFY_MAX_RETRIES.toString());
       await ProxyManagerImpl.sleep(COLD_BOOT_VERIFY_RETRY_BACKOFF_MS);
-      if (generation !== this.lifecycleGeneration ||
-        this.state !== ProxyRuntimeState.RUNNING) {
-        return false;
-      }
+      if (!current()) { return false; }
       // The retry re-fetches the live groups (`buildAutoSelectPlan`) and races
       // them again inside a bounded wall-clock cap that still fits a FULL
       // 2-hop probe (backoff + retry <= 5.75 s).
@@ -6762,7 +6792,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // Both the initial attempt and the single bounded retry failed: the
     // caller keeps `verifiedExitReady = false` and publishes ERROR — the gate
     // never opens, never falls back to direct traffic, never to plain 1-hop.
-    return verified;
+    return verified && current();
   }
 
   /**
