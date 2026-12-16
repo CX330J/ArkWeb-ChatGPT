@@ -451,6 +451,11 @@ export const PIPELINED_SLOT0_MAX_WALL_MS: number = 3200;
  */
 const REMEMBERED_BOOT_PROBE_TIMEOUT_MS: number = 2200;
 
+// On a bearer change the first real web proof owns the link. A still-pending
+// proof gets a bounded parallel reserve, never a second concurrent group write.
+const HANDOFF_RESERVE_DELAY_MS: number = 250;
+const HANDOFF_RANKING_RECHECK_MS: number = 5000;
+
 /**
  * Iter 44C: pure wall-clock health predicate for the pipelined slot-0 probe.
  *
@@ -6516,7 +6521,8 @@ export class ProxyManagerImpl implements IProxyManager {
     // race honoured it; clear it so a historical tap can never keep pinning
     // an extra slot into every future build.
     if (verified && generation === this.lifecycleGeneration && this.sameNetwork(networkEpochAtStart, bootNetId, bootKey)) {
-      this.markFastGateOpen(fastGate ? 'remembered' : 'verified');
+      const fastSource: string = this.snapshot.networkTransitionPending ? 'handoff' : 'remembered';
+      this.markFastGateOpen(fastGate ? fastSource : 'verified');
     }
     await this.consumePendingPreferredNode();
     // Single-line boot telemetry: phase durations, the config sub-phases, the
@@ -6821,6 +6827,10 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     const remembered: string = resolveLastGoodInPool(
       this.stickyHealth.getLastGoodNode(), plan.candidates);
+    if (this.snapshot.networkTransitionPending === true && this.autoSwitchEnabled &&
+      plan.candidates.length > 1) {
+      return this.tryHandoffPlan(plan, remembered, generation);
+    }
     // The kernel answered `/version` above and `webProxyPromise` resolved
     // before this call, so both hard preconditions are true by construction.
     if (!canUsePipelinedRememberedBoot(this.mode, remembered, plan.candidates,
@@ -6879,6 +6889,103 @@ export class ProxyManagerImpl implements IProxyManager {
     this.schedulePostBootPoolReplenish(generation);
     this.schedulePostBootSilentWarmup(generation);
     return true;
+  }
+
+  /**
+   * A settled handoff needs one fresh end-to-end proof before web traffic
+   * resumes. History and controller RTTs only choose which route to prove.
+   * Keep the normal comparison policy for manual selection and cold launch.
+   */
+  private async tryHandoffPlan(plan: AutoSelectPlan, remembered: string, generation: number): Promise<boolean> {
+    const epoch: number = this.networkHandoffEpoch;
+    const netId: number = NetworkWatcher.currentNetId();
+    const key: string = NetworkWatcher.queryCurrentEnvironment().networkKey;
+    const revision: number = this.manualSelectionRevision;
+    const mode: ProxyMode = this.mode;
+    let closed: boolean = false;
+    const current = (): boolean => !closed && this.routeCurrent(generation, epoch, netId) &&
+      this.networkObservationSettled && this.snapshot.networkTransitionPending === true &&
+      this.snapshot.verifiedExitReady !== true && this.manualSelectionRevision === revision &&
+      this.mode === mode && this.autoSwitchEnabled && NetworkWatcher.queryCurrentEnvironment().networkKey === key;
+    if (!current() || mode === ProxyMode.DIRECT || plan.targetGroup.length === 0) { return false; }
+    const order: Array<string> = this.raceOrder(plan.candidates, remembered, true)
+      .filter((name: string): boolean => this.stickyHealth.eligible(name))
+      .slice(0, STARTUP_PROBE_CONCURRENCY)
+      .filter((name: string): boolean => canUsePipelinedRememberedBoot(mode, name, plan.candidates, true, true));
+    if (order.length === 0) { return false; }
+    const primary: string = order[0];
+    const reserve: Array<string> = order.slice(1);
+    const started: number = Date.now();
+    let comparison: Promise<Array<RouteSample>> | null = null;
+    const startReserve = (): Promise<Array<RouteSample>> => {
+      if (comparison === null) {
+        comparison = compareProbeWindow(reserve, STARTUP_PROBE_CONCURRENCY - 1,
+          REMEMBERED_BOOT_PROBE_TIMEOUT_MS, PIPELINED_BG_VERIFY_HEADSTART_MS, '',
+          (name: string, remaining: number): Promise<number> =>
+            this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false), current)
+          .catch((_err: Error): Array<RouteSample> => []);
+      }
+      return comparison;
+    };
+    let timer: number = -1;
+    if (reserve.length > 0) {
+      timer = setTimeout((): void => {
+        timer = -1;
+        if (current()) { startReserve(); }
+      }, HANDOFF_RESERVE_DELAY_MS);
+    }
+    let primaryMs: number = 0;
+    let selected: string = primary;
+    let measured: number = 0;
+    let success: boolean = false;
+    try {
+      const proof: number = await this.selectVerifiedRoute(plan.targetGroup, primary, generation, epoch, netId,
+        REMEMBERED_BOOT_PROBE_TIMEOUT_MS);
+      primaryMs = Math.max(0, Date.now() - started);
+      if (!current()) { return false; }
+      if (!validLatency(proof) || primaryMs > PIPELINED_SLOT0_MAX_WALL_MS) {
+        if (reserve.length === 0) { return false; }
+        const rows: Array<RouteSample> = await startReserve();
+        if (!current()) { return false; }
+        const best: RouteSample | null = this.bestLiveSample(rows, '');
+        if (best === null || reserve.indexOf(best.name) < 0) { return false; }
+        selected = best.name;
+        measured = best.delay;
+        // A candidate delay is never an exit proof. The first write has
+        // finished and the gate stays closed through both controller reads.
+        const verified: number = await this.selectVerifiedRoute(plan.targetGroup, selected, generation, epoch, netId);
+        if (!current() || !validLatency(verified)) { return false; }
+      }
+      this.stickyHealth.observeActive(selected, this.tierForName(selected));
+      if (measured > 0) {
+        this.stickyHealth.recordProbe(selected, measured);
+        this.recordMeasuredDelay(selected, measured);
+      }
+      this.updateActiveSnapshot(selected, measured);
+      this.clearSelectionErrors();
+      this.stickyTargetGroup = plan.targetGroup;
+      this.lastBootSlot0Hit = selected === primary;
+      this.bootPlanCache = null;
+      this.persistStickyState(true);
+      this.schedulePostBootPoolReplenish(generation);
+      this.schedulePostBootSilentWarmup(generation);
+      // Reuse the existing heartbeat to collect comparable RTTs after the page
+      // resumes. Never put the web handshake time into the selection history.
+      if (this.stickyHeartbeatActive && this.appForeground && this.stickyTimerId !== -1 &&
+        this.stickyHeartbeatDueAt > Date.now() + HANDOFF_RANKING_RECHECK_MS) {
+        this.scheduleStickyHeartbeat(HANDOFF_RANKING_RECHECK_MS);
+      }
+      success = true;
+      return true;
+    } finally {
+      closed = true;
+      if (timer !== -1) { clearTimeout(timer); }
+      const elapsed: number = Math.max(0, Date.now() - started);
+      this.lastBootProbeWallMs += elapsed;
+      this.logInfo('handoff proof primary=' + primaryMs.toString() + 'ms total=' + elapsed.toString() +
+        'ms remembered=' + (primary === remembered ? '1' : '0') + ' reserve=' +
+        (selected === primary ? '0' : '1') + ' ok=' + (success ? '1' : '0'));
+    }
   }
 
   private markFastGateOpen(source: string): void {
