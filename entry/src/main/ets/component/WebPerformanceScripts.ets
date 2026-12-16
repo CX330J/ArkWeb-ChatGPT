@@ -68,12 +68,7 @@ export const PASSIVE_ROOT_LISTENERS_JS: string = '(function(){try{'
  *   · 高度保留 —— 滚动位置和锚定不跳；
  *   · :not(:focus-within) —— 正在编辑的元素永远不被跳过，输入不会掉焦点。
  *
- * 侧栏为什么单独处理：
- *   ChatGPT 侧栏在会话多的时候是长列表，且每行都带 hover 菜单、拖拽排序句柄、
- *   未读徽标等一堆节点。它不在 <main> 里，所以原实现那条 main 选择器覆盖不到，
- *   只靠 .sidebar-item[data-sidebar-cycle-item] 一条兜底 —— 网页改版就会漏。
- *   这里改成按"结构特征"匹配（nav / aside / [role=navigation] 下的 listitem），
- *   不再依赖某个具体 class 名。
+ * 侧栏与浮层不参与测量，避免影响外部 SVG 图标和菜单动画。
  *
  * 通用大页面（文章、文档、信息流、表格、代码块）：
  *   仅当文档足够大（高度或节点数超阈值）时才把 article / main>section /
@@ -102,12 +97,13 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 首次绘制就不解析外部引用，表现为"项目行没有文件夹图标 / 新聊天没有铅笔"，
   // 滚动或触摸触发重绘后才恢复。SIDEBAR_SEL 只用于"排除"，不做任何登记。
   + 'var SIDEBAR_SEL="nav,aside,[role=navigation]";'
-  + 'var msgSel="main article,main [data-message-id],main [data-chatgpt-search-unit-key]";'
-  + 'var genSel="article,main>section,[role=article],pre,table";'
+  + 'var msgSel="main article,main [data-message-id],main [data-chatgpt-search-unit-key],'
+  + 'main [data-turn-id],main [data-testid^=conversation-turn-]";'
+  // A single section directly below main is often the entire scroll shell.
+  // Containing that shell would prevent enrollment of its individual turns.
+  + 'var genSel="article,main>section:not(:only-of-type),[role=article],pre,table";'
   + 'var selector=msgSel;'
-  // 与下面 <style> 里"最新 3 条消息永不跳过"那条规则共用同一个选择器字符串：
-  // 两处写死两份很容易改了一处忘了另一处。
-  + 'var NEVER_SKIP="main article:nth-last-child(-n+3),main [data-message-id]:nth-last-child(-n+3)";'
+  + 'var live="data-ohos-live-turn",latest=[],shown=[],publishQueued=false;'
   // 浮层根：Radix portal / dialog / menu / 输入条。这些子树与消息/侧栏无关，
   // 挂载与卸载都不应触发任何扫描（打开 + 菜单的动画帧必须干净）。
   + 'var OVERLAY_SEL="[data-radix-popper-content-wrapper],[role=menu],[role=menubar],'
@@ -135,22 +131,6 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'var style=d.createElement("style");style.id="ohos-measured-render";'
   // contain-intrinsic-size 用 auto，浏览器会记住上次真实高度，回滚时不会跳。
   //
-  // 【为什么还要一条"不等测量"的预置规则】
-  // 只靠下面那条 =ready 规则时，属性要等 ResizeObserver 回调（下一帧）才加上，
-  // 而侧栏展开的首帧布局早就发生了 —— 首帧一点优化都吃不到。
-  // 真机实测：点侧栏按钮，0.3s 时侧栏框架已出、但项目下的会话条目全是空白占位，
-  // 1.5s 才铺满，用户感知就是"点一下要两三秒"。
-  //
-  // 侧栏行高度基本一致（单行约 32~40px），所以可以直接给一个 40px 兜底：
-  // content-visibility:auto 只跳过**屏幕外**的元素，屏幕内的行仍然照常渲染，
-  // 视觉上没有变化；滚动条长度会因为估高略有偏差，等 ResizeObserver 量到真实高度后自动修正。
-  //
-  // 注意这条**只对侧栏**生效，不能套到消息区：一条消息可能 200px 也可能 2000px，
-  // 用 40px 兜底会让长会话的滚动条严重失真、滚动位置乱跳。
-  //
-  // 通用大页面块（article/pre/table）同样不能用固定兜底：高度差异太大，
-  // 必须等 ResizeObserver 量到真实高度后走 =ready 规则。
-  //
   // 【var(--ohos-block-size,600px) 兜底（P1-9）】
   // 如果变量因为任何原因没写上，var() 在计算值阶段失效 -> 整条声明变成 none ->
   // 被跳过的元素高度塌成 0，滚动锚点会大幅跳动。给一个 600px 的合法兜底，
@@ -160,25 +140,27 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 流式追加只发生在最新消息里；跳过它会让 content-visibility 和 token append
   // 抢同一帧布局。最新 3 条强制 visible，彻底消除这条竞态。
   //
-  // 【侧栏行不再套 content-visibility（已回退）】
-  // 旧规则给 nav/aside 下的 listitem 统一加 content-visibility:auto + 40px 占位。
-  // 真机 + CDP 实测证明它会吃掉侧栏图标：ChatGPT 的文件夹/置顶图标是
-  // <svg><use href="/cdn/.../icons-xxx.svg#codex-icon-folder-light-16">，
-  // 引用的是**外部 sprite**。content-visibility:auto 让元素进入"跳过渲染"状态，
-  // 外部 <use> 的图标在首次绘制时不会被解析/绘制，于是项目行只剩文字、没有图标；
-  // 一旦用户滚动或触摸触发了重绘，图标又全部出现 —— 正是"项目下前几行图标缺失、
-  // 刷出来有误"的表现。A/B 实测：仅移除这条规则，图标立刻全部正常。
-  //
-  // 收益本来就不大：侧栏每行固定 ~37px、总条数有限，跳过的绘制面积远小于
-  // 长会话的消息区；而风险（图标丢失 + 40px 估高与实际 37px 不符导致滚动条抖动）
-  // 明显更大。消息区的减负仍然保留（见下一条 ready 规则），那才是真正的大头。
   + 'style.textContent="'
   + '[data-ohos-render-skip=ready]:not(:focus-within){'
   + 'content-visibility:auto;contain-intrinsic-block-size:auto var(--ohos-block-size,600px);}'
-  + 'main article:nth-last-child(-n+3),main [data-message-id]:nth-last-child(-n+3){'
+  + '[data-ohos-live-turn]{'
   + 'content-visibility:visible!important;contain-intrinsic-block-size:auto!important;}";'
   + 'host.appendChild(style);'
   + 'var sizes=new WeakMap();'
+  // The last three children of each wrapper are not the last three messages.
+  // Keep at most three outer turns in DOM order. A prepend must not make history
+  // live. Coalesce writes so a large scan does not mark every row in transit.
+  + 'function publishLatest(){publishQueued=false;var i,el,h;'
+  + 'for(i=0;i<shown.length;i++){el=shown[i];if(latest.indexOf(el)>=0)continue;'
+  + 'h=sizes.get(el);if(h!==undefined&&el.isConnected)el.style.setProperty("--ohos-block-size",h+"px");'
+  + 'el.removeAttribute(live);}'
+  + 'for(i=0;i<latest.length;i++)if(shown.indexOf(latest[i])<0)latest[i].setAttribute(live,"");'
+  + 'shown=latest.slice();}'
+  + 'function syncLatest(){if(!publishQueued){publishQueued=true;Promise.resolve().then(publishLatest);}}'
+  + 'function remember(el){if(latest.indexOf(el)>=0)return;var i=latest.length;'
+  + 'while(i&&(el.compareDocumentPosition(latest[i-1])&4))i--;'
+  + 'if(i===0&&latest.length===3)return;latest.splice(i,0,el);'
+  + 'if(latest.length>3)latest.shift();syncLatest();}'
   // 常量集中声明：4ms 是每帧给 DOM 扫描的预算；通用模式的两个触发阈值
   // （高度 10000px 约 12 屏手机 / 节点数 6000）与小块过滤阈值（160px）。
   // GENERAL_MIN_TURNS 是轻量结构提示（main 子节点数 / article 回合数），
@@ -221,7 +203,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'sizes.set(el,h);'
   // 最新 3 条消息本来就被 CSS 强制 visible，写变量对它们没有任何收益，
   // 而流式输出恰恰只在这几条里高频改变高度 —— 跳过可省掉每帧的样式失效。
-  + 'if(!el.matches(NEVER_SKIP))el.style.setProperty("--ohos-block-size",h+"px");'
+  + 'if(latest.indexOf(el)<0)el.style.setProperty("--ohos-block-size",h+"px");'
   // Writing the same state marker again invalidates the data-attribute style selector.
   // Streaming size changes only need to update the intrinsic size, not rewrite this marker.
   + 'if(el.getAttribute(mark)!=="ready")el.setAttribute(mark,"ready");}});'
@@ -229,17 +211,19 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 侧栏子树在 enroll/scan 入口就已经被 SIDEBAR_SEL 排除，这里不必再判。
   + 'function isGeneralEl(el){'
   + 'return general&&el.matches(genSel)&&!el.matches(msgSel);}'
-  + 'function enroll(el,isGeneral){if(el.hasAttribute(mark))return;'
+  + 'function enroll(el,isGeneral){'
   // 侧栏子树一律不登记（图标是外部 sprite 的 <use>，跳过渲染就会丢图标）。
-  + 'if(el.closest&&el.closest(SIDEBAR_SEL))return;'
+  + 'if(el.closest&&(el.closest(SIDEBAR_SEL)||el.closest(OVERLAY_SEL)))return;'
   + 'if(el.parentElement&&el.parentElement.closest(selector))return;'
+  + 'if(!isGeneral)remember(el);'
+  + 'if(el.hasAttribute(mark))return;'
   + 'if(isGeneral)el.setAttribute("data-ohos-general","1");'
   + 'el.setAttribute(mark,"pending");resize.observe(el);}'
   // NodeIterator keeps its position even if the last visited turn is removed
   // between frames. Charge non-matches to the same budget as message rows.
   + 'function resumeScan(cursor){var el;if(!cursor.root.isConnected)return;'
   + 'while((el=cursor.nextNode())){'
-  + 'if(el.matches(selector)&&!el.closest(OVERLAY_SEL))enroll(el,isGeneralEl(el));'
+  + 'if(el.matches(selector))enroll(el,isGeneralEl(el));'
   + 'if(now()-budgetStart>=BUDGET){queue.push(cursor);return;}}}'
   // 入口处再挡一次浮层子树（P0-3）：observer 已经过滤，这里兜住 fullScan / 未来
   // 新增调用路径，保证任何扫描都不会走进 popover / dialog / composer。
@@ -367,6 +351,11 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // A closing portal cannot affect tracked content; never queue it.
   + 'if(x.matches&&x.matches(OVERLAY_SEL))continue;'
   + 'if(x.matches&&x.matches(SIDEBAR_SEL))continue;'
+  // Deleting or moving an active turn can expose earlier history. Rebuild
+  // only on that uncommon path, through the same resumable scan as overflow.
+  + 'for(var a=0;a<latest.length;a++){if(x.contains(latest[a])){'
+  + 'latest=latest.filter(function(el){return el.isConnected&&!x.contains(el);});'
+  + 'syncLatest();fullScan=1;dirty=1;break;}}'
   + 'removed.push(x);}'
   // Portal roots live on body; their mount is never a message row.
   + 'if(tgt&&tgt.nodeType===1&&tgt.closest&&tgt.closest(OVERLAY_SEL))continue;'
