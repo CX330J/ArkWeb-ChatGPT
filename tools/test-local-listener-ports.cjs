@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
 const dgram = require('node:dgram');
+const { randomInt } = require('node:crypto');
 const ts = require(process.env.ARKWEB_TYPESCRIPT || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
 const root = path.join(__dirname, '../entry/src/main/ets/proxy/core');
 const read = file => fs.readFileSync(path.join(root, file + '.ets'), 'utf8').replace(/\r/g, '');
@@ -14,6 +15,21 @@ const code = ts.transpileModule(read('ProxyListenerPorts'), { compilerOptions: {
 } }).outputText;
 const api = {};
 let opened = 0, closed = 0, binds = 0, permission = true, silentRebind = false;
+// Windows may allocate a TCP ephemeral port reserved for UDP by another
+// service. Keep that host-only constraint out of the simulated OS allocator.
+// Never filter explicit binds, including permission and conflict tests.
+function fixtureUdpAvailable(port) {
+  return new Promise((resolve, reject) => {
+    const check = dgram.createSocket('udp4');
+    check.once('error', err => {
+      check.close();
+      if (err.code === 'EACCES' || err.code === 'EADDRINUSE') resolve(false);
+      else reject(err);
+    });
+    check.once('listening', () => check.close(() => resolve(true)));
+    check.bind({ port, address: '127.0.0.1', exclusive: true });
+  });
+}
 function localSocket(udp) {
   let local;
   return {
@@ -24,17 +40,41 @@ function localSocket(udp) {
       if (!permission) throw { code: 201 };
       const bind = port => new Promise((resolve, reject) => {
         const socket = udp ? dgram.createSocket('udp4') : net.createServer();
-        socket.once('error', err => reject(err.code === 'EADDRINUSE' ? { code: 2301098 } : err));
+        socket.once('error', err => {
+          if (udp) socket.close();
+          reject(err.code === 'EADDRINUSE' ? { code: 2301098 } : err);
+        });
         socket.once('listening', () => { opened++; local = socket; resolve(); });
         const args = { port, address: address.address, host: address.address, exclusive: true };
         if (udp) socket.bind(args);
         else socket.listen(args);
       });
-      try { await bind(address.port); }
-      catch (err) {
-        if (!silentRebind || err.code !== 2301098) throw err;
-        await bind(0);
+      if (address.port !== 0) {
+        try { return await bind(address.port); }
+        catch (err) {
+          if (!silentRebind || err.code !== 2301098) throw err;
+        }
       }
+      if (udp || process.platform !== 'win32') return bind(0);
+      // Windows can hand out a whole consecutive range excluded for UDP.
+      // Retry unrelated ephemeral numbers instead of walking that range.
+      for (let attempt = 0; attempt < 16; attempt++) {
+        try { await bind(randomInt(49152, 65536)); }
+        catch (err) {
+          if (err.code === 2301098 || err.code === 'EACCES') continue;
+          throw err;
+        }
+        let available = false;
+        try { available = await fixtureUdpAvailable(local.address().port); }
+        finally {
+          if (!available) {
+            await this.close();
+            local = undefined;
+          }
+        }
+        if (available) return;
+      }
+      throw Error('Unable to allocate a shared loopback TCP/UDP test port');
     },
     async getLocalAddress() { return local.address(); },
     async close() {
@@ -70,12 +110,17 @@ async function hold(udp, port = 0) {
   return { port: (await h.getLocalAddress()).port, close: () => h.close() };
 }
 async function freePair() {
-  const m = await hold(false), c = await hold(false);
-  const pair = { mixedPort: m.port, controllerPort: c.port };
-  await m.close(); await c.close();
-  return pair;
+  const m = await hold(false);
+  try {
+    const c = await hold(false);
+    try { return { mixedPort: m.port, controllerPort: c.port }; }
+    finally { await c.close(); }
+  } finally { await m.close(); }
 }
 (async () => {
+  const udpHeld = await hold(true);
+  try { assert.equal(await fixtureUdpAvailable(udpHeld.port), false, 'occupied UDP is not a free fixture'); }
+  finally { await udpHeld.close(); }
   const pair = await freePair();
   assert.deepEqual(await api.checkListenerPair(pair, true), pair);
   for (const rebind of [false, true]) {
@@ -89,6 +134,7 @@ async function freePair() {
         const first = session.prepare(store);
         assert.equal(session.prepare(store), first, 'startup and standby coalesce');
         const selected = await first;
+        assert.ok(selected, 'expected a usable pair after a single conflict');
         assert.equal(selected[other], pair[other], 'free port stays fixed');
         assert.notEqual(selected[field], pair[field]);
         assert.equal(store.writes, 0);
