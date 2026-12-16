@@ -9,6 +9,15 @@ const read=name=>fs.readFileSync(path.resolve(__dirname,'../entry/src/main/ets/'
 const view=read('ui/proxy/ProxyTabView'), list=read('ui/proxy/NodeExplorerView');
 const chain=read('ui/advanced/ChainedProxyCard'), filter=read('ui/advanced/SmartFilterPanel');
 const pool=read('ui/advanced/PoolTargetCard'), shell=read('app/ShellPanels');
+// ArkUI's by-value builder parameters can retain the first projection. The
+// actual buttons, progress and terminal summary must all observe the new prop.
+assert.match(view,/ProxyHeroCard\(\{\s*model: this\.heroCardModel\(\)/);
+assert.match(view,/@Prop model: HeroCardModel;/);
+for(const key of ['batchLabel','autoSelectLabel','toggleLabel','progressText','idleSummary']){
+  assert.ok(view.includes(`Text(this.model.${key})`),key);
+}
+assert.doesNotMatch(view,/this\.(?:heroCard|subscriptionBar|subscriptionBarContent|autoScheduleCard)\(this\./);
+assert.match(view,/Text\(this\.subscriptionDisplayName\(\).*this\.subscriptionNodeCount\(\)/);
 const from=view.indexOf('  private heroCardModel():');
 assert(from>=0);
 const method=view.slice(from,view.indexOf('\n  }',from)+4);
@@ -37,6 +46,13 @@ v.autoSelecting=true;check(false,false);
 v.autoSelecting=false;v.batchTesting=true;check(false,true);
 v.nodes=[];check(false,true);
 assert.equal(v.heroCardModel().batchAccessibility,'停止测速');
+v.progressStatusText=()=>v.batchTestStatusText;
+v.batchTestStatusText='正在测速 (3/220)…';
+assert.equal(v.heroCardModel().progressText,v.batchTestStatusText);
+assert.equal(v.heroCardModel().idleSummary,'');
+v.batchTesting=false;v.batchTestStatusText='测速已停止';
+assert.equal(v.heroCardModel().idleSummary,v.batchTestStatusText);
+assert.equal(v.heroCardModel().batchLabel,'测速');
 v.batchTesting=false;v.snapshot.state=state.IDLE;check(false,false);
 assert.match(view,/if \(this\.subscriptions\.length > 0\) \{\s*GhostButton\(\{\s*label: this\.subscriptions\.length > 1 \? '全部刷新' : '刷新'/);
 assert.match(list,/if \(this\.nodes\.length > 0\) \{\s*Button\('显示全部节点'/);

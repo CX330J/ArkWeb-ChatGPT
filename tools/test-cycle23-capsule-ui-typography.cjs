@@ -157,11 +157,11 @@ for (const label of ["'保存配置'", "'链路检测'", "'保存并启用链式
 assert.match(button(chain, "'保存配置'").attrs, /\.onClick\(\(\) => this\.saveNow\(\)\)/);
 assert.equal(button(chain, "'解析'").role, 'BUTTON_COMPACT');
 const proxy = 'proxy/ProxyTabView';
-assert.equal(button(proxy, 'Text(model.toggleLabel)').role, 'BUTTON_PRIMARY');
+assert.equal(button(proxy, 'Text(this.model.toggleLabel)').role, 'BUTTON_PRIMARY');
 assert.match(sources.get(proxy), /Row\(\{ space: SPACE_XS \}\) \{\s*Button\(\{ type: ButtonType.Normal/);
 assert.match(sources.get(proxy), /toggleInk: running \? readableForegroundOn\(ProxyUiColors\.danger\(dark\)\)/);
 for (const label of ['autoSelectLabel', 'batchLabel']) {
-  assert.equal(button(proxy, `Text(model.${label})`).role, 'BUTTON_PRIMARY');
+  assert.equal(button(proxy, `Text(this.model.${label})`).role, 'BUTTON_PRIMARY');
 }
 assert.match(sources.get('proxy/ProxyUiWidgets'), /struct PrimaryButton \{[\s\S]+?Button\(this\.label,[^}]+}\)\s*\.labelStyle\([^)]+\)\s*\.fontSize\(BUTTON_PRIMARY\)/);
 assert.match(sources.get('proxy/SubscriptionSheet'), /PrimaryButton\(\{\s*label: .*'添加订阅'/);
@@ -169,7 +169,7 @@ assert.match(sources.get('hub/CapsuleBackupPanel'), /Text\('通用设置'\)[\s\S
 assert.match(sources.get('hub/CapsuleBackupPanel'), /Text\('本地诊断日志'\)/);
 assert.match(sources.get('accounts/AccountTabView'), /if \(this\.generalSettingsOpen\) \{\s*CapsuleBackupPanel\(/);
 assert.match(sources.get('shell/EdgeControlPill'), /this\.disposed \|\| epoch !== this\.lifecycleEpoch/);
-assert.match(sources.get(proxy), /this\.heroCard\(this\.heroCardModel\(\)\)/);
+assert.match(sources.get(proxy), /ProxyHeroCard\(\{\s*model: this\.heroCardModel\(\)/);
 assert.match(sources.get('proxy/NodeExplorerView'), /this\.nodeRow\(node, this\.rowVisualFor\(node\)\)/);
 
 // Conservative full-width CJK advances at 1.2x. These are layout budgets,
@@ -178,7 +178,7 @@ for (const width of [360, 390, 420]) {
   const inner = width - 2 * (tokens.SPACE_LG + tokens.CARD_PADDING + tokens.CARD_BORDER);
   const paired = (inner - tokens.SPACE_SM) / 2 - 2 * tokens.BUTTON_PRIMARY_PADDING;
   assert.ok(paired >= '保存配置'.length * tokens.BUTTON_PRIMARY * 1.2, `chain at ${width}`);
-  const hero = ['toggleLabel', 'autoSelectLabel', 'batchLabel'].map(key => button(proxy, `Text(model.${key})`));
+  const hero = ['toggleLabel', 'autoSelectLabel', 'batchLabel'].map(key => button(proxy, `Text(this.model.${key})`));
   const shares = hero.map(b => Number(b.attrs.match(/\.layoutWeight\((\d+)\)/)[1]));
   assert.deepEqual(shares, [1,1,1]);
   const sum = shares.reduce((a, b) => a + b);

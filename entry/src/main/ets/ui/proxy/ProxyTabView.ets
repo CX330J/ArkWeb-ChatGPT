@@ -282,12 +282,6 @@ export function autoScheduleStatusText(probeIntervalSec: number, switchCooldownS
 
 const HERO_ACTION_INSETS: Padding = { left: SPACE_XS, right: SPACE_XS };
 
-/** Precomputed subscription-bar labels (one tally per rebuild). */
-interface SubscriptionBarModel {
-  title: string;
-  accessibility: string;
-}
-
 /** Precomputed hero-card labels/flags (one snapshot pass per rebuild). */
 interface HeroCardModel {
   showStatusPill: boolean;
@@ -315,13 +309,8 @@ interface HeroCardModel {
   canBatchTest: boolean;
   busy: boolean;
   progressText: string;
-  showIdleSummary: boolean;
+  idleSummary: string;
   rootAccessibility: string;
-}
-
-/** Precomputed auto-schedule card labels. */
-interface AutoScheduleModel {
-  statusText: string;
 }
 
 @Component
@@ -494,11 +483,7 @@ export struct ProxyTabView {
     return this.isChainedMode || this.chainConfigured;
   }
 
-  /**
-   * Derives every hero-card label/colour once per rebuild so the ArkUI
-   * @Builder never re-runs the same snapshot helpers (status text, mode
-   * label, delay fill, traffic formatting) multiple times.
-   */
+  /** Share one projection between the card's visible and accessibility labels. */
   private heroCardModel(): HeroCardModel {
     const snapshot: ProxySnapshot = this.snapshot;
     const hasSource: boolean = this.batchTesting || (this.nodes?.length ?? 0) > 0 ||
@@ -555,7 +540,7 @@ export struct ProxyTabView {
       canBatchTest: !this.autoSelecting && hasSource,
       busy: busy,
       progressText: busy ? this.progressStatusText() : '',
-      showIdleSummary: !busy && this.batchTestStatusText.length > 0,
+      idleSummary: busy ? '' : this.batchTestStatusText,
       rootAccessibility: '代理主控卡片' + (idleDirect ? '' : '，状态' + statusText)
         + (modeText.length > 0 ? '，模式' + modeText : '')
     };
@@ -563,233 +548,11 @@ export struct ProxyTabView {
   }
 
   @Builder
-  heroCard(model: HeroCardModel) {
-    Column({ space: 6 }) {
-      if (model.showStatusPill || model.modeText.length > 0) {
-        Row({ space: 8 }) {
-          if (model.showStatusPill) {
-            StatusPill({
-              text: model.statusText,
-              dotColor: model.statusDotColor,
-              solid: model.statusSolid
-            })
-          }
-          if (model.modeText.length > 0) {
-            Text(model.modeText)
-              .layoutWeight(1)
-              .textAlign(TextAlign.End)
-              .fontSize(BADGE)
-              .fontWeight(WEIGHT_MEDIUM)
-              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-              .borderRadius(8)
-              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-      }
-
-      // Active exit node (CHAINED never renders a 直连 fallback). Display-only
-      // strip: the CN ROM paints a raw 🇹🇼 pair as a blank gap, so composite
-      // names like `203.0.113.7 | example-airport | 🇹🇼 V-TW 01` must not leave one.
-      Text(model.nodeText)
-        .fontSize(TITLE_SECTION)
-        .fontWeight(WEIGHT_SEMI)
-        .fontColor(ProxyUiColors.text(this.darkMode))
-        .maxLines(2)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%')
-
-      // Latency + traffic counters
-      Row({ space: 8 }) {
-        Text(model.delayText)
-          .fontSize(BADGE)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(model.delayInk)
-          .backgroundColor(model.delayBackground)
-          .borderRadius(8)
-          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-          .maxLines(1)
-
-        Text(model.trafficText)
-          .layoutWeight(1)
-          .textAlign(TextAlign.End)
-          .fontSize(CAPTION)
-          .fontWeight(WEIGHT_REGULAR)
-          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(model.connectionsText)
-          .fontSize(CAPTION)
-          .fontWeight(WEIGHT_REGULAR)
-          .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      // Error banner — raw English engine errors never reach the user, and a
-      // transient busy notice does not stack a red banner onto the active spinner.
-      if (model.showErrorBanner) {
-        ErrorBanner({ message: model.errorMessage })
-      }
-
-      // Keep the three actions equal at every supported font scale.
-      Row({ space: SPACE_XS }) {
-        Button({ type: ButtonType.Normal, stateEffect: true }) {
-          Row({ space: 3 }) {
-            SymbolGlyph($r('sys.symbol.power'))
-              .fontSize(BUTTON_PRIMARY)
-              .fontColor([model.toggleInk])
-            Text(model.toggleLabel)
-              .fontSize(BUTTON_PRIMARY)
-              .fontWeight(WEIGHT_MEDIUM)
-              .minFontSize(BADGE)
-              .maxFontSize(BUTTON_PRIMARY)
-              .fontColor(model.toggleInk)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(VerticalAlign.Center)
-          .justifyContent(FlexAlign.Center)
-        }
-        .backgroundColor(model.running
-          ? ProxyUiColors.danger(this.darkMode)
-          : ProxyUiColors.chipSelected(this.darkMode))
-        .layoutWeight(1)
-        .enabled(model.canToggle)
-        .height(BUTTON_PRIMARY_HEIGHT)
-        .borderRadius(BUTTON_PRIMARY_RADIUS)
-        .padding(HERO_ACTION_INSETS)
-        .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-        .accessibilityText(model.toggleLabel)
-        .onClick(() => this.onToggleProxy())
-
-        Button({ type: ButtonType.Normal, stateEffect: true }) {
-          Row({ space: 3 }) {
-            SymbolGlyph($r('sys.symbol.wand_and_stars'))
-              .fontSize(BUTTON_PRIMARY)
-              .fontColor([ProxyUiColors.primary(this.darkMode)])
-            Text(model.autoSelectLabel)
-              .fontSize(BUTTON_PRIMARY)
-              .fontWeight(WEIGHT_MEDIUM)
-              .minFontSize(BADGE)
-              .maxFontSize(BUTTON_PRIMARY)
-              .fontColor(ProxyUiColors.primary(this.darkMode))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(VerticalAlign.Center)
-          .justifyContent(FlexAlign.Center)
-        }
-        .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-        .layoutWeight(1)
-        // Never run two selection passes at once.
-        .enabled(model.canAutoSelect)
-        .stateEffect(true)
-        .height(BUTTON_PRIMARY_HEIGHT)
-        .borderRadius(BUTTON_PRIMARY_RADIUS)
-        .padding(HERO_ACTION_INSETS)
-        .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-        .accessibilityText(model.autoSelectAccessibility)
-        .onClick(() => this.onSmartSelect())
-
-        Button({ type: ButtonType.Normal, stateEffect: true }) {
-          Row({ space: 3 }) {
-            SymbolGlyph($r('sys.symbol.stopwatch'))
-              .fontSize(BUTTON_PRIMARY)
-              .fontColor([ProxyUiColors.primary(this.darkMode)])
-            Text(model.batchLabel)
-              .fontSize(BUTTON_PRIMARY)
-              .fontWeight(WEIGHT_MEDIUM)
-              .minFontSize(BADGE)
-              .maxFontSize(BUTTON_PRIMARY)
-              .fontColor(ProxyUiColors.primary(this.darkMode))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(VerticalAlign.Center)
-          .justifyContent(FlexAlign.Center)
-        }
-        .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-        .layoutWeight(1)
-        .enabled(model.canBatchTest)
-        .stateEffect(true)
-        .height(BUTTON_PRIMARY_HEIGHT)
-        .borderRadius(BUTTON_PRIMARY_RADIUS)
-        .padding(HERO_ACTION_INSETS)
-        .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-        .accessibilityText(model.batchAccessibility)
-        .onClick(() => this.onBatchTest())
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      if (model.busy) {
-        Row({ space: 8 }) {
-          LoadingProgress()
-            .width(14)
-            .height(14)
-            .color(ProxyUiColors.primary(this.darkMode))
-          Text(model.progressText)
-            .fontSize(CAPTION)
-            .fontWeight(WEIGHT_REGULAR)
-            .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-      }
-
-      // Idle summary of the last batch test (e.g. `测速完成：38 / 60 可用`).
-      if (model.showIdleSummary) {
-        Text(this.batchTestStatusText)
-          .fontSize(CAPTION)
-          .fontWeight(WEIGHT_REGULAR)
-          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-      }
-    }
-    .width('100%')
-    .padding(CARD_PADDING)
-    .backgroundColor(ProxyUiColors.card(this.darkMode))
-    .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
-    .borderRadius(CARD_RADIUS)
-    .accessibilityText(model.rootAccessibility)
-  }
-
-  /**
-   * One-line subscription bar caption: `<name> · <N> 节点`.
-   *
-   * The name and node count are resolved ONCE per rebuild into a small model
-   * (previously the bar text and accessibility text each re-ran the chained
-   * subscription tally).
-   */
-  private subscriptionBarModel(): SubscriptionBarModel {
-    const name: string = this.subscriptionDisplayName();
-    const count: number = this.subscriptionNodeCount();
-    const model: SubscriptionBarModel = {
-      title: name + ' · ' + count.toString() + ' 节点',
-      accessibility: '订阅栏，' + name + '，' + count.toString() + '个节点'
-    };
-    return model;
-  }
-
-  @Builder
-  subscriptionBar(model: SubscriptionBarModel) {
+  subscriptionBar() {
     // ONE crisp row: subscription name + node-count caption inline. The old
     // `当前订阅` eyebrow line was redundant and cost a full caption row.
     Row({ space: 8 }) {
-      Text(model.title)
+      Text(this.subscriptionDisplayName() + ' · ' + this.subscriptionNodeCount().toString() + ' 节点')
         .fontSize(TITLE_ROW)
         .fontWeight(WEIGHT_MEDIUM)
         .fontColor(ProxyUiColors.text(this.darkMode))
@@ -817,7 +580,7 @@ export struct ProxyTabView {
     .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
     .borderRadius(CARD_RADIUS)
     .alignItems(VerticalAlign.Center)
-    .accessibilityText(model.accessibility)
+    .accessibilityText('订阅栏，' + this.subscriptionDisplayName() + '，' + this.subscriptionNodeCount().toString() + '个节点')
   }
 
   @Builder
@@ -870,15 +633,6 @@ export struct ProxyTabView {
         + (this.autoSwitchCooldownSec === seconds ? '，已选中' : ''))
   }
 
-  /** Resolves the schedule summary + caption once per rebuild. */
-  private autoScheduleModel(): AutoScheduleModel {
-    const model: AutoScheduleModel = {
-      statusText: autoScheduleStatusText(this.autoProbeIntervalSec,
-        this.autoSwitchCooldownSec, this.autoSwitchEnabled)
-    };
-    return model;
-  }
-
   @Builder
   gainPresetChip(gain: number) {
     Text(gain.toString())
@@ -911,7 +665,7 @@ export struct ProxyTabView {
    * re-arm only, zero kernel restart / zero disconnect).
    */
   @Builder
-  autoScheduleCard(model: AutoScheduleModel) {
+  autoScheduleCard() {
     Column({ space: 0 }) {
       Row({ space: SPACE_SM }) {
         Text('自动切换')
@@ -947,7 +701,8 @@ export struct ProxyTabView {
                 this.scheduleExpanded = !this.scheduleExpanded;
               });
           })
-          .accessibilityText('自动切换，' + model.statusText + (this.scheduleExpanded ? '，收起' : '，调整'))
+          .accessibilityText('自动切换，' + autoScheduleStatusText(this.autoProbeIntervalSec,
+            this.autoSwitchCooldownSec, this.autoSwitchEnabled) + (this.scheduleExpanded ? '，收起' : '，调整'))
       }
       .width('100%')
       .constraintSize({ minHeight: BUTTON_COMPACT_HEIGHT })
@@ -1034,9 +789,15 @@ export struct ProxyTabView {
       // viewport, stretching each node row to ~2113px on HarmonyOS 7.
       Scroll() {
         Column({ space: CARD_GAP }) {
-          this.heroCard(this.heroCardModel())
+          ProxyHeroCard({
+            model: this.heroCardModel(),
+            darkMode: this.darkMode,
+            onToggleProxy: (): void => this.onToggleProxy(),
+            onSmartSelect: (): void => this.onSmartSelect(),
+            onBatchTest: (): void => this.onBatchTest()
+          })
 
-          this.subscriptionBar(this.subscriptionBarModel())
+          this.subscriptionBar()
 
           NetworkAutomationCard({
             state: this.automationState,
@@ -1055,7 +816,7 @@ export struct ProxyTabView {
 
           // 自动切换 sits between network automation and the node list:
           // collapsed to one line by default, live-tuning when expanded.
-          this.autoScheduleCard(this.autoScheduleModel())
+          this.autoScheduleCard()
 
           // NodeExplorerView owns its compact `节点列表` + `仅看可用` top
           // row, so this wrapper deliberately renders no duplicate title.
@@ -1124,5 +885,220 @@ export struct ProxyTabView {
     .onVisibleAreaChange([0.0, 0.5, 1.0], (_isExpanding: boolean, currentRatio: number): void => {
       this.onScrollSurfaceVisibilityChanged(currentRatio);
     })
+  }
+}
+
+// A by-value builder argument would retain the initial labels. Bind a single
+// projection so the three actions and the progress text update together.
+@Component
+struct ProxyHeroCard {
+  @Prop model: HeroCardModel;
+  @Prop darkMode: boolean = false;
+  onToggleProxy: () => void = () => {};
+  onSmartSelect: () => void = () => {};
+  onBatchTest: () => void = () => {};
+
+  build() {
+    Column({ space: 6 }) {
+      if (this.model.showStatusPill || this.model.modeText.length > 0) {
+        Row({ space: 8 }) {
+          if (this.model.showStatusPill) {
+            StatusPill({
+              text: this.model.statusText,
+              dotColor: this.model.statusDotColor,
+              solid: this.model.statusSolid
+            })
+          }
+          if (this.model.modeText.length > 0) {
+            Text(this.model.modeText)
+              .layoutWeight(1)
+              .textAlign(TextAlign.End)
+              .fontSize(BADGE)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+              .borderRadius(8)
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+
+      // Active exit node (CHAINED never renders a 直连 fallback). Display-only
+      // strip: the CN ROM paints a raw 🇹🇼 pair as a blank gap, so composite
+      // names like `203.0.113.7 | example-airport | 🇹🇼 V-TW 01` must not leave one.
+      Text(this.model.nodeText)
+        .fontSize(TITLE_SECTION)
+        .fontWeight(WEIGHT_SEMI)
+        .fontColor(ProxyUiColors.text(this.darkMode))
+        .maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+
+      // Latency + traffic counters
+      Row({ space: 8 }) {
+        Text(this.model.delayText)
+          .fontSize(BADGE)
+          .fontWeight(WEIGHT_MEDIUM)
+          .fontColor(this.model.delayInk)
+          .backgroundColor(this.model.delayBackground)
+          .borderRadius(8)
+          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+          .maxLines(1)
+
+        Text(this.model.trafficText)
+          .layoutWeight(1)
+          .textAlign(TextAlign.End)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.model.connectionsText)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
+          .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      // Error banner — raw English engine errors never reach the user, and a
+      // transient busy notice does not stack a red banner onto the active spinner.
+      if (this.model.showErrorBanner) {
+        ErrorBanner({ message: this.model.errorMessage })
+      }
+
+      // Keep the three actions equal at every supported font scale.
+      Row({ space: SPACE_XS }) {
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          Row({ space: 3 }) {
+            SymbolGlyph($r('sys.symbol.power'))
+              .fontSize(BUTTON_PRIMARY)
+              .fontColor([this.model.toggleInk])
+            Text(this.model.toggleLabel)
+              .fontSize(BUTTON_PRIMARY)
+              .fontWeight(WEIGHT_MEDIUM)
+              .minFontSize(BADGE)
+              .maxFontSize(BUTTON_PRIMARY)
+              .fontColor(this.model.toggleInk)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(VerticalAlign.Center)
+          .justifyContent(FlexAlign.Center)
+        }
+        .backgroundColor(this.model.running
+          ? ProxyUiColors.danger(this.darkMode)
+          : ProxyUiColors.chipSelected(this.darkMode))
+        .layoutWeight(1)
+        .enabled(this.model.canToggle)
+        .height(BUTTON_PRIMARY_HEIGHT)
+        .borderRadius(BUTTON_PRIMARY_RADIUS)
+        .padding(HERO_ACTION_INSETS)
+        .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .accessibilityText(this.model.toggleLabel)
+        .onClick(() => this.onToggleProxy())
+
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          Row({ space: 3 }) {
+            SymbolGlyph($r('sys.symbol.wand_and_stars'))
+              .fontSize(BUTTON_PRIMARY)
+              .fontColor([ProxyUiColors.primary(this.darkMode)])
+            Text(this.model.autoSelectLabel)
+              .fontSize(BUTTON_PRIMARY)
+              .fontWeight(WEIGHT_MEDIUM)
+              .minFontSize(BADGE)
+              .maxFontSize(BUTTON_PRIMARY)
+              .fontColor(ProxyUiColors.primary(this.darkMode))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(VerticalAlign.Center)
+          .justifyContent(FlexAlign.Center)
+        }
+        .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+        .layoutWeight(1)
+        // Never run two selection passes at once.
+        .enabled(this.model.canAutoSelect)
+        .stateEffect(true)
+        .height(BUTTON_PRIMARY_HEIGHT)
+        .borderRadius(BUTTON_PRIMARY_RADIUS)
+        .padding(HERO_ACTION_INSETS)
+        .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .accessibilityText(this.model.autoSelectAccessibility)
+        .onClick(() => this.onSmartSelect())
+
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          Row({ space: 3 }) {
+            SymbolGlyph($r('sys.symbol.stopwatch'))
+              .fontSize(BUTTON_PRIMARY)
+              .fontColor([ProxyUiColors.primary(this.darkMode)])
+            Text(this.model.batchLabel)
+              .fontSize(BUTTON_PRIMARY)
+              .fontWeight(WEIGHT_MEDIUM)
+              .minFontSize(BADGE)
+              .maxFontSize(BUTTON_PRIMARY)
+              .fontColor(ProxyUiColors.primary(this.darkMode))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(VerticalAlign.Center)
+          .justifyContent(FlexAlign.Center)
+        }
+        .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+        .layoutWeight(1)
+        .enabled(this.model.canBatchTest)
+        .stateEffect(true)
+        .height(BUTTON_PRIMARY_HEIGHT)
+        .borderRadius(BUTTON_PRIMARY_RADIUS)
+        .padding(HERO_ACTION_INSETS)
+        .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .accessibilityText(this.model.batchAccessibility)
+        .onClick(() => this.onBatchTest())
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      if (this.model.busy) {
+        Row({ space: 8 }) {
+          LoadingProgress()
+            .width(14)
+            .height(14)
+            .color(ProxyUiColors.primary(this.darkMode))
+          Text(this.model.progressText)
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
+            .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+
+      // Idle summary of the last batch test (e.g. `测速完成：38 / 60 可用`).
+      if (this.model.idleSummary.length > 0) {
+        Text(this.model.idleSummary)
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+    }
+    .width('100%')
+    .padding(CARD_PADDING)
+    .backgroundColor(ProxyUiColors.card(this.darkMode))
+    .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
+    .borderRadius(CARD_RADIUS)
+    .accessibilityText(this.model.rootAccessibility)
   }
 }

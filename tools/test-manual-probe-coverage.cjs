@@ -27,7 +27,7 @@ const coordFile = ['GeminiCoordinator','AppCoordinator'].map(name=>path.join(roo
 const source = fs.readFileSync(coordFile,'utf8');
 const ast = ts.createSourceFile(coordFile, source, ts.ScriptTarget.Latest, true);
 const members=ast.statements.filter(ts.isClassDeclaration).flatMap(d=>[...d.members]);
-const methods = ['batchPingVisibleNodes','flushPingBatch'].map(name=>{
+const methods = ['batchPingVisibleNodes','flushPingBatch','ensureProbeAdmission'].map(name=>{
   const method=members.find(m=>m.name?.getText(ast)===name);
   assert.ok(method,name);
   return method.getText(ast);
@@ -35,7 +35,7 @@ const methods = ['batchPingVisibleNodes','flushPingBatch'].map(name=>{
 const transpiled=ts.transpileModule('class BatchUI {\n'+methods.join('\n')+'\n}', {
   compilerOptions:{target:ts.ScriptTarget.ES2021,module:ts.ModuleKind.CommonJS}
 }).outputText;
-const UI=Function('env','const {BATCH_PING_CONCURRENCY, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE});
+const UI=Function('env','const {ProxyRuntimeState,BATCH_PING_CONCURRENCY, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE,ProxyRuntimeState:{IDLE:'idle',RUNNING:'running'}});
 const node=(name,i)=>({name,airport:'fixture',type:'ss',port:8000+i,server:'stub-'+i+'.reserved.test',
   regionCode:name.slice(0,2),regionLabel:'',lines:[],alive:false,delayMs:-1});
 const list=Array.from({length:220},(_,i)=>node((i<100?'US':i<140?'JP':i<180?'SG':'HK')+' '+String(i).padStart(3,'0'),i));
@@ -112,6 +112,37 @@ const fixture=async(chained=false)=>{
     assert.equal(f.events.settles,0,invalidation);
     assert.equal(f.ui.batchTesting,false);
   }
+  // A dismissible system toast must not be the only record of a failed
+  // admission. Inspect the last published snapshot while the tab stays open.
+  for(const reason of ['standby','transition','empty','exception','stop','pass']){
+    const f=await fixture(), states=[];
+    f.ui.publish=()=>states.push([f.ui.batchTesting,f.ui.batchTestStatusText]);
+    f.ui.proxySnapshot={state:reason==='transition'?'starting':'idle'};
+    delete f.ui.ensureProbeAdmission;
+    let unlock;
+    f.m.ensureStandbyProbeKernelReady=()=>new Promise(resolve=>{unlock=resolve;});
+    f.m.isStandbyProbeActive=()=>false;
+    if(reason==='exception')f.m.prepareManualProbeScan=async()=>{throw Error('fixture');};
+    if(reason==='empty')f.m.getProbeTargets=async()=>[];
+    if(reason==='pass'){
+      f.m.getProbeTargets=async()=>['SG 179','JP 100'];
+      f.m.probeDelay=async()=>31;
+    }
+    const work=f.ui.batchPingVisibleNodes();
+    assert.deepEqual(states[0],[true,'正在准备测速…']);
+    if(reason==='stop')await f.ui.batchPingVisibleNodes();
+    if(unlock)unlock(reason!=='standby'&&reason!=='stop');
+    await work;
+    const expected={standby:'暂无可测速订阅或内核启动失败',transition:'代理正在切换，请稍后重试',
+      empty:'暂无可测速节点',exception:'测速未完成，请稍后重试',stop:'测速已停止',
+      pass:helpers.formatBatchPingSummary(2,2)}[reason];
+    assert.deepEqual(states.at(-1),[false,expected],reason+' must finish with an honest caption');
+    if(reason==='stop')assert.deepEqual(f.events.notices,[]);
+    else assert.deepEqual(f.events.notices,[expected]);
+    if(reason==='pass')assert.ok(states.some(([active,text])=>active&&text.includes('0/2')));
+    assert.equal(f.ui.batchStopRequested,false);
+  }
+  console.log('PASS manual progress, standby rejection, transition, empty plan, exception and cancellation while preparing');
   const partial=await fixture();
   partial.m.getProbeTargets=async()=>['HK 180','SG 179','JP 100'];
   partial.m.probeDelay=async(n,url)=>{

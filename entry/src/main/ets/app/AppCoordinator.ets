@@ -3987,19 +3987,23 @@ export class AppCoordinator {
    * reason shown for a lifecycle transition / ERROR runtime; a DIRECT standby
    * failure gets its own explicit reason.
    */
-  private async ensureProbeAdmission(blockedMessage: string): Promise<boolean> {
+  private async ensureProbeAdmission(blockedMessage: string,
+    onBlocked?: (message: string) => void): Promise<boolean> {
+    const reject = (message: string): boolean => {
+      if (onBlocked) { onBlocked(message); }
+      else { this.toast(message); }
+      return false;
+    };
     const state: ProxyRuntimeState = this.proxySnapshot.state;
     if (state === ProxyRuntimeState.RUNNING) {
       return true;
     }
     if (state !== ProxyRuntimeState.IDLE) {
-      this.toast(blockedMessage);
-      return false;
+      return reject(blockedMessage);
     }
     const ready: boolean = await this.proxyManager.ensureStandbyProbeKernelReady();
     if (!ready) {
-      this.toast('暂无可测速订阅或内核启动失败');
-      return false;
+      return reject('暂无可测速订阅或内核启动失败');
     }
     // Only claim standby when the probe-only kernel is ACTUALLY the thing
     // that answered (a real boot may have won the race while we awaited).
@@ -4265,7 +4269,13 @@ export class AppCoordinator {
     this.publish();
     const stopped = (): boolean => this.disposed || this.batchStopRequested;
     try {
-      if (!await this.ensureProbeAdmission('请先开启代理再测速') || stopped()) { return; }
+      const admitted: boolean = await this.ensureProbeAdmission('代理正在切换，请稍后重试',
+        (message: string): void => {
+          if (stopped()) { return; }
+          this.batchTestStatusText = message;
+          this.toast(message);
+        });
+      if (!admitted || stopped()) { return; }
       const plan: ManualProbeScan = await this.proxyManager.prepareManualProbeScan(stopped);
       const names: Array<string> = plan.targets;
       let finished: number = 0;
@@ -4275,7 +4285,11 @@ export class AppCoordinator {
       const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
       try {
         if (!plan.current()) { this.batchTestStatusText = '测速已停止'; return; }
-        if (names.length === 0) { this.toast('暂无可测速节点'); return; }
+        if (names.length === 0) {
+          this.batchTestStatusText = '暂无可测速节点';
+          this.toast(this.batchTestStatusText);
+          return;
+        }
         this.batchTestStatusText = '正在测速 (0/' + names.length.toString() + ')…';
         this.publish();
         await runBoundedBatch<string>(names, BATCH_PING_CONCURRENCY,
@@ -4315,8 +4329,12 @@ export class AppCoordinator {
         await this.replenishChainedPoolAfterBatchPass(names);
       if (!replenished && !stopped()) { this.toast(this.batchTestStatusText); }
     } catch (_) {
-      if (!stopped()) { this.toast('测速未完成，请稍后重试'); }
+      if (!stopped()) {
+        this.batchTestStatusText = '测速未完成，请稍后重试';
+        this.toast(this.batchTestStatusText);
+      }
     } finally {
+      if (this.batchStopRequested) { this.batchTestStatusText = '测速已停止'; }
       this.batchTesting = false;
       this.batchStopRequested = false;
       if (!this.disposed) {
