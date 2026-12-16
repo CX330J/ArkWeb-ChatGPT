@@ -48,6 +48,16 @@ for (const fixed of [true, false]) {
   }
 }
 const colorFixture = buildDomFixture(true,true,11,true);
+for (let trial = 0; trial < 8; trial++) {
+  const html = buildDomFixture(true, true, 11, true, trial);
+  assert.ok(html.includes(`const trial=${trial};`));
+  assert.ok(html.includes(current));
+  assert.doesNotMatch(html, /\b(?:https?|wss?|file|resource):|fetch\(|XMLHttpRequest|WebSocket|sendBeacon|localStorage|document\.cookie/i);
+  new vm.Script(html.split('<script>')[1].split('</script>')[0]);
+}
+for (const invalid of [-1, 8, 1.5, NaN, Infinity, '0;']) {
+  assert.throws(() => buildDomFixture(true, true, 11, true, invalid), /Unsupported offline trial/);
+}
 assert.ok(colorFixture.includes(',paintOnly=true;'));
 assert.ok(buildDomFixture(true,true,12).includes(',paintOnly=false;'));
 assert.ok(colorFixture.includes('paintOnly&&source!==0'), 'automatic batches retain the width-change workload');
@@ -56,9 +66,10 @@ assert.match(host, /Button\('Run 1'\)[\s\S]*?this\.runAction\(false\)/);
 assert.match(host, /Button\('Run 8'\)[\s\S]*?this\.runAction\(true\)/);
 const method = host.match(/  private readMetrics\(title: string\): void \{[\s\S]*?\n  \}/)[0];
 const Reader = new Function(transpile('class Reader {\n' + method + '\n}') + '\nreturn Reader;')();
-const fixture = Object.assign(new Reader(), {generation: 13, header: 'qa/loading', ready: false});
-const valid = '13|qa/fixed/nested/ready/58729/252/249/171864|tap/8/12/14/13|scroll/72/8/0/9/0|diag/1/1/252/3/2/249|input/1/0/1/32/0/8/32';
+const fixture = Object.assign(new Reader(), {generation: 13, trial: 0, header: 'qa/loading', ready: false});
+const valid = '13|qa/fixed/nested/ready/58729/252/249/171864|tap/8/12/14/13|scroll/72/8/0/9/0|diag/1/1/252/3/2/249|input/1/0/1/32/0/8/32|trial/0/1/1/2/3';
 for (const input of [valid.replace('13|', '12|'), valid + 'invalid', valid.replace('nested', '../'),
+  valid.replace('trial/0/', 'trial/1/'), valid.replace('trial/0/', 'trial/8/'), valid.replace('trial/0/1/', 'trial/0/4/'),
   valid.replace('input/1/0/', 'input/3/0/'), valid.replace('input/1/0/', 'input/1/2/'),
   valid.replace('/32/0/', '/x/0/'), 'data:text/html,not-a-report', '', 'x'.repeat(400)]) {
   fixture.readMetrics(input);
@@ -72,6 +83,7 @@ assert.equal(fixture.taps, valid.split('|')[2]);
 assert.equal(fixture.scrolling, valid.split('|')[3]);
 assert.equal(fixture.diagnostics, valid.split('|')[4]);
 assert.equal(fixture.phases, 'input/1/0/1/32/0/8/32');
+assert.equal(fixture.interaction, 'trial/0/1/1/2/3');
 fixture.readMetrics(valid.replace('/ready/', '/running/'));
 assert.equal(fixture.ready, false);
 fixture.readMetrics(valid.replace('/ready/', '/done/'));

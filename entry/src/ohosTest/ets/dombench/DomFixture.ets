@@ -23,17 +23,26 @@ const WORKLOAD: string =
   + "'use strict';"
   + "const scroll=document.getElementById('chat'), list=document.getElementById('turns'), tap=document.getElementById('tap');"
   + "const words='<span>short line. </span><em>case </em><small>64.21</small><span>test</span><span> 42 </span><strong>value</strong>';"
-  + "const inner='<div class=\"markdown\">'+('<p>'+words.repeat(3)+'</p>').repeat(11)+'<pre>'+words.repeat(2)+'</pre><table><tbody><tr><td>alpha</td><td>beta</td></tr></tbody></table></div><button>Copy</button>';"
+  + "const inner='<div class=\"markdown\">'+('<p>'+words.repeat(3)+'</p>').repeat(11)+'<pre>'+words.repeat(2)+'</pre><table><tbody><tr><td>alpha</td><td>beta</td></tr></tbody></table></div>'+(trial===7?'<span>Copy</span>':'<button>Copy</button>');"
   + "const rows=[];"
   + "for(let i=0;i<252;i++){"
   + "  const row='<article><div data-message-id=\"m'+i+'\">'+inner+'</div></article>';"
   + "  rows.push(nested?'<section data-turn-id=\"t'+i+'\" data-testid=\"conversation-turn-'+i+'\"><div>'+row+'</div></section>':row);"
   + "}"
   + "list.innerHTML=rows.join('');"
+  // Each trial changes one aspect of this synthetic document. Never apply
+  // the experimental interaction or visibility rules to an online page.
+  + "if(trial===1)tap.addEventListener('mousedown',e=>e.preventDefault());"
+  + "if(trial===3)document.querySelector('style').sheet.insertRule('#turns>*{content-visibility:visible!important}');"
+  + "if(trial===4)list.inert=true;"
+  + "if(trial===5)list.style.userSelect='none';"
+  + "if(trial===6)list.style.pointerEvents='none';"
+  + "let shown=0,hidden=0,events=0,lastTrial=[trial,0,0,0,0];"
+  + "list.addEventListener('contentvisibilityautostatechange',e=>{events=1;if(e.skipped)hidden++;else shown++;},true);"
   + "let total=0, auto=0, ready=0, measuring=false, busy=false,diag=[0,0,0,0,0,0];"
   + "let input=[], frames=[], lastFrame=0, manualTimer=0, actionCount=0;"
   + "let pointerAt=0, lastInput=[0,0,0,0,0,0,0];"
-  + "tap.addEventListener('pointerdown',()=>{pointerAt=performance.now();},{passive:true});"
+  + "tap.addEventListener('pointerdown',()=>{pointerAt=performance.now();shown=hidden=0;},{passive:true});"
   + "tap.addEventListener('pointercancel',()=>{pointerAt=0;},{passive:true});"
   + "const tick=()=>new Promise(resolve=>requestAnimationFrame(resolve));"
   + "const rounded=x=>Math.round(x||0);"
@@ -41,18 +50,20 @@ const WORKLOAD: string =
   + "function report(status){"
   + " const summary=[generation,'qa/'+variant+'/'+(nested?'nested':'flat')+'/'+status+'/'+total+'/'+ready+'/'+auto+'/'+scroll.scrollHeight,"
   + "  'tap/'+actionCount+'/'+percentile(input,0.5)+'/'+percentile(input,0.95)+'/'+rounded(input[input.length-1]),"
-  + "  'scroll/'+frames.length+'/'+percentile(frames,0.95)+'/'+frames.filter(x=>x>25).length+'/'+percentile(frames,1)+'/'+rounded(Math.max(0,scroll.scrollTop)),'diag/'+diag.join('/'),'input/'+lastInput.join('/')];"
+  + "  'scroll/'+frames.length+'/'+percentile(frames,0.95)+'/'+frames.filter(x=>x>25).length+'/'+percentile(frames,1)+'/'+rounded(Math.max(0,scroll.scrollTop)),'diag/'+diag.join('/'),'input/'+lastInput.join('/'),'trial/'+lastTrial.join('/')];"
   + " document.title=summary.join('|');"
   + "}"
   + "function fail(){report('error');}"
   + "async function action(source=0){"
   + " const start=performance.now(),focus=document.hasFocus()?1:0;"
+  + " if(source!==1)shown=hidden=0;"
   + " const down=source===1&&pointerAt>0?rounded(start-pointerAt):0;pointerAt=0;"
   + " const paint=paintOnly&&source!==0;"
   + " if(paint){tap.style.backgroundColor=actionCount%2?'#dceaff':'#c7f5e9';}"
   + " else{scroll.classList.toggle('narrow');}"
   + " const changed=performance.now();await tick();const first=performance.now();await tick();"
   + " const end=performance.now();"
+  + " lastTrial=[trial,document.activeElement===tap?1:0,events,shown,hidden];"
   + " lastInput=[source,paint?1:0,focus,down,rounded(changed-start),rounded(first-changed),rounded(end-first)];"
   + " input.push(end-start);"
   + " if(input.length>32)input.shift();"
@@ -100,6 +111,13 @@ const WORKLOAD: string =
   + " auto=Array.from(marked).filter(el=>getComputedStyle(el).contentVisibility==='auto').length;"
   + " const style=document.getElementById('ohos-measured-render');"
   + " const sheet=style&&style.sheet;"
+  + " if(trial===2&&sheet&&attempt<31){"
+  + "   const rule=sheet.cssRules[0].cssText;"
+  + "   if(!rule.includes(':not(:focus-within)')){fail();return;}"
+  + "   sheet.deleteRule(0);sheet.insertRule(rule.replace(':not(:focus-within)',''),0);"
+  + "   setTimeout(()=>sample(31),200);return;"
+  + " }"
+  + " lastTrial=[trial,document.activeElement===tap?1:0,events,shown,hidden];"
   + " const css=Array.from(marked).filter(el=>getComputedStyle(el).getPropertyValue('content-visibility')==='auto').length;"
   + " diag=[linked,style&&style.textContent.includes('data-ohos-live-turn')?1:0,"
   + " list.querySelectorAll('[data-turn-id][data-ohos-render-skip=ready]').length,"
@@ -110,11 +128,14 @@ const WORKLOAD: string =
   + "setTimeout(()=>sample(0),700);"
   + "})();";
 
-export function buildDomFixture(fixed: boolean, nested: boolean, generation: number, paintOnly: boolean = false): string {
+export function buildDomFixture(fixed: boolean, nested: boolean, generation: number, paintOnly: boolean = false,
+  trial: number = 0): string {
+  if (!Number.isInteger(trial) || trial < 0 || trial > 7) { throw new Error('Unsupported offline trial'); }
   const render: string = fixed ? CURRENT_MEASURED_RENDER_JS : LEGACY_MEASURED_RENDER_JS;
   const linked: string = MEASURED_RENDER_JS === CURRENT_MEASURED_RENDER_JS ? '1' : '0';
   return HTML + PASSIVE_ROOT_LISTENERS_JS +
     'const linked=' + linked + ',generation=' + generation.toString() + ',variant="' + (fixed ? 'fixed' : 'base') +
     '",nested=' + (nested ? 'true' : 'false') + ',paintOnly=' + (paintOnly ? 'true' : 'false') + ';' +
-    WORKLOAD + HAS_INVALIDATION_GUARD_JS + SCROLL_PERF_JS + render + '</script></body></html>';
+    'const trial=' + trial.toString() + ';' + WORKLOAD + HAS_INVALIDATION_GUARD_JS + SCROLL_PERF_JS + render +
+    '</script></body></html>';
 }
