@@ -58,6 +58,7 @@ import {
   TITLE_SECTION,
   TITLE_ROW,
   BODY,
+  BADGE,
   BUTTON_COMPACT,
   CAPTION,
   BUTTON_COMPACT_HEIGHT,
@@ -638,6 +639,8 @@ export struct SubscriptionSheet {
     } else {
       Text('更新')
         .fontSize(BUTTON_COMPACT)
+        .minFontSize(BADGE)
+        .maxFontSize(BUTTON_COMPACT)
         .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.refreshInk())
         .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
@@ -663,6 +666,8 @@ export struct SubscriptionSheet {
   deleteAction(record: SubscriptionRecord) {
     Text('删除')
       .fontSize(BUTTON_COMPACT)
+      .minFontSize(BADGE)
+      .maxFontSize(BUTTON_COMPACT)
       .fontWeight(WEIGHT_MEDIUM)
       .fontColor(this.dangerInk())
       .backgroundColor(ProxyUiColors.dangerSoft(this.darkMode))
@@ -688,6 +693,8 @@ export struct SubscriptionSheet {
   standardPill(record: SubscriptionRecord) {
     Text('普通')
       .fontSize(BUTTON_COMPACT)
+      .minFontSize(BADGE)
+      .maxFontSize(BUTTON_COMPACT)
       .fontWeight(WEIGHT_MEDIUM)
       .fontColor(this.isStandardActive(record.id)
         ? CHIP_ACTIVE_INK : ProxyUiColors.chipRestText(this.darkMode))
@@ -723,6 +730,8 @@ export struct SubscriptionSheet {
   chainPill(record: SubscriptionRecord) {
     Text('链式')
       .fontSize(BUTTON_COMPACT)
+      .minFontSize(BADGE)
+      .maxFontSize(BUTTON_COMPACT)
       .fontWeight(WEIGHT_MEDIUM)
       .fontColor(this.isPoolEnabled(record.id)
         ? CHIP_ACTIVE_INK : ProxyUiColors.chipRestText(this.darkMode))
@@ -747,27 +756,30 @@ export struct SubscriptionSheet {
       .onClick(() => this.onPoolToggle(record, !this.isPoolEnabled(record.id)))
   }
 
-  /** Left identity column: name + node-count caption. */
+  /** The count stays visible while only a long subscription name truncates. */
   @Builder
   cardIdentity(record: SubscriptionRecord) {
-    Column({ space: 1 }) {
+    Row({ space: 4 }) {
       Text(record.name)
         .fontSize(TITLE_ROW)
         .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.identityNameColor(record))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%')
-      Text(record.nodeCount.toString() + ' 节点')
+        .layoutWeight(1)
+      Text(record.nodeCount.toString())
         .fontSize(CAPTION)
         .fontWeight(WEIGHT_REGULAR)
         .fontColor(this.identityCaptionColor(record))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%')
     }
-    .alignItems(HorizontalAlign.Start)
-    .width('100%')
+    .layoutWeight(1)
+    .alignItems(VerticalAlign.Center)
+    .accessibilityGroup(true)
+    .accessibilityText(record.name + '，' + record.nodeCount.toString() + ' 节点'
+      + (this.isStandardActive(record.id) ? '，普通代理使用中' : '')
+      + (this.isPoolEnabled(record.id) ? '，已加入链式前置池' : ''))
   }
 
   /**
@@ -790,45 +802,23 @@ export struct SubscriptionSheet {
     return ProxyUiColors.textSecondary(this.darkMode);
   }
 
-  /** Keep long subscription names independent of the four equal-width actions. */
+  /** Keep all four hit targets in one band, including the refresh spinner. */
   @Builder
   subscriptionCard(record: SubscriptionRecord) {
-    Column({ space: SPACE_SM }) {
-      Row({ space: 6 }) {
-        // Thin status accent: blue for the STANDARD exit, emerald while the
-        // record is in the chained pool, transparent otherwise (a spacer keeps
-        // the text column from shifting).
-        Column()
-          .width(3)
-          .height(24)
-          .borderRadius(2)
-          .backgroundColor(this.isStandardActive(record.id)
-            ? ProxyUiColors.primary(this.darkMode)
-            : (this.isPoolEnabled(record.id) ? CHAIN_ACTIVE_FILL : Color.Transparent))
-
-        Column() {
-          this.cardIdentity(record)
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-        .accessibilityText(record.name + '，' + record.nodeCount.toString() + ' 节点'
-          + (this.isStandardActive(record.id) ? '，普通代理使用中' : '')
-          + (this.isPoolEnabled(record.id) ? '，已加入链式前置池' : ''))
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
+    Row({ space: 6 }) {
+      this.cardIdentity(record)
       Row({ space: 4 }) {
         this.standardPill(record)
         this.chainPill(record)
         this.refreshAction(record)
         this.deleteAction(record)
       }
-      .width('100%')
+      .width('65%')
+      .constraintSize({ minWidth: 188, maxWidth: 220 })
       .alignItems(VerticalAlign.Center)
     }
     .width('100%')
-    .padding(CARD_PADDING)
+    .padding({ left: SPACE_SM, right: 4, top: 6, bottom: 6 })
     .backgroundColor(ProxyUiColors.field(this.darkMode))
     .border({
       width: this.isStandardActive(record.id) ? 1 : CARD_BORDER,
@@ -836,7 +826,7 @@ export struct SubscriptionSheet {
         : ProxyUiColors.divider(this.darkMode)
     })
     .borderRadius(CONTROL_RADIUS)
-    .alignItems(HorizontalAlign.Start)
+    .alignItems(VerticalAlign.Center)
   }
 
   build() {
@@ -894,7 +884,7 @@ export struct SubscriptionSheet {
             }
           }
           .width('100%')
-          .padding(CARD_PADDING)
+          .padding({ left: SPACE_SM, right: SPACE_SM, top: CARD_PADDING, bottom: CARD_PADDING })
           .backgroundColor(ProxyUiColors.card(this.darkMode))
           .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
           .borderRadius(CARD_RADIUS)
