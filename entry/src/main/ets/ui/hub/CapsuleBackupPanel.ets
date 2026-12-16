@@ -93,6 +93,7 @@ export struct CapsuleBackupPanel {
   @State private accountOptions: Array<BackupAccountOption> = [];
   @State private accountsExpanded: boolean = false;
   @State private selectedIds: Array<string> = [];
+  private settingsScroller: Scroller = new Scroller();
   private lockedArchive: string = '';
   private lockedVersion: number = 0;
   /** 本地诊断日志 expanded? Collapsed by default, loaded on demand. */
@@ -214,6 +215,15 @@ export struct CapsuleBackupPanel {
       if (!this.current(epoch) || this.formMode !== 'export') { return; }
       this.accountsExpanded = !this.accountsExpanded;
     });
+  }
+
+  private focusBackupPassword(): void {
+    if (this.disposed || this.busy || this.formMode !== 'export' || !this.accountsExpanded) { return; }
+    // The user has finished selecting. Keep the selection, release its rows
+    // and remove the list's old offset before the input method covers the sheet.
+    this.toggleBackupAccounts();
+    try { this.settingsScroller.scrollTo({ xOffset: 0, yOffset: 0, animation: false }); }
+    catch (_) { /* The sheet may have detached on the same frame. */ }
   }
 
   private selectAccount(id: string, selected: boolean): void {
@@ -415,6 +425,7 @@ export struct CapsuleBackupPanel {
       .fontSize(BODY)
       .fontWeight(WEIGHT_REGULAR)
       .type(InputType.Password)
+      .onFocus(() => { this.focusBackupPassword(); })
       .maxLength(256)
       .enableAutoFill(false)
       .enabled(!this.busy)
@@ -701,9 +712,8 @@ export struct CapsuleBackupPanel {
       .padding({ left: SPACE_SM, right: SPACE_LG })
       .alignItems(VerticalAlign.Center)
 
-      Scroll() {
+      Scroll(this.settingsScroller) {
         Column({ space: CARD_GAP }) {
-          this.backupRow()
           if (this.formMode.length > 0) {
             Column() {
               this.transferForm()
@@ -711,6 +721,8 @@ export struct CapsuleBackupPanel {
             .width('100%')
             .clip(true)
             .transition(dropdownExpandTransition())
+          } else {
+            this.backupRow()
           }
           PillFadeCard({ isDark: this.isDark })
           ListenerPortCard({ isDark: this.isDark })

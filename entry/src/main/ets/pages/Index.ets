@@ -632,6 +632,9 @@ struct WebComponent {
   // 每次 coordinator.publish() 推一份新的不可变快照；本页只读它，不写。
   @State @Watch('onUiChanged') ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
   /** Control Hub 半模态/侧栏是否可见（手机 <700vp 走 bindSheet）。 */
+  // Only the mounted native hub reports its keyboard. Web typing never subscribes the root.
+  @State private hubKeyboardHeight: number = 0;
+  private restingHubSize: SheetSize = SheetSize.MEDIUM;
   @State @Watch('onHubVisibleChanged') hubVisible: boolean = false;
   /** 三页签当前页（账号 / 代理 / 高级），与 ControlHubModalHost 双向绑定。 */
   @State hubTab: HubTab = HubTab.ACCOUNTS;
@@ -771,8 +774,31 @@ struct WebComponent {
     this.perfMark('benchModeSwitch', next ? '1' : '0');
   }
 
+  private hubSheetSize(): SheetSize {
+    if (!this.hubVisible) { return SheetSize.MEDIUM; }
+    return this.hubKeyboardHeight > 0 && !this.fpVisible && !this.subVisible ? SheetSize.LARGE : this.restingHubSize;
+  }
+
+  private rememberHubSize(heightPx: number): void {
+    if (!this.hubVisible || this.hubKeyboardHeight > 0 || !Number.isFinite(heightPx) || heightPx <= 0) { return; }
+    // The detent callback is in physical pixels. Screen height is already in vp.
+    try {
+      const heightVp: number = this.getUIContext().px2vp(heightPx);
+      this.restingHubSize = heightVp >= this.screenHeightVp() * 0.8 ? SheetSize.LARGE : SheetSize.MEDIUM;
+    } catch (_) { /* Keep the last user-selected size during teardown. */ }
+  }
+
+  private hubKeyboardInset(): number {
+    if (!this.hubVisible || this.fpVisible || this.subVisible || !Number.isFinite(this.hubKeyboardHeight)) { return 0; }
+    return Math.max(0, Math.min(this.pxToVp(this.hubKeyboardHeight), this.screenHeightVp() - 240));
+  }
+
   /** Hub 打开/关闭：关闭期间 coordinator 跳过纯流量 tick 的 UI 发布。 */
   private onHubVisibleChanged(): void {
+    if (!this.hubVisible) {
+      this.restingHubSize = SheetSize.MEDIUM;
+      if (this.hubKeyboardHeight !== 0) { this.hubKeyboardHeight = 0; }
+    }
     this.coordinator.setHubVisible(this.hubVisible);
   }
 
@@ -3426,6 +3452,8 @@ struct WebComponent {
             }
           },
           detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+          detentSelection: this.hubSheetSize(),
+          onDetentsDidChange: (heightPx: number): void => { this.rememberHubSize(heightPx); },
           preferType: SheetType.BOTTOM,
           scrollSizeMode: ScrollSizeMode.CONTINUOUS,
           dragBar: true,
@@ -3536,6 +3564,9 @@ struct WebComponent {
   @Builder
   private hubModalBuilder() {
     ControlHubModalHost({
+      onHubKeyboard: (height: number): void => {
+        if (this.hubVisible && this.hubKeyboardHeight !== height) { this.hubKeyboardHeight = height; }
+      },
       coordinator: this.coordinator,
       isDark: this.sysIsDark,
       surfaceWidthVp: this.screenWidthVp() < PHONE_BREAKPOINT_VP
@@ -3550,6 +3581,8 @@ struct WebComponent {
       },
       onManageSubscriptions: (): void => { this.subVisible = true; }
     })
+    .height('100%')
+    .padding({ bottom: this.hubKeyboardInset() })
   }
 
   /** Profile targeted by the fingerprint sheet. */

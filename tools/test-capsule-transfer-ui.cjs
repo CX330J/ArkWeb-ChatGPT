@@ -102,6 +102,10 @@ async function events() {
   assert.deepEqual(v.selectedIds,[]);assert.equal(v.accountsExpanded,false);
   v.toggleBackupAccounts();v.selectAccount('one',true);v.selectAccount('one',true);v.toggleBackupAccounts();
   assert.deepEqual(v.selectedIds,['one']);assert.equal(v.accountsExpanded,false);
+  const moves=[]; v.settingsScroller={scrollTo:opts=>moves.push(opts)};
+  v.toggleBackupAccounts(); v.focusBackupPassword(); v.focusBackupPassword();
+  assert.deepEqual(v.selectedIds,['one']); assert.equal(v.accountsExpanded,false);
+  assert.deepEqual(moves,[{xOffset:0,yOffset:0,animation:false}]);
   v.backupPassword='synthetic1';v.repeatPassword='synthetic2';await v.saveBackup();assert.deepEqual(calls,[]);
   v.repeatPassword=v.backupPassword;await v.saveBackup();
   assert.deepEqual(calls.splice(0),[['accounts','one'],['save','synthetic']]);
@@ -126,4 +130,35 @@ async function events() {
   assert.match(panel,/\.select\(this.selectedIds.includes\(account.id\)\)/);
   console.log('PASS default proxy only, selection, password mismatch, cancel, conflict choices and stale dialogs');
 }
-(async()=>{await accountBoundary();await events();})().catch(e=>{console.error(e);process.exitCode=1;});
+function keyboard() {
+  const page=read('pages/Index');
+  const host=read('app/ShellPanels').split('export struct ControlHubModalHost {')[1].split('\n}')[0];
+  assert.doesNotMatch(page, /@Storage(?:Prop|Link)\((?:IME_HEIGHT_VP|'ime\.heightPx')\)/);
+  assert.match(host, /@StorageProp\((?:IME_HEIGHT_VP|'ime\.heightPx')\) @Watch\('reportHubKeyboard'\)/);
+  const method=host.match(/  private reportHubKeyboard\(\): void \{[\s\S]*?\n  \}/)[0];
+  const Observer=compile(method,{}); const calls=[];
+  const observer=Object.assign(new Observer(),{reportingKeyboard:false,keyboardSample:400,onHubKeyboard:x=>calls.push(x)});
+  observer.reportHubKeyboard();observer.reportingKeyboard=true;observer.reportHubKeyboard();
+  observer.keyboardSample=NaN;observer.reportHubKeyboard();observer.keyboardSample=-3;observer.reportHubKeyboard();
+  observer.reportingKeyboard=false;observer.keyboardSample=350;observer.reportHubKeyboard();
+  assert.deepEqual(calls,[400,0]);
+  const SheetSize={MEDIUM:0,LARGE:1};
+  const methods=slice(page,'  private hubSheetSize()', '  private onHubVisibleChanged()');
+  const Index=compile(methods,{SheetSize});
+  const px=methods.includes('this.pxToVp(this.hubKeyboardHeight)');
+  const v=Object.assign(new Index(),{hubVisible:true,restingHubSize:0,hubKeyboardHeight:0,
+    screenHeightVp:px?()=>800:800,pxToVp:x=>x/3.5,getUIContext:()=>({px2vp:x=>x/3.5})});
+  v.rememberHubSize(1656);assert.equal(v.hubSheetSize(),0);
+  v.hubKeyboardHeight=px?1260:360;
+  assert.equal(v.hubSheetSize(),1);assert.equal(v.hubKeyboardInset(),360);
+  v.rememberHubSize(2596);v.hubKeyboardHeight=0;assert.equal(v.hubSheetSize(),0);
+  v.rememberHubSize(2596);v.hubKeyboardHeight=px?1260:360;
+  v.rememberHubSize(1656);v.hubKeyboardHeight=0;assert.equal(v.hubSheetSize(),1);
+  v.fpVisible=true;v.hubKeyboardHeight=100;assert.equal(v.hubKeyboardInset(),0);
+  v.fpVisible=false;v.hubVisible=false;assert.equal(v.hubKeyboardInset(),0);assert.equal(v.hubSheetSize(),0);
+  assert.match(page,/detentSelection: this.hubSheetSize\(\)/);
+  assert.match(page,/padding\(\{ bottom: this.hubKeyboardInset\(\) \}\)/);
+  assert.match(panel,/onFocus\(\(\) => \{ this.focusBackupPassword\(\); \}\)/);
+  console.log('PASS input method preserves medium and large detents and does not resize the web surface');
+}
+(async()=>{await accountBoundary();await events();keyboard();})().catch(e=>{console.error(e);process.exitCode=1;});

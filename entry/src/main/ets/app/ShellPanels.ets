@@ -293,6 +293,9 @@ export struct AdvancedTabHost {
  */
 @Component
 export struct ControlHubModalHost {
+  // Keep IME updates off the page root while the hub is closed.
+  @StorageProp('ime.heightPx') @Watch('reportHubKeyboard') private keyboardSample: number = 0;
+  onHubKeyboard: (height: number) => void = (): void => {};
   coordinator: AppCoordinator | null = null;
   @Prop isDark: boolean = false;
   @Prop surfaceWidthVp: number = 400;
@@ -314,6 +317,12 @@ export struct ControlHubModalHost {
   @State private proxyUi: AppUiSnapshot = this.ui;
   @State private advancedUi: AppUiSnapshot = this.ui;
   private unsub: (() => void) | null = null;
+  private reportingKeyboard: boolean = false;
+
+  private reportHubKeyboard(): void {
+    if (!this.reportingKeyboard || !Number.isFinite(this.keyboardSample)) { return; }
+    this.onHubKeyboard(Math.max(0, this.keyboardSample));
+  }
 
   // A tab switch must catch up synchronously, even if no more ticks arrive.
   private syncVisibleTab(): void {
@@ -327,6 +336,8 @@ export struct ControlHubModalHost {
   }
 
   aboutToAppear(): void {
+    this.reportingKeyboard = true;
+    this.reportHubKeyboard();
     const coordinator: AppCoordinator | null = this.coordinator;
     if (coordinator !== null) {
       this.unsub = coordinator.subscribe((snap: AppUiSnapshot): void => {
@@ -337,6 +348,7 @@ export struct ControlHubModalHost {
   }
 
   aboutToDisappear(): void {
+    this.reportingKeyboard = false;
     if (this.unsub !== null) {
       this.unsub();
       this.unsub = null;
