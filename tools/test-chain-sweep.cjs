@@ -143,6 +143,50 @@ function controller(m, groups, calls) {
   console.log('PASS UI -> bounded full scan -> controller -> 220 unique chain measurements, 12 ms reserve admitted on rebuild');
 
 
+  // A successful passive route from the previous radio must be useful
+  // immediately, without pretending its old delay is a current proof.
+  const prior=await fixture(true);const h=prior.m;
+  controller(h,groups,[]);
+  const oldFast=byLabel(fast), slow=byLabel('US 003'), fresh=byLabel('JP 110');
+  const unknown=byLabel('HK 183');
+  const stamp=Date.now();const topology=h.poolTopologyFingerprint();
+  for(const [name,rtt] of [[fast,12],['US 003',300]]) {
+    const n=nodes.find(x=>x.name===name);
+    h.validatedPool.record(n,byLabel(name),rtt,'wifi:old',ProxyMode.CHAINED,topology,stamp);
+  }
+  const steps=[unknown,slow,oldFast];
+  const originalLive=h.getMeasuredDelays();
+  console.log('MEASURE old-radio fast route position='+h.probeOrder(steps).indexOf(oldFast));
+  assert.equal(h.probeOrder(steps)[0],oldFast,'use history to order fresh probes');
+  const costs=h.historicalProbeCosts(ProxyMode.CHAINED);
+  assert.ok(costs.get(oldFast)<costs.get(slow));
+  const historicalPool=buildChainedPool(nodes,config,'',new Map(),new Set(),'', '',undefined,costs);
+  assert.ok(historicalPool.fallbackMembers.includes(oldFast),'recent successful reserve should be tested in the active pool');
+  assert.equal(originalLive.size,0);
+  assert.equal(h.getMeasuredDelays().size,0,'history must not count as newly tested');
+  assert.equal(h.getLiveAliveNodeCount(),0,'historical success never inflates live pool');
+  assert.equal(h.bestLiveSample([{name:oldFast,delay:-1,score:0}],''),null,'history alone may not open a route');
+  h.measuredDelays.set(fresh,600);
+  assert.equal(h.probeOrder([...steps,fresh])[0],fresh,'on-network success has priority');
+  h.measuredDelays.set(oldFast,0);
+  assert.equal(h.probeOrder(steps)[0],slow,'an on-network timeout overrides earlier success');
+  const afterTimeout=buildChainedPool(nodes,config,'',h.measuredDelays,new Set(),'', '',undefined,costs);
+  assert.ok(!afterTimeout.fallbackMembers.includes(oldFast),'never promote over a current failure');
+  const restored=h.validatedPool.orderingSamples(nodes,ProxyMode.CHAINED,topology,stamp);
+  assert.equal(restored.get(oldFast),12);
+  assert.equal(h.validatedPool.orderingSamples(nodes,ProxyMode.STANDARD,topology,stamp).size,0);
+  assert.equal(h.validatedPool.orderingSamples(nodes,ProxyMode.CHAINED,topology+'-rotated',stamp).size,0);
+  assert.equal(h.validatedPool.orderingSamples(nodes,ProxyMode.CHAINED,topology,stamp-1).size,0);
+  assert.equal(h.validatedPool.orderingSamples(nodes,ProxyMode.CHAINED,topology,stamp+86400000).size,0);
+  const rotated=nodes.map(n=>n.name===fast?{...n,port:n.port+1}:n);
+  assert.ok(!h.validatedPool.orderingSamples(rotated,ProxyMode.CHAINED,topology,stamp).has(oldFast));
+  const standard=await fixture();
+  const candidate=standard.m.getLoadedNodes().find(n=>n.name===fast);
+  standard.m.validatedPool.record(candidate,fast,13,'cellular',ProxyMode.STANDARD,standard.m.poolTopologyFingerprint(),stamp);
+  assert.equal((await standard.m.getProbeTargets())[0],fast);
+  assert.equal(standard.m.getMeasuredDelays().size,0);
+  console.log('PASS previous radio ranks verified identities, preserves current failures, excludes rotated and expired samples');
+
   // Execute the actual post-scan coordinator with the current pool manager.
   // The only substituted boundary is applying a built candidate to the core.
   const ts = require(process.env.ARKWEB_TYPESCRIPT || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');

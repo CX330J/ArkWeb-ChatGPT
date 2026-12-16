@@ -110,6 +110,28 @@ export class ValidatedPoolCache {
       !(sample.route === route && sample.network === network && sample.mode === mode));
   }
 
+  /** Exact, recent successes on any radio can prioritize a fresh probe.
+   * Do not project plain aliases or change the live pool during this read. */
+  orderingSamples(nodes: Array<ProxyNode>, mode: string, topology: string,
+    nowMs: number): Map<string, number> {
+    const delays: Map<string, number> = new Map<string, number>();
+    if (this.samples.length === 0 || nodes.length === 0) { return delays; }
+    const byName: Map<string, ProxyNode> = new Map<string, ProxyNode>();
+    for (const node of nodes) { byName.set(node.name, node); }
+    const latest: Map<string, number> = new Map<string, number>();
+    for (const sample of this.samples) {
+      const age: number = nowMs - sample.testedAt;
+      if (age < 0 || age >= VALIDATED_POOL_TTL_MS || sample.mode !== mode ||
+        sample.topology !== topology || sample.testedAt < (latest.get(sample.route) ?? 0) ||
+        (mode === 'chained') === (sample.route === sample.nodeName)) { continue; }
+      const node: ProxyNode | undefined = byName.get(sample.nodeName);
+      if (node === undefined || poolNodeIdentity(node) !== sample.identity) { continue; }
+      latest.set(sample.route, sample.testedAt);
+      delays.set(sample.route, sample.delayMs);
+    }
+    return delays;
+  }
+
   restore(nodes: Array<ProxyNode>, network: string, mode: string, topology: string,
     nowMs: number): Map<string, number> {
     const identities: Map<string, ProxyNode> = new Map<string, ProxyNode>();

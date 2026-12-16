@@ -34,13 +34,20 @@ export function compareRoutes(a: RouteSample, b: RouteSample, active: string): n
 }
 
 /** History orders work only. A missing or failed probe cannot win a live comparison. */
-export function orderByLatencyHint(names: Array<string>, hints: Map<string, number>): Array<string> {
+export function orderByLatencyHint(names: Array<string>, hints: Map<string, number>,
+  historicalCosts?: Map<string, number>): Array<string> {
   const ordered: Array<string> = names.slice();
   ordered.sort((a: string, b: string): number => {
     const left: number = hints.get(a) ?? 0;
     const right: number = hints.get(b) ?? 0;
-    return (validLatency(left) ? left : Number.MAX_SAFE_INTEGER) -
-      (validLatency(right) ? right : Number.MAX_SAFE_INTEGER);
+    if (validLatency(left) || validLatency(right)) {
+      return (validLatency(left) ? left : Number.MAX_SAFE_INTEGER) -
+        (validLatency(right) ? right : Number.MAX_SAFE_INTEGER);
+    }
+    if (!historicalCosts || historicalCosts.size === 0) { return 0; }
+    const priorLeft: number = hints.has(a) ? Number.MAX_SAFE_INTEGER : historicalCosts.get(a) ?? Number.MAX_SAFE_INTEGER;
+    const priorRight: number = hints.has(b) ? Number.MAX_SAFE_INTEGER : historicalCosts.get(b) ?? Number.MAX_SAFE_INTEGER;
+    return priorLeft - priorRight;
   });
   return ordered;
 }

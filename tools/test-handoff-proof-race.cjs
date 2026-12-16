@@ -133,6 +133,14 @@ function fixture(options = {}) {
     return rtt;
   };
   if (options.nativeDelays) delete m.probeDelay;
+  if (options.history) {
+    const nodes=names.map((name,i)=>({name,type:'ss',airport:'fixture',lines:[],server:'fixture.test',port:8000+i}));
+    m.getLoadedNodes=()=>nodes;
+    for(const node of nodes) {
+      const delay=options.history[node.name];
+      if(delay>0)m.validatedPool.record(node,node.name,delay,'old-radio',m.mode,m.poolTopologyFingerprint(),now);
+    }
+  }
   let result, at;
   const first = m.tryPipelinedRememberedBoot(7);
   const promise = (options.full ? first.then(ok => ok || m.verifyAndSelectInitialExit(7)) : first)
@@ -147,6 +155,15 @@ function blocked(f) {
 }
 process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('unresolved test'); });
 (async () => {
+  {
+    const f = fixture({remembered:'',history:{B:120,C:33},web:{A:[2200,-1],C:[180,180]}});
+    await advance(179); blocked(f); assert.equal(f.result(),undefined);
+    assert.deepEqual(f.writes,[['C',0]]);assert.deepEqual(f.reads,['C']);assert.deepEqual(f.web,['C']);
+    assert.deepEqual(f.probes,[]);assert.equal(f.m.getMeasuredDelays().size,0);
+    await advance(1);await f.promise;assert.equal(f.result(),true);
+    assert.deepEqual(f.reads,['C','C']);assert.equal(f.at(),180);assert.deepEqual(f.samples,[]);blocked(f);
+    console.log('PASS a cross-radio success can earn the first 180ms proof but not bypass either selection read');
+  }
   {
     const f = fixture(); await advance(180); await f.promise;
     assert.equal(f.result(), true); assert.equal(f.at(), 180);

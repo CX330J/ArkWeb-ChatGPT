@@ -58,6 +58,7 @@ import {
   composeFallbackOrder,
   FallbackRow,
   POOL_SCORE_DEAD,
+  POOL_SCORE_UNPROBED,
   scoreTransitForPool
 } from './FallbackComposer';
 import {
@@ -606,7 +607,7 @@ function measuredDelayForCandidate(chainName: string, transitName: string,
 export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: ChainAdvancedConfig,
   decryptedLandingSecret: string, healthScores: Map<string, number>, degradedHosts: Set<string>,
   championName: string, preferredNodeName: string = '',
-  measuredDelays?: Map<string, number>): ChainBuildOutput {
+  measuredDelays?: Map<string, number>, historicalCosts?: Map<string, number>): ChainBuildOutput {
   const issues: Array<ChainValidationIssue> = [];
 
   const poolSize: number = Number.isFinite(chainConfig.fallbackPoolSize) &&
@@ -699,6 +700,12 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
     const measured: number | undefined = measuredDelayForCandidate(chainName,
       transitName, node.name, delaySource);
     let hs: number = scoreTransitForPool(measured);
+    // A prior success outranks an untested reserve but never pins the active
+    // chain or masks a current failure. Costs are normalized to 0..100.
+    const prior: number | undefined = historicalCosts?.get(chainName);
+    if (measured === undefined && prior !== undefined && Number.isFinite(prior)) {
+      hs = POOL_SCORE_UNPROBED - 101 + Math.max(0, Math.min(100, prior));
+    }
     // ACTIVE-ROUTE PIN: the currently HEALTHY active chain keeps the best
     // possible score, so replenishment never evicts the route in use. A dead
     // active chain is deliberately NOT pinned (it is the slot to replace).

@@ -7553,6 +7553,20 @@ export class ProxyManagerImpl implements IProxyManager {
     return frontLoadAutoSelectCandidate(ordered, this.snapshot.activeNode).slice(0, AUTO_PROBE_MAX_CANDIDATES);
   }
 
+  /** Rank historical successes using the configured weights. Do not add an
+   * old observation to current RTTs, live counts, health statistics or proof. */
+  historicalProbeCosts(mode: ProxyMode): Map<string, number> {
+    const costs: Map<string, number> = new Map<string, number>();
+    const history: Map<string, number> = this.validatedPool.orderingSamples(this.getLoadedNodes(),
+      mode.toString(), this.poolTopologyFingerprint(), Date.now());
+    history.forEach((delay: number, name: string): void => {
+      if (this.measuredDelays.has(name) || !this.stickyHealth.eligible(name) ||
+        (mode === ProxyMode.CHAINED && !isStrictLandingChainName(name))) { return; }
+      costs.set(name, this.stickyHealth.liveRouteCost(name, delay));
+    });
+    return costs;
+  }
+
   private frontLoadVerifiedHistory(names: Array<string>): Array<string> {
     let ordered: Array<string> = names;
     const remembered: Array<string> = this.stickyHealth.getLastGoodNodes();
@@ -7567,12 +7581,13 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Reserve representatives of each region and provider before truncating large pools. */
   private probeOrder(names: Array<string>, loaded?: Array<ProxyNode>): Array<string> {
+    const costs: Map<string, number> = this.historicalProbeCosts(this.effectiveProbeMode());
     const oversized: boolean = names.length > AUTO_PROBE_MAX_CANDIDATES;
     const airports: Map<string, string> = new Map<string, string>();
     if (oversized && loaded !== undefined) {
       for (const node of loaded) { airports.set(node.name, node.airport); }
     }
-    const candidates: Array<string> = oversized ? orderByLatencyHint(names, this.measuredDelays) : names;
+    const candidates: Array<string> = oversized ? orderByLatencyHint(names, this.measuredDelays, costs) : names;
     const seen: Set<number> = new Set<number>();
     const providers: Set<string> = new Set<string>();
     const first: Array<string> = [];
@@ -7590,7 +7605,7 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     }
     const diverse: Array<string> = first.concat(rest);
-    return oversized ? diverse : orderByLatencyHint(diverse, this.measuredDelays);
+    return oversized ? diverse : orderByLatencyHint(diverse, this.measuredDelays, costs);
   }
 
   /**

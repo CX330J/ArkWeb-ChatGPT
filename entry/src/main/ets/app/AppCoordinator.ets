@@ -3004,7 +3004,8 @@ export class AppCoordinator {
     const healthScores: Map<string, number> = this.proxyManager.getMeasuredDelays();
     const degradedHosts: Set<string> = new Set<string>();
     const output: ChainBuildOutput = buildChainedPool(staticReport.kept, chain, secret,
-      healthScores, degradedHosts, this.proxySnapshot.activeNode, preferredNodeName);
+      healthScores, degradedHosts, this.proxySnapshot.activeNode, preferredNodeName,
+      undefined, this.proxyManager.historicalProbeCosts(ProxyMode.CHAINED));
     // P0-PROXY-2: structural chain errors fail closed (ProxyManager must never
     // boot a partially valid chain pool).
     const fatalErrors: Array<string> = [];
