@@ -75,17 +75,55 @@ function fixture(options = {}) {
     inProof = false;
     return result;
   };
+  const destroyed = [];
+  const failures = [];
+  if (options.realHead) {
+    // Keep the production write / read / HTTP proof / read chain intact.
+    // The losing network request may complete long after destruction.
+    delete m.probeWebRoute;
+    const { http } = require('@kit.NetworkKit');
+    http.RequestMethod.HEAD = 'HEAD';
+    m.snapshot.mixedPort = 7891;
+    m.stickyHealth.recordChainProbe = (name, delay) => failures.push([name, delay]);
+    http.createHttp = () => {
+      const node = active;
+      return {
+        async request(url, request) {
+          assert.equal(request.method, 'HEAD');
+          assert.equal(request.usingCache, false);
+          assert.equal(request.usingProxy.host, '127.0.0.1');
+          assert.equal(request.usingProxy.port, 7891);
+          assert.ok(!inProof, 'reserve cannot preempt a write or overlap proofs');
+          web.push(node); inProof = true;
+          const [ms, code] = options.realHead[node] || [260, 204];
+          await wait(Math.min(ms, request.readTimeout));
+          if (ms > request.readTimeout) throw Error('simulated read timeout');
+          return { responseCode: code };
+        },
+        destroy() { destroyed.push([node, now - start]); inProof = false; }
+      };
+    };
+  }
+  const endpoints = [];
   m.probeDelay = async (name, url, remaining, cache) => {
     assert.equal(cache, false);
-    assert.ok(remaining > 0 && remaining <= 2200);
+    assert.ok(remaining > 0 && remaining <= 3500);
     probes.push([name, now - start]);
+    endpoints.push(url);
+    if (options.recoverAtAlternate && endpoints[0] !== url) {
+      await wait(120);
+      return name === 'B' ? 55 : -1;
+    }
     const [ms, rtt] = (options.delays || {})[name] || [90, 90];
     await wait(ms);
     return rtt;
   };
   let result, at;
-  const promise = m.tryPipelinedRememberedBoot(7).then(value => { result = value; at = now - start; });
-  return { m, writes, reads, web, samples, probes, schedules, promise, result: () => result, at: () => at };
+  const first = m.tryPipelinedRememberedBoot(7);
+  const promise = (options.full ? first.then(ok => ok || m.verifyAndSelectInitialExit(7)) : first)
+    .then(value => { result = value; at = now - start; });
+  return { m, writes, reads, web, samples, probes, schedules, failures, destroyed, endpoints,
+    promise, result: () => result, at: () => at };
 }
 function noop() {}
 function blocked(f) {
@@ -159,5 +197,100 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     assert.equal(f.result(), true); assert.deepEqual(f.web, [chain]); assert.deepEqual(f.probes, []); blocked(f);
   }
   console.log('PASS chained mode can only prove a complete landing route from the active plan');
+  {
+    const f = fixture({ realHead: { A: [2750, 204] }, delays: { B: [3900, -1], C: [3900, -1] } });
+    await advance(2201); assert.equal(f.result(), undefined); blocked(f);
+    await advance(549); await f.promise;
+    assert.equal(f.result(), true);
+    assert.equal(f.at(), 2750);
+    assert.deepEqual(f.reads, ['A', 'A']); assert.deepEqual(f.destroyed, [['A', 2750]]);
+    assert.deepEqual(f.samples, []); assert.deepEqual(f.failures, []);
+    await advance(5000); assert.equal(jobs.size, 0); blocked(f);
+    console.log('PASS no spare yet: a usable 2750 ms first handshake survives the old 2200 ms cutoff');
+  }
+  {
+    const f = fixture({ realHead: { A: [6000, 204] }, delays: { B: [550, 44], C: [700, 104] } });
+    await advance(2199); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
+    await advance(1); assert.deepEqual(f.writes, [['A', 0], ['B', 2200]]);
+    assert.deepEqual(f.destroyed, [['A', 2200]]);
+    await advance(260); await f.promise;
+    assert.equal(f.result(), true); assert.equal(f.at(), 2460);
+    assert.deepEqual(f.destroyed, [['A', 2200], ['B', 2460]]);
+    assert.deepEqual(f.failures, [['A', -1]]);
+    assert.deepEqual(f.samples, [['B', 44]]);
+    await advance(3500); assert.equal(f.m.snapshot.activeNode, 'B');
+    assert.equal(f.m.pendingNetworkProbes.size, 0); assert.equal(jobs.size, 0); blocked(f);
+    console.log('PASS ready spare keeps the short deadline and only its fresh proof can confirm failover');
+  }
+  {
+    const f = fixture({ realHead: { A: [6000, 204] }, delays: { B: [2350, 85], C: [2250, -1] } });
+    await advance(2599); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
+    await advance(1); assert.deepEqual(f.writes, [['A', 0], ['B', 2600]]);
+    await advance(260); await f.promise;
+    assert.equal(f.result(), true); assert.equal(f.at(), 2860);
+    assert.deepEqual(f.probes, [['B', 250], ['C', 250]]);
+    assert.deepEqual(f.samples, [['B', 85]]); blocked(f);
+    console.log('PASS a 2350 ms reserve is consumed immediately instead of discarded and rescanned');
+  }
+  {
+    const f = fixture({ realHead: { A: [6000, 204], B: [300, 503] }, delays: { B: [300, 18], C: [330, -1] } });
+    await advance(5000); await f.promise;
+    assert.equal(f.result(), false); assert.deepEqual(f.failures, []); assert.deepEqual(f.samples, []);
+    assert.equal(f.m.snapshot.activeNode, ''); blocked(f);
+    console.log('PASS a failed backup cannot authorize traffic or penalize the primary during a shared outage');
+  }
+  {
+    const f = fixture({ realHead: { A: [6000, 204] }, delays: { B: [4000, -1], C: [4500, -1] } });
+    await advance(3200); assert.deepEqual(f.destroyed, [['A', 3200]]);
+    await advance(3000); await f.promise;
+    assert.equal(f.result(), false); assert.deepEqual(f.failures, []); blocked(f);
+    assert.equal(f.m.pendingNetworkProbes.size, 0); assert.equal(jobs.size, 0);
+    console.log('PASS no live reserve: the 3200 ms wall limit cannot become an unbounded wait');
+  }
+  {
+    const f = fixture({ realHead: { A: [6000, 204] } });
+    await advance(770);
+    f.m.networkHandoffEpoch++;
+    f.m.cancelNetworkProbes();
+    await advance(5000); await f.promise;
+    assert.equal(f.result(), false); assert.deepEqual(f.web, ['A']);
+    assert.deepEqual(f.destroyed, [['A', 770]]);
+    assert.deepEqual(f.failures, []); assert.equal(jobs.size, 0); blocked(f);
+    console.log('PASS a second network change revokes both deadline and candidate ownership');
+  }
+  {
+    const f = fixture({ full: true, recoverAtAlternate: true, realHead: { A: [6000, 204] },
+      delays: { A: [4000, -1], B: [4000, -1], C: [4500, -1] } });
+    await advance(6000); await f.promise;
+    assert.equal(f.result(), true);
+    assert.deepEqual(f.web, ['A', 'B']);
+    assert.deepEqual(f.reads, ['A', 'B', 'B']);
+    assert.equal(f.probes.length, 5);
+    assert.notEqual(f.endpoints[2], f.endpoints[0]);
+    assert.equal(f.at(), 4130);
+    blocked(f);
+    console.log('PASS an exhausted cohort changes the delay endpoint and still requires a full web proof');
+  }
+  {
+    const f = fixture({ full: true, realHead: { A: [6000, 204] },
+      delays: { A: [4000, -1], B: [4000, -1], C: [4500, -1] } });
+    await advance(20000); await f.promise;
+    assert.equal(f.result(), false); assert.equal(f.probes.length, 5);
+    assert.ok(f.at() >= 8250 && f.at() <= 8500, 'only the existing bounded retry backoff may follow');
+    assert.deepEqual(f.failures, []);
+    blocked(f);
+    console.log('PASS full outage spends one shared budget rather than retrying an identical first wave');
+  }
+  {
+    const names = ['A', 'B', 'C', 'D', 'E', 'F', 'G'];
+    const f = fixture({ full: true, names, realHead: { A: [6000, 204] },
+      delays: Object.fromEntries(names.map(n => [n, n === 'G' ? [200, 77] : [4000, -1]])) });
+    await advance(8000); await f.promise;
+    assert.equal(f.result(), true); assert.deepEqual(f.web, ['A', 'G']);
+    assert.deepEqual(f.probes.map(r => r[0]), ['B', 'C', 'D', 'E', 'F', 'G']);
+    assert.ok(f.endpoints.every(e => e === f.endpoints[0]));
+    blocked(f);
+    console.log('PASS an untried node is measured before failed routes can be retried');
+  }
   done = true;
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });

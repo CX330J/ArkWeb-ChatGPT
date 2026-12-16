@@ -32,6 +32,7 @@ import {
 import { ValidatedPoolCache, poolFingerprint } from './ValidatedPoolCache';
 import { normalizePoolTargetCount } from './PoolTargetPolicy';
 import { ProxyDiagnostics, classifyControlRoute } from './ProxyDiagnostics';
+import { HandoffProofDeadline } from './HandoffProofDeadline';
 import { fileIo } from '@kit.CoreFileKit';
 import { connection, http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
@@ -222,6 +223,15 @@ export interface NodeProbeOutcome {
 interface AutoSelectPlan {
   candidates: Array<string>;
   targetGroup: string;
+  exhaustedHandoff?: HandoffProbeBatch;
+}
+
+/** Only the current boot plan can skip a completely spent first wave. */
+interface HandoffProbeBatch {
+  epoch: number;
+  networkId: number;
+  startedAt: number;
+  names: Array<string>;
 }
 
 /**
@@ -6921,14 +6931,24 @@ export class ProxyManagerImpl implements IProxyManager {
     const primary: string = order[0];
     const reserve: Array<string> = order.slice(1);
     const started: number = Date.now();
+    const deadline: HandoffProofDeadline = new HandoffProofDeadline(started,
+      REMEMBERED_BOOT_PROBE_TIMEOUT_MS, PIPELINED_SLOT0_MAX_WALL_MS);
+    let readyMs: number = -1;
     let comparison: Promise<Array<RouteSample>> | null = null;
     const startReserve = (): Promise<Array<RouteSample>> => {
       if (comparison === null) {
         comparison = compareProbeWindow(reserve, STARTUP_PROBE_CONCURRENCY - 1,
-          REMEMBERED_BOOT_PROBE_TIMEOUT_MS, PIPELINED_BG_VERIFY_HEADSTART_MS, '',
+          STARTUP_PROBE_TIMEOUT_MS, PIPELINED_BG_VERIFY_HEADSTART_MS, '',
           (name: string, remaining: number): Promise<number> =>
             this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false), current)
-          .catch((_err: Error): Array<RouteSample> => []);
+          .then((rows: Array<RouteSample>): Array<RouteSample> => {
+            if (current() && rows.some((row: RouteSample): boolean =>
+              validLatency(row.delay) && this.stickyHealth.eligible(row.name))) {
+              readyMs = Math.max(0, Date.now() - started);
+              deadline.markReserveReady();
+            }
+            return rows;
+          }).catch((_err: Error): Array<RouteSample> => []);
       }
       return comparison;
     };
@@ -6945,7 +6965,8 @@ export class ProxyManagerImpl implements IProxyManager {
     let success: boolean = false;
     try {
       const proof: number = await this.selectVerifiedRoute(plan.targetGroup, primary, generation, epoch, netId,
-        REMEMBERED_BOOT_PROBE_TIMEOUT_MS);
+        PIPELINED_SLOT0_MAX_WALL_MS, deadline);
+      deadline.finish();
       primaryMs = Math.max(0, Date.now() - started);
       if (!current()) { return false; }
       if (!validLatency(proof) || primaryMs > PIPELINED_SLOT0_MAX_WALL_MS) {
@@ -6953,6 +6974,12 @@ export class ProxyManagerImpl implements IProxyManager {
         const rows: Array<RouteSample> = await startReserve();
         if (!current()) { return false; }
         const best: RouteSample | null = this.bestLiveSample(rows, '');
+        if (best === null && (deadline.expired || primaryMs >= REMEMBERED_BOOT_PROBE_TIMEOUT_MS)) {
+          // These candidates already consumed the primary endpoint budget.
+          // A different endpoint can still rescue them, or an untried route
+          // may win. Do not restart the same first wave on the same bearer.
+          plan.exhaustedHandoff = { epoch: epoch, networkId: netId, startedAt: started, names: order };
+        }
         if (best === null || reserve.indexOf(best.name) < 0) { return false; }
         selected = best.name;
         measured = best.delay;
@@ -6960,6 +6987,9 @@ export class ProxyManagerImpl implements IProxyManager {
         // finished and the gate stays closed through both controller reads.
         const verified: number = await this.selectVerifiedRoute(plan.targetGroup, selected, generation, epoch, netId);
         if (!current() || !validLatency(verified)) { return false; }
+        // Only a successful alternative on this network distinguishes a
+        // failed first route from a bearer that was not yet usable.
+        if (deadline.expired) { this.stickyHealth.recordChainProbe(primary, -1); }
       }
       this.stickyHealth.observeActive(selected, this.tierForName(selected));
       if (measured > 0) {
@@ -6984,12 +7014,14 @@ export class ProxyManagerImpl implements IProxyManager {
       return true;
     } finally {
       closed = true;
+      deadline.finish();
       if (timer !== -1) { clearTimeout(timer); }
       const elapsed: number = Math.max(0, Date.now() - started);
       this.lastBootProbeWallMs += elapsed;
       this.logInfo('handoff proof primary=' + primaryMs.toString() + 'ms total=' + elapsed.toString() +
         'ms remembered=' + (primary === remembered ? '1' : '0') + ' reserve=' +
-        (selected === primary ? '0' : '1') + ' ok=' + (success ? '1' : '0'));
+        (selected === primary ? '0' : '1') + ' ok=' + (success ? '1' : '0') +
+        ' reserveReady=' + readyMs.toString() + 'ms expired=' + (deadline.expired ? '1' : '0'));
     }
   }
 
@@ -7018,7 +7050,8 @@ export class ProxyManagerImpl implements IProxyManager {
   // avoids accidentally reusing a previous selection's pooled TLS connection.
   // `timeoutMs` lets the remembered-route boot cap its single probe tightly
   // (REMEMBERED_BOOT_PROBE_TIMEOUT_MS) without shortening the verified race.
-  private async probeWebRoute(timeoutMs: number = STARTUP_PROBE_TIMEOUT_MS): Promise<number> {
+  private async probeWebRoute(timeoutMs: number = STARTUP_PROBE_TIMEOUT_MS,
+    deadline?: HandoffProofDeadline): Promise<number> {
     const port: number = this.snapshot.mixedPort;
     if (port <= 0 || port > 65535) { return -1; }
     const budget: number = Number.isFinite(timeoutMs) && timeoutMs > 0
@@ -7031,7 +7064,7 @@ export class ProxyManagerImpl implements IProxyManager {
         method: http.RequestMethod.HEAD, usingProxy: proxy, usingCache: false,
         header: { 'Connection': 'close' }, connectTimeout: budget,
         readTimeout: budget
-      }));
+      }), deadline);
       if (response === null) { return -1; }
       const code: number = response.responseCode;
       return code >= 200 && code < 500 && code !== 407 && code !== 408 && code !== 429
@@ -7052,21 +7085,23 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private async writeRoute(group: string, leaf: string, generation: number, epoch: number,
-    id: number, timeoutMs: number = STARTUP_PROBE_TIMEOUT_MS): Promise<number> {
+    id: number, timeoutMs: number = STARTUP_PROBE_TIMEOUT_MS,
+    deadline?: HandoffProofDeadline): Promise<number> {
     if (!this.routeCurrent(generation, epoch, id) || !group || !leaf || !this.snapshot.activeGroup) { return -1; }
     const writes: Array<Promise<ControlResult>> = [this.putSelection(group, leaf)];
     if (group !== this.snapshot.activeGroup) { writes.push(this.putSelection(this.snapshot.activeGroup, group)); }
     const results: Array<ControlResult> = await Promise.all(writes);
     if (results.some((v: ControlResult): boolean => !v.ok) || !this.routeCurrent(generation, epoch, id) ||
       !await this.readRoute(group, leaf) || !this.routeCurrent(generation, epoch, id)) { return -1; }
-    const delay: number = await this.probeWebRoute(timeoutMs);
+    const delay: number = await this.probeWebRoute(timeoutMs, deadline);
     if (delay <= 0 || !this.routeCurrent(generation, epoch, id) || !await this.readRoute(group, leaf) ||
       !this.routeCurrent(generation, epoch, id)) { return -1; }
     return delay;
   }
 
   private async selectVerifiedRoute(group: string, leaf: string, generation: number,
-    epoch: number, id: number, timeoutMs: number = STARTUP_PROBE_TIMEOUT_MS): Promise<number> {
+    epoch: number, id: number, timeoutMs: number = STARTUP_PROBE_TIMEOUT_MS,
+    deadline?: HandoffProofDeadline): Promise<number> {
     if (this.routeWriting || !this.routeCurrent(generation, epoch, id) || isBuiltinProxyName(leaf) ||
       (this.mode === ProxyMode.CHAINED && !isStrictLandingChainName(leaf))) { return -1; }
     const tap: number = this.manualSelectionRevision;
@@ -7081,7 +7116,7 @@ export class ProxyManagerImpl implements IProxyManager {
         this.snapshot.verifiedExitReady = false;
         this.publish(ProxyRuntimeState.RUNNING);
       }
-      const measured: number = await this.writeRoute(group, leaf, generation, epoch, id, timeoutMs);
+      const measured: number = await this.writeRoute(group, leaf, generation, epoch, id, timeoutMs, deadline);
       if (!this.routeCurrent(generation, epoch, id)) { this.reconcileNetwork(); return -1; }
       // Restore the incumbent if a tap superseded this automatic PUT during verification.
       if (measured > 0 && (!revocable || tap === this.manualSelectionRevision)) {
@@ -7721,12 +7756,19 @@ export class ProxyManagerImpl implements IProxyManager {
         const order: Array<string> = this.raceOrder(plan.candidates, active, initial);
         const incumbent: string = order.indexOf(active) >= 0 ? active : '';
         if (!initial && active.length > 0 && incumbent.length === 0 && this.snapshot.verifiedExitReady) { return false; }
-        const end: number = probeStartedAt + totalBudgetMs;
+        const spent: HandoffProbeBatch | undefined = initial && this.snapshot.networkTransitionPending &&
+          plan.exhaustedHandoff?.epoch === epoch && plan.exhaustedHandoff.networkId === id
+          ? plan.exhaustedHandoff : undefined;
+        const end: number = (spent === undefined ? probeStartedAt : Math.min(probeStartedAt, spent.startedAt)) +
+          totalBudgetMs;
+        const primaryTargets: Array<string> = spent === undefined ? order :
+          order.filter((name: string): boolean => spent.names.indexOf(name) < 0);
         let best: RouteSample | null = null;
         let primaryWinner: RouteSample | null = null;
         probed = 0;
         for (const url of [PRIMARY_PROBE_URL, FALLBACK_PROBE_URL]) {
-          const targets: Array<string> = url === PRIMARY_PROBE_URL ? order :
+          if (url === PRIMARY_PROBE_URL && primaryTargets.length === 0) { continue; }
+          const targets: Array<string> = url === PRIMARY_PROBE_URL ? primaryTargets :
             order.slice(0, Math.max(firstWaveSize, targetSuccesses));
           if (primaryWinner !== null && targets.indexOf(primaryWinner.name) < 0) {
             targets.push(primaryWinner.name);
@@ -7753,6 +7795,9 @@ export class ProxyManagerImpl implements IProxyManager {
           if (best === null && primaryWinner !== null && activeRow !== undefined &&
             !validLatency(activeRow.delay)) { best = primaryWinner; }
           for (const row of rows) {
+            // A whole cohort timing out during bearer setup says nothing
+            // about one node's reliability. Do not quarantine the entire pool.
+            if (spent !== undefined && best === null) { continue; }
             if (row.delay === STICKY_PROBE_OFFLINE || (best !== null && row.name === best.name)) { continue; }
             this.recordMeasuredDelay(row.name, row.delay);
             this.stickyHealth.recordChainProbe(row.name, row.delay);
@@ -9114,14 +9159,20 @@ export class ProxyManagerImpl implements IProxyManager {
   /** Resolve immediately at the gate barrier, even if destroy() never invokes
    * a callback. Each owning request is still destroyed exactly once in finally.
    * The losing operation keeps both handlers so late rejection is harmless. */
-  private waitForNetworkProbe(operation: Promise<http.HttpResponse>): Promise<http.HttpResponse | null> {
+  private waitForNetworkProbe(operation: Promise<http.HttpResponse>,
+    deadline?: HandoffProofDeadline): Promise<http.HttpResponse | null> {
     return new Promise<http.HttpResponse | null>((resolve, reject): void => {
-      const cancel = (): void => { resolve(null); };
+      const cancel = (): void => {
+        if (!this.pendingNetworkProbes.delete(cancel)) { return; }
+        deadline?.finish();
+        resolve(null);
+      };
       this.pendingNetworkProbes.add(cancel);
+      deadline?.attach(cancel);
       operation.then((response: http.HttpResponse): void => {
-        if (this.pendingNetworkProbes.delete(cancel)) { resolve(response); }
+        if (this.pendingNetworkProbes.delete(cancel)) { deadline?.finish(); resolve(response); }
       }, (err: Error): void => {
-        if (this.pendingNetworkProbes.delete(cancel)) { reject(err); }
+        if (this.pendingNetworkProbes.delete(cancel)) { deadline?.finish(); reject(err); }
       });
     });
   }
