@@ -71,3 +71,24 @@ assert.match(filter,/if \(this\.hasPendingResult && this\.topNodes\.length === 0
 assert.match(filter,/原生 \/ 家宽标签/);
 assert.match(view,/Text\('巡检间隔'\)/);
 console.log('PASS 9 action states, cached-empty transitions, recovery actions, one target and no duplicate first-result action');
+
+// Exercise one mounted header across state updates. Capturing the first
+// isOn value in a builder makes the reverse tap look like a duplicate.
+const hub=read('ui/hub/ControlHubSheet');
+const change=hub.match(/\.onChange\(\(isOn: boolean\) => \{([\s\S]*?)\n\s*\}\)/);
+assert.ok(change,'native proxy switch handler');
+const js=ts.transpileModule('function change(isOn: boolean){'+change[1]+'}',{compilerOptions:{target:ts.ScriptTarget.ES2021}}).outputText;
+const toggle=Function('ProxyRuntimeState','isRunning',js+';return change;')(state,false);
+const actions=[];
+const mounted={proxySnapshot:{state:state.IDLE},onToggleProxy:on=>actions.push(on)};
+for (const [next,on] of [[state.IDLE,false],[state.IDLE,true],[state.STARTING,true],[state.STARTING,false],
+  [state.RUNNING,true],[state.RUNNING,false],[state.STOPPING,false],[state.STOPPING,true],
+  [state.IDLE,false],[state.IDLE,true]]){
+  mounted.proxySnapshot={state:next};toggle.call(mounted,on);
+}
+assert.deepEqual(actions,[true,false,true]);
+assert.match(hub,/isOn: this\.proxySnapshot\.state === ProxyRuntimeState\.RUNNING/);
+assert.match(hub,/Text\(this\.proxyStatusText\(\)\)/);
+assert.match(hub,/\.enabled\(this\.proxySnapshot\.state !== ProxyRuntimeState\.STARTING\s*&& this\.proxySnapshot\.state !== ProxyRuntimeState\.STOPPING\)/);
+assert.doesNotMatch(hub,/this\.proxyBar\(this\.|this\.updateBanner\(this\./);
+console.log('PASS an open control hub accepts both toggle directions and ignores stale transition callbacks');

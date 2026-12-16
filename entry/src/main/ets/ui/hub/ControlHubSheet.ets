@@ -390,18 +390,18 @@ export struct ControlHubSheet {
     return this.surfaceWidthVp < PHONE_BREAKPOINT_VP;
   }
 
-  /** Live proxy strip; receives the resolved status text + state once. */
+  /** Keep the status and switch subscribed while the sheet stays mounted. */
   @Builder
-  private proxyBar(statusText: string, isRunning: boolean, toggleEnabled: boolean) {
+  private proxyBar() {
     Column() {
       Row() {
         Circle()
           .width(7)
           .height(7)
           .fill(this.proxyDotColor())
-          .accessibilityText('代理状态 ' + statusText)
+          .accessibilityText('代理状态 ' + this.proxyStatusText())
 
-        Text(statusText)
+        Text(this.proxyStatusText())
           .fontSize(CAPTION)
           .fontWeight(WEIGHT_REGULAR)
           .fontColor(this.palette().textPrimary)
@@ -410,22 +410,25 @@ export struct ControlHubSheet {
           .layoutWeight(1)
           .margin({ left: SPACE_SM })
 
-        Toggle({ type: ToggleType.Switch, isOn: isRunning })
+        Toggle({ type: ToggleType.Switch, isOn: this.proxySnapshot.state === ProxyRuntimeState.RUNNING })
           .selectedColor(this.palette().accent)
           // Native Switch is 36x20vp; extend to the 36vp touch band.
           .responseRegion({ x: 0, y: -8, width: 36, height: 36 })
           // Programmatic state flips (STARTING/STOPPING) must not be
           // re-fired as user toggles — that used to double-restart the
           // kernel (fail-open) while a transition was already in flight.
-          .enabled(toggleEnabled)
+          .enabled(this.proxySnapshot.state !== ProxyRuntimeState.STARTING
+            && this.proxySnapshot.state !== ProxyRuntimeState.STOPPING)
           .onChange((isOn: boolean) => {
-            if (isOn === isRunning) {
+            const state: ProxyRuntimeState = this.proxySnapshot.state;
+            if (state === ProxyRuntimeState.STARTING || state === ProxyRuntimeState.STOPPING ||
+              isOn === (state === ProxyRuntimeState.RUNNING)) {
               return;
             }
             this.onToggleProxy(isOn);
           })
-          .accessibilityText('代理开关，' + statusText
-            + (isRunning ? '，当前开启' : '，当前关闭'))
+          .accessibilityText('代理开关，' + this.proxyStatusText()
+            + (this.proxySnapshot.state === ProxyRuntimeState.RUNNING ? '，当前开启' : '，当前关闭'))
       }
       .width('100%')
       .height(36)
@@ -620,33 +623,33 @@ export struct ControlHubSheet {
 
   /** One crisp collapsed row: `发现新版本 vX · 查看更新内容`. */
   @Builder
-  private updateBanner(tagName: string, ink: string, surface: string) {
+  private updateBanner() {
     Row() {
       Circle()
         .width(6)
         .height(6)
-        .fill(ink)
-      Text('发现新版本 ' + tagName + ' · 查看更新内容')
+        .fill(this.updateAccentInk())
+      Text('发现新版本 ' + this.updateTagName() + ' · 查看更新内容')
         .fontSize(BUTTON_COMPACT)
         .fontWeight(WEIGHT_MEDIUM)
-        .fontColor(ink)
+        .fontColor(this.updateAccentInk())
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
         .margin({ left: SPACE_SM })
-      DropdownChevron({ isOpen: this.updateDrawerOpen, ink: ink })
+      DropdownChevron({ isOpen: this.updateDrawerOpen, ink: this.updateAccentInk() })
     }
     .width('100%')
     .height(BUTTON_COMPACT_HEIGHT)
     .padding({ left: CARD_PADDING, right: CARD_PADDING })
     .borderRadius(BUTTON_COMPACT_RADIUS)
-    .backgroundColor(surface)
+    .backgroundColor(this.updateAccentSurface())
     .alignItems(VerticalAlign.Center)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onClick(() => {
       this.setUpdateDrawerOpen(true);
     })
-    .accessibilityText('发现新版本 ' + tagName + '，点击查看更新内容')
+    .accessibilityText('发现新版本 ' + this.updateTagName() + '，点击查看更新内容')
   }
 
   /**
@@ -1094,8 +1097,7 @@ export struct ControlHubSheet {
         .transition(dropdownExpandTransition())
       } else if (shouldShowUpdateBadge(this.updateState)) {
         Column() {
-          this.updateBanner(this.updateTagName(), this.updateAccentInk(),
-            this.updateAccentSurface())
+          this.updateBanner()
         }
         .width('100%')
         .padding({ left: SPACE_LG, right: SPACE_LG, top: 2, bottom: 6 })
@@ -1104,10 +1106,7 @@ export struct ControlHubSheet {
       }
 
       // ===== 3. Inset live proxy bar (soft card, no harsh full-width band) =====
-      this.proxyBar(this.proxyStatusText(),
-        this.proxySnapshot.state === ProxyRuntimeState.RUNNING,
-        this.proxySnapshot.state !== ProxyRuntimeState.STARTING
-          && this.proxySnapshot.state !== ProxyRuntimeState.STOPPING)
+      this.proxyBar()
 
       // ===== 4. Segmented tab switcher =====
       Column() {
