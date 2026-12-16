@@ -30,6 +30,7 @@ function deferred() {
 }
 const events = [];
 const Manager = build('ProxyManagerImpl', [
+  method(managerFile, 'cancelNetworkProbes'),
   method(managerFile, 'shutdown', ''), method(managerFile, 'init', 'async '),
   method(managerFile, 'startNetworkWatcher', ''), method(managerFile, 'ensureStandbyProbeKernelReady', 'async '),
   method(managerFile, 'restartIfRunning', 'async '), method(managerFile, 'enableInternal', 'private async '),
@@ -54,6 +55,7 @@ function managerFixture() {
   events.length = 0;
   const page = new Manager();
   Object.assign(page, {
+    pendingNetworkProbes: new Set(),
     shutDown: false, lifecycleGeneration: 7, networkHandoffEpoch: 1,
     mode: modes.STANDARD, state: state.IDLE, snapshot: {}, settings: {}, subs: {}, listeners: [],
     filesDir: '/app', bundleCodeDir: '/bundle', busy: false,

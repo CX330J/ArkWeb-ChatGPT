@@ -2208,6 +2208,9 @@ export class ProxyManagerImpl implements IProxyManager {
   private lastAutomationConfig: NetworkAutomationConfig | null = null;
   private static readonly HANDOFF_RECHECK_MS: number = 600;
   private networkHandoffEpoch: number = 0;
+  // Only read-only latency requests and web proofs can be discarded on a
+  // network cut. Controller writes and their readbacks keep their own locks.
+  private pendingNetworkProbes: Set<() => void> = new Set<() => void>();
   private verifiedNetworkEpoch: number = -1;
   private networkObservationSettled: boolean = true;
   private networkRetryTimer: number = -1;
@@ -2525,6 +2528,7 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   stopNetworkWatcher(): void {
+    this.cancelNetworkProbes();
     if (!this.watcherStarted && !this.snapshot.networkTransitionPending && !this.pendingNetworkEvaluation) {
       return;
     }
@@ -2577,6 +2581,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // Invalidate awaits before releasing any process-global resource.
     WebEgressGate.block();
     this.poolTasksStopped = true;
+    this.cancelNetworkProbes();
     this.persistValidatedPool();
     // A DIRECT-mode standby PROBE kernel is disposable (it never carried
     // ArkWeb traffic): tear it down with the shell so a page rebuild cannot
@@ -7022,11 +7027,12 @@ export class ProxyManagerImpl implements IProxyManager {
     const started: number = Date.now();
     try {
       const proxy: connection.HttpProxy = { host: '127.0.0.1', port: port, exclusionList: [] };
-      const response = await request.request(PRIMARY_PROBE_URL, {
+      const response: http.HttpResponse | null = await this.waitForNetworkProbe(request.request(PRIMARY_PROBE_URL, {
         method: http.RequestMethod.HEAD, usingProxy: proxy, usingCache: false,
         header: { 'Connection': 'close' }, connectTimeout: budget,
         readTimeout: budget
-      });
+      }));
+      if (response === null) { return -1; }
       const code: number = response.responseCode;
       return code >= 200 && code < 500 && code !== 407 && code !== 408 && code !== 429
         ? Math.max(1, Date.now() - started) : -1;
@@ -9105,6 +9111,29 @@ export class ProxyManagerImpl implements IProxyManager {
     return true;
   }
 
+  /** Resolve immediately at the gate barrier, even if destroy() never invokes
+   * a callback. Each owning request is still destroyed exactly once in finally.
+   * The losing operation keeps both handlers so late rejection is harmless. */
+  private waitForNetworkProbe(operation: Promise<http.HttpResponse>): Promise<http.HttpResponse | null> {
+    return new Promise<http.HttpResponse | null>((resolve, reject): void => {
+      const cancel = (): void => { resolve(null); };
+      this.pendingNetworkProbes.add(cancel);
+      operation.then((response: http.HttpResponse): void => {
+        if (this.pendingNetworkProbes.delete(cancel)) { resolve(response); }
+      }, (err: Error): void => {
+        if (this.pendingNetworkProbes.delete(cancel)) { reject(err); }
+      });
+    });
+  }
+
+  private cancelNetworkProbes(): void {
+    const count: number = this.pendingNetworkProbes.size;
+    if (count === 0) { return; }
+    this.pendingNetworkProbes.forEach((cancel: () => void): void => { cancel(); });
+    this.pendingNetworkProbes.clear();
+    this.logInfo('handoff canceled probes=' + count.toString());
+  }
+
   private beginNetworkChange(settled: boolean): void {
     if (this.poolTasksStopped) { return; }
     this.cancelNetworkRetry();
@@ -9121,6 +9150,7 @@ export class ProxyManagerImpl implements IProxyManager {
       WebEgressGate.beginHandoff();
     }
     this.networkHandoffEpoch++;
+    this.cancelNetworkProbes();
     this.measuredDelays.clear();
     this.restoredPoolNames.clear();
     this.measuredDelaysVersion++;
@@ -9436,7 +9466,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (readTimeoutMs !== undefined && readTimeoutMs > 0) {
         readTimeout = Math.min(10000, Math.floor(readTimeoutMs));
       }
-      const response = await request.request(
+      const operation: Promise<http.HttpResponse> = request.request(
         'http://127.0.0.1:' + port.toString() + path, {
         method: method,
         header: {
@@ -9450,6 +9480,12 @@ export class ProxyManagerImpl implements IProxyManager {
         usingCache: false,
         usingProxy: false
       });
+      const delayProbe: boolean = method === http.RequestMethod.GET && path.startsWith('/proxies/') &&
+        path.indexOf('/delay?') > 0;
+      const response: http.HttpResponse | null = delayProbe ? await this.waitForNetworkProbe(operation) : await operation;
+      if (response === null) {
+        return { ok: false, body: '', error: 'cannot reach proxy controller', statusCode: -1 };
+      }
       const text: string = typeof response.result === 'string' ? response.result : '';
       const ok: boolean = response.responseCode >= 200 && response.responseCode < 300;
       if (!ok && !probe) {
