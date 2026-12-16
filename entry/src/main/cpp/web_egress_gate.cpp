@@ -107,11 +107,11 @@ bool CurrentLocked(const Gate &gate, const Route &route)
 }
 
 // No sends while approval is pending. Only an already proxied route can wait.
-bool AwaitRoute(Gate &gate, std::unique_lock<std::mutex> &lock, const Route &route)
+bool AwaitRoute(Gate &gate, std::unique_lock<std::mutex> &lock, const Route &route, int64_t deadline = INT64_MAX)
 {
     while (route.upstreamPort > 0 && gate.waitingForRoute && gate.route.epoch == route.epoch &&
         gate.pausedProxyPort == route.upstreamPort) {
-        const int64_t remaining = gate.resumeBy - NowMs();
+        const int64_t remaining = std::min(deadline, gate.resumeBy) - NowMs();
         if (remaining <= 0) {
             return false;
         }
@@ -121,11 +121,11 @@ bool AwaitRoute(Gate &gate, std::unique_lock<std::mutex> &lock, const Route &rou
     return CurrentLocked(gate, route) && gate.route.upstreamPort == route.upstreamPort;
 }
 
-bool Current(const Route &route)
+bool Current(const Route &route, int64_t deadline = INT64_MAX)
 {
     Gate &gate = State();
     std::unique_lock<std::mutex> lock(gate.mutex);
-    return AwaitRoute(gate, lock, route);
+    return AwaitRoute(gate, lock, route, deadline);
 }
 
 enum class IoStage : unsigned { DNS, BIND, CONNECT, RECEIVED, HEADER, NETWORK_CHANGED };
@@ -180,7 +180,7 @@ void CloseSocket(int fd)
 
 bool Wait(int fd, short events, const Route &route, int64_t deadline)
 {
-    while (Current(route)) {
+    while (Current(route, deadline)) {
         const int64_t remaining = deadline - NowMs();
         if (remaining <= 0) {
             return false;
@@ -271,58 +271,175 @@ bool SendAll(int fd, const char *bytes, size_t length, const Route &route, bool 
     return true;
 }
 
-int ConnectAddress(const sockaddr *address, socklen_t length, const Route &route, int64_t deadline,
-    int protocol = IPPROTO_TCP)
-{
-    const int fd = socket(address->sa_family, SOCK_STREAM, protocol);
-    if (fd < 0) {
-        return -1;
-    }
-    if (!ConfigureSocket(fd)) {
-        close(fd);
-        return -1;
-    }
-#ifdef MUSE_OHOS_NETWORK_BINDING
-    if (route.upstreamPort == 0) {
-        NetConn_NetHandle network{route.directNetworkId};
-        // A failed/disappeared approved Wi-Fi network never falls back
-        // to the new default cellular route, even before the JS callback.
-        const int bindResult = OH_NetConn_BindSocket(fd, &network);
-        if (bindResult != 0) {
-            TraceIo(route, IoStage::BIND, bindResult);
-            close(fd);
-            return -1;
-        }
-    }
-#endif
-    if (!AllowOutbound(route)) {
-        close(fd);
-        return -1;
-    }
-    int result = -1;
-    int error = 0;
+// Keep at most two nonblocking connects in this relay worker. Each socket
+// remains registered with the route barrier until closed or handed to Serve.
+constexpr int DIAL_STAGGER_MS = 250;
+constexpr int DIAL_ROTATE_MS = 1500;
+
+struct PendingDials {
+    pollfd sockets[2]{};
+    int64_t started[2]{};
+    size_t count = 0;
+
+    void Add(int fd)
     {
-        Gate &gate = State();
-        std::lock_guard<std::mutex> lock(gate.mutex);
-        if (CurrentLocked(gate, route)) {
-            gate.sockets.insert(fd);
-            // Nonblocking connect cannot cross a completed barrier.
-            result = connect(fd, address, length);
-            error = errno;
-        }
+        started[count] = NowMs();
+        sockets[count++] = {fd, POLLOUT, 0};
     }
-    if (result < 0 && error == EINPROGRESS && Wait(fd, POLLOUT, route, deadline)) {
-        socklen_t size = sizeof(error);
-        result = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size);
-        if (result == 0 && error != 0) {
-            result = -1;
+
+    int Take(size_t index)
+    {
+        const int fd = sockets[index].fd;
+        if (++index < count) {
+            sockets[index - 1] = sockets[index];
+            started[index - 1] = started[index];
         }
-    }
-    if (result == 0 && Current(route)) {
+        --count;
         return fd;
     }
-    TraceIo(route, IoStage::CONNECT, error == EINPROGRESS ? ETIMEDOUT : error);
-    CloseSocket(fd);
+
+    ~PendingDials()
+    {
+        while (count > 0) {
+            CloseSocket(Take(count - 1));
+        }
+    }
+};
+
+// Alternate IPv4/IPv6 while preserving the resolver's order within each
+// family. Literal addresses take the same path, without heap allocations.
+struct DialOrder {
+    const addrinfo *next;
+    const addrinfo *other;
+
+    explicit DialOrder(const addrinfo *list) : next(list), other(list)
+    {
+        while (other && other->ai_family == list->ai_family) {
+            other = other->ai_next;
+        }
+    }
+
+    const addrinfo *Pop()
+    {
+        const addrinfo *address = next;
+        do {
+            next = next->ai_next;
+        } while (next && next->ai_family != address->ai_family);
+        if (other) {
+            const addrinfo *following = other;
+            other = next;
+            next = following;
+        }
+        return address;
+    }
+};
+
+int DialAddresses(const addrinfo *addresses, const Route &route)
+{
+    const int64_t deadline = NowMs() + CONNECT_TIMEOUT_MS;
+    DialOrder order(addresses);
+    PendingDials pending;
+    int64_t launchAt = 0;
+    while ((order.next || pending.count > 0) && Current(route, deadline) && NowMs() < deadline) {
+        if (order.next && (pending.count == 0 || NowMs() >= launchAt)) {
+            // Do not throw away a slow first attempt just to start a second.
+            // If both stall, retire only the oldest after allowing a SYN retry.
+            if (pending.count == 2) {
+                CloseSocket(pending.Take(0));
+            }
+            const addrinfo *address = order.Pop();
+            const int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+            if (fd < 0) {
+                continue;
+            }
+            if (!ConfigureSocket(fd)) {
+                close(fd);
+                continue;
+            }
+#ifdef MUSE_OHOS_NETWORK_BINDING
+            if (route.upstreamPort == 0) {
+                NetConn_NetHandle network{route.directNetworkId};
+                const int bindResult = OH_NetConn_BindSocket(fd, &network);
+                if (bindResult != 0) {
+                    TraceIo(route, IoStage::BIND, bindResult);
+                    close(fd);
+                    continue;
+                }
+            }
+#endif
+            if (!AllowOutbound(route)) {
+                close(fd);
+                return -1;
+            }
+            int result;
+            int error;
+            {
+                Gate &gate = State();
+                std::lock_guard<std::mutex> lock(gate.mutex);
+                if (!CurrentLocked(gate, route) || NowMs() >= deadline) {
+                    close(fd);
+                    return -1;
+                }
+                gate.sockets.insert(fd);
+                // Nonblocking connect cannot cross a completed barrier.
+                result = connect(fd, address->ai_addr, address->ai_addrlen);
+                error = errno;
+            }
+            if (result < 0 && error != EINPROGRESS) {
+                TraceIo(route, IoStage::CONNECT, error);
+                CloseSocket(fd);
+                continue;
+            }
+            pending.Add(fd);
+            if (result == 0) {
+                return AllowOutbound(route) && Current(route, deadline) && NowMs() < deadline ?
+                    pending.Take(pending.count - 1) : -1;
+            }
+            launchAt = pending.count == 2 ? pending.started[0] + DIAL_ROTATE_MS : NowMs() + DIAL_STAGGER_MS;
+        }
+
+        const int64_t now = NowMs();
+        int64_t wakeAt = deadline;
+        if (order.next && launchAt < wakeAt) {
+            wakeAt = launchAt;
+        }
+        if (wakeAt <= now) {
+            continue;
+        }
+        const int timeout = static_cast<int>(std::min<int64_t>(wakeAt - now, IO_SLICE_MS));
+        const int ready = poll(pending.sockets, pending.count, timeout);
+        if (ready < 0) {
+            if (errno == EINTR) { continue; }
+            return -1;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        for (size_t i = 0; i < pending.count;) {
+            const pollfd &candidate = pending.sockets[i];
+            if (candidate.revents == 0) {
+                ++i;
+                continue;
+            }
+            int error = 0;
+            socklen_t size = sizeof(error);
+            if (getsockopt(candidate.fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0) {
+                error = errno;
+            }
+            if (error == 0 && (candidate.revents & POLLOUT) != 0 &&
+                (candidate.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0) {
+                // Exactly one transport reaches CONNECT 200 or request writes.
+                return AllowOutbound(route) && Current(route, deadline) && NowMs() < deadline ?
+                    pending.Take(i) : -1;
+            }
+            TraceIo(route, IoStage::CONNECT, error == 0 ? ECONNABORTED : error);
+            CloseSocket(pending.Take(i));
+            launchAt = 0; // A hard failure need not wait for the stagger.
+        }
+    }
+    if (pending.count > 0 && NowMs() >= deadline) {
+        TraceIo(route, IoStage::CONNECT, ETIMEDOUT);
+    }
     return -1;
 }
 
@@ -331,21 +448,29 @@ int Connect(const std::string &host, int port, const Route &route)
     if (!Current(route) || !AllowOutbound(route)) {
         return -1;
     }
-    sockaddr_in ipv4{};
-    if (inet_pton(AF_INET, host.c_str(), &ipv4.sin_addr) == 1) {
-        ipv4.sin_family = AF_INET;
-        ipv4.sin_port = htons(port);
-        return ConnectAddress(reinterpret_cast<const sockaddr *>(&ipv4), sizeof(ipv4), route,
-            NowMs() + CONNECT_TIMEOUT_MS);
+    // Stack-owned literals bypass both resolvers and still use the same
+    // network binding, epoch barrier and socket configuration as DNS results.
+    addrinfo literal{};
+    literal.ai_socktype = SOCK_STREAM;
+    sockaddr_in v4{};
+    sockaddr_in6 v6{};
+    if (inet_pton(AF_INET, host.c_str(), &v4.sin_addr) == 1) {
+        v4.sin_family = AF_INET;
+        v4.sin_port = htons(port);
+        literal.ai_family = AF_INET;
+        literal.ai_addr = reinterpret_cast<sockaddr *>(&v4);
+        literal.ai_addrlen = sizeof(v4);
+        return DialAddresses(&literal, route);
     }
-    sockaddr_in6 ipv6{};
     const bool bracketed = host.size() >= 2 && host.front() == '[' && host.back() == ']';
     const std::string unbracketed = bracketed ? host.substr(1, host.size() - 2) : std::string();
-    if (inet_pton(AF_INET6, bracketed ? unbracketed.c_str() : host.c_str(), &ipv6.sin6_addr) == 1) {
-        ipv6.sin6_family = AF_INET6;
-        ipv6.sin6_port = htons(port);
-        return ConnectAddress(reinterpret_cast<const sockaddr *>(&ipv6), sizeof(ipv6), route,
-            NowMs() + CONNECT_TIMEOUT_MS);
+    if (inet_pton(AF_INET6, bracketed ? unbracketed.c_str() : host.c_str(), &v6.sin6_addr) == 1) {
+        v6.sin6_family = AF_INET6;
+        v6.sin6_port = htons(port);
+        literal.ai_family = AF_INET6;
+        literal.ai_addr = reinterpret_cast<sockaddr *>(&v6);
+        literal.ai_addrlen = sizeof(v6);
+        return DialAddresses(&literal, route);
     }
 
     addrinfo hints{};
@@ -373,17 +498,8 @@ int Connect(const std::string &host, int port, const Route &route)
         TraceIo(route, IoStage::DNS, resolved);
         return -1;
     }
-    int connected = -1;
     // DNS can outlive its route. Discard stale results before opening any socket.
-    if (Current(route)) {
-        const int64_t deadline = NowMs() + CONNECT_TIMEOUT_MS;
-        for (const addrinfo *address = addresses; address && NowMs() < deadline; address = address->ai_next) {
-            connected = ConnectAddress(address->ai_addr, address->ai_addrlen, route, deadline, address->ai_protocol);
-            if (connected >= 0 || !Current(route)) {
-                break;
-            }
-        }
-    }
+    const int connected = Current(route) ? DialAddresses(addresses, route) : -1;
 #ifdef MUSE_OHOS_NETWORK_BINDING
     if (route.upstreamPort == 0) {
         OH_NetConn_FreeDnsResult(addresses);

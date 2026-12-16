@@ -2,6 +2,7 @@
 #include "web_egress_gate.h"
 #include "web_egress_gate_test.h"
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
@@ -38,12 +39,15 @@ extern "C" int __wrap_socket(int family, int type, int protocol)
 }
 
 extern "C" int __real_getaddrinfo(const char *, const char *, const addrinfo *, addrinfo **);
+namespace {
+int ResolveCandidates(const char *host, const char *service, const addrinfo *hints, addrinfo **addresses);
+}
 extern "C" int __wrap_getaddrinfo(const char *host, const char *service, const addrinfo *hints, addrinfo **result)
 {
     ++lookups;
     const std::string name(host);
     if (name != "echo.test" && name != "stale.test" && name != "move.test") {
-        return EAI_NONAME;
+        return ResolveCandidates(host, service, hints, result);
     }
     const int status = __real_getaddrinfo("127.0.0.1", service, hints, result);
     if (name == "move.test") {
@@ -284,6 +288,259 @@ int Tunnel(int gate, const std::string &authority)
     return client;
 }
 
+#ifdef MUSE_WEB_EGRESS_TEST_DNS
+void SetTimeouts(int fd)
+{
+    timeval timeout{2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+}
+
+bool ReceiveMatches(int fd, const std::string &expected)
+{
+    std::string actual(expected.size(), '\0');
+    return ReceiveExact(fd, actual.data(), actual.size()) && actual == expected;
+}
+
+bool AtEof(int fd)
+{
+    char byte;
+    return recv(fd, &byte, 1, 0) == 0;
+}
+
+int Listen(int &port)
+{
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof(addr);
+    Require(bind(listener, reinterpret_cast<sockaddr *>(&addr), size) == 0 &&
+        listen(listener, 32) == 0 &&
+        getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &size) == 0,
+        "fixture listener");
+    port = ntohs(addr.sin_port);
+    return listener;
+}
+
+int AcceptPeer(int listener)
+{
+    pollfd pending{listener, POLLIN, 0};
+    const int peer = poll(&pending, 1, 2000) > 0 ? accept(listener, nullptr, nullptr) : -1;
+    Require(peer >= 0, "origin received a connection");
+    SetTimeouts(peer);
+    return peer;
+}
+
+// An unaccepted, full loopback listen queue leaves new SYNs pending, with
+// no external DNS or traffic. Bind a second address without listening to
+// distinguish an immediate refusal from a stalled first address.
+int LocalSocket(const char *address, int port)
+{
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (fd < 0 || inet_pton(AF_INET, address, &addr.sin_addr) != 1 ||
+        bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+        if (fd >= 0) { close(fd); }
+        return -1;
+    }
+    return fd;
+}
+
+int CountDescriptors()
+{
+    DIR *directory = opendir("/proc/self/fd");
+    if (!directory) { return -1; }
+    int count = 0;
+    while (readdir(directory)) { ++count; }
+    closedir(directory);
+    return count;
+}
+
+bool WaitForDescriptors(int baseline)
+{
+    for (int i = 0; i < 200; ++i) {
+        if (CountDescriptors() == baseline) { return true; }
+        usleep(5000);
+    }
+    return false;
+}
+
+std::atomic<int> dialLookups{0};
+
+int ResolveCandidates(const char *host, const char *service, const addrinfo *hints, addrinfo **addresses)
+{
+    const std::string name(host);
+    const char *slow = "127.0.0.2";
+    const char *closed = "127.0.0.3";
+    const char *fast = "127.0.0.1";
+    std::vector<const char *> order;
+    if (name == "single.invalid") { order = {fast}; }
+    else if (name == "race.invalid") { order = {slow, fast}; }
+    else if (name == "rotate.invalid") { order = {slow, slow, fast}; }
+    else if (name == "dual.invalid") { order = {slow, slow, "::1"}; }
+    else if (name == "refused.invalid") { order = {closed, fast}; }
+    else if (name == "fail.invalid") { order = {closed, closed}; }
+    else if (name == "stall.invalid") { order = {slow, slow}; }
+    else if (name == "first.invalid") { order = {fast, fast}; }
+    else { return EAI_NONAME; }
+    addrinfo local = *hints;
+    local.ai_family = AF_UNSPEC;
+    local.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+    *addresses = nullptr;
+    addrinfo **tail = addresses;
+    for (const char *address : order) {
+        const int code = __real_getaddrinfo(address, service, &local, tail);
+        if (code != 0) {
+            if (*addresses) { freeaddrinfo(*addresses); }
+            *addresses = nullptr;
+            return code;
+        }
+        while (*tail) { tail = &(*tail)->ai_next; }
+    }
+    ++dialLookups;
+    return 0;
+}
+
+void CheckDialRace(int gate, FixtureServer &echo)
+{
+    // Existing fixtures may still be finishing their last half-close.
+    muse::BlockWebEgressGate();
+    usleep(80000);
+    const int baseline = CountDescriptors();
+    Require(baseline > 0 && muse::OpenWebEgressGate(0, 1), "DIAL clean descriptor baseline and approved route");
+    const int slow = LocalSocket("127.0.0.2", echo.port);
+    const int refused = LocalSocket("127.0.0.3", echo.port);
+    Require(slow >= 0 && refused >= 0 && listen(slow, 0) == 0, "DIAL loopback-only secondary addresses");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(echo.port);
+    inet_pton(AF_INET, "127.0.0.2", &addr.sin_addr);
+    std::vector<int> fillers;
+    bool stalled = false;
+    for (int i = 0; i < 5 && !stalled; ++i) {
+        const int fd = socket(AF_INET, SOCK_STREAM, 0);
+        fillers.push_back(fd);
+        if (fd < 0 || !muse::testing::ConfigureGateSocketForTest(fd)) { break; }
+        if (connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) { continue; }
+        if (errno != EINPROGRESS) { break; }
+        pollfd pending{fd, POLLOUT, 0};
+        stalled = poll(&pending, 1, 100) == 0;
+    }
+    Require(stalled, "DIAL first loopback address reproducibly stalls instead of refusing");
+    const std::string suffix = ":" + std::to_string(echo.port);
+    const auto millis = []() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    for (const char *name : {"single.invalid", "first.invalid", "refused.invalid"}) {
+        const int before = echo.accepted.load();
+        const auto start = millis();
+        const int client = Tunnel(gate, name + suffix);
+        Require(client >= 0 && Send(client, "one") && Read(client) == "one" &&
+            echo.accepted == before + 1 && millis() - start < 1000, "DIAL one winner after success or refusal");
+        close(client);
+    }
+    const int before = echo.accepted.load();
+    const size_t payloadBefore = echo.payloadBytes.load();
+    int clients[3]{};
+    const auto start = millis();
+    const std::string request = "CONNECT race.invalid" + suffix + " HTTP/1.1\r\n\r\npayload";
+    for (int &client : clients) {
+        client = Dial(gate);
+        Require(client >= 0 && Send(client, request), "DIAL simultaneous cold CONNECT with buffered payload");
+    }
+    const std::string expected = "HTTP/1.1 200 Connection Established\r\n\r\npayload";
+    for (int client : clients) {
+        std::string reply(expected.size(), '\0');
+        Require(ReceiveExact(client, reply.data(), reply.size()) && reply == expected,
+            "DIAL stalled first address cannot starve the reachable second address");
+        close(client);
+    }
+    const auto elapsed = millis() - start;
+    std::cout << "DIAL three parallel CONNECTs completed in " << elapsed << " ms\n";
+    Require(elapsed >= 180 && elapsed < 1800 && echo.accepted == before + 3 &&
+        echo.payloadBytes == payloadBefore + 21, "DIAL staggered fallback sends each buffered payload exactly once");
+
+    const int rotated = Tunnel(gate, "rotate.invalid" + suffix);
+    Require(rotated >= 0 && Send(rotated, "third") && Read(rotated) == "third",
+        "DIAL two stalled candidates do not starve a third");
+    close(rotated);
+    const int v6 = socket(AF_INET6, SOCK_STREAM, 0);
+    sockaddr_in6 loop6{};
+    loop6.sin6_family = AF_INET6;
+    loop6.sin6_addr = in6addr_loopback;
+    loop6.sin6_port = htons(echo.port);
+    Require(v6 >= 0 && bind(v6, reinterpret_cast<sockaddr *>(&loop6), sizeof(loop6)) == 0 &&
+        listen(v6, 2) == 0, "DIAL IPv6 alternate on the same service port");
+    const auto dualStart = millis();
+    const int dual = Tunnel(gate, "dual.invalid" + suffix);
+    const int dualPeer = AcceptPeer(v6);
+    Require(dual >= 0 && millis() - dualStart < 1200 && Send(dual, "dual") && ReceiveMatches(dualPeer, "dual"),
+        "DIAL IPv6 is tried before a second stalled IPv4 address");
+    close(dualPeer);
+    close(dual);
+    close(v6);
+
+    int resetPort;
+    const int cut = Listen(resetPort);
+    const int once = Tunnel(gate, "first.invalid:" + std::to_string(resetPort));
+    const int oncePeer = AcceptPeer(cut);
+    Require(once >= 0 && Send(once, "sent once") && ReceiveMatches(oncePeer, "sent once"),
+        "DIAL selected tunnel accepted application bytes");
+    linger reset{1, 0};
+    Require(setsockopt(oncePeer, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0,
+        "DIAL prepare upstream reset after CONNECT 200");
+    close(oncePeer);
+    pollfd replay{cut, POLLIN, 0};
+    Require(AtEof(once) && poll(&replay, 1, 350) == 0,
+        "DIAL no reconnection or replay after the selected peer resets");
+    close(once);
+    close(cut);
+
+    const int successful = echo.accepted.load();
+    Require(Tunnel(gate, "fail.invalid" + suffix) < 0 && echo.accepted == successful,
+        "DIAL all addresses refused without any alternate route");
+    for (bool changeNetwork : {false, true}) {
+        const int lookups = dialLookups.load();
+        const int client = Dial(gate);
+        Require(client >= 0 && Send(client, request), "DIAL start protected cancellation");
+        for (int i = 0; i < 200 && dialLookups == lookups; ++i) { usleep(1000); }
+        Require(dialLookups > lookups, "DIAL cancellation follows resolution");
+        usleep(40000);
+        if (changeNetwork) {
+            muse::testing::SetDefaultNetworkForTest(2);
+        } else {
+            muse::BlockWebEgressGate();
+            Require(muse::OpenWebEgressGate(0, 1), "DIAL immediate same-network reopen creates a new epoch");
+        }
+        pollfd recheck{client, POLLIN, 0};
+        Require(poll(&recheck, 1, 1400) > 0 && Read(client).empty() && echo.accepted == successful,
+            changeNetwork ? "DIAL changed default rejects all backup dials" :
+            "DIAL revoked epoch never launches the next dial or sends CONNECT 200");
+        close(client);
+        muse::testing::SetDefaultNetworkForTest(1);
+        Require(muse::OpenWebEgressGate(0, 1), "DIAL restore approved route after cancellation");
+    }
+    const int blocked = Dial(gate);
+    Require(blocked >= 0 && Send(blocked, "CONNECT stall.invalid" + suffix + " HTTP/1.1\r\n\r\n"),
+        "DIAL stage two pending connects");
+    usleep(380000);
+    muse::BlockWebEgressGate();
+    Require(Read(blocked).empty() && echo.accepted == successful, "DIAL cancellation closes both pending sockets");
+    close(blocked);
+    for (int fd : fillers) { close(fd); }
+    close(refused);
+    close(slow);
+    Require(WaitForDescriptors(baseline), "DIAL no descriptor leak after success, failure, cancellation and network change");
+    Require(lookups == freedResults, "DIAL all DNS lists released after fallback or cancellation");
+    Require(muse::OpenWebEgressGate(0, 1), "DIAL restore approved route after the race fixtures");
+}
+
+#endif
+
 void TestWaitDeadline()
 {
     int pair[2];
@@ -434,6 +691,9 @@ int main()
     Require(muse::OpenWebEgressGate(0, 1), "restore direct after native network checks");
     TestWaitDeadline();
     TestNumericAddresses(gate, echo->port, proxy->port);
+#ifdef MUSE_WEB_EGRESS_TEST_DNS
+    CheckDialRace(gate, *echo);
+#endif
 #ifdef MUSE_WEB_EGRESS_TEST_FAULTS
     const auto start = std::chrono::steady_clock::now();
     exhaustDescriptors = true;
