@@ -11,6 +11,13 @@
     "pages": "$profile:dom_bench_pages",
     "abilities": [
       {
+        "name": "SheetBenchAbility",
+        "srcEntry": "./ets/dombench/SheetBenchAbility.ets",
+        "startWindowIcon": "$media:start_icon",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": true
+      },
+      {
         "name": "DomBenchAbility",
         "srcEntry": "./ets/dombench/DomBenchAbility.ets",
         "startWindowIcon": "$media:start_icon",

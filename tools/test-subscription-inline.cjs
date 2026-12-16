@@ -25,3 +25,9 @@ for (const viewport of [320, 360, 390, 420, 700]) {
   assert.ok(inner - actionBand - 6 >= 2 * 14 + 4 + 3 * 8, 'identity and three-digit count at ' + viewport);
 }
 console.log('PASS one subscription row, four actions, stable spinner and phone/tablet width budgets');
+
+const fixture = fs.readFileSync(path.join(__dirname, '../entry/src/ohosTest/ets/pages/SheetBench.ets'), 'utf8');
+assert.match(fixture, /SubscriptionSheet\(\{/);
+assert.match(fixture, /systemToastOptions\(/);
+assert.doesNotMatch(fixture, /AppCoordinator|CoreServices|PreferencesStore|WebCookieManager|https?:|@kit.NetworkKit/);
+assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '../entry/src/main/module.json5'), 'utf8'), /SheetBench/);
