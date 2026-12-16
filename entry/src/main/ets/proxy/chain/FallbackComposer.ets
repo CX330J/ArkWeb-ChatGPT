@@ -120,6 +120,46 @@ function compareRows(a: FallbackRow, b: FallbackRow): number {
   return a.name < b.name ? -1 : 1;
 }
 
+/**
+ * Interleave equally unmeasured regions inside a subscription. Keep the
+ * latency order of measured rows, including failed and pinned priorities.
+ * Compact the active buckets each round so skewed regions stay linear.
+ */
+function sortProbeRows(rows: Array<FallbackRow>): void {
+  rows.sort(compareRows);
+  if (rows.length < 2) { return; }
+  const byCountry: Map<string, Array<FallbackRow>> = new Map<string, Array<FallbackRow>>();
+  const buckets: Array<Array<FallbackRow>> = [];
+  let first: number = -1;
+  for (let i = 0; i < rows.length; i++) {
+    const row: FallbackRow = rows[i];
+    if (rowScore(row) !== POOL_SCORE_UNPROBED) {
+      if (first >= 0) { break; }
+      continue;
+    }
+    if (first < 0) { first = i; }
+    let bucket: Array<FallbackRow> | undefined = byCountry.get(row.country);
+    if (bucket === undefined) {
+      bucket = [];
+      byCountry.set(row.country, bucket);
+      buckets.push(bucket);
+    }
+    bucket.push(row);
+  }
+  if (buckets.length < 2) { return; }
+  let cursor: number = first;
+  let active: number = buckets.length;
+  for (let round = 0; active > 0; round++) {
+    let next: number = 0;
+    for (let i = 0; i < active; i++) {
+      const bucket: Array<FallbackRow> = buckets[i];
+      rows[cursor++] = bucket[round];
+      if (round + 1 < bucket.length) { buckets[next++] = bucket; }
+    }
+    active = next;
+  }
+}
+
 interface ComposerState {
   chosen: Array<FallbackRow>;
   chosenNames: Set<string>;
@@ -240,6 +280,7 @@ function maxSlotsFor(row: FallbackRow): number {
  */
 function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
   sharedHosts: Set<string>, limit: number, maxSlotsPerSharedHost?: number): void {
+  if (state.chosen.length >= limit || subset.length === 0) { return; }
   const configuredCap: number =
     maxSlotsPerSharedHost !== undefined && Number.isFinite(maxSlotsPerSharedHost) &&
       maxSlotsPerSharedHost > 0
@@ -264,7 +305,7 @@ function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
   for (const airport of airportNames) {
     const bucket = byAirport.get(airport);
     if (bucket !== undefined) {
-      bucket.sort(compareRows);
+      sortProbeRows(bucket);
     }
   }
   // Alternate airports by healthScore: the healthiest airport's best node
@@ -311,12 +352,13 @@ function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
     }
     airportCursor++;
   }
+  if (state.chosen.length >= limit) { return; }
 
   // ---- Pass 2: Trojan protocol diversity guarantee (inside this block).
   const trojans: Array<FallbackRow> =
     subset.filter((r: FallbackRow): boolean => r.isTrojan);
   if (trojans.length > 0) {
-    trojans.sort(compareRows);
+    sortProbeRows(trojans);
     for (const r of trojans) {
       if (state.chosen.length >= limit) {
         break;
@@ -332,6 +374,7 @@ function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
   // re-filtered/re-sorted the full subset for every shared server on every
   // round (O(N² log N)); admission rejections are permanent, so each row is
   // now considered at most once and the overall pass is O(N log N).
+  if (state.chosen.length >= limit) { return; }
   const healthyNearByServer: Map<string, Array<FallbackRow>> =
     new Map<string, Array<FallbackRow>>();
   const healthyRemoteByServer: Map<string, Array<FallbackRow>> =
@@ -412,6 +455,7 @@ function runComposerPasses(state: ComposerState, subset: Array<FallbackRow>,
   }
 
   // ---- Pass 4: fill remaining up to the block limit, degraded to the tail.
+  if (state.chosen.length >= limit) { return; }
   const remaining = subset.slice()
     .sort((a: FallbackRow, b: FallbackRow): number => {
       if (a.degraded !== b.degraded) {

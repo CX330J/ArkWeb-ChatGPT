@@ -65,6 +65,8 @@ import {
   ISSUE_DEPTH_3,
   ISSUE_DUPLICATE_NAME,
   ISSUE_PROTOCOL_GATE,
+  hasDialerProxy,
+  passesProtocolGate,
   validateChainPool,
   yamlScalar
 } from './ChainValidator';
@@ -657,6 +659,7 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
     usedRenderedNames.add(emitted);
     usedRenderedNames.add(decodeYamlUnicodeEscapes(emitted));
   }
+  const fixed: boolean = chainConfig.transitMode === TransitSelectionMode.SINGLE_NODE;
   const seenSourceNames: Set<string> = new Set<string>();
   const parsedChampion: StructuredNodeName = parseStructuredName(championName);
   for (let i = 0; i < realCandidates.length; i++) {
@@ -684,6 +687,10 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
     }
     usedRenderedNames.add(transitName);
     usedRenderedNames.add(chainName);
+    // Exclude invalid front hops before they can consume a limited slot.
+    // Keep the original pin path so an invalid pin never selects a substitute.
+    if (!fixed && (hasDialerProxy(node.lines) ||
+      (chainConfig.strictProtocolGate && !passesProtocolGate(node.lines)))) { continue; }
     // THREE-TIER POOL SCORE (iter31d): confirmed-alive keeps its real delay,
     // never-probed ranks in the middle, confirmed-dead/timed-out (`0`) sinks
     // behind every fresh spare so a 60-slot pool can refill itself.
@@ -704,7 +711,7 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
       chainName: chainName,
       healthScore: hs,
       degraded: degradedHosts.has(node.server),
-      isNear: isNearRegionLabel(label),
+      isNear: isNearRegionLabel(label) || isNearRegionLabel(node.regionCode),
       airport: airport,
       label: label,
       plainName: plainNames[i]
@@ -743,7 +750,7 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   // transit: it must be part of the emitted 2-hop pool even when the composer
   // would otherwise truncate it. Resolve it ONCE here.
   let preferredRow: CandidateRow | null = null;
-  if (preferredNodeName.length > 0) {
+  if (!fixed && preferredNodeName.length > 0) {
     for (let i = 0; i < rows.length; i++) {
       if (matchesPinnedTransit(rows[i], preferredNodeName, parsedPreferred)) {
         preferredRow = rows[i];
@@ -751,26 +758,30 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
       }
     }
   }
-  if (chainConfig.transitMode === TransitSelectionMode.SINGLE_NODE &&
-    pinnedTransit.length > 0) {
+  if (fixed) {
+    // A durable pin outranks one-shot preferences and the current champion.
+    // Accept a legacy rendered name only when it identifies exactly one row.
     let pinnedRow: CandidateRow | null = null;
-    // The user's explicit tap temporarily overrides the configured pin, so
-    // the tapped node always becomes a real 2-hop landing chain.
-    if (preferredRow !== null) {
-      pinnedRow = preferredRow;
-    }
-    for (let i = 0; i < rows.length && pinnedRow === null; i++) {
-      if (matchesPinnedTransit(rows[i], pinnedTransit, parsedPinnedTransit)) {
+    let alias: CandidateRow | null = null;
+    let aliases: number = 0;
+    for (let i = 0; i < rows.length && pinnedTransit.length > 0; i++) {
+      if (rows[i].node.name === pinnedTransit) {
         pinnedRow = rows[i];
         break;
       }
+      if (matchesPinnedTransit(rows[i], pinnedTransit, parsedPinnedTransit)) {
+        alias = rows[i];
+        aliases++;
+      }
     }
+    if (pinnedRow === null && aliases === 1) { pinnedRow = alias; }
     if (pinnedRow === null) {
       const missing: ChainValidationIssue = {
         code: 'pinned_transit_missing',
         severity: 'error',
         subject: pinnedTransit,
-        message: '指定的固定中转节点不存在于当前订阅池中'
+        message: pinnedTransit.length === 0 ? '请选择固定中转节点' :
+          (aliases > 1 ? '固定中转有重名，请重新选择' : '固定中转不在当前可用订阅中')
       };
       issues.push(missing);
       // FAIL CLOSED: no pair is emitted, so ProxyManager refuses to boot a
