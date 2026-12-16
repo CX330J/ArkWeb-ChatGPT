@@ -51,7 +51,8 @@ function fixture(options = {}) {
   m.persistStickyState = m.schedulePostBootPoolReplenish = m.schedulePostBootSilentWarmup = noop;
   m.schedulePendingLifecycleDrain = noop;
   m.scheduleStickyHeartbeat = ms => schedules.push(ms);
-  m.stickyHeartbeatActive = m.appForeground = true;
+  m.stickyHeartbeatActive = true;
+  m.appForeground = !options.background;
   m.stickyTimerId = 67;
   m.stickyHeartbeatDueAt = now + 60000;
   m.putSelection = async (group, name) => {
@@ -357,6 +358,59 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     assert.deepEqual(f.destroyed,[['A',2200],['B',2460]]);
     assert.deepEqual(f.samples,[['B',45]]);assert.equal(f.m.pendingNetworkProbes.size,0);blocked(f);
     console.log('PASS a closed comparison drains slow delay sockets before proof completion');
+  }
+  // Four apps may see the same handoff, only one is on screen. Background
+  // work must still prove a route even when no reserve has been started.
+  {
+    const names = ['A', 'B', 'C', 'D', 'E', 'F'];
+    const f = fixture({ names, background: true, realHead: { A: [800, 204] } });
+    let warmups = 0;
+    f.m.schedulePostBootPoolReplenish = f.m.schedulePostBootSilentWarmup = () => { warmups++; };
+    await advance(4000); await f.promise;
+    console.log('MEASURE hidden 800ms proof: reserves=' + f.probes.length + ', warmups=' + warmups);
+    assert.equal(f.result(), true); assert.equal(f.at(), 800);
+    assert.deepEqual(f.probes, []); assert.deepEqual(f.schedules, []);
+    assert.deepEqual(f.web, ['A']); assert.deepEqual(f.reads, ['A', 'A']);
+    assert.equal(warmups, 0); assert.equal(jobs.size, 0); blocked(f);
+  }
+  {
+    const names = ['A', 'B', 'C', 'D', 'E', 'F'];
+    const f = fixture({ names, background: true, realHead: { A: [6000, 204] },
+      delays: { B: [360, 280], C: [390, 86] } });
+    await advance(2199); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
+    await advance(4000); await f.promise;
+    assert.equal(f.result(), true); assert.equal(f.at(), 2460);
+    assert.deepEqual(f.probes, [['B', 1000], ['C', 1000]]);
+    assert.deepEqual(f.web, ['A', 'C']); assert.deepEqual(f.reads, ['A', 'C', 'C']);
+    assert.deepEqual(f.samples, [['C', 86]]); assert.equal(jobs.size, 0); blocked(f);
+    console.log('PASS slow hidden proof uses two reserves and preserves the original soft deadline');
+  }
+  {
+    const names = ['A', 'B', 'C', 'D', 'E', 'F'];
+    const f = fixture({ names, background: true, full: true, realHead: { A: [6000, 204] },
+      delays: { B: [4100, -1], C: [4300, -1], D: [60, 49], E: [90, 155], F: [130, 205] } });
+    await advance(3700); assert.deepEqual(f.probes, [['B', 1000], ['C', 1000]]);
+    await advance(6500); await f.promise;
+    assert.equal(f.result(), true); assert.deepEqual(f.web, ['A', 'D']);
+    assert.deepEqual(f.probes.slice(2, 4), [['D', 3750], ['E', 3750]]);
+    assert.ok(f.probes.every(([name, at]) => at < 3750 || !['A', 'B', 'C'].includes(name)));
+    assert.ok(f.endpoints.every(e => e === f.endpoints[0])); blocked(f);
+    console.log('PASS delayed batch retains its original deadline and keeps untested routes eligible');
+  }
+  {
+    const f = fixture({ background: true, realHead: { A: [120, 503], B: [230, 204] } });
+    await advance(2000); await f.promise;
+    assert.deepEqual(f.probes, [['B', 120], ['C', 120]]);
+    assert.equal(f.result(), true); assert.equal(f.at(), 440); blocked(f);
+    console.log('PASS explicit primary failure skips the hidden reserve delay');
+  }
+  {
+    const f = fixture({ background: true, realHead: { A: [1900, 204] } });
+    await advance(350); f.m.setAppForeground(true); await advance(3000); await f.promise;
+    assert.deepEqual(f.probes, [['B', 350], ['C', 350]]);
+    assert.equal(f.result(), true); assert.deepEqual(f.web, ['A']);
+    assert.equal(jobs.size, 0); blocked(f);
+    console.log('PASS returning to the foreground expedites a pending background comparison once');
   }
   done = true;
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });
