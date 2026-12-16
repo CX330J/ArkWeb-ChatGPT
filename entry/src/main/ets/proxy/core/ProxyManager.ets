@@ -3292,27 +3292,9 @@ export class ProxyManagerImpl implements IProxyManager {
         return false;
       }
       // Bounded readiness probe (same double bound as a real boot).
-      let ready: boolean = false;
-      const deadline: number = Date.now() + READY_PROBE_CAP_MS;
-      for (let i = 0; i < READY_PROBE_MAX_TRIES; i++) {
-        if (Date.now() >= deadline) {
-          break;
-        }
-        const probe: ControlResult = await this.control('/version',
-          http.RequestMethod.GET, '', true);
-        if (this.standbyStartStale(generation)) {
-          // Preempted mid-readiness: the lifecycle op owns teardown.
-          return false;
-        }
-        if (probe.ok) {
-          ready = true;
-          break;
-        }
-        await ProxyManagerImpl.sleep(READY_PROBE_INTERVAL_MS);
-        if (this.standbyStartStale(generation)) {
-          return false;
-        }
-      }
+      const ready: boolean = await this.waitForControllerReady((): boolean =>
+        this.appForeground && !this.standbyStartStale(generation));
+      if (this.standbyStartStale(generation)) { return false; }
       if (!ready) {
         this.logWarn('standby probe kernel: controller not ready');
         await MihomoCore.stopAsync();
@@ -6408,25 +6390,9 @@ export class ProxyManagerImpl implements IProxyManager {
     const kernelMs: number = Date.now() - kernelStartedAt;
     // Bounded readiness probe: count + total-time double bound.
     const readyStartedAt: number = Date.now();
-    let ready: boolean = false;
-    const deadline: number = Date.now() + READY_PROBE_CAP_MS;
-    for (let i = 0; i < READY_PROBE_MAX_TRIES; i++) {
-      if (Date.now() >= deadline) {
-        break;
-      }
-      const probe = await this.control('/version', http.RequestMethod.GET, '', true);
-      if (generation !== this.lifecycleGeneration) {
-        return { ok: false, error: 'start canceled' };
-      }
-      if (probe.ok) {
-        ready = true;
-        break;
-      }
-      await ProxyManagerImpl.sleep(READY_PROBE_INTERVAL_MS);
-      if (this.shutDown || generation !== this.lifecycleGeneration) {
-        return { ok: false, error: 'start canceled' };
-      }
-    }
+    const ready: boolean = await this.waitForControllerReady((): boolean =>
+      !this.shutDown && generation === this.lifecycleGeneration);
+    if (this.shutDown || generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
     if (!ready) {
       await MihomoCore.stopAsync();
       if (this.shutDown || generation !== this.lifecycleGeneration) {
@@ -9500,6 +9466,49 @@ export class ProxyManagerImpl implements IProxyManager {
   // --------------------------------------------------------------------------
 
   /**
+   * A loopback /version GET may stall across a bearer change, even when
+   * the next request can reach the controller. Give each read a wall
+   * deadline, with room for a genuinely slow start on later attempts.
+   * The only result here is controller readiness, never egress approval.
+   */
+  private async waitForControllerReady(current: () => boolean): Promise<boolean> {
+    const started: number = Date.now();
+    const deadline: number = started + READY_PROBE_CAP_MS;
+    let attempts: number = 0;
+    let slow: number = 0;
+    let longest: number = 0;
+    let ready: boolean = false;
+    while (attempts < READY_PROBE_MAX_TRIES && !this.poolTasksStopped && current()) {
+      const before: number = Date.now();
+      const remaining: number = deadline - before;
+      if (remaining <= 0 || remaining > READY_PROBE_CAP_MS) { break; }
+      const slice: number = slow === 0 ? 250 : (slow === 1 ? 500 : (slow === 2 ? 1000 : 2000));
+      const budget: number = Math.min(remaining, slice);
+      attempts++;
+      const probe: ControlResult = await this.control('/version', http.RequestMethod.GET, '', true, budget);
+      const elapsed: number = Date.now() - before;
+      longest = Math.max(longest, elapsed);
+      if (!current() || this.poolTasksStopped || Date.now() >= deadline || elapsed < 0) { break; }
+      if (probe.ok) {
+        ready = true;
+        break;
+      }
+      if (elapsed >= budget - 5) { slow++; }
+      // Keep quick retries for the bind race and back off a persistent
+      // refusal. Recheck ownership before each subsequent request.
+      const interval: number = attempts < 6 ? READY_PROBE_INTERVAL_MS : Math.min(100, attempts * 5);
+      const pause: number = Math.min(interval, deadline - Date.now());
+      if (pause > 0) { await ProxyManagerImpl.sleep(pause); }
+    }
+    if (attempts > 1 || longest >= 100) {
+      this.logInfo('ready probes=' + attempts.toString() + ' slow=' + slow.toString() +
+        ' max=' + longest.toString() + 'ms total=' + Math.max(0, Date.now() - started).toString() +
+        'ms ok=' + (ready ? '1' : '0'));
+    }
+    return ready;
+  }
+
+  /**
    * Local controller request. ALWAYS usingProxy:false (must never route
    * through the proxy it manages) and ALWAYS Bearer-authenticated.
    */
@@ -9517,6 +9526,8 @@ export class ProxyManagerImpl implements IProxyManager {
       if (readTimeoutMs !== undefined && readTimeoutMs > 0) {
         readTimeout = Math.min(10000, Math.floor(readTimeoutMs));
       }
+      const readiness: boolean = probe && method === http.RequestMethod.GET && path === '/version' &&
+        readTimeoutMs !== undefined && readTimeoutMs > 0;
       const operation: Promise<http.HttpResponse> = request.request(
         'http://127.0.0.1:' + port.toString() + path, {
         method: method,
@@ -9525,7 +9536,7 @@ export class ProxyManagerImpl implements IProxyManager {
           'Content-Type': 'application/json'
         },
         extraData: body,
-        connectTimeout: 700,
+        connectTimeout: readiness ? Math.min(700, readTimeout) : 700,
         readTimeout: readTimeout,
         expectDataType: http.HttpDataType.STRING,
         usingCache: false,
@@ -9533,7 +9544,12 @@ export class ProxyManagerImpl implements IProxyManager {
       });
       const delayProbe: boolean = method === http.RequestMethod.GET && path.startsWith('/proxies/') &&
         path.indexOf('/delay?') > 0;
-      const response: http.HttpResponse | null = delayProbe ? await this.waitForNetworkProbe(operation) : await operation;
+      // Only the explicitly budgeted, read-only readiness GET is interruptible
+      // here. Never abandon a selection PUT or either side of its readback.
+      const limit: HandoffProofDeadline | undefined = readiness
+        ? new HandoffProofDeadline(startedAt, readTimeout, readTimeout) : undefined;
+      const response: http.HttpResponse | null = (delayProbe || readiness)
+        ? await this.waitForNetworkProbe(operation, limit) : await operation;
       if (response === null) {
         return { ok: false, body: '', error: 'cannot reach proxy controller', statusCode: -1 };
       }
