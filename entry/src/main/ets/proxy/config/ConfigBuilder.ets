@@ -96,8 +96,6 @@ export interface BuildConfigInput {
   groupSelections: Map<string, string>;
   mode: ProxyMode;
   chainInjection?: ChainConfigInjection;
-  /** Order US nodes first inside generated auto-select groups. */
-  preferUsOrder?: boolean;
 }
 
 /** Primary exit group name in standard mode. */
@@ -766,8 +764,7 @@ function splitChainGroupBlocks(entries: Array<string>): Array<Array<string>> {
  * handled. DIRECT is stripped (the chained exit must never bypass the
  * proxy) and the selected member is hoisted to the head.
  *
- * A plain 1-hop group (`ChatGPT · 自动选择`, a url-test over raw airport nodes)
- * is NEVER appended: the chained exit group must only ever route through the
+ * The legacy auto-select alias is never appended: the chained exit group must only ever route through the
  * 2-hop landing chains. Indentation is preserved exactly, so the rewritten
  * block still sits on the uniform 2-space grid.
  */
@@ -929,18 +926,6 @@ function hasAsciiWordToken(text: string, token: string): boolean {
     from = idx + 1;
   }
   return false;
-}
-
-/**
- * True when the node name marks it as a US exit (name-based heuristic).
- *
- * `us` uses a word boundary so `Russia` / `Australia` (both contain the
- * letters `us`) are never reordered as US nodes.
- */
-function isUsNodeName(name: string): boolean {
-  const lower: string = name.toLowerCase();
-  return hasAsciiWordToken(lower, 'us') || lower.indexOf('美国') >= 0 ||
-    lower.indexOf('united states') >= 0 || lower.indexOf('🇺🇸') >= 0;
 }
 
 /**
@@ -1321,36 +1306,20 @@ export class ConfigBuilder {
       }
     }
 
-    // ---------- auto-select group (chained mode keeps a fast standard path) ----------
-    if (chainActive) {
-      const autoMembers: Array<string> = ConfigBuilder.orderNodesForAutoSelect(nodes, input.preferUsOrder === true);
-      // mihomo rejects a proxy-group with an EMPTY member list
-      // (`proxy group ...: the proxy list is empty`), so a pool that filtered
-      // down to zero nodes must not emit this group at all. The chained exit
-      // groups below still carry the composer's fail-closed REJECT wiring.
-      if (autoMembers.length > 0) {
-        L.push('  - name: ' + q(AUTO_GROUP));
-        L.push('    type: url-test');
-        // Iteration 16B: mihomo probes every NON-lazy url-test member
-        // immediately when the kernel starts. This group is not the boot path
-        // (the sticky controller owns startup selection), so without `lazy`
-        // the kernel fired up to 180 simultaneous TCP/TLS handshakes that
-        // starved the real exit-verification race. Lazy = probe on first use.
-        L.push('    lazy: true');
-        L.push('    url: ' + q('https://cp.cloudflare.com/generate_204'));
-        L.push('    interval: 300');
-        L.push('    tolerance: 80');
-        L.push('    proxies:');
-        for (let i = 0; i < autoMembers.length; i++) {
-          L.push('      - ' + q(autoMembers[i]));
-        }
-      }
+    // A lazy url-test selector still probes every plain front hop when
+    // Mihomo starts. Keep the legacy alias passive and delegate exclusively
+    // to the verified chain exit, including its fail-closed empty state.
+    if (chainActive && exitGroup !== AUTO_GROUP) {
+      L.push('  - name: ' + q(AUTO_GROUP));
+      L.push('    type: select');
+      L.push('    proxies:');
+      L.push('      - ' + q(exitGroup));
     }
 
     // ---------- subscription groups (rebuilt from models, selection applied) ----------
     for (let i = 0; i < emittedGroups.length; i++) {
       const g: ProxyGroup = emittedGroups[i];
-      const block: Array<string> = gLines(g);
+      const block: Array<string> = gLines(g, chainActive);
       // Keep only references that resolve in the emitted config.
       const sanitized: Array<string> = [];
       const sanitizedSet: Set<string> = new Set<string>();
@@ -1540,33 +1509,11 @@ export class ConfigBuilder {
     L.push('');
     return L.join('\n');
   }
-
-  /** Auto-select member order: optionally US-first, then subscription order. */
-  private static orderNodesForAutoSelect(nodes: Array<ProxyNode>, preferUs: boolean): Array<string> {
-    const names: Array<string> = [];
-    const usNames: Array<string> = [];
-    for (let i = 0; i < nodes.length; i++) {
-      // A node named DIRECT/REJECT would resolve to the builtin, so it can
-      // never become a member of the auto-select group.
-      if (isReservedBuiltinName(nodes[i].name)) {
-        continue;
-      }
-      if (preferUs && isUsNodeName(nodes[i].name)) {
-        usNames.push(nodes[i].name);
-      } else {
-        names.push(nodes[i].name);
-      }
-    }
-    return usNames.concat(names);
-  }
 }
 
 /**
- * True for mihomo group types that run their own background probe loop
- * (`url-test`, `fallback`, `load-balance`). Those groups MUST be emitted with
- * `lazy: true`: without it mihomo fires an unsolicited probe of every member
- * at kernel boot, and a 180-node subscription storm starves the real exit
- * verification race. `select` groups have no probe loop and are untouched.
+ * These subscription group types can run independent kernel health checks.
+ * Chained profiles must disable them even when the subscription is lazy.
  */
 function isProbeGroupType(type: string): boolean {
   const lower: string = type.trim().toLowerCase();
@@ -1578,14 +1525,14 @@ function isProbeGroupType(type: string): boolean {
  * by `setGroupProxies` after sanitization, so they are NOT materialized here
  * (the previous version quoted every member twice and discarded the copy).
  */
-function gLines(g: ProxyGroup): Array<string> {
+function gLines(g: ProxyGroup, chained: boolean): Array<string> {
   const lines: Array<string> = [];
-  const groupType: string = normalizeGroupType(g.type);
+  const type: string = normalizeGroupType(g.type);
+  const groupType: string = chained && isProbeGroupType(type) ? 'select' : type;
   lines.push('- name: ' + q(g.name));
   lines.push('  type: ' + groupType);
-  // Iteration 16B: never let a subscription probe group fire a cold-start
-  // url-test storm. The strict model has no extra fields, so a rebuilt group
-  // never already carries `lazy:` — emit it for every probe type.
+  // Standard subscription groups retain their declared policy. In chain
+  // mode the app schedules probes against complete routes only.
   if (isProbeGroupType(groupType)) {
     lines.push('  lazy: true');
   }

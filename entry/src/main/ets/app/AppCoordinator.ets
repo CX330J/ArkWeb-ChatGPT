@@ -3968,7 +3968,8 @@ export class AppCoordinator {
       // Controller-offline is NOT a node verdict: never paint a fake 超时 row
       // or persist a 0, and say so honestly instead of 测速超时.
       this.publish();
-      this.toast('代理控制接口暂时无响应，请稍后重试');
+      this.toast(this.proxyManager.screeningMode() === ProxyMode.CHAINED
+        ? '完整链路暂不可测，请检查中转和落地配置' : '代理控制接口暂时无响应，请稍后重试');
       return;
     }
     // Sync back so background rotation + the node list both keep the value.
@@ -4245,7 +4246,8 @@ export class AppCoordinator {
         plan.finish();
       }
       if (stopped()) { return; }
-      const replenished: boolean = unavailable === 0 && await this.replenishChainedPoolAfterBatchPass();
+      const replenished: boolean = unavailable === 0 && alive > 0 &&
+        await this.replenishChainedPoolAfterBatchPass(names);
       if (!replenished && !stopped()) { this.toast(this.batchTestStatusText); }
     } catch (_) {
       if (!stopped()) { this.toast('测速未完成，请稍后重试'); }
@@ -4259,81 +4261,40 @@ export class AppCoordinator {
     }
   }
 
-  /**
-   * iter31g: auto-replenish the 60-slot chained pool after a 全部测速 pass.
-   *
-   * Only runs while the runtime is genuinely RUNNING in CHAINED mode. When the
-   * manager admits replacement chains, the fresh members must not linger as
-   * 未测速 rows: they are probed immediately (same bounded-concurrency engine
-   * as the pass) so their real latencies light up in the node list. Returns
-   * true when a richer toast was already shown (the caller's plain summary
-   * toast is then suppressed).
-   */
-  private async replenishChainedPoolAfterBatchPass(): Promise<boolean> {
-    if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING ||
-      this.proxySnapshot.mode !== ProxyMode.CHAINED) {
-      return false;
-    }
-    let rep: PoolReplenishResult | null = null;
+  /** Update the active pool once using the measurements just collected. */
+  private async replenishChainedPoolAfterBatchPass(measured: Array<string>): Promise<boolean> {
+    const current = (): boolean => !this.disposed && this.pageVisible && !this.batchStopRequested &&
+      this.proxySnapshot.state === ProxyRuntimeState.RUNNING && this.proxySnapshot.mode === ProxyMode.CHAINED;
+    if (!current()) { return false; }
     try {
-      rep = await this.proxyManager.replenishDepletedChainedPool();
-    } catch (err) {
-      return false;
-    }
-    if (rep === null || !rep.replenished || rep.newlyAddedChains.length === 0) {
-      return false;
-    }
-    const result: PoolReplenishResult = rep;
-    // The replacements are live pool members already: refresh FIRST so their
-    // plain rows immediately join `chainedEligibleNames` (pool bar + badges).
-    this.refreshProxyData();
-    this.publish();
-    const added: Array<string> = result.newlyAddedChains;
-    this.batchTestStatusText = '正在测速新补充节点…';
-    this.publish();
-    let aliveNew: number = 0;
-    try {
-      await runBoundedBatch<string>(added, BATCH_PING_CONCURRENCY,
-        async (nodeName: string, index: number): Promise<void> => {
-          let delay: number = -1;
-          try {
-            delay = await this.proxyManager.pingNode(nodeName);
-          } catch (err) {
-            delay = -1;
-          }
-          if (delay === PROBE_OFFLINE) {
-            // Controller-offline is not a node verdict: skip the sample.
-            return;
-          }
-          this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
-          if (delay > 0) {
-            aliveNew++;
-          }
-        });
-    } catch (err) {
-      // Every per-node failure is already folded into a -1 sample; a rejected
-      // batch engine must not bubble out of an opportunistic replenish.
-    } finally {
-      // Mirror the fresh chain samples onto the plain rows before counting the
-      // live pool (every pool member carries a sample from this pass or now).
+      // Evaluate measured reserves once, including a fast path outside an
+      // otherwise healthy pool. The manager preserves the verified incumbent.
+      const hasReserves: boolean = measured.length > this.chainedEligibleNames.length;
+      const result: PoolReplenishResult = await this.proxyManager.replenishDepletedChainedPool(
+        undefined, hasReserves, current);
+      if (!current() || !result.replenished || result.newlyAddedChains.length === 0) { return false; }
+      const tested: Set<string> = new Set<string>(measured);
+      const unseen: Array<string> = result.newlyAddedChains.filter((name: string): boolean => !tested.has(name));
+      if (unseen.length > 0) {
+        this.batchTestStatusText = '正在测速新补充节点…';
+        this.publish();
+        await runBoundedBatch<string>(unseen, BATCH_PING_CONCURRENCY,
+          async (name: string, _index: number): Promise<void> => {
+            if (current()) { await this.proxyManager.pingNode(name); }
+          });
+      }
+      if (!current()) { return false; }
       this.refreshProxyData();
-      let aliveAfter: number = this.countAliveNodes(this.chainedEligibleNames);
-      if (this.chainedEligibleNames.length === 0) {
-        aliveAfter = result.aliveBefore + aliveNew;
-      }
-      if (aliveAfter > result.poolSize) {
-        aliveAfter = result.poolSize;
-      }
-      this.batchTestStatusText = '已自动替换 ' + result.replacedCount.toString()
-        + ' 个失效节点，当前可用 ' + aliveAfter.toString() + '/'
-        + result.poolSize.toString();
+      const alive: number = Math.min(result.poolSize, this.proxyManager.getLiveAliveNodeCount());
+      this.batchTestStatusText = '已按实测更新 ' + result.replacedCount.toString() +
+        ' 个节点，当前可用 ' + alive.toString() + '/' + result.poolSize.toString();
       this.publish();
-      CoreServices.logger.info(TAG, 'pool replenish after batch: replaced='
-        + result.replacedCount.toString() + ' alive=' + aliveAfter.toString()
-        + '/' + result.poolSize.toString());
+      this.toast(this.batchTestStatusText);
+      return true;
+    } catch (_err) {
+      // A failed optional pool update does not invalidate the completed scan.
+      return false;
     }
-    this.toast(this.batchTestStatusText);
-    return true;
   }
 
   /** Merge one batch of probe delays into `nodes` and publish once. */
@@ -4350,18 +4311,6 @@ export class AppCoordinator {
     this.nodes = applyDelaysToNodes(this.nodes, delays);
     this.refreshProxyData();
     this.publish();
-  }
-
-  /** Nodes in `names` that finished alive (positive delay). */
-  private countAliveNodes(names: Array<string>): number {
-    let alive: number = 0;
-    for (let i = 0; i < names.length; i++) {
-      const match: ProxyNode | null = this.findNodeByName(names[i]);
-      if (match !== null && match.alive) {
-        alive++;
-      }
-    }
-    return alive;
   }
 
   private findNodeByName(nodeName: string): ProxyNode | null {
@@ -5572,7 +5521,7 @@ export class AppCoordinator {
       const previous: Array<ProxyNode> = this.collectPreviouslyVettedNodes();
       let inputs: Array<ProxyNode> = [];
       if (chained) {
-        const targets: Array<string> = await this.proxyManager.getProbeTargets();
+        const targets: Array<string> = await this.proxyManager.getProbeTargets(true);
         if (!current()) { return; }
         inputs = this.buildChainedScreeningInputs(targets);
       } else {

@@ -121,6 +121,7 @@ import {
   GROUP_NEAR,
   GROUP_PRIMARY,
   GROUP_REMOTE,
+  GROUP_PROBE_ONLY,
   resolveTransitNameForChain
 } from '../chain/ChainBuilder';
 import {
@@ -705,7 +706,7 @@ function isBuiltinProxyName(name: string): boolean {
 function isGeneratedGroupName(name: string): boolean {
   return name === STANDARD_EXIT_GROUP || name === GROUP_PRIMARY ||
     name === AUTO_GROUP || name === GROUP_FALLBACK ||
-    name === GROUP_NEAR || name === GROUP_REMOTE;
+    name === GROUP_NEAR || name === GROUP_REMOTE || name === GROUP_PROBE_ONLY;
 }
 
 /**
@@ -719,18 +720,21 @@ function junkTextOfProbeCandidate(name: string): string {
 }
 
 /** Filter a live group member list down to real, probeable proxy names. */
-function filterProbeCandidates(members: Array<string>, landingOnly: boolean = false): Array<string> {
-  const out: Set<string> = new Set<string>();
-  for (let i = 0; i < members.length; i++) {
-    const name: string = members[i];
-    if (name.length === 0 || (landingOnly && !isStrictLandingChainName(name)) ||
-      isBuiltinProxyName(name) || isGeneratedGroupName(name) ||
-      isInfoOrJunkText(junkTextOfProbeCandidate(name))) {
+function filterProbeCandidates(members: Array<string>, landingOnly: boolean = false,
+  fullSweep: boolean = true): Array<string> {
+  const out: Array<string> = [];
+  const seen: Set<string> = new Set<string>();
+  for (const name of members) {
+    if (typeof name !== 'string' || name.length === 0 || seen.has(name) ||
+      (landingOnly && !isStrictLandingChainName(name)) || isBuiltinProxyName(name) ||
+      isGeneratedGroupName(name) || isInfoOrJunkText(junkTextOfProbeCandidate(name))) {
       continue;
     }
-    out.add(name);
+    seen.add(name);
+    out.push(name);
+    if (!fullSweep && out.length >= AUTO_PROBE_MAX_CANDIDATES) { break; }
   }
-  return Array.from(out);
+  return out;
 }
 
 function isAsciiAlnum(ch: string): boolean {
@@ -847,6 +851,34 @@ export function prioritizeAutoSelectNodes(nodes: Array<ProxyNode>, cap: number):
   const size: number = cap > 0 ? cap : AUTO_PROBE_MAX_CANDIDATES;
   drainProbeBuckets(near, out, size);
   drainProbeBuckets(far, out, size);
+  return out;
+}
+
+/** Preserve the real names minted by the kernel config, including collision
+ * suffixes. Interleave nearby regions and subscriptions before distant paths. */
+function orderedChainSweep(members: Array<string>, nodes: Array<ProxyNode>): Array<string> {
+  const indexes: NodeLookupIndexes = buildNodeLookupIndexes(nodes);
+  const near: Map<string, Array<string>> = new Map<string, Array<string>>();
+  const far: Map<string, Array<string>> = new Map<string, Array<string>>();
+  for (const name of filterProbeCandidates(members, true, true)) {
+    const parsed: StructuredNodeName = parseStructuredName(name);
+    const node: ProxyNode | undefined = resolveFrontNodeForCandidate(name,
+      indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+    const region: string = node?.regionCode ?? '';
+    const rank: number = autoSelectRegionRank(region && region !== 'ZZ' && region !== 'OTHER'
+      ? region : parsed.label);
+    const key: string = rank.toString() + '\n' + parsed.airport;
+    const buckets: Map<string, Array<string>> = rank <= 4 ? near : far;
+    let bucket: Array<string> | undefined = buckets.get(key);
+    if (bucket === undefined) {
+      bucket = [];
+      buckets.set(key, bucket);
+    }
+    bucket.push(name);
+  }
+  const out: Array<string> = [];
+  drainProbeBuckets(near, out, members.length);
+  drainProbeBuckets(far, out, members.length);
   return out;
 }
 
@@ -1978,77 +2010,6 @@ export function resolveLoadedNodeName(requested: string,
 }
 
 /**
- * Resolution plan for `pingNode()` on a CHAINED plain row OUTSIDE the live
- * 60-slot `自动容灾优选` pool. Out-of-pool rows are NEVER refused unprobed:
- *
- *  - `chainName` non-empty: a strict 2-hop chain is already live (or was
- *    admitted earlier in this session) and is probed directly;
- *  - `needsAdmission === true`: the node is a loaded pool node whose 2-hop
- *    chain must first be hot-admitted with a zero-disconnect config reload;
- *  - `plainProbeName` non-empty: the plain 1-hop proxy is emitted verbatim in
- *    `proxies:` and can be probed cleanly as the fallback (a real sample is
- *    always better than a refused `-1`).
- *
- * A name that is not in the loaded pool at all yields an empty plan; the
- * caller still probes the raw name once so the controller can answer (or
- * 404) instead of the manager inventing an unprobed failure.
- */
-export interface OutOfPoolProbePlan {
-  chainName: string;
-  needsAdmission: boolean;
-  plainProbeName: string;
-}
-
-export function planOutOfPoolProbe(requestedName: string,
-  fallbackMembers: Array<string>, loadedNodes: Array<ProxyNode>,
-  landingName: string, admittedChainName: string = ''): OutOfPoolProbePlan {
-  const none: OutOfPoolProbePlan = {
-    chainName: '',
-    needsAdmission: false,
-    plainProbeName: ''
-  };
-  if (requestedName.length === 0) {
-    return none;
-  }
-  // Canonical plain-row name (tolerates YAML-Unicode renaming) so the 1-hop
-  // fallback probes the EXACT proxy emitted in `proxies:`.
-  const canonical: string = resolveLoadedNodeName(requestedName, loadedNodes);
-  const plainProbe: string = canonical.length > 0 ? canonical : requestedName;
-  // 1. A chain admitted by an earlier ping for this same plain node.
-  if (admittedChainName.length > 0 && isStrictLandingChainName(admittedChainName) &&
-    fallbackMembers.indexOf(admittedChainName) >= 0) {
-    const admitted: OutOfPoolProbePlan = {
-      chainName: admittedChainName,
-      needsAdmission: false,
-      plainProbeName: plainProbe
-    };
-    return admitted;
-  }
-  // 2. The live pool already carries this row's strict 2-hop chain.
-  const resolved: string = resolveChainedSelectionTarget(requestedName, fallbackMembers,
-    loadedNodes, landingName);
-  if (resolved.length > 0 && isStrictLandingChainName(resolved)) {
-    const live: OutOfPoolProbePlan = {
-      chainName: resolved,
-      needsAdmission: false,
-      plainProbeName: plainProbe
-    };
-    return live;
-  }
-  // 3. Outside the pool: a LOADED node can be minted into a 2-hop chain with
-  //    a temporary preferred transit; an unknown name cannot.
-  if (canonical.length === 0) {
-    return none;
-  }
-  const admit: OutOfPoolProbePlan = {
-    chainName: '',
-    needsAdmission: true,
-    plainProbeName: canonical
-  };
-  return admit;
-}
-
-/**
  * P2-18: resolve an explicit preferred PLAIN pool node to its minted strict
  * 2-hop landing chain inside a boot candidate pool.
  *
@@ -2067,20 +2028,6 @@ export function resolvePreferredBootChain(preferredPlainNode: string,
   const chain: string = resolveChainedSelectionTarget(preferredPlainNode,
     bootCandidates, loadedNodes, landingName);
   return isStrictLandingChainName(chain) ? chain : '';
-}
-
-/**
- * P2-14: whether a CHAINED plain-row `pingNode()` may record its delay sample.
- *
- * `groupReadOk === false` means the live chain pool could not be READ
- * (transient controller 500/timeout) and the node was never probed: the `-1`
- * must NOT be recorded, because `recordMeasuredDelay()` stores it as `0`
- * (超时) and the pool scoring / replenish path would treat a live node as
- * confirmed dead. A genuine empty/absent member (`probed === false` with a
- * successful read) keeps the legacy timeout verdict.
- */
-export function shouldRecordPingSample(probed: boolean, groupReadOk: boolean): boolean {
-  return probed || groupReadOk;
 }
 
 /**
@@ -2453,13 +2400,7 @@ export class ProxyManagerImpl implements IProxyManager {
   /** Post-boot warm-up passes already run this boot cycle. */
   private postBootWarmupPass: number = 0;
   private postBootWarmupPassLimit: number = POST_BOOT_SILENT_WARMUP_MAX_PASSES;
-  /**
-   * Zero-disconnect ping admission: plain out-of-pool node -> the strict 2-hop
-   * chain minted for it by a hot reload. Cleared implicitly: a stale entry is
-   * ignored whenever the chain is no longer a live fallback member.
-   */
-  private probeAdmittedChains: Map<string, string> = new Map<string, string>();
-  /** Single-flight guard for one zero-disconnect probe admission reload. */
+  /** Serialize catalogue reads with selection and config replacement. */
   private probeAdmissionRunning: boolean = false;
 
   // ---- DIRECT-mode standby probe kernel (iter53) ----
@@ -4284,238 +4225,82 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   async pingNode(name: string): Promise<number> {
-    if (!this.acceptsTransitNode(name)) { return STICKY_PROBE_OFFLINE; }
-    // Public contract: `> 0` delay, `<= 0` on failure. `-1` is a genuine node
-    // verdict (timeout / dead); `-2` (STICKY_PROBE_OFFLINE) is the
-    // controller-offline sentinel and is NOT a node verdict. It is propagated
-    // instead of collapsed to `-1`, because callers that record the returned
-    // value (AppCoordinator 测/测速 -> syncDelayFromExternalProbe) would
-    // otherwise store a fake `0` timeout for a probe that never ran and mark a
-    // healthy node dead (and hop attribution would misreport OFFLINE as a
-    // FRONT_FAIL). Both sentinels still satisfy the legacy `<= 0` failure
-    // signal, so the UI toasts behave exactly as before.
-    //
-    // P0-APP-5: never probe a mihomo builtin (DIRECT/REJECT/…): the
-    // controller would resolve it to a real outbound or 404.
-    if (isBuiltinProxyName(name)) {
-      return -1;
-    }
-    // No probe-capable kernel (and no DIRECT-mode standby kernel): report the
-    // controller-offline sentinel WITHOUT recording a fake timeout. Idle is
-    // not a node verdict.
-    if (!canProbeInCurrentState(this.state, this.standbyProbeActive)) {
+    if (!this.acceptsTransitNode(name) || isBuiltinProxyName(name) || this.poolTasksStopped ||
+      this.snapshot.networkTransitionPending || !canProbeInCurrentState(this.state, this.standbyProbeActive)) {
       return STICKY_PROBE_OFFLINE;
     }
-    // Any ping keeps the standby kernel alive for another idle window.
     this.noteStandbyProbeActivity();
     const context: string = this.poolProbeContext();
-    //
-    // STRICT CHAIN: in chained mode a plain NodeExplorer row must be measured
-    // through its REAL 2-hop `落地出口 | ...` chain, never through the plain
-    // 1-hop proxy (which is not the route the device actually uses). Probing
-    // the plain name first would report a meaningless airport latency.
-    if (this.effectiveProbeMode() === ProxyMode.CHAINED && this.fixedTransitEnabled()) {
-      const read: GroupMembersFetchResult = await this.fetchGroupMembersDetailed(GROUP_FALLBACK);
-      if (!read.ok || this.poolTasksStopped || context !== this.poolProbeContext()) { return STICKY_PROBE_OFFLINE; }
-      this.liveChainMembers = filterLandingChainCandidates(read.members);
-      if (this.liveChainMembers.length !== 1 || !this.acceptsTransitNode(this.liveChainMembers[0])) {
-        return STICKY_PROBE_OFFLINE;
-      }
-      name = this.liveChainMembers[0];
-    }
-    let delay: number = -1;
+    const revision: number = this.selectionRevision;
+    const tap: number = this.manualSelectionRevision;
+    const current = (): boolean => !this.poolTasksStopped && !this.snapshot.networkTransitionPending &&
+      revision === this.selectionRevision && tap === this.manualSelectionRevision &&
+      context === this.poolProbeContext() && canProbeInCurrentState(this.state, this.standbyProbeActive);
+    const chained: boolean = this.effectiveProbeMode() === ProxyMode.CHAINED;
     let measuredName: string = name;
-    let probed: boolean = false;
-    let groupReadOk: boolean = true;
-    const plainInChained: boolean = this.effectiveProbeMode() === ProxyMode.CHAINED &&
-      canProbeInCurrentState(this.state, this.standbyProbeActive) &&
-      parseStructuredName(name).role === 'plain';
-    if (plainInChained) {
-      const fallbackRead: GroupMembersFetchResult =
-        await this.fetchGroupMembersDetailed(GROUP_FALLBACK);
-      if (context !== this.poolProbeContext() || this.poolTasksStopped) { return STICKY_PROBE_OFFLINE; }
-      groupReadOk = fallbackRead.ok;
-      if (groupReadOk) {
-        const fallbackMembers: Array<string> = fallbackRead.members;
-        if (fallbackMembers.length > 0) {
-          // Keep the live 60-chain snapshot fresh for `getLiveAliveNodeCount`
-          // and the silent screening pass.
-          const liveMembers: Array<string> = filterLandingChainCandidates(fallbackMembers);
-          if (liveMembers.length > 0) {
-            this.liveChainMembers = liveMembers.slice();
-          }
-        }
-        // FREE OUT-OF-POOL PROBE: a plain row outside the 60-slot pool is
-        // NEVER refused unprobed. The plan prefers the REAL 2-hop chain (live
-        // or hot-admitted with a zero-disconnect reload), then falls back to
-        // the plain 1-hop proxy ConfigBuilder emits verbatim in `proxies:`.
-        const admitted: string | undefined = this.probeAdmittedChains.get(name);
-        const plan: OutOfPoolProbePlan = planOutOfPoolProbe(name, fallbackMembers,
-          this.getLoadedNodes(), this.chainLandingName(),
-          admitted !== undefined ? admitted : '');
-        let chainName: string = plan.chainName;
-        if (chainName.length === 0 && plan.needsAdmission) {
-          chainName = await this.admitOutOfPoolChainForProbe(plan.plainProbeName);
-        }
-        if (chainName.length > 0 && isStrictLandingChainName(chainName)) {
-          delay = await this.probeDelay(chainName);
-          measuredName = chainName;
-          probed = true;
-        } else {
-          // Clean 1-hop fallback (or an unknown name the controller will
-          // answer/404): issue a REAL probe so the row is never silently
-          // reported as an unprobed `-1`.
-          const plainProbe: string = plan.plainProbeName.length > 0
-            ? plan.plainProbeName : name;
-          delay = await this.probeDelay(plainProbe);
-          measuredName = plainProbe;
-          probed = true;
-        }
+    if (chained) {
+      const read: GroupMembersFetchResult = await this.fetchGroupMembersDetailed(GROUP_FALLBACK);
+      if (!read.ok || !current()) { return STICKY_PROBE_OFFLINE; }
+      const live: Array<string> = filterProbeCandidates(read.members, true, true);
+      if (live.length === 0) { return STICKY_PROBE_OFFLINE; }
+      if (this.fixedTransitEnabled()) {
+        if (live.length !== 1 || !this.acceptsTransitNode(live[0])) { return STICKY_PROBE_OFFLINE; }
+        measuredName = live[0];
       } else {
-        // The live chain pool could not be READ (transient controller error),
-        // but the plain 1-hop proxy is still emitted verbatim in `proxies:`,
-        // so a REAL probe is still possible — never refuse the row unprobed.
-        delay = await this.probeDelay(name);
-        probed = true;
+        measuredName = resolveChainedSelectionTarget(name, live, this.getLoadedNodes(), this.chainLandingName());
+        if (!measuredName) {
+          measuredName = await this.admitOutOfPoolChainForProbe(name, live);
+        }
       }
-    } else {
-      delay = await this.probeDelay(name);
-      probed = true;
+      if (!current() || !isStrictLandingChainName(measuredName)) { return STICKY_PROBE_OFFLINE; }
+      this.liveChainMembers = live;
     }
-    if (!shouldRecordPingSample(probed, groupReadOk)) {
-      // P2-14: the live group read FAILED (transient controller error) and the
-      // node was never probed. Return the controller-offline sentinel (still
-      // `<= 0`) WITHOUT recording a fake `0` timeout — a stored 0 would mark a
-      // live node dead (超时) and let the ChainBuilder / replenish demote or
-      // evict a healthy pool slot. `-2` also keeps callers that re-record the
-      // public result from turning this non-verdict into a timeout.
-      this.logWarn('pingNode: group read failed; not recording a timeout for ' + name);
-      return STICKY_PROBE_OFFLINE;
+    let delay: number = await this.probeDelay(measuredName, PRIMARY_PROBE_URL, PROBE_TIMEOUT_MS, false);
+    if (!current() || delay === STICKY_PROBE_OFFLINE) { return STICKY_PROBE_OFFLINE; }
+    if (!validLatency(delay)) {
+      delay = await this.probeDelay(measuredName, FALLBACK_PROBE_URL, PROBE_TIMEOUT_MS, false);
     }
-    // iter34a: during a 49-node burst the Meta edge can time out or rate-limit
-    // the PRIMARY probe even when the chain itself is healthy. When the local
-    // controller answered (`delay !== STICKY_PROBE_OFFLINE`) retry ONCE on the
-    // neutral gstatic endpoint before recording a timeout. A controller-offline
-    // result is not a node verdict and must never trigger a retry.
-    if (probed && delay <= 0 && delay !== STICKY_PROBE_OFFLINE) {
-      delay = await this.probeDelay(measuredName, FALLBACK_PROBE_URL, PROBE_TIMEOUT_MS);
-    }
-    if (context !== this.poolProbeContext()) { return STICKY_PROBE_OFFLINE; }
+    if (!current() || delay === STICKY_PROBE_OFFLINE) { return STICKY_PROBE_OFFLINE; }
     this.recordMeasuredDelay(measuredName, delay);
-    if (measuredName !== name && this.stickyTopologyNames.has(measuredName) && validLatency(delay)) {
-      this.stickyHealth.recordChainProbe(measuredName, delay);
+    if (chained && validLatency(delay)) {
+      if (this.stickyTopologyNames.has(measuredName)) {
+        this.stickyHealth.recordChainProbe(measuredName, delay);
+      } else if (this.liveChainMembers.indexOf(measuredName) < 0) {
+        this.manualPoolAdmissionPending = true;
+        this.manualPoolAdmissionRevision++;
+      }
     }
-    // DIRECT-mode standby: notify listeners immediately (state stays IDLE) so
-    // NodeExplorerView repaints the measured latency even though no proxy is
-    // running. A RUNNING kernel already publishes through its own cadence.
-    if (this.standbyProbeActive) {
-      this.publish(this.state);
-    }
-    // Controller-offline is not a node verdict: hand the sentinel to the caller
-    // so hop attribution can report OFFLINE and the UI never paints/persists a
-    // fake 超时 for a probe that never reached the kernel.
+    if (this.standbyProbeActive) { this.publish(this.state); }
     return resolvePingVerdict(delay);
   }
 
-  /**
-   * Hot-admit a loaded out-of-pool plain node as a REAL 2-hop landing chain
-   * for `pingNode()` — ZERO DISCONNECT.
-   *
-   * The one-shot `preferredChainNode` pin makes `ChainBuilder` mint the node
-   * as a strict `<landing> | <airport> | <label>` chain, then
-   * `hotReloadConfig()` (`PUT /configs?force=false`) swaps the config in
-   * without touching established sockets and re-asserts the live leaf. The
-   * freshly minted chain is resolved and cached so repeated pings of the same
-   * row never reload the kernel twice.
-   *
-   * Fail closed: any build/reload/resolve failure restores the previous pin
-   * and returns '' — the caller then probes the plain 1-hop proxy instead of
-   * reporting an unprobed failure.
-   */
-  private async admitOutOfPoolChainForProbe(canonical: string): Promise<string> {
-    if (this.fixedTransitEnabled() || canonical.length === 0 || this.state !== ProxyRuntimeState.RUNNING ||
-      this.mode !== ProxyMode.CHAINED) {
-      return '';
-    }
-    // NOTE: the per-session admission cache is validated by
-    // `planOutOfPoolProbe()` against the LIVE fallback members before the
-    // caller ever reaches this method, so a cache hit is only used while the
-    // chain is still a real pool member. Reaching this method therefore means
-    // the chain must be (re)minted.
-    if (this.busy || this.autoSelecting || this.replenishingPool ||
-      this.timedRefreshRunning || this.probeAdmissionRunning ||
-      this.silentScreenRunning || this.isNetworkOffline()) {
-      return '';
-    }
+  /** Resolve a complete path from the current read-only catalogue. Measuring
+   * a single row must never rebuild the kernel, change the pin or dial a
+   * plain front hop when the requested landing route is unavailable. */
+  private async admitOutOfPoolChainForProbe(canonical: string,
+    knownLive?: Array<string>): Promise<string> {
+    if (!canonical || this.fixedTransitEnabled() || this.isKernelLifecycleBusy() ||
+      this.snapshot.networkTransitionPending || this.isNetworkOffline() ||
+      !canProbeInCurrentState(this.state, this.standbyProbeActive)) { return ''; }
+    const context: string = this.poolProbeContext();
+    const revision: number = this.selectionRevision;
+    const tap: number = this.manualSelectionRevision;
     this.probeAdmissionRunning = true;
-    this.busy = true;
-    const generation: number = this.lifecycleGeneration;
-    const previousPin: string = this.preferredChainNode;
     try {
-      this.preferredChainNode = canonical;
-      const cfg: ActiveConfigResult = await this.buildActiveConfig(false, true);
-      if (!cfg.ok) {
-        if (this.preferredChainNode === canonical) {
-          this.preferredChainNode = previousPin;
-        }
-        return '';
-      }
-      if (generation !== this.lifecycleGeneration ||
-        this.state !== ProxyRuntimeState.RUNNING) {
-        return '';
-      }
-      // ZERO-DISCONNECT: a hot reload keeps every established stream alive.
-      // It also re-asserts the previously verified leaf after the group
-      // rebuild, so the live route is never silently moved to an unverified
-      // index-0 member.
-      const reloaded: boolean = await this.hotReloadConfig(cfg, true);
-      if (!reloaded) {
-        if (this.preferredChainNode === canonical) {
-          this.preferredChainNode = previousPin;
-        }
-        return '';
-      }
-      if (generation !== this.lifecycleGeneration ||
-        this.state !== ProxyRuntimeState.RUNNING) {
-        return '';
-      }
-      const members: Array<string> = filterLandingChainCandidates(
-        await this.fetchGroupMembers(GROUP_FALLBACK));
-      if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) { return ''; }
-      if (members.length > 0) {
-        this.liveChainMembers = members.slice();
-        this.applyStickyTopologyIfChanged(members);
-      }
-      const chainName: string = resolveChainedSelectionTarget(canonical, members,
-        this.getLoadedNodes(), this.chainLandingName());
-      if (chainName.length > 0 && isStrictLandingChainName(chainName)) {
-        this.clearSelectionErrors();
-        this.probeAdmittedChains.set(canonical, chainName);
-        // One-shot pin (P2-09 contract): the chain is live in the kernel NOW,
-        // so the pin must not keep displacing a pool slot in every future
-        // build. Repeated pings reuse the cache while the chain stays live.
-        if (this.preferredChainNode === canonical) {
-          this.preferredChainNode = '';
-        }
-        this.publish(ProxyRuntimeState.RUNNING);
-        this.logInfo('ping: admitted out-of-pool node as a 2-hop chain (zero-disconnect)');
-        return chainName;
-      }
-      // The reload did not mint the chain: drop the temporary pin so future
-      // builds are not perturbed by a failed probe admission.
-      if (this.preferredChainNode === canonical) {
-        this.preferredChainNode = previousPin;
-      }
-      return '';
-    } catch (err) {
-      this.logWarn('ping admission failed: ' + this.errText(err));
-      if (this.preferredChainNode === canonical) {
-        this.preferredChainNode = previousPin;
-      }
+      const candidates: Array<string> = knownLive === undefined
+        ? await this.getProbeTargets(true) : await this.fetchGroupMembers(GROUP_PROBE_ONLY);
+      if (this.poolTasksStopped || this.snapshot.networkTransitionPending || this.fixedTransitEnabled() ||
+        context !== this.poolProbeContext() || revision !== this.selectionRevision ||
+        tap !== this.manualSelectionRevision) { return ''; }
+      const chainName: string = resolveChainedSelectionTarget(canonical,
+        filterProbeCandidates(candidates, true, true), this.getLoadedNodes(), this.chainLandingName());
+      if (!isStrictLandingChainName(chainName)) { return ''; }
+      this.clearSelectionErrors();
+      return chainName;
+    } catch (_err) {
       return '';
     } finally {
       this.probeAdmissionRunning = false;
-      this.busy = false;
       this.schedulePendingLifecycleDrain();
     }
   }
@@ -5096,30 +4881,33 @@ export class ProxyManagerImpl implements IProxyManager {
     return true;
   }
 
-  /**
-   * P1-APP-2 helper: the EXACT live probe targets for the current mode.
-   *
-   *  - CHAINED: the live `自动容灾优选` landing-chain members (the real 2-hop
-   *    routes the device uses), never plain 1-hop subscription names;
-   *  - STANDARD: the prioritized real node pool.
-   *
-   * AppCoordinator / NodeExplorerView use this instead of re-deriving the
-   * pool, so a manual "全部测速" probes the same routes the runtime selected.
-   */
+  /** Automatic checks use the live group. Explicit tests add the passive
+   * two-hop catalogue without exposing it as a selectable exit. */
   async getProbeTargets(fullSweep: boolean = false): Promise<Array<string>> {
-    // DIRECT-mode standby builds the same real config, so the target mode
-    // (not the idle DIRECT snapshot) decides the probe set.
-    if (this.effectiveProbeMode() === ProxyMode.CHAINED) {
-      const context: string = this.poolProbeContext();
-      const chains: Array<string> =
-        this.landingProbePool(await this.fetchGroupMembers(GROUP_FALLBACK));
-      if (context !== this.poolProbeContext() || this.poolTasksStopped) { return []; }
-      if (chains.length > 0) {
-        this.liveChainMembers = chains.slice();
-      }
-      return chains;
+    if (this.effectiveProbeMode() !== ProxyMode.CHAINED) { return this.standardProbePool(fullSweep); }
+    const context: string = this.poolProbeContext();
+    const revision: number = this.selectionRevision;
+    const valid = (): boolean => context === this.poolProbeContext() && !this.poolTasksStopped &&
+      revision === this.selectionRevision && !this.snapshot.networkTransitionPending;
+    const fallback: Array<string> = await this.fetchGroupMembers(GROUP_FALLBACK);
+    if (!valid()) { return []; }
+    const live: Array<string> = filterProbeCandidates(fallback, true, true);
+    if (live.length === 0) { return []; }
+    if (this.fixedTransitEnabled()) {
+      if (live.length !== 1 || !this.acceptsTransitNode(live[0])) { return []; }
+      this.liveChainMembers = live.slice();
+      return live;
     }
-    return this.standardProbePool(fullSweep);
+    this.liveChainMembers = live.slice();
+    if (!fullSweep) { return this.landingProbePool(live); }
+    const nodes: Array<ProxyNode> = this.getLoadedNodes();
+    if (nodes.length <= live.length) { return orderedChainSweep(live, nodes); }
+    const reserves: Array<string> = await this.fetchGroupMembers(GROUP_PROBE_ONLY);
+    if (!valid()) { return []; }
+    // An empty controller response is ambiguous. Do not label a partial sweep
+    // as complete. A valid empty catalogue has the non-routable REJECT sentinel.
+    if (reserves.length === 0) { throw new Error('无法读取完整测速链路'); }
+    return orderedChainSweep(live.concat(reserves), nodes);
   }
 
   /** Share the lookup index and publish results in batches. A refresh, subscription switch,
@@ -5313,6 +5101,11 @@ export class ProxyManagerImpl implements IProxyManager {
         cfg.preseededFallbackChains.every((name: string): boolean => health.members.indexOf(name) >= 0)) {
         return unchanged;
       }
+      // A manual quality refresh may update alternatives, but must never
+      // evict a verified working route merely to install a different ranking.
+      const active: string = this.snapshot.activeNode;
+      if (measuredAdmission && active && validLatency(this.measuredDelays.get(active) ?? 0) &&
+        cfg.preseededFallbackChains.indexOf(active) < 0) { return unchanged; }
       const reloaded: boolean = await this.hotReloadConfig(cfg, true);
       if (!reloaded) {
         this.logWarn('pool replenish: candidate not committed');
@@ -5504,10 +5297,6 @@ export class ProxyManagerImpl implements IProxyManager {
     if (validLatency(delayMs) && this.stickyTopologyNames.has(nodeName)) {
       this.stickyHealth.recordChainProbe(nodeName, delayMs);
       this.persistStickyState(true);
-    } else if (validLatency(delayMs) && this.effectiveProbeMode() === ProxyMode.CHAINED &&
-      Array.from(this.probeAdmittedChains.values()).indexOf(nodeName) >= 0) {
-      this.manualPoolAdmissionPending = true;
-      this.manualPoolAdmissionRevision++;
     }
     this.scheduleValidatedPoolSave();
   }
@@ -6336,8 +6125,7 @@ export class ProxyManagerImpl implements IProxyManager {
       parsed: data,
       groupSelections: selections,
       mode: effectiveMode,
-      chainInjection: chain !== undefined && chain !== null ? chain : undefined,
-      preferUsOrder: false
+      chainInjection: chain !== undefined && chain !== null ? chain : undefined
     };
     const yamlStartedAt: number = Date.now();
     const yaml: string = ConfigBuilder.buildMihomoConfig(input);

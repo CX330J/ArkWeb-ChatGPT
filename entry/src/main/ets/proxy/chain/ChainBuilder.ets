@@ -81,6 +81,8 @@ export const GROUP_FALLBACK = '自动容灾优选';
 export const GROUP_NEAR = '邻近优选池';
 /** Remote backup pool. */
 export const GROUP_REMOTE = '远端备用池';
+/** Passive catalogue for explicit tests. Never a child of the active exit. */
+export const GROUP_PROBE_ONLY = '完整链路测速';
 
 /** Alternate landing-role prefix used by some imported chain names. */
 export const CHAIN_PREFIX: string = LEGACY_LANDING_ROLE;
@@ -841,9 +843,20 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   }
 
   // 3. Emit only the ordered subset as pairs (keeps output minimal).
+  // Generate the other eligible two-hop paths once. Naming them in a passive
+  // selector lets the controller probe them without a restart or a route write.
+  // Only the selected subset may enter the live groups or add bypass domains.
+  const selected: Set<string> = new Set<string>();
+  const rendered: Array<FallbackRow> = ordered.slice();
+  for (const row of ordered) { selected.add(row.name); }
+  if (!fixed && selected.size > 0) {
+    for (const row of composerRows) {
+      if (!selected.has(row.name)) { rendered.push(row); }
+    }
+  }
   let pairs: Array<ChainPair> = [];
-  for (let i = 0; i < ordered.length; i++) {
-    const src: CandidateRow | undefined = nameToRow.get(ordered[i].name);
+  for (let i = 0; i < rendered.length; i++) {
+    const src: CandidateRow | undefined = nameToRow.get(rendered[i].name);
     if (src === undefined) {
       continue;
     }
@@ -898,11 +911,18 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
   }
 
   // 5. Group membership: fallback members, near pool, remote pool.
+  const activePairs: Array<ChainPair> = [];
+  const probeMembers: Array<string> = [];
   const fallbackMembers: Array<string> = [];
   const nearMembers: Array<string> = [];
   const remoteMembers: Array<string> = [];
   for (let i = 0; i < pairs.length; i++) {
     const pair: ChainPair = pairs[i];
+    if (!selected.has(pair.chainName)) {
+      probeMembers.push(pair.chainName);
+      continue;
+    }
+    activePairs.push(pair);
     fallbackMembers.push(pair.chainName);
     if (pair.isNear) {
       nearMembers.push(pair.chainName);
@@ -911,15 +931,15 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
     }
   }
 
-  // 6. Airport bypass domains: ONLY servers of pairs actually emitted, and
+  // 6. Airport bypass domains: ONLY servers in the active groups, and
   //    only when the user has not disabled the bypass. Invalid hosts (single
   //    label, protected-domain suffixes) are dropped instead of emitting a
   //    real-IP DIRECT hole.
   const airportBypass: Array<string> = [];
   if (chainConfig.bypassAirportDomains !== false) {
     const bypassSeen: Set<string> = new Set<string>();
-    for (let i = 0; i < pairs.length; i++) {
-      const server: string = pairs[i].transitServer;
+    for (let i = 0; i < activePairs.length; i++) {
+      const server: string = activePairs[i].transitServer;
       if (bypassSeen.has(server) || !isValidBypassHost(server)) {
         continue;
       }
@@ -979,8 +999,18 @@ export function buildChainedPool(candidates: Array<ProxyNode>, chainConfig: Chai
     extraGroupsYaml.push('  proxies: [' + q(GROUP_FALLBACK) + ']');
   }
 
+  if (!fixed && activePairs.length > 0) {
+    // Always reserve the catalogue name, even when all eligible chains fit.
+    // A user-supplied group must not stand in for a missing catalogue.
+    extraGroupsYaml.push('- name: ' + q(GROUP_PROBE_ONLY));
+    extraGroupsYaml.push('  type: select');
+    extraGroupsYaml.push('  disable-udp: true');
+    extraGroupsYaml.push('  proxies: [' +
+      (probeMembers.length > 0 ? quotedMembers(probeMembers) : q('REJECT')) + ']');
+  }
+
   const output: ChainBuildOutput = {
-    pairs: pairs,
+    pairs: activePairs,
     fallbackMembers: fallbackMembers,
     extraProxiesYaml: extraProxiesYaml,
     extraGroupsYaml: extraGroupsYaml,

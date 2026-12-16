@@ -345,7 +345,11 @@ async function test(name, body) {
     assert.equal(yaml.split('\n').filter((line) => line === '  - name: "Transit A"').length, 1);
     assert.ok(yaml.includes('  - DOMAIN,transit.example.com,DIRECT'));
     assert.ok(yaml.includes('  - name: "ChatGPT · 自动选择"'));
-    assert.ok(yaml.includes('      - "Node C"'));
+    const auto = groupBlock(yaml, AUTO_GROUP);
+    assert.ok(auto.some(line => line.trim() === 'type: select'));
+    assert.deepEqual(proxyMemberLines(auto), ['      - "ChatGPT · 链式出口"']);
+    assert.ok(!yaml.includes('    type: url-test'));
+    assert.ok(!yaml.includes('      - "Node C"'));
 
     const staleYaml = ConfigBuilder.buildMihomoConfig(makeChainInput('Node C'));
     assert.ok(staleYaml.includes('    proxies: ["自动容灾优选", "邻近优选池", "远端备用池"]'));

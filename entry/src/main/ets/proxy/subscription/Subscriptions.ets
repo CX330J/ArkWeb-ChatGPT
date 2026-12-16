@@ -33,7 +33,8 @@ import {
   GROUP_FALLBACK,
   GROUP_NEAR,
   GROUP_PRIMARY,
-  GROUP_REMOTE
+  GROUP_REMOTE,
+  GROUP_PROBE_ONLY
 } from '../chain/ChainBuilder';
 import { AUTO_GROUP, q, STANDARD_EXIT_GROUP } from '../config/ConfigBuilder';
 import { appLogger } from '../../core/logging/SafeLogger';
@@ -473,7 +474,7 @@ function isStringArray(values: Array<Object>): boolean {
 /** Generated group names that subscription groups must never shadow. */
 const RESERVED_GROUP_NAMES: Array<string> = [
   STANDARD_EXIT_GROUP, GROUP_PRIMARY, AUTO_GROUP,
-  GROUP_FALLBACK, GROUP_NEAR, GROUP_REMOTE
+  GROUP_FALLBACK, GROUP_NEAR, GROUP_REMOTE, GROUP_PROBE_ONLY
 ];
 
 /** Placeholder airport tags replaced by the owning subscription's name. */
