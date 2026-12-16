@@ -23,7 +23,7 @@ const bus = { post(key, data) { if (key === 'affffa') hostPage.onDownloadEvent({
 vm.runInNewContext(ts.transpileModule(script, { compilerOptions: {
   module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021
 } }).outputText, {exports: api, webview: {WebDownloadDelegate: Delegate}, EmitterUtil: bus,
-  ProgressThrottle: class { reset() {} }, promptAction: {showToast() {}}, console,
+  ProgressThrottle: class { reset() {} }, systemToastOptions: message => ({message}), promptAction: {showToast() {}}, console,
   getContext: () => ({cacheDir:'/cache'}), fileIo: {accessSync: () => false, unlink: async () => {}}});
 const hostPage = new api.Host();
 hostPage.downloadWebLoading = {open() {events.push('open');}, close() {events.push('close');}};

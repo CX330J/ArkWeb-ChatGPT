@@ -1,3 +1,4 @@
+import { systemToastOptions } from '../shell/SystemToast';
 import { PillFadeCard } from './PillFadeCard';
 import { ListenerPortCard } from './ListenerPortCard';
 import { DropdownLabel } from '../proxy/ProxyUiWidgets';
@@ -171,7 +172,7 @@ export struct CapsuleBackupPanel {
   private toast(message: string): void {
     if (!this.disposed) {
       try {
-        this.getUIContext().getPromptAction().showToast({ message: message });
+        this.getUIContext().getPromptAction().showToast(systemToastOptions(message));
       } catch (err) {
         CoreServices.logger.warn('CapsuleBackup', 'toast failed');
       }

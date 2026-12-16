@@ -1,3 +1,4 @@
+import { systemToastOptions } from './SystemToast';
 import { PromptAction, UIContext } from '@kit.ArkUI';
 
 /** One native, app-scoped toast per transition, independent of Web host count. */
@@ -32,7 +33,7 @@ export class NetworkHandoffToast {
     try {
       const prompt: PromptAction = context.getPromptAction();
       // Leave position, shape, theme, animation and keyboard avoidance to ArkUI.
-      prompt.openToast({ message: '正在切换网络…', duration: 3000 }).then((id: number): void => {
+      prompt.openToast(systemToastOptions('正在切换网络…', 3000)).then((id: number): void => {
         if (ticket !== this.ticket || !this.visible || !this.switching) {
           if (this.toastId !== id || this.prompt !== prompt) { this.close(prompt, id); }
           return;

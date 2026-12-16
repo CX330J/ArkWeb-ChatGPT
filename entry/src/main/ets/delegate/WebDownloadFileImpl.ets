@@ -1,3 +1,4 @@
+import { systemToastOptions } from '../ui/shell/SystemToast';
 import { promptAction } from '@kit.ArkUI'
 import { webview } from '@kit.ArkWeb'
 import { BusinessError } from '@kit.BasicServicesKit'
@@ -49,7 +50,7 @@ export class WebDownloadFileHelper extends IAbstractDownloadHandler {
   /** Toast 兜底：showToast 可能抛异常，失败仅记录日志，不影响下载状态流转 */
   private static showToast(message: string): void {
     try {
-      promptAction.showToast({ message: message })
+      promptAction.showToast(systemToastOptions(message))
     } catch (err) {
       console.error(`WebDownloadFileHelper showToast 异常: ${JSON.stringify(err)}`)
     }

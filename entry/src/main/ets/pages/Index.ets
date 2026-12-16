@@ -1,3 +1,4 @@
+import { systemToastOptions } from '../ui/shell/SystemToast';
 import { StartupLoadingView } from '../ui/shell/StartupLoadingView';
 import { NetworkHandoffToast } from '../ui/shell/NetworkHandoffToast';
 import { ProxyMode, ScreeningPhase, ProxyRuntimeState as CapsuleProxyState } from '../contracts/ProxyContracts';
@@ -1363,7 +1364,7 @@ struct WebComponent {
 
   private showToast(message: string): void {
     try {
-      this.getUIContext().getPromptAction().showToast({ message: message });
+      this.getUIContext().getPromptAction().showToast(systemToastOptions(message));
     } catch (err) {
       console.error('showToast异常:', JSON.stringify(err));
     }

@@ -1,3 +1,4 @@
+import { systemToastOptions } from '../ui/shell/SystemToast';
 /**
  * AppCoordinator.ets — Phase 3 shell state & service coordinator.
  *
@@ -7211,7 +7212,7 @@ export class AppCoordinator {
       return;
     }
     try {
-      uiContext.getPromptAction().showToast({ message: message, duration: 2000 });
+      uiContext.getPromptAction().showToast(systemToastOptions(message, 2000));
     } catch (err) {
       // Toasts are best-effort; never let them break a state transition.
     }

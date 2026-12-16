@@ -6,7 +6,35 @@ const vm = require('node:vm');
 const ts = require(process.argv[2] || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
 const root = path.resolve(__dirname, '../entry/src/main/ets');
 const source = name => fs.readFileSync(path.join(root, name + '.ets'), 'utf8');
-const ctx = { exports: {} };
+let capability = 'supported';
+class ImmersiveMaterial {
+  constructor(config) {
+    if (capability === 'constructor-error') throw Error('platform unavailable');
+    assert.deepEqual(Object.keys(config), ['style']);
+    this.style = config.style;
+  }
+}
+const uiMaterial = { ImmersiveMaterial, ImmersiveStyle: { THICK: 3 },
+  isImmersiveMaterialSupported() {
+    if (capability === 'error') throw Error('missing system service');
+    return capability !== 'unsupported';
+  }
+};
+const system = { exports: {}, require(name) { assert.equal(name, '@kit.ArkUI'); return {uiMaterial}; } };
+vm.runInNewContext(ts.transpileModule(source('ui/shell/SystemToast'), {
+  compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+}).outputText, system);
+const optionsFor = system.exports.systemToastOptions;
+for (capability of ['unsupported', 'error', 'constructor-error']) {
+  const ordinary = optionsFor('test');
+  assert.deepEqual(Object.keys(ordinary), ['message']);
+  assert.equal(ordinary.message, 'test');
+  assert.deepEqual(Object.keys(optionsFor('test', 2000)).sort(), ['duration', 'message']);
+}
+capability = 'supported';
+assert.equal(optionsFor('test', 2000).duration, 2000);
+assert.equal(optionsFor('test').systemMaterial.style, uiMaterial.ImmersiveStyle.THICK);
+const ctx = { exports: {}, require(name) { assert.equal(name, './SystemToast'); return system.exports; } };
 const script = ts.transpileModule(source('ui/shell/NetworkHandoffToast'), {
   compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
 }).outputText;
@@ -26,10 +54,15 @@ assert.match(surfaces.join('\n'), /网络暂停 · 重试/);
 if (fs.existsSync(path.join(root, 'web/GeminiWebHost.ets'))) {
   assert.match(source('web/GeminiWebHost'), /else if \(!this\.proxyGateReady && !this\.benchMode && !this\.retainedNetworkDocument\)/);
 }
+for (const sourceFile of ['ui/shell/NetworkHandoffToast', 'ui/hub/CapsuleBackupPanel', 'app/AppCoordinator', 'pages/Index', 'delegate/WebDownloadFileImpl']) {
+  assert.match(source(sourceFile), /\.(?:openToast|showToast)\(systemToastOptions\(/);
+}
 const opened = [], closed = [];
 const prompt = {
   openToast(options) {
-    assert.deepEqual(Object.keys(options).sort(), ['duration', 'message']);
+    assert.deepEqual(Object.keys(options).sort(), ['duration', 'message', 'systemMaterial']);
+    assert.ok(options.systemMaterial instanceof ImmersiveMaterial);
+    assert.equal(options.systemMaterial.style, uiMaterial.ImmersiveStyle.THICK);
     assert.equal(options.message, '正在切换网络…');
     assert.equal(options.duration, 3000);
     return new Promise((resolve, reject) => opened.push({ resolve, reject }));
@@ -64,5 +97,5 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   ready(); notice.update({ getPromptAction() { throw Error('context lost'); } }, false, true, false);
   ready(); pending(); opened[6].resolve(7); await flush(); notice.dispose();
   assert.equal(closed.at(-1), 7);
-  console.log('PASS native handoff toast lifecycle, late completion, background, recovery and retained layout');
+  console.log('PASS official immersive toast, plain fallback, handoff lifecycle, late completion, background, recovery and retained layout');
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });
