@@ -14,6 +14,7 @@ export class WebEgressGate {
   private static initializing: Promise<void> | null = null;
   private static lastOpenedPort: number = -1;
   private static waiting: boolean = false;
+  private static cutDirect: boolean = false;
   private static epoch: number = 0;
   private static routeKey: string = '';
   private static pausedKey: string = '';
@@ -115,6 +116,7 @@ export class WebEgressGate {
     }
     WebEgressGate.routeKey = '';
     WebEgressGate.pausedKey = '';
+    WebEgressGate.cutDirect = false;
     WebEgressGate.waiting = false;
     if (WebEgressGate.port > 0) {
       mihomoNative.webEgressBlock();
@@ -126,8 +128,11 @@ export class WebEgressGate {
   }
 
   static beginHandoff(): void {
+    // Repeated bearer events must not invalidate the pending ingress queue.
+    if (WebEgressGate.waiting) { return; }
     WebEgressGate.epoch++;
     WebEgressGate.pausedKey = WebEgressGate.routeKey;
+    WebEgressGate.cutDirect = WebEgressGate.lastOpenedPort === 0;
     WebEgressGate.waiting = WebEgressGate.ingressApplied;
     WebEgressGate.lastOpenedPort = -1;
     if (WebEgressGate.port > 0) {
@@ -153,10 +158,16 @@ export class WebEgressGate {
       WebEgressGate.block();
       return false;
     }
-    if (WebEgressGate.waiting && (key.length === 0 || key !== WebEgressGate.pausedKey || !proxyRequired)) {
+    // A DIRECT cut already shut down every old socket. Only new, unsent
+    // requests are waiting. A paused proxy, in contrast, can retain live
+    // tunnels and may resume them only for the identical verified route.
+    const canResume: boolean = proxyRequired && key.length > 0 &&
+      (WebEgressGate.cutDirect || key === WebEgressGate.pausedKey);
+    if (WebEgressGate.waiting && !canResume) {
       mihomoNative.webEgressBlock();
     }
     WebEgressGate.pausedKey = '';
+    WebEgressGate.cutDirect = false;
     WebEgressGate.routeKey = proxyRequired ? key : '';
     const opened: boolean = mihomoNative.webEgressRoute(port, directNetworkId);
     WebEgressGate.waiting = false;
