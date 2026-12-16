@@ -784,6 +784,7 @@ function hasAsciiToken(text: string, token: string): boolean {
 /** A foreground, manually requested measurement pass. No selection or routing mutations. */
 export interface ManualProbeScan {
   targets: Array<string>;
+  stopReason: () => string;
   current: () => boolean;
   measure: (name: string) => Promise<number>;
   finish: () => void;
@@ -2409,6 +2410,9 @@ export class ProxyManagerImpl implements IProxyManager {
   private autoSilentScreenMinAlive: number = MIN_ALIVE_AUTO_SCREEN_THRESHOLD;
   /** Single-flight guard: one silent screening pass at a time. */
   private silentScreenRunning: boolean = false;
+  // A full manual scan reads the live and passive catalogues together. Do
+  // not rotate its probe kernel. Never use this flag to delay a network cut.
+  private manualProbePasses: number = 0;
   /** Last automatic silent screening pass start (anti-storm anchor). */
   private lastSilentScreenAt: number = 0;
   /** Candidates already probed in the CURRENT screening cycle. */
@@ -4445,7 +4449,8 @@ export class ProxyManagerImpl implements IProxyManager {
   async runDirectPrewarmBatch(
     targetAlive: number = this.autoSilentScreenMinAlive, owns?: () => boolean): Promise<number> {
     const revision: number = this.silentPolicyRevision;
-    const current = (): boolean => revision === this.silentPolicyRevision && this.autoSilentScreenEnabled &&
+    const current = (): boolean => this.manualProbePasses === 0 &&
+      revision === this.silentPolicyRevision && this.autoSilentScreenEnabled &&
       this.appForeground && !this.snapshot.networkTransitionPending && !this.poolTasksStopped &&
       this.state === ProxyRuntimeState.IDLE && (owns === undefined || owns());
     if (!current() || this.isKernelLifecycleBusy() || this.isNetworkOffline()) {
@@ -4496,7 +4501,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private async rotateStandbyCandidates(target: number): Promise<boolean> {
     const now: number = Date.now();
     const chain: ChainAdvancedConfig | undefined = this.settings?.getCached().chainAdvanced;
-    if (!chain || chain.transitMode === TransitSelectionMode.SINGLE_NODE ||
+    if (this.manualProbePasses > 0 || !chain || chain.transitMode === TransitSelectionMode.SINGLE_NODE ||
       !this.autoSilentScreenEnabled || !this.appForeground || this.poolTasksStopped ||
       this.state !== ProxyRuntimeState.IDLE || !this.standbyProbeActive ||
       this.standbyProbeMode !== ProxyMode.CHAINED || this.isKernelLifecycleBusy() ||
@@ -4581,7 +4586,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (!canProbeInCurrentState(this.state, this.standbyProbeActive)) {
       return 0;
     }
-    if (this.isKernelLifecycleBusy()) {
+    if (this.manualProbePasses > 0 || this.isKernelLifecycleBusy()) {
       return 0;
     }
     if (shouldSkipSilentScreenForOffline(this.isNetworkOffline(),
@@ -4932,6 +4937,24 @@ export class ProxyManagerImpl implements IProxyManager {
    * network handoff or manual selection invalidates every outstanding result. */
   async prepareManualProbeScan(cancelled: () => boolean,
     pending?: Set<() => void>): Promise<ManualProbeScan> {
+    this.manualProbePasses++;
+    let prepared: boolean = false;
+    try {
+      const plan: ManualProbeScan = await this.createManualProbeScan(cancelled, pending);
+      prepared = true;
+      return plan;
+    } finally {
+      // After a successful handoff, only the plan's idempotent finish releases it.
+      if (!prepared) { this.manualProbePasses--; }
+    }
+  }
+
+  private async createManualProbeScan(cancelled: () => boolean,
+    pending?: Set<() => void>): Promise<ManualProbeScan> {
+    const networkEpoch: number = this.networkHandoffEpoch;
+    const networkId: number = NetworkWatcher.currentNetId();
+    const standby: number = this.standbyProbeGeneration;
+    const kernel: number = this.lifecycleGeneration;
     const nodes: Array<ProxyNode> = this.getLoadedNodes();
     const context: string = this.poolProbeContext();
     const tap: number = this.manualSelectionRevision;
@@ -4946,6 +4969,23 @@ export class ProxyManagerImpl implements IProxyManager {
       tap === this.manualSelectionRevision && selection === this.selectionRevision &&
       subscription === this.snapshot.activeSubscriptionId &&
       (nodes.length === 0 || nodes === this.getLoadedNodes()) && context === this.poolProbeContext();
+    const stopReason = (): string => {
+      if (cancelled() || !open) { return '测速已停止'; }
+      if (!this.appForeground) { return '应用已切到后台'; }
+      if (networkEpoch !== this.networkHandoffEpoch || networkId !== NetworkWatcher.currentNetId() ||
+        this.snapshot.networkTransitionPending) { return '网络已切换'; }
+      if (tap !== this.manualSelectionRevision) { return '已手动选择节点'; }
+      if (subscription !== this.snapshot.activeSubscriptionId ||
+        (nodes.length > 0 && nodes !== this.getLoadedNodes())) { return '订阅节点已更新'; }
+      if (kernel !== this.lifecycleGeneration || standby !== this.standbyProbeGeneration ||
+        this.poolTasksStopped || !canProbeInCurrentState(this.state, this.standbyProbeActive)) {
+        return '测速服务已切换';
+      }
+      if (selection !== this.selectionRevision || this.routeWriting || this.autoSelecting) {
+        return '代理出口已调整';
+      }
+      return '测速配置已更新';
+    };
     const targets: Array<string> = current() ? await this.getProbeTargets(true, pending, current) : [];
     const eligible: Set<string> = new Set<string>(targets);
     const indexes: NodeLookupIndexes = buildNodeLookupIndexes(nodes);
@@ -4969,11 +5009,12 @@ export class ProxyManagerImpl implements IProxyManager {
     const finish = (): void => {
       if (!open) { return; }
       open = false;
+      this.manualProbePasses--;
       if (recorded > 0 && context === this.poolProbeContext() && !this.poolTasksStopped) {
         this.persistStickyState(true);
       }
     };
-    return { targets: targets, current: current, measure: measure, finish: finish };
+    return { targets: targets, current: current, stopReason: stopReason, measure: measure, finish: finish };
   }
 
   /**
@@ -5033,7 +5074,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.CHAINED) {
       return empty;
     }
-    if (this.replenishingPool || this.busy || this.autoSelecting ||
+    if (this.manualProbePasses > 0 || this.replenishingPool || this.busy || this.autoSelecting ||
       this.timedRefreshRunning) {
       return empty;
     }
@@ -8330,8 +8371,11 @@ export class ProxyManagerImpl implements IProxyManager {
       let proactiveSwitched: boolean = false;
       const healthy: boolean = decision.action === STICKY_ACTION_KEEP ||
         decision.action === STICKY_ACTION_RECOVERED;
-      if (healthy && !decision.switched) {
-        proactiveSwitched = await this.patrolLatency(liveLeaf, probeFn, unchanged);
+      // Keep the active route health check and emergency failover above.
+      // Delay only speculative comparisons while a user sweep owns the pool.
+      if (healthy && !decision.switched && this.manualProbePasses === 0) {
+        proactiveSwitched = await this.patrolLatency(liveLeaf, probeFn,
+          (): boolean => this.manualProbePasses === 0 && unchanged());
         if (!current() || (!proactiveSwitched && !unchanged())) { return; }
       }
       if (healthy && !decision.switched && !proactiveSwitched) {
@@ -9067,6 +9111,7 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private async maintainValidatedPool(generation: number): Promise<void> {
+    if (this.manualProbePasses > 0) { return; }
     const now: number = Date.now();
     const gap: number = Math.max(this.appForeground ? 60000 : 90000,
       this.autoProbeIntervalSec * 1000);

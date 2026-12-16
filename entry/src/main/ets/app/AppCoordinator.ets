@@ -4102,6 +4102,7 @@ export class AppCoordinator {
    * confirmed alive.
    */
   private shouldStartDirectPrewarm(): boolean {
+    if (this.batchTesting) { return false; }
     const chain: ChainAdvancedConfig | undefined = this.settings?.getCached().chainAdvanced;
     const fixed: boolean = !!chain?.enabled && chain.transitMode === TransitSelectionMode.SINGLE_NODE;
     return shouldAutoPrewarmDirectStandby(
@@ -4119,6 +4120,7 @@ export class AppCoordinator {
    * enable / mode change after scheduling simply makes it a no-op.
    */
   private scheduleDirectPrewarm(delayMs: number): void {
+    if (this.batchTesting) { return; }
     if (this.disposed || !this.initialized || !this.pageVisible || this.screeningActive) {
       return;
     }
@@ -4266,6 +4268,7 @@ export class AppCoordinator {
       return;
     }
     this.batchTesting = true;
+    this.cancelDirectPrewarm();
     this.batchStopRequested = false;
     this.batchTestStatusText = '正在准备测速…';
     // Only this pass owns these catalogue and delay GETs. The standby boot
@@ -4302,7 +4305,7 @@ export class AppCoordinator {
       let lastUpdate: number = 0;
       const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
       try {
-        if (!plan.current()) { this.batchTestStatusText = '测速已停止'; return; }
+        if (!plan.current()) { this.batchTestStatusText = plan.stopReason(); return; }
         if (names.length === 0) {
           this.batchTestStatusText = '暂无可测速节点';
           this.toast(this.batchTestStatusText);
@@ -4331,7 +4334,8 @@ export class AppCoordinator {
             }
           });
         if (!plan.current()) {
-          this.batchTestStatusText = this.batchStopRequested ? '测速已停止' : '网络或节点已变化，测速已结束';
+          this.batchTestStatusText = stopped() ? '测速已停止' :
+            plan.stopReason() + '，已测 ' + finished.toString() + '/' + names.length.toString();
           if (!this.disposed) { this.toast(this.batchTestStatusText); }
           return;
         }
@@ -4359,6 +4363,9 @@ export class AppCoordinator {
       if (!this.disposed) {
         this.refreshProxyData();
         this.publish();
+        if (this.pageVisible && this.shouldStartDirectPrewarm()) {
+          this.scheduleDirectPrewarm(DIRECT_PREWARM_BATCH_GAP_MS);
+        }
       }
     }
   }

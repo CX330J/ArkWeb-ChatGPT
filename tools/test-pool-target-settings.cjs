@@ -285,6 +285,44 @@ async function test(name, body) {
     m.probeDelay = async name => { f.probes.push(name); return name === initial[2] ? 0 : 100; };
     return f;
   }
+  await test('manual sweep owns the standby catalogue until finish, then refill resumes', async () => {
+    const f = makeStandby(), {m} = f;
+    const before = harness.exports.egressState();
+    assert.equal(await m.runDirectPrewarmBatch(3), 3);
+    assert.equal(m.getLiveAliveNodeCount(), 2);
+    const plan = await m.prepareManualProbeScan(() => false);
+    assert.ok(plan.current());
+    const draining = await m.runDirectPrewarmBatch(3);
+    console.log('MEASURE overlap boots='+f.boots+' stops='+f.stops+' valid='+plan.current());
+    assert.equal(draining, 0);
+    assert.deepEqual([f.stops,f.boots],[0,0]);
+    assert.equal(await m.rotateStandbyCandidates(3), false);
+    assert.ok(plan.current());
+    assert.equal(await plan.measure(plan.targets[0]), 100);
+    plan.finish();plan.finish();
+    assert.equal(plan.current(), false);
+    assert.equal(await m.runDirectPrewarmBatch(3), 1);
+    assert.deepEqual([f.stops,f.boots],[1,1]);
+    assert.equal(m.getLiveAliveNodeCount(), 3);
+    assert.deepEqual(harness.exports.egressState(),before);
+  });
+  await test('an interrupted or failed manual catalogue read never strands automatic refill', async () => {
+    for (const fail of [false,true]) {
+      const f=makeStandby(), {m}=f;
+      assert.equal(await m.runDirectPrewarmBatch(3),3);
+      const saved=m.getProbeTargets.bind(m);
+      let complete;
+      m.getProbeTargets=()=>new Promise((ok,bad)=>{complete=()=>fail?bad(Error('test read')):ok([]);});
+      const scan=m.prepareManualProbeScan(()=>false);
+      assert.equal(await m.runDirectPrewarmBatch(3),0);
+      assert.equal(f.boots,0);complete();
+      if(fail)await assert.rejects(scan,/test read/);
+      else {const plan=await scan;plan.finish();}
+      m.getProbeTargets=saved;
+      assert.equal(await m.runDirectPrewarmBatch(3),1);
+      assert.equal(f.boots,1);
+    }
+  });
   await test('chained standby replaces only failed slots and verifies a fresh full route without changing egress', async () => {
     const f = makeStandby(), {m} = f;
     const before = harness.exports.egressState();

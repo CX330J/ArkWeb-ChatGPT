@@ -35,7 +35,7 @@ const methods = ['batchPingVisibleNodes','flushPingBatch','ensureProbeAdmission'
 const transpiled=ts.transpileModule('class BatchUI {\n'+methods.join('\n')+'\n}', {
   compilerOptions:{target:ts.ScriptTarget.ES2021,module:ts.ModuleKind.CommonJS}
 }).outputText;
-const UI=Function('env','const {ProxyRuntimeState,BATCH_PING_CONCURRENCY, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE,ProxyRuntimeState:{IDLE:'idle',RUNNING:'running',ERROR:'error'}});
+const UI=Function('env','const {ProxyRuntimeState,DIRECT_PREWARM_BATCH_GAP_MS,BATCH_PING_CONCURRENCY, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE,ProxyRuntimeState:{IDLE:'idle',RUNNING:'running',ERROR:'error'}});
 const node=(name,i)=>({name,airport:'fixture',type:'ss',port:8000+i,server:'stub-'+i+'.reserved.test',
   regionCode:name.slice(0,2),regionLabel:'',lines:[],alive:false,delayMs:-1});
 const list=Array.from({length:220},(_,i)=>node((i<100?'US':i<140?'JP':i<180?'SG':'HK')+' '+String(i).padStart(3,'0'),i));
@@ -59,6 +59,8 @@ const fixture=async(chained=false)=>{
   const ui=Object.assign(new UI(),{
     proxyManager:m,nodes,disposed:false,batchTesting:false,autoSelecting:false,subs:null,
     ensureProbeAdmission:async()=>true,
+    cancelDirectPrewarm:()=>{events.preempted=(events.preempted||0)+1;},
+    scheduleDirectPrewarm:ms=>{events.resumed=ms;},shouldStartDirectPrewarm:()=>false,
     toast:msg=>events.notices.push(msg),publish:()=>events.updates++,
     refreshProxyData:()=>events.flushed++,
     replenishChainedPoolAfterBatchPass:async()=>{events.settles++;return false;}
@@ -89,11 +91,12 @@ const fixture=async(chained=false)=>{
   assert.equal((await m.getProbeTargets())[0],fast,'a late measured route can participate in the next race');
   assert.equal(ui.batchTesting,false);
   assert.equal(events.settles,1);
+  assert.equal(events.preempted,1);
   assert.ok(events.updates<20,'rapid replies must not publish per node');
   assert.equal(events.notices.at(-1),helpers.formatBatchPingSummary(220,220));
   console.log('PASS full manual scan: 220/220, nearby first, peak='+peak+', index builds='+events.indexes.size+
     ', publishes='+events.updates+', fastest=12ms (synthetic)');
-  for(const invalidation of ['network','manual','subscription','stop','background','dispose']){
+  for(const invalidation of ['network','manual','subscription','stop','background','dispose','kernel','route']){
     const f=await fixture();let release;
     const waiting=new Promise(resolve=>{release=resolve;});
     f.m.probeDelay=async(name)=>{ f.events.calls.push(name);await waiting;return 30; };
@@ -101,6 +104,8 @@ const fixture=async(chained=false)=>{
     for(let i=0;i<25&&f.events.calls.length<4;i++)await Promise.resolve();
     assert.equal(f.events.calls.length,4,invalidation);
     if(invalidation==='network')f.m.networkHandoffEpoch++;
+    if(invalidation==='kernel')f.m.standbyProbeGeneration++;
+    if(invalidation==='route')f.m.selectionRevision++;
     if(invalidation==='manual')f.m.manualSelectionRevision++;
     if(invalidation==='subscription')f.replace();
     if(invalidation==='stop')await f.ui.batchPingVisibleNodes();
@@ -111,6 +116,10 @@ const fixture=async(chained=false)=>{
     assert.equal(f.events.writes.length,0,invalidation);
     assert.equal(f.events.settles,0,invalidation);
     assert.equal(f.ui.batchTesting,false);
+    assert.equal(f.m.manualProbePasses,0);
+    const reasons={network:'网络已切换',manual:'已手动选择节点',subscription:'订阅节点已更新',
+      background:'应用已切到后台',kernel:'测速服务已切换',route:'代理出口已调整'};
+    if(reasons[invalidation])assert.equal(f.ui.batchTestStatusText,reasons[invalidation]+'，已测 0/220');
   }
   // A dismissible system toast must not be the only record of a failed
   // admission. Inspect the last published snapshot while the tab stays open.
@@ -197,6 +206,14 @@ const fixture=async(chained=false)=>{
   }
   assert.match(source,/this\.pageVisible = false;\s*this\.cancelBatchScan\?\.\(\);/);
   assert.match(source,/this\.disposed = true;\s*this\.cancelBatchScan\?\.\(\);/);
+  for(const needed of [true,false]){
+    const f=await fixture();f.ui.pageVisible=true;f.ui.shouldStartDirectPrewarm=()=>needed;
+    f.m.getProbeTargets=async()=>['JP 100'];f.m.probeDelay=async()=>121;
+    await f.ui.batchPingVisibleNodes();
+    assert.equal(f.events.preempted,1);
+    assert.equal(f.events.resumed,needed?helpers.DIRECT_PREWARM_BATCH_GAP_MS:undefined);
+    assert.equal(f.m.manualProbePasses,0);
+  }
   const partial=await fixture();
   partial.m.getProbeTargets=async()=>['HK 180','SG 179','JP 100'];
   partial.m.probeDelay=async(n,url)=>{
@@ -221,5 +238,5 @@ const fixture=async(chained=false)=>{
   empty.ui.ensureProbeAdmission=()=>{throw Error('empty source must not start the kernel');};
   await empty.ui.batchPingVisibleNodes();
   assert.deepEqual(empty.events.notices,['请先添加订阅']);
-  console.log('PASS cancellation, six stale-result guards, offline separation, fallback, landing-only and empty state');
+  console.log('PASS cancellation, eight stale-result guards, offline separation, fallback, landing-only and empty state');
 })().catch(err=>{console.error(err.stack);process.exitCode=1;}).finally(()=>NetworkWatcher.stop());
