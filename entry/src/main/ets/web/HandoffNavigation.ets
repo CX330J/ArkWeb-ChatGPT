@@ -91,7 +91,8 @@ export class HandoffNavigation {
   private presented: boolean = false;
   private serial: number = 0;
   private refs: WeakMap<Object, number> = new WeakMap<Object, number>();
-  private method: string = 'GET';
+  private method: string = '';
+  private failed: boolean = false;
   hasContent: boolean = false;
 
   /** Safe monotonic revision bump; wraps overflow back to 1. */
@@ -160,47 +161,72 @@ export class HandoffNavigation {
     return clean.substring(0, prefixLength) + canonicalHost + pathAndQuery;
   }
 
-  request(url: string, epoch: number, request?: WebResourceRequest): void {
+  private readMethod(request: WebResourceRequest): string {
+    try {
+      const value: string = request.getRequestMethod();
+      return typeof value === 'string' ? value.trim().toUpperCase() : '';
+    } catch (err) {
+      return '';
+    }
+  }
+
+  // A host loadUrl is a known GET. An unobserved redirect or pageBegin has
+  // no method information and must never silently turn a form into a GET.
+  request(url: string, epoch: number, request?: WebResourceRequest, hostGet: boolean = false): boolean {
     const normalized: string = this.documentUrl(url);
     if (normalized.length === 0 || !isValidHandoffEpoch(epoch)) {
-      return;
+      return false;
     }
     if (request !== undefined) {
       if (request === null || typeof request !== 'object') {
-        return;
+        return false;
       }
-      try {
-        const seen: number | undefined = this.refs.get(request);
-        if (seen !== undefined && seen !== this.serial) {
-          return;
-        }
-      } catch (err) {
-        return;
+      const seen: number | undefined = this.refs.get(request);
+      if (seen !== undefined && (seen !== this.serial || this.failed)) {
+        return false;
       }
     }
-    if (!this.matches(url) || this.epoch !== epoch || this.presented) {
+    const same: boolean = this.matches(url) && this.epoch === epoch;
+    if (same && this.failed && request === undefined) {
+      return false;
+    }
+    if (!same || this.presented || this.failed) {
       this.bumpSerial();
-      this.pendingBegin = this.previous.length > 0 && this.previous === normalized;
+      this.pendingBegin = this.previous === normalized || (same && this.failed);
+      if (!same && this.target.length > 0) { this.previous = this.documentUrl(this.target); }
       this.presented = false;
-      this.method = 'GET';
+      this.failed = false;
+      this.method = hostGet ? 'GET' : '';
     }
     this.target = url;
     this.epoch = epoch;
     if (request !== undefined) {
-      try {
-        this.refs.set(request, this.serial);
-        const rawMethod: string = request.getRequestMethod();
-        this.method = typeof rawMethod === 'string' ? rawMethod.trim().toUpperCase() : '';
-      } catch (err) {
-        this.method = '';
-      }
+      this.refs.set(request, this.serial);
+      this.method = this.readMethod(request);
     }
+    return true;
   }
 
   requestedUrl(): string { return this.target; }
   revision(): number { return this.serial; }
-  canReplay(): boolean {
-    return this.method === 'GET' && this.documentUrl(this.target).length > 0;
+  hasFailed(): boolean { return this.failed; }
+  wasPrevious(url: string): boolean {
+    return this.previous.length > 0 && this.previous === this.documentUrl(url);
+  }
+
+  canReplay(request?: WebResourceRequest): boolean {
+    return !this.failed && this.method === 'GET' && this.documentUrl(this.target).length > 0 &&
+      (request === undefined || this.readMethod(request) === 'GET');
+  }
+
+  // Freeze this revision before scheduling any recovery. ArkWeb may emit
+  // both pageEnd and FCP for an error document. Neither may acknowledge it.
+  // Keep prior content intact if an in-page navigation failed over a live chat.
+  fail(url: string, epoch: number, request: WebResourceRequest): boolean {
+    if (!this.acceptsError(url, epoch, request)) { return false; }
+    this.refs.set(request, this.serial);
+    this.failed = true;
+    return true;
   }
 
   matches(url: string): boolean {
@@ -211,23 +237,22 @@ export class HandoffNavigation {
     return target.length > 0 && this.documentUrl(url) === target;
   }
 
-  begin(url: string, epoch: number): void {
-    if (!isValidHandoffEpoch(epoch) || typeof url !== 'string') {
-      return;
+  begin(url: string, epoch: number): boolean {
+    if (this.failed || !isValidHandoffEpoch(epoch) || !this.matches(url) || this.epoch !== epoch) {
+      return false;
     }
-    if (this.matches(url) && this.epoch === epoch) {
-      this.pendingBegin = false;
-    }
+    this.pendingBegin = false;
+    return true;
   }
 
-  present(url: string): void {
-    if (typeof url !== 'string') {
-      return;
+  present(url: string, epoch: number = this.epoch): boolean {
+    if (this.failed || this.pendingBegin || !isValidHandoffEpoch(epoch) ||
+      this.epoch !== epoch || !this.matches(url)) {
+      return false;
     }
-    if (this.matches(url) && !this.pendingBegin) {
-      this.hasContent = true;
-      this.presented = true;
-    }
+    this.hasContent = true;
+    this.presented = true;
+    return true;
   }
 
   acceptsError(url: string, epoch: number, request?: WebResourceRequest): boolean {
@@ -245,8 +270,11 @@ export class HandoffNavigation {
         return false;
       }
     }
-    return (serial === undefined || serial === this.serial) && !this.presented
-      && !this.pendingBegin && this.epoch === epoch && this.matches(url);
+    // A fresh request can fail before pageBegin. Only its exact intercepted
+    // object proves ownership during a same-URL retry. URL-only late errors
+    // and stale objects still cannot consume the new attempt.
+    return (serial === undefined || serial === this.serial) && !this.presented && !this.failed
+      && (!this.pendingBegin || serial === this.serial) && this.epoch === epoch && this.matches(url);
   }
 
   clear(): void {
@@ -260,7 +288,8 @@ export class HandoffNavigation {
     this.hasContent = false;
     this.presented = false;
     this.pendingBegin = false;
-    this.method = 'GET';
+    this.failed = false;
+    this.method = '';
   }
 }
 

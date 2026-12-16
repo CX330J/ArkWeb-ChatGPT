@@ -704,6 +704,8 @@ struct WebComponent {
   @State private showingPreview: boolean = false;
   @State private dispatchFailed: boolean = false;
   private retriedInitialGet: boolean = false;
+  private documentRetryTimerId: number = -1;
+  private deferredDocumentRetry: boolean = false;
   private lastRouteTick: number = 0;
   private failedTarget: string = '';
 
@@ -804,7 +806,7 @@ struct WebComponent {
    *  1. coordinator 的 Blankless 过渡 tick：账号/无痕/登出/清空/主题/指纹；
    *  2. 代理门禁 false→true / true→false 边沿：分配新 epoch / 取消预连接。
    */
-  private syncBlanklessBoundaries(): void {
+  private syncBlanklessBoundaries(changingProfile: boolean = false): void {
     if (this.ui.blanklessTransitionTick !== this.lastBlanklessTransitionTick) {
       this.lastBlanklessTransitionTick = this.ui.blanklessTransitionTick;
       this.invalidateBlankless('coordinator_transition', true);
@@ -814,8 +816,9 @@ struct WebComponent {
     const changed: boolean = tick > this.lastRouteTick;
     this.lastRouteTick = tick;
     if (gateReady === this.lastGateReady) {
-      if (changed && gateReady && !this.benchMode && this.webAttached && !this.pageDisposed &&
-        !this.handoffNav.hasContent && ((!this.firstPaintSeen && this.handoffNav.canReplay()) || this.failedTarget.length > 0)) {
+      if (!changingProfile && changed && gateReady && !this.benchMode && this.webAttached && !this.pageDisposed &&
+        !this.handoffNav.hasContent && (this.failedTarget.length > 0 ||
+          (!this.firstPaintSeen && !this.retriedInitialGet && this.handoffNav.canReplay()))) {
         this.retryUnpaintedDocument();
       }
       return;
@@ -826,8 +829,10 @@ struct WebComponent {
       this.gateOpenEpoch = beginPostGatePrewarmEpoch();
       this.perfMark('gateOpenEpoch', this.gateOpenEpoch.toString());
       // 初始文档可能已在门禁关闭时完成首屏：此时补排一次（仍然是 post-paint）。
-      this.schedulePostPaintPrewarm();
-      this.onProxyGateOpened();
+      if (!changingProfile) {
+        this.schedulePostPaintPrewarm();
+        this.onProxyGateOpened();
+      }
     } else {
       // 门禁关闭 = 网络 kill switch：取消预连接并取消在途 Blankless enable。
       this.clearPostGatePrewarmTimer();
@@ -876,8 +881,8 @@ struct WebComponent {
       return;
     }
     if (shouldReload && isHttpOrHttpsUrl(reloadUrl)) {
-      this.currentUrl = reloadUrl;
-      this.dispatchBlanklessLoad(reloadUrl);
+      this.failedTarget = reloadUrl;
+      this.retryUnpaintedDocument();
     }
   }
 
@@ -891,6 +896,7 @@ struct WebComponent {
     if (this.benchMode) {
       return;
     }
+    this.cancelDocumentRetry();
     const retain: boolean = shouldPreserveDocumentAcrossHandoff(this.handoffNav.hasContent,
       WebEgressGate.isProtected());
     if (this.retainedNetworkDocument !== retain) {
@@ -907,18 +913,20 @@ struct WebComponent {
       }
       return;
     }
-    // 破坏性分支（冷启动 / 入口未生效）：本页门禁关闭路径上没有任何 stop() /
-    // loadUrl('about:blank')，所以没有迟到的 about:blank 会顶掉替代加载。
-    // 若将来补上 kill switch，受保护时必须在 about:blank 之前 return。
-    // 冷启动被切断的导航由 onErrorReceive 记账（needsReloadOnGateOpen），门禁重开时补发。
-    if (this.initialNavigationStarted && !this.firstPaintSeen && this.handoffNav.canReplay()) {
+    // Only a known, safe GET may survive as a replay target. A failed
+    // revision itself is sealed and no longer counts as an in-flight GET.
+    if (this.failedTarget.length > 0) {
+      this.needsReloadOnGateOpen = true;
+      this.handoffReloadUrl = this.failedTarget;
+    } else if (this.initialNavigationStarted && !this.handoffNav.hasContent &&
+      this.handoffNav.canReplay() && this.isRetryableDocument(this.handoffNav.requestedUrl())) {
       this.needsReloadOnGateOpen = true;
       this.handoffReloadUrl = this.handoffNav.requestedUrl();
       this.handoffNav.clear();
       try { this.controller.stop(); } catch (err) { /* already stopped */ }
-    } else if (this.failedTarget.length > 0) {
-      this.needsReloadOnGateOpen = true;
-      this.handoffReloadUrl = this.failedTarget;
+    } else if (!this.handoffNav.hasContent && this.handoffNav.requestedUrl().length > 0) {
+      // Do not resume a form submission or a navigation with unknown method.
+      this.dispatchFailed = true;
     }
     console.info('handoff document not retained');
   }
@@ -952,24 +960,54 @@ struct WebComponent {
     }
   }
 
-  /**
-   * 登记一次主框架 http(s) 导航的归属（当前 epoch）。新的导航作废之前"被切断待补发"的记账，
-   * 也作废切换期间挂起的主页命令 —— 用户已经改走别的页面了。
-   */
-  private retryUnpaintedDocument(): void {
-    if (!this.ui.proxyGateReady || !WebEgressGate.isOpen() || !this.webAttached || this.pageDisposed) { return; }
-    const target: string = this.failedTarget || this.handoffNav.requestedUrl() || this.currentUrl;
-    if (!isHttpOrHttpsUrl(target)) { return; }
-    this.initialNavigationStarted = true;
-    this.currentUrl = target;
-    this.dispatchBlanklessLoad(target);
+  private isRetryableDocument(target: string): boolean {
+    // An auth callback can be a one-time exchange even if it arrived via GET.
+    return isChatGptOrigin(target) && /^https:\/\/(www\.)?chatgpt\.com(:443)?([/?#]|$)/i.test(target) &&
+      !/\/(auth|oauth|callback)([/?#]|$)|[?&](code|token|access_token|id_token)=/i.test(target);
   }
 
-  private noteHandoffNavigation(target: string, request?: WebResourceRequest): void {
+  private cancelDocumentRetry(): void {
+    if (this.documentRetryTimerId >= 0) {
+      clearTimeout(this.documentRetryTimerId);
+      this.documentRetryTimerId = -1;
+    }
+    this.deferredDocumentRetry = false;
+  }
+
+  // Route recovery and the short transient-failure timer compete for the
+  // same target. Consume it before loadUrl, including synchronous callbacks.
+  private retryUnpaintedDocument(manual: boolean = false): void {
+    if (this.pageDisposed || !this.webAttached || this.benchMode || this.handoffNav.hasContent) { return; }
+    if (manual && !this.dispatchFailed && this.failedTarget.length === 0) { return; }
+    const target: string = this.failedTarget || (manual && this.dispatchFailed ? url :
+      (this.handoffNav.canReplay() ? this.handoffNav.requestedUrl() : ''));
+    if (!this.isRetryableDocument(target)) { return; }
+    if (!this.pageVisible || !this.ui.proxyGateReady || !WebEgressGate.isOpen()) {
+      if (!manual) { this.deferredDocumentRetry = true; }
+      return;
+    }
+    this.cancelDocumentRetry();
+    this.initialNavigationStarted = true;
+    this.currentUrl = target;
+    this.dispatchBlanklessLoad(target, !manual);
+  }
+
+  private noteHandoffNavigation(target: string, request?: WebResourceRequest, hostGet: boolean = false): void {
+    if (!hostGet && this.handoffNav.hasFailed() && !this.handoffNav.hasContent &&
+      this.handoffNav.matches(target)) { return; }
+    const revision: number = this.handoffNav.revision();
+    if (!this.handoffNav.request(canonicalHandoffUrl(target), WebEgressGate.generation(), request, hostGet)) {
+      return;
+    }
+    if (!hostGet && this.handoffNav.revision() !== revision) {
+      this.cancelDocumentRetry();
+      this.failedTarget = '';
+      this.retriedInitialGet = false;
+      if (this.dispatchFailed) { this.dispatchFailed = false; }
+    }
     this.needsReloadOnGateOpen = false;
     this.handoffReloadUrl = '';
     this.pendingHandoffHome = false;
-    this.handoffNav.request(canonicalHandoffUrl(target), WebEgressGate.generation(), request);
   }
 
   /**
@@ -981,9 +1019,12 @@ struct WebComponent {
       this.retainedNetworkDocument = false;
     }
     this.resumeWebNetworkIfSuspended();
+    this.cancelDocumentRetry();
     this.handoffNav.clear();
+    this.failedTarget = '';
+    if (this.dispatchFailed) { this.dispatchFailed = false; }
     if (isHttpOrHttpsUrl(target)) {
-      this.noteHandoffNavigation(target);
+      this.noteHandoffNavigation(target, undefined, true);
     } else {
       this.needsReloadOnGateOpen = false;
       this.handoffReloadUrl = '';
@@ -1026,7 +1067,7 @@ struct WebComponent {
    * 且只在没有可见文档可丢时发生）。有可见文档时绝不补发。
    */
   private noteHandoffNavigationCut(failUrl: string): void {
-    if (this.handoffNav.hasContent || !this.handoffNav.matches(failUrl) || !isHttpOrHttpsUrl(failUrl)) {
+    if (this.handoffNav.hasContent || !this.handoffNav.matches(failUrl) || !this.isRetryableDocument(failUrl)) {
       return;
     }
     this.needsReloadOnGateOpen = true;
@@ -1086,7 +1127,7 @@ struct WebComponent {
    *      必须配对，true=相似帧插值 / false=完成快照采集）。
    * 非 ChatGPT / 本地页面 / 门禁关闭时退化为普通 loadUrl，行为不变。
    */
-  private dispatchBlanklessLoad(target: string): void {
+  private dispatchBlanklessLoad(target: string, recovering: boolean = false): void {
     if (target.length === 0 || this.pageDisposed || !this.webAttached) {
       return;
     }
@@ -1106,7 +1147,8 @@ struct WebComponent {
       prepared = this.blanklessSession.prepareBeforeLoad(input,
         (key: string): BlanklessInfoLike => queryBlanklessInfoSafe(this.controller, key));
     }
-    if (this.failedTarget.length > 0 && this.firstPaintSeen) {
+    this.retriedInitialGet = recovering;
+    if ((this.failedTarget.length > 0 || this.dispatchFailed) && this.firstPaintSeen) {
       this.firstPaintSeen = false;
     }
     if (this.dispatchFailed) {
@@ -1122,11 +1164,13 @@ struct WebComponent {
       this.controller.loadUrl(target);
     } catch (error) {
       this.handoffNav.clear();
-      this.initialNavigationStarted = false;
+      // Keep this as an attempted navigation. A late gate-open event must
+      // not fall back to a second, unchecked initial load of currentUrl.
       if (!this.dispatchFailed) {
         this.dispatchFailed = true;
       }
-      this.failedTarget = target;
+      this.failedTarget = this.isRetryableDocument(target) ? target : '';
+      this.refreshWebLoadState(false, true, '网页加载失败');
       console.error('loadUrl dispatch failed');
       return;
     }
@@ -1174,8 +1218,13 @@ struct WebComponent {
   private onUiChanged(): void {
     // Blankless / 门禁边界必须先于 webMountKey 早退处理：主题切换、
     // 门禁开合等快照变化并不一定改变 webMountKey。
-    this.syncBlanklessBoundaries();
     const key: string = this.ui.webMountKey;
+    // A single snapshot may reopen the route and replace the profile. Do
+    // not dispatch the outgoing profile's failed URL using the new session.
+    const changingProfile: boolean = this.lastWebMountKey.length > 0 && key !== this.lastWebMountKey;
+    const interrupted: boolean = !!this.failedTarget || this.dispatchFailed ||
+      this.needsReloadOnGateOpen || this.deferredDocumentRetry;
+    this.syncBlanklessBoundaries(changingProfile);
     if (key === this.lastWebMountKey) {
       return;
     }
@@ -1186,6 +1235,8 @@ struct WebComponent {
     }
     // 账号/指纹切换 = 新的 Web 会话：旧账号的保留文档与待执行的主页命令一律作废。
     this.handoffNav.clear();
+    if (this.documentRetryTimerId >= 0) { this.cancelDocumentRetry(); }
+    this.deferredDocumentRetry = false;
     this.failedTarget = '';
     if (this.dispatchFailed) {
       this.dispatchFailed = false;
@@ -1227,7 +1278,7 @@ struct WebComponent {
       // controller 未绑定：按需要导航处理
     }
     const liveBlank: boolean = liveUrl.length === 0 || liveUrl === 'about:blank';
-    if (!liveBlank && this.currentUrl === target) {
+    if (!interrupted && !liveBlank && this.currentUrl === target) {
       return;
     }
     this.currentUrl = target;
@@ -1344,9 +1395,13 @@ struct WebComponent {
         }
       } else if (command === WebNavCommand.RELOAD) {
         if (!this.ui.proxyGateReady && !this.benchMode) { return; }
+        if (this.handoffNav.hasFailed() && this.handoffNav.hasContent) {
+          this.showToast('请从原页面重新操作');
+          return;
+        }
         if (this.failedTarget.length > 0 || this.dispatchFailed) {
-          this.retriedInitialGet = false;
-          this.retryUnpaintedDocument();
+          this.retryUnpaintedDocument(true);
+          return;
         } else { this.controller.refresh(); }
       } else if (command === WebNavCommand.HOME) {
         if (!this.benchMode && WebEgressGate.isWaitingForRoute()) {
@@ -1589,6 +1644,7 @@ struct WebComponent {
 
   // 渲染进程退出后的重载：统一入口，保证"可见才加载 + 加载失败不抛到回调外"
   private reloadAfterRenderExit(): void {
+    if (this.dispatchFailed || this.handoffNav.hasFailed()) { return; }
     this.perfMark('renderReload');
     try {
       this.dispatchBlanklessLoad(this.currentUrl);
@@ -2126,25 +2182,47 @@ struct WebComponent {
     return false
   }
 
-  // 加载本地错误页（Agent B 提供 rawfile/web_error.html）
-  private loadErrorPage(failUrl: string, code: number): void {
-    try {
-      if (!failUrl || failUrl.indexOf('web_error.html') >= 0) {
-        return;
+  // Main-document errors can be followed by a normal-looking pageEnd/FCP.
+  // Freeze the failed revision synchronously, before scheduling a retry.
+  private handleDocumentFailure(failUrl: string, code: number, request: WebResourceRequest): void {
+    if (this.pageDisposed || this.benchMode) { return; }
+    if (!this.handoffErrorIsCurrent(failUrl, code, request)) {
+      if (!this.ui.proxyGateReady && this.handoffNav.canReplay(request)) {
+        this.noteHandoffNavigationCut(failUrl);
       }
-      const errorUrl: string = 'resource://rawfile/web_error.html?code=' + code + '&target=' + encodeURIComponent(failUrl);
-      // 错误页不是可保留的会话文档：加载前清空导航归属与待补发记账。
-      this.handoffNav.clear();
-      this.needsReloadOnGateOpen = false;
-      this.handoffReloadUrl = '';
-      this.failedTarget = failUrl;
-      if (!this.firstPaintSeen) {
-        this.firstPaintSeen = true;
-      }
-      this.controller.loadUrl(errorUrl);
-    } catch (error) {
-      console.error('加载错误页异常:', JSON.stringify(error));
+      return;
     }
+    const safeGet: boolean = this.handoffNav.canReplay(request) && this.isRetryableDocument(failUrl);
+    const epoch: number = WebEgressGate.generation();
+    if (!this.handoffNav.fail(failUrl, epoch, request)) { return; }
+    this.cancelDocumentRetry();
+    const revision: number = this.handoffNav.revision();
+    this.failedTarget = safeGet && !this.handoffNav.hasContent ? failUrl : '';
+    this.refreshWebLoadState(false, true, '加载失败 (' + code + ')');
+    // Publishing state may synchronously deliver a replacement profile/route.
+    if (this.pageDisposed || this.handoffNav.revision() !== revision ||
+      epoch !== WebEgressGate.generation() || !this.handoffNav.hasFailed()) { return; }
+    if (this.handoffNav.hasContent) {
+      if (this.pageVisible) { this.showToast('新页面加载失败'); }
+      return;
+    }
+    const transient: boolean = code === -100 || code === -101 || code === -21 || code === -118;
+    if (!safeGet || !transient || this.retriedInitialGet) {
+      // Native recovery also works if a local HTML error document cannot load.
+      // Never send the failed URL or form details to an error page.
+      if (!this.dispatchFailed) { this.dispatchFailed = true; }
+      return;
+    }
+    if (!this.pageVisible) {
+      this.deferredDocumentRetry = true;
+      return;
+    }
+    this.documentRetryTimerId = setTimeout((): void => {
+      if (this.pageDisposed || this.handoffNav.revision() !== revision ||
+        !this.handoffNav.hasFailed() || this.failedTarget !== failUrl) { return; }
+      this.documentRetryTimerId = -1;
+      if (epoch === WebEgressGate.generation()) { this.retryUnpaintedDocument(); }
+    }, 180);
   }
 
   // 下载弹窗事件回调：必须保存具名引用，否则 off 时用新的匿名箭头函数永远注销不掉，
@@ -2251,6 +2329,7 @@ struct WebComponent {
         this.filePickerNetworkKey = '';
       }
       this.reloadDeferredRenderExit();
+      if (this.deferredDocumentRetry) { this.retryUnpaintedDocument(); }
       return;
     }
     this.pageVisible = true;
@@ -2258,6 +2337,7 @@ struct WebComponent {
     // Stage 3: coordinator 负责代理恢复 / 后台保活释放 / 流量轮询重启。
     this.coordinator.onPageShow();
     this.reloadDeferredRenderExit();
+    if (this.deferredDocumentRetry) { this.retryUnpaintedDocument(); }
     // 通知权限不在这里请求：本移植版没有接入 museNotifyBridge（网页通知桥），
     // 申请通知权限只会弹一个无用的系统框并挡住首屏交互。等真正接入通知桥后再开启。
     // 回到前台先重建到主站的连接：后台期间原有 socket 多半已被系统回收或 NAT 超时，
@@ -2282,6 +2362,7 @@ struct WebComponent {
     if (this.pageDisposed || !this.pageVisible) {
       return;
     }
+    if (this.dispatchFailed || this.handoffNav.hasFailed()) { return; }
     const now: number = Date.now();
     if (now - this.lastPullRefreshAt < this.pullRefreshCooldownMs) {
       return;
@@ -2310,6 +2391,10 @@ struct WebComponent {
   onPageHide(): void {
     this.perfMark('pageHide');
     this.pageVisible = false;
+    if (this.documentRetryTimerId >= 0) {
+      this.cancelDocumentRetry();
+      this.deferredDocumentRetry = true;
+    }
     const pickerHop: boolean = this.filePickerActiveCount > 0;
     if (this.postGatePrewarmTimerId >= 0) {
       clearTimeout(this.postGatePrewarmTimerId);
@@ -2487,6 +2572,9 @@ struct WebComponent {
 
   aboutToDisappear(): void {
     this.pageDisposed = true;
+    this.cancelDocumentRetry();
+    this.handoffNav.clear();
+    this.failedTarget = '';
     this.pendingScriptNavigation = null;
     this.webOverlayOpen = false;
     this.jsBridge.onWebOverlayChanged = (_open: boolean): void => {};
@@ -2753,12 +2841,15 @@ struct WebComponent {
               if (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen())) {
                 return;
               }
-              // 未经 onLoadIntercept 的主框架导航（如服务端重定向）：按当前 epoch 补登记。
-              if (!this.handoffNav.matches(event.url)) {
+              if (this.pageDisposed || this.handoffNav.hasFailed()) { return; }
+              // A redirect without an intercept has no known HTTP method.
+              if (!this.benchMode && !this.handoffNav.matches(event.url)) {
+                if (!isHttpOrHttpsUrl(event.url) || this.dispatchFailed) { return; }
+                if (this.handoffNav.wasPrevious(event.url) && this.handoffNav.matches(this.currentUrlSafe())) { return; }
                 this.noteHandoffNavigation(event.url);
               }
-              if (/^https?:\/\//i.test(event.url)) { this.currentUrl = event.url; }
-              this.handoffNav.begin(event.url, WebEgressGate.generation());
+              if (!this.benchMode && !this.handoffNav.begin(event.url, WebEgressGate.generation())) { return; }
+              if (isHttpOrHttpsUrl(event.url)) { this.currentUrl = event.url; }
               this.refreshWebLoadState(true, false);
             })
             .onPageEnd((event) => {
@@ -2766,10 +2857,8 @@ struct WebComponent {
               if (event.url === 'about:blank') {
                 return;
               }
-              // 加载完成 = 这个文档现在留在屏幕上：之后的网络切换可以原地保留它。
-              if (!this.benchMode && (!isHttpOrHttpsUrl(event.url) || !this.handoffNav.matches(event.url))) { return; }
-              this.handoffNav.present(event.url);
-              if (!this.benchMode && !this.handoffNav.hasContent) { return; }
+              if (this.pageDisposed || (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen() ||
+                !this.handoffNav.present(event.url, WebEgressGate.generation())))) { return; }
               this.perfMark('pageEnd');
               // 页面成功加载完成 = 渲染进程已恢复正常，把崩溃重载计数清零。
               // 不清零的话计数只增不减，用久了到达上限后就再也不会自动恢复（永久白屏）。
@@ -2808,8 +2897,8 @@ struct WebComponent {
             })
             .onFirstContentfulPaint((event) => {
               // 首屏绘制即"有可见文档"（早于 onPageEnd）：切换时可以被保留。
-              this.handoffNav.present(this.currentUrlSafe());
-              if (!this.benchMode && !this.handoffNav.hasContent) { return; }
+              if (this.pageDisposed || (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen() ||
+                !this.handoffNav.present(this.currentUrlSafe(), WebEgressGate.generation())))) { return; }
               console.info('ArkWeb paint fcp=' + event.firstContentfulPaintMs.toString() + 'ms');
               this.perfMark('FCP', 'fcp=' + event.firstContentfulPaintMs + 'ms navTick=' + event.navigationStartTick);
               this.markStartupPhase(StartupPhase.FCP);
@@ -3159,7 +3248,7 @@ struct WebComponent {
                 console.error('onRenderProcessResponding异常:', JSON.stringify(err));
               }
             })
-            // 主框架 HTTP 5xx 错误 → 本地错误页
+            // 主框架 HTTP 5xx 错误
             .onHttpErrorReceive((event) => {
               if (!event) {
                 return;
@@ -3168,18 +3257,13 @@ struct WebComponent {
                 if (event.request.isMainFrame() && event.response.getResponseCode() >= 500) {
                   const code: number = event.response.getResponseCode();
                   const failUrl: string = event.request.getRequestUrl();
-                  // 与 onErrorReceive 同一套归属校验：旧 epoch（被切换切断）的 5xx 不能顶掉被保留的会话页面。
-                  if (!this.handoffErrorIsCurrent(failUrl, code, event.request)) {
-                    if (!this.ui.proxyGateReady && this.handoffNav.canReplay()) { this.noteHandoffNavigationCut(failUrl); }
-                    return;
-                  }
-                  this.loadErrorPage(failUrl, code);
+                  this.handleDocumentFailure(failUrl, code, event.request);
                 }
               } catch (error) {
                 console.error('onHttpErrorReceive异常:', JSON.stringify(error));
               }
             })
-            // 主框架加载错误 → 本地错误页
+            // 主框架加载错误
             .onErrorReceive((event) => {
               if (!event) {
                 return;
@@ -3196,26 +3280,7 @@ struct WebComponent {
                     return;
                   }
                   console.error('onErrorReceive mainFrame code=' + code);
-                  // 归属校验：只有"门禁确认打开 + 当前 epoch + 当前导航目标"的错误才算当前错误。
-                  // 网络切换时被切断的旧 epoch 错误一律忽略，绝不顶掉被保留的会话页面。
-                  if (!this.handoffErrorIsCurrent(failUrl, code, event.request)) {
-                    if (!this.ui.proxyGateReady && this.handoffNav.canReplay()) { this.noteHandoffNavigationCut(failUrl); }
-                    return;
-                  }
-                  if ((code === -100 || code === -101 || code === -21 || code === -118) &&
-                    !this.firstPaintSeen && !this.retriedInitialGet && this.handoffNav.canReplay() &&
-                    event.request.getRequestMethod().toUpperCase() === 'GET' && isChatGptOrigin(failUrl)) {
-                    const revision: number = this.handoffNav.revision();
-                    const epoch: number = WebEgressGate.generation();
-                    this.retriedInitialGet = true;
-                    setTimeout((): void => {
-                      if (this.handoffNav.revision() === revision && this.handoffNav.acceptsError(failUrl, epoch) &&
-                        epoch === WebEgressGate.generation() && !this.firstPaintSeen) { this.retryUnpaintedDocument(); }
-                    }, 180);
-                    return;
-                  }
-                  this.refreshWebLoadState(false, true, '加载失败 (' + code + ')');
-                  this.loadErrorPage(failUrl, code);
+                  this.handleDocumentFailure(failUrl, code, event.request);
                 }
               } catch (error) {
                 console.error('onErrorReceive处理异常:', JSON.stringify(error));
@@ -3292,7 +3357,8 @@ struct WebComponent {
         this.showingPreview, this.dispatchFailed)) {
         StartupLoadingView({ dark: this.sysIsDark, topInset: this.topInsetVp(),
           connecting: !this.ui.proxyGateReady, failed: this.dispatchFailed && this.ui.proxyGateReady,
-          onRetry: (): void => { this.retryUnpaintedDocument(); },
+          retryLoadsHome: this.failedTarget.length === 0,
+          onRetry: (): void => { this.retryUnpaintedDocument(true); },
           onSettings: (): void => { this.hubTab = HubTab.PROXY; this.hubVisible = true; } })
       }
       if (this.ui.initialized && !this.hubVisible) {

@@ -4,6 +4,7 @@ export struct StartupLoadingView {
   @Prop connecting: boolean = false;
   @Prop topInset: number = 0;
   @Prop failed: boolean = false;
+  @Prop retryLoadsHome: boolean = false;
   onSettings?: () => void;
   onRetry?: () => void;
 
@@ -20,7 +21,7 @@ export struct StartupLoadingView {
         .fontColor(this.dark ? '#E5E5E5' : '#182431')
         .textAlign(TextAlign.Center)
       if (this.failed) {
-        Button('重新加载').height(40).fontSize(14).fontColor('#FFFFFF')
+        Button(this.retryLoadsHome ? '返回首页' : '重新加载').height(40).fontSize(14).fontColor('#FFFFFF')
           .backgroundColor('#2A54C7').onClick((): void => { this.onRetry?.(); })
       } else if (this.connecting && this.onSettings !== undefined) {
         Button('代理设置').height(38).fontSize(14)
