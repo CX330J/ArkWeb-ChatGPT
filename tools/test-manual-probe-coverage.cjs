@@ -35,7 +35,7 @@ const methods = ['batchPingVisibleNodes','flushPingBatch','ensureProbeAdmission'
 const transpiled=ts.transpileModule('class BatchUI {\n'+methods.join('\n')+'\n}', {
   compilerOptions:{target:ts.ScriptTarget.ES2021,module:ts.ModuleKind.CommonJS}
 }).outputText;
-const UI=Function('env','const {ProxyRuntimeState,BATCH_PING_CONCURRENCY, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE,ProxyRuntimeState:{IDLE:'idle',RUNNING:'running'}});
+const UI=Function('env','const {ProxyRuntimeState,BATCH_PING_CONCURRENCY, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE,ProxyRuntimeState:{IDLE:'idle',RUNNING:'running',ERROR:'error'}});
 const node=(name,i)=>({name,airport:'fixture',type:'ss',port:8000+i,server:'stub-'+i+'.reserved.test',
   regionCode:name.slice(0,2),regionLabel:'',lines:[],alive:false,delayMs:-1});
 const list=Array.from({length:220},(_,i)=>node((i<100?'US':i<140?'JP':i<180?'SG':'HK')+' '+String(i).padStart(3,'0'),i));
@@ -114,10 +114,10 @@ const fixture=async(chained=false)=>{
   }
   // A dismissible system toast must not be the only record of a failed
   // admission. Inspect the last published snapshot while the tab stays open.
-  for(const reason of ['standby','transition','empty','exception','stop','pass']){
+  for(const reason of ['standby','transition','error','empty','exception','stop','pass']){
     const f=await fixture(), states=[];
     f.ui.publish=()=>states.push([f.ui.batchTesting,f.ui.batchTestStatusText]);
-    f.ui.proxySnapshot={state:reason==='transition'?'starting':'idle'};
+    f.ui.proxySnapshot={state:reason==='transition'?'starting':reason==='error'?'error':'idle'};
     delete f.ui.ensureProbeAdmission;
     let unlock;
     f.m.ensureStandbyProbeKernelReady=()=>new Promise(resolve=>{unlock=resolve;});
@@ -134,7 +134,7 @@ const fixture=async(chained=false)=>{
     if(unlock)unlock(reason!=='standby'&&reason!=='stop');
     await work;
     const expected={standby:'暂无可测速订阅或内核启动失败',transition:'代理正在切换，请稍后重试',
-      empty:'暂无可测速节点',exception:'测速未完成，请稍后重试',stop:'测速已停止',
+      error:'代理异常，请恢复后重试',empty:'暂无可测速节点',exception:'测速未完成，请稍后重试',stop:'测速已停止',
       pass:helpers.formatBatchPingSummary(2,2)}[reason];
     assert.deepEqual(states.at(-1),[false,expected],reason+' must finish with an honest caption');
     if(reason==='stop')assert.deepEqual(f.events.notices,[]);
@@ -142,7 +142,61 @@ const fixture=async(chained=false)=>{
     if(reason==='pass')assert.ok(states.some(([active,text])=>active&&text.includes('0/2')));
     assert.equal(f.ui.batchStopRequested,false);
   }
-  console.log('PASS manual progress, standby rejection, transition, empty plan, exception and cancellation while preparing');
+  console.log('PASS manual progress, standby rejection, transition, runtime error, empty plan, exception and cancellation while preparing');
+  // A destroyed NetworkKit request need not ever settle. Exercise the real
+  // controller, including a simultaneous delay owned by another UI action.
+  const {http}=require('@kit.NetworkKit');
+  http.RequestMethod={GET:'GET',PUT:'PUT',HEAD:'HEAD'};
+  http.HttpDataType={STRING:0};
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  for(const reason of ['delays','secondary','catalogue','standby','hidden','dispose']){
+    const f=await fixture(reason==='catalogue');
+    const requests=[];
+    http.createHttp=()=>{
+      const record={destroyed:0};
+      return {request(url,options){
+        record.delay=url.includes('/delay?');record.timeout=options.readTimeout;
+        requests.push(record);
+        return new Promise((ok,fail)=>{record.ok=ok;record.fail=fail;});
+      },destroy(){record.destroyed++;}};
+    };
+    if(reason==='standby'){
+      delete f.ui.ensureProbeAdmission;
+      f.ui.proxySnapshot={state:'idle'};
+      f.m.ensureStandbyProbeKernelReady=()=>new Promise(ok=>{f.unlock=ok;});
+      f.m.isStandbyProbeActive=()=>true;
+    }
+    const sibling=f.m.probeDelay('JP sibling',PRIMARY_PROBE_URL,1000,false);
+    let settled=false;
+    const work=f.ui.batchPingVisibleNodes().then(()=>{settled=true;});
+    await tick();
+    if(reason==='secondary'){
+      for(const req of requests.slice(1))req.ok({responseCode:504,result:''});
+      await tick();
+    }
+    const expected={delays:4,secondary:8,catalogue:1,standby:0,hidden:4,dispose:4}[reason];
+    assert.equal(requests.length,expected+1,reason);
+    if(reason==='catalogue')assert.equal(requests[1].delay,false);
+    if(reason==='dispose')f.ui.disposed=true;
+    if(reason==='hidden'||reason==='dispose')f.ui.cancelBatchScan();
+    else await f.ui.batchPingVisibleNodes();
+    await tick();
+    console.log('MEASURE stop '+reason+' active='+f.ui.batchTesting+' closed='+requests.slice(1).filter(r=>r.destroyed).length+'/'+expected);
+    assert.equal(settled,true,reason+' did not finish before network response');
+    assert.equal(f.ui.batchTesting,false);assert.equal(f.ui.cancelBatchScan,null);
+    assert.equal(f.ui.batchTestStatusText,'测速已停止');
+    assert.equal(f.m.pendingNetworkProbes.size,1);assert.equal(requests[0].destroyed,0);
+    assert.ok(requests.slice(1).every(r=>r.destroyed===1));
+    if(f.unlock)f.unlock(true);
+    requests.slice(1).forEach((r,i)=>i%2?r.fail(Error('late')):r.ok({responseCode:200,result:'{"delay":16}'}));
+    requests[0].ok({responseCode:200,result:'{"delay":113}'});
+    assert.equal(await sibling,113);await work;await tick();
+    assert.equal(f.m.pendingNetworkProbes.size,0);assert.equal(f.events.writes.length,0);
+    assert.ok(requests.every(r=>r.destroyed===1));assert.equal(requests.length,expected+1);
+    assert.ok(f.events.notices.every(msg=>msg==='测速已停止'));
+  }
+  assert.match(source,/this\.pageVisible = false;\s*this\.cancelBatchScan\?\.\(\);/);
+  assert.match(source,/this\.disposed = true;\s*this\.cancelBatchScan\?\.\(\);/);
   const partial=await fixture();
   partial.m.getProbeTargets=async()=>['HK 180','SG 179','JP 100'];
   partial.m.probeDelay=async(n,url)=>{

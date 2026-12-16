@@ -4900,13 +4900,14 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Automatic checks use the live group. Explicit tests add the passive
    * two-hop catalogue without exposing it as a selectable exit. */
-  async getProbeTargets(fullSweep: boolean = false): Promise<Array<string>> {
+  async getProbeTargets(fullSweep: boolean = false, pending?: Set<() => void>,
+    owns?: () => boolean): Promise<Array<string>> {
     if (this.effectiveProbeMode() !== ProxyMode.CHAINED) { return this.standardProbePool(fullSweep); }
     const context: string = this.poolProbeContext();
     const revision: number = this.selectionRevision;
-    const valid = (): boolean => context === this.poolProbeContext() && !this.poolTasksStopped &&
+    const valid = (): boolean => (!owns || owns()) && context === this.poolProbeContext() && !this.poolTasksStopped &&
       revision === this.selectionRevision && !this.snapshot.networkTransitionPending;
-    const fallback: Array<string> = await this.fetchGroupMembers(GROUP_FALLBACK);
+    const fallback: Array<string> = await this.fetchGroupMembers(GROUP_FALLBACK, pending);
     if (!valid()) { return []; }
     const live: Array<string> = filterProbeCandidates(fallback, true, true);
     if (live.length === 0) { return []; }
@@ -4919,7 +4920,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (!fullSweep) { return this.landingProbePool(live); }
     const nodes: Array<ProxyNode> = this.getLoadedNodes();
     if (nodes.length <= live.length) { return orderedChainSweep(live, nodes); }
-    const reserves: Array<string> = await this.fetchGroupMembers(GROUP_PROBE_ONLY);
+    const reserves: Array<string> = await this.fetchGroupMembers(GROUP_PROBE_ONLY, pending);
     if (!valid()) { return []; }
     // An empty controller response is ambiguous. Do not label a partial sweep
     // as complete. A valid empty catalogue has the non-routable REJECT sentinel.
@@ -4929,7 +4930,8 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Share the lookup index and publish results in batches. A refresh, subscription switch,
    * network handoff or manual selection invalidates every outstanding result. */
-  async prepareManualProbeScan(cancelled: () => boolean): Promise<ManualProbeScan> {
+  async prepareManualProbeScan(cancelled: () => boolean,
+    pending?: Set<() => void>): Promise<ManualProbeScan> {
     const nodes: Array<ProxyNode> = this.getLoadedNodes();
     const context: string = this.poolProbeContext();
     const tap: number = this.manualSelectionRevision;
@@ -4944,17 +4946,17 @@ export class ProxyManagerImpl implements IProxyManager {
       tap === this.manualSelectionRevision && selection === this.selectionRevision &&
       subscription === this.snapshot.activeSubscriptionId &&
       (nodes.length === 0 || nodes === this.getLoadedNodes()) && context === this.poolProbeContext();
-    const targets: Array<string> = current() ? await this.getProbeTargets(true) : [];
+    const targets: Array<string> = current() ? await this.getProbeTargets(true, pending, current) : [];
     const eligible: Set<string> = new Set<string>(targets);
     const indexes: NodeLookupIndexes = buildNodeLookupIndexes(nodes);
     const measure = async (name: string): Promise<number> => {
       if (!current() || !eligible.delete(name) || (chained && !isStrictLandingChainName(name))) {
         return STICKY_PROBE_OFFLINE;
       }
-      let delay: number = await this.probeDelay(name, PRIMARY_PROBE_URL, PROBE_TIMEOUT_MS, false);
+      let delay: number = await this.probeDelay(name, PRIMARY_PROBE_URL, PROBE_TIMEOUT_MS, false, pending);
       if (!current()) { return STICKY_PROBE_OFFLINE; }
       if (delay !== STICKY_PROBE_OFFLINE && !validLatency(delay)) {
-        delay = await this.probeDelay(name, FALLBACK_PROBE_URL, PROBE_TIMEOUT_MS, false);
+        delay = await this.probeDelay(name, FALLBACK_PROBE_URL, PROBE_TIMEOUT_MS, false, pending);
       }
       if (!current() || delay === STICKY_PROBE_OFFLINE) { return STICKY_PROBE_OFFLINE; }
       const result: number = validLatency(delay) ? delay : -1;
@@ -7291,8 +7293,8 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /** Fetch a group's `all` member names from the live controller. */
-  private async fetchGroupMembers(group: string): Promise<Array<string>> {
-    const result: GroupMembersFetchResult = await this.fetchGroupMembersDetailed(group);
+  private async fetchGroupMembers(group: string, pending?: Set<() => void>): Promise<Array<string>> {
+    const result: GroupMembersFetchResult = await this.fetchGroupMembersDetailed(group, pending);
     return result.members;
   }
 
@@ -7304,13 +7306,14 @@ export class ProxyManagerImpl implements IProxyManager {
    * the pool" (cold-boot retry gating, node-tap resolution, ping) must not
    * collapse a transient `/proxies/<group>` 500/timeout into that verdict.
    */
-  private async fetchGroupMembersDetailed(group: string): Promise<GroupMembersFetchResult> {
+  private async fetchGroupMembersDetailed(group: string,
+    pending?: Set<() => void>): Promise<GroupMembersFetchResult> {
     const failed: GroupMembersFetchResult = { ok: false, members: [] };
     if (group.length === 0) {
       return failed;
     }
     const result: ControlResult = await this.control(
-      '/proxies/' + encodeURIComponent(group), http.RequestMethod.GET);
+      '/proxies/' + encodeURIComponent(group), http.RequestMethod.GET, '', false, undefined, pending);
     if (!result.ok) {
       return failed;
     }
@@ -9616,12 +9619,14 @@ export class ProxyManagerImpl implements IProxyManager {
       });
       const delayProbe: boolean = method === http.RequestMethod.GET && path.startsWith('/proxies/') &&
         path.indexOf('/delay?') > 0;
-      // Only the explicitly budgeted, read-only readiness GET is interruptible
-      // here. Never abandon a selection PUT or either side of its readback.
+      // A scan explicitly supplies its own set for catalogue and delay GETs.
+      // Selection PUTs and their verification reads never join that set.
+      const scanRead: boolean = pending !== undefined && method === http.RequestMethod.GET &&
+        path.startsWith('/proxies/');
       const limit: HandoffProofDeadline | undefined = readiness
         ? new HandoffProofDeadline(startedAt, readTimeout, readTimeout) : undefined;
-      const response: http.HttpResponse | null = (delayProbe || readiness)
-        ? await this.waitForNetworkProbe(operation, limit, delayProbe ? pending : undefined) : await operation;
+      const response: http.HttpResponse | null = (delayProbe || readiness || scanRead)
+        ? await this.waitForNetworkProbe(operation, limit, scanRead ? pending : undefined) : await operation;
       if (response === null) {
         return { ok: false, body: '', error: 'cannot reach proxy controller', statusCode: -1 };
       }

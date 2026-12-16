@@ -1229,6 +1229,7 @@ export class AppCoordinator {
   private purityEntries: Array<NodePurityEntry> = [];
   private batchTesting: boolean = false;
   private batchStopRequested: boolean = false;
+  private cancelBatchScan: (() => void) | null = null;
   private batchTestStatusText: string = '';
 
   private automationConfig: NetworkAutomationConfig = createDefaultAutomationConfig();
@@ -3988,7 +3989,7 @@ export class AppCoordinator {
    * failure gets its own explicit reason.
    */
   private async ensureProbeAdmission(blockedMessage: string,
-    onBlocked?: (message: string) => void): Promise<boolean> {
+    onBlocked?: (message: string) => void, cancelled?: () => boolean): Promise<boolean> {
     const reject = (message: string): boolean => {
       if (onBlocked) { onBlocked(message); }
       else { this.toast(message); }
@@ -3999,9 +4000,10 @@ export class AppCoordinator {
       return true;
     }
     if (state !== ProxyRuntimeState.IDLE) {
-      return reject(blockedMessage);
+      return reject(state === ProxyRuntimeState.ERROR ? '代理异常，请恢复后重试' : blockedMessage);
     }
     const ready: boolean = await this.proxyManager.ensureStandbyProbeKernelReady();
+    if (cancelled?.()) { return false; }
     if (!ready) {
       return reject('暂无可测速订阅或内核启动失败');
     }
@@ -4253,7 +4255,7 @@ export class AppCoordinator {
   async batchPingVisibleNodes(): Promise<void> {
     if (this.disposed) { return; }
     if (this.batchTesting) {
-      this.batchStopRequested = true;
+      this.cancelBatchScan?.();
       this.batchTestStatusText = '正在停止测速…';
       this.publish();
       return;
@@ -4266,17 +4268,33 @@ export class AppCoordinator {
     this.batchTesting = true;
     this.batchStopRequested = false;
     this.batchTestStatusText = '正在准备测速…';
+    // Only this pass owns these catalogue and delay GETs. The standby boot
+    // can be shared, so detach the waiter and ignore its late result.
+    const pending: Set<() => void> = new Set<() => void>();
+    let cancelled: boolean = false;
+    const stopped = (): boolean => this.disposed || cancelled || this.batchStopRequested;
+    const interrupted: Promise<boolean> = new Promise<boolean>((resolve): void => {
+      this.cancelBatchScan = (): void => {
+        if (cancelled) { return; }
+        cancelled = true;
+        this.batchStopRequested = true;
+        pending.forEach((cancel: () => void): void => { cancel(); });
+        pending.clear();
+        resolve(false);
+      };
+    });
     this.publish();
-    const stopped = (): boolean => this.disposed || this.batchStopRequested;
     try {
-      const admitted: boolean = await this.ensureProbeAdmission('代理正在切换，请稍后重试',
+      if (stopped()) { return; }
+      const admission: Promise<boolean> = this.ensureProbeAdmission('代理正在切换，请稍后重试',
         (message: string): void => {
           if (stopped()) { return; }
           this.batchTestStatusText = message;
           this.toast(message);
-        });
+        }, stopped);
+      const admitted: boolean = await Promise.race([admission, interrupted]);
       if (!admitted || stopped()) { return; }
-      const plan: ManualProbeScan = await this.proxyManager.prepareManualProbeScan(stopped);
+      const plan: ManualProbeScan = await this.proxyManager.prepareManualProbeScan(stopped, pending);
       const names: Array<string> = plan.targets;
       let finished: number = 0;
       let unavailable: number = 0;
@@ -4334,6 +4352,7 @@ export class AppCoordinator {
         this.toast(this.batchTestStatusText);
       }
     } finally {
+      this.cancelBatchScan = null;
       if (this.batchStopRequested) { this.batchTestStatusText = '测速已停止'; }
       this.batchTesting = false;
       this.batchStopRequested = false;
@@ -6876,6 +6895,7 @@ export class AppCoordinator {
       return;
     }
     this.pageVisible = false;
+    this.cancelBatchScan?.();
     this.clearUpdateCheckTimer();
     this.clearBfCacheRelax();
     this.clearIdlePrefetch();
@@ -6996,6 +7016,7 @@ export class AppCoordinator {
       return;
     }
     this.disposed = true;
+    this.cancelBatchScan?.();
     this.screeningToken?.cancel();
     this.screeningToken = null;
     if (this.screeningPublishTimerId >= 0) {
