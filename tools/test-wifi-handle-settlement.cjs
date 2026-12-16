@@ -11,7 +11,7 @@ const fixture = new Module(file, module);
 fixture.filename = file;
 fixture.paths = module.paths;
 fixture._compile(fs.readFileSync(file, 'utf8').split('(async () => {')[0] +
-  '\nmodule.exports = { root, log, native, NetworkWatcher, WebEgressGate, ProxyManagerImpl, environment, callbacks, timers };', file);
+  '\nmodule.exports = { root, log, kit, native, NetworkWatcher, WebEgressGate, ProxyManagerImpl, environment, callbacks, timers };', file);
 const { root, log, native, NetworkWatcher, WebEgressGate, ProxyManagerImpl, environment, callbacks, timers } = fixture.exports;
 const { createDefaultAutomationConfig } = require(path.join(root, 'proxy/core/NetworkAutoRuleEngine.ets'));
 const { computeProxyGateView } = require(path.join(root, 'proxy/core/ProxyRecoveryPolicy.ets'));
@@ -120,5 +120,94 @@ process.on('beforeExit', () => {
     assert.deepEqual(opened, [], 'disposed watcher cannot approve a later handle');
   }
   console.log('PASS stopping the watcher invalidates pending approvals');
+  const wifi = fixture.exports.kit['@kit.ConnectivityKit'].wifiManager;
+  let active = false, linked = false;
+  wifi.isWifiActive = () => active;
+  wifi.isConnected = () => linked;
+  {
+    const m = await start();
+    const before = now;
+    // At DISABLING the OS can still report the previous default, name and link.
+    active = linked = true;
+    callbacks.wifiStateChange?.(3);
+    assert.equal(WebEgressGate.isWaitingForRoute(), true, 'close synchronously on DISABLING');
+    assert.equal(m.snapshot.networkTransitionPending, true);
+    assert.equal(NetworkWatcher.queryCurrentEnvironment().online, false);
+    const epoch = WebEgressGate.generation();
+    callbacks.wifiStateChange(3);
+    callbacks.wifiStateChange(0);
+    callbacks.netCapabilitiesChange({ netHandle: { netId: 1 } });
+    await advance(m, 430);
+    NetworkWatcher.refreshNow();
+    await advance(m, 200);
+    assert.deepEqual(opened, [], 'same-handle Wi-Fi is not authoritative while its radio closes');
+    assert.equal(WebEgressGate.generation(), epoch, 'duplicates must not cut transport twice');
+    active = linked = false;
+    Object.assign(environment, { netId: 2, bearer: 2, ssid: '' });
+    callbacks.netAvailable({ netId: 2 });
+    await advance(m, 100);
+    assert.equal(m.networkObservationSettled, true, 'cellular does not wait for the Wi-Fi timeout');
+    assert.equal(NetworkWatcher.queryCurrentEnvironment().online, true);
+    assert.equal(now - before, 730);
+    assert.deepEqual(opened, []);
+    m.stopNetworkWatcher();
+  }
+  console.log('PASS radio closing cuts before stale Wi-Fi metadata and cellular bypasses the radio guard');
+  {
+    const m = await start();
+    active = linked = false;
+    callbacks.wifiStateChange(0);
+    await advance(m, 2500);
+    assert.deepEqual(opened, [], 'disabled radio must reject the cached Wi-Fi name');
+    assert.equal(NetworkWatcher.queryCurrentEnvironment().online, false);
+    active = true;
+    callbacks.wifiStateChange(2);
+    callbacks.wifiStateChange(1);
+    await advance(m, 900);
+    assert.deepEqual(opened, [], 'radio enabled alone does not approve an unassociated link');
+    linked = true;
+    callbacks.wifiConnectionChange(1);
+    await advance(m, 1300);
+    assert.equal(opened.at(-1)?.[1], 1, 'a confirmed link restores the approved rule');
+    m.stopNetworkWatcher();
+  }
+  console.log('PASS a stale disabled handle and an enabled but disconnected radio cannot authorize direct');
+  {
+    const m = await start();
+    const stale = callbacks.wifiStateChange;
+    active = linked = true;
+    callbacks.wifiStateChange(3);
+    await advance(m, 1100);
+    assert.deepEqual(opened, []);
+    await advance(m, 1400);
+    assert.equal(opened.at(-1)?.[1], 1, 'canceled shutdown with no follow-up signal must recover');
+    m.stopNetworkWatcher();
+    assert.equal(timers.size, 0, 'no radio watchdog left behind');
+    const nextManager = await start();
+    stale(3);
+    assert.equal(WebEgressGate.isWaitingForRoute(), false, 'old registration ignored');
+    callbacks.wifiStateChange(3);
+    nextManager.stopNetworkWatcher();
+    await advance(nextManager, 2000);
+    assert.deepEqual(opened, []);
+  }
+  console.log('PASS canceled shutdown recovers, old registrations and disposed timers stay inert');
+  {
+    const on = wifi.on, off = wifi.off;
+    const removed = [];
+    wifi.on = (event, listener) => {
+      if (event === 'wifiStateChange') throw Error('no radio channel');
+      on(event, listener);
+    };
+    wifi.off = (event, listener) => removed.push([event, listener]);
+    const m = await start();
+    const ownLink = callbacks.wifiConnectionChange;
+    ownLink(0);
+    assert.equal(WebEgressGate.isWaitingForRoute(), true, 'link channel survives optional registration failure');
+    m.stopNetworkWatcher();
+    assert.deepEqual(removed, [['wifiConnectionChange', ownLink]], 'only the owner callback is removed');
+    wifi.on = on;wifi.off = off;
+  }
+  console.log('PASS unavailable radio channel keeps the link and default-network callbacks intact');
   complete = true;
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });

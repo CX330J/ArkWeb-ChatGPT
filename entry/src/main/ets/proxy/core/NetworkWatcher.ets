@@ -81,7 +81,10 @@ interface BearerProbe {
 
 export class NetworkWatcher {
   private static netConnection: connection.NetConnection | null = null;
-  private static wifiRegistered: boolean = false;
+  private static wifiLink: ((status: number) => void) | null = null;
+  private static wifiPower: ((status: number) => void) | null = null;
+  private static wifiClosing: boolean = false;
+  private static wifiPowerTimer: number = -1;
   private static listener: NetworkEnvironmentListener | null = null;
   private static pendingTimer: number = -1;
   private static confirmingWifiId: number = 0;
@@ -250,7 +253,9 @@ export class NetworkWatcher {
    */
   static refreshNow(): void {
     if (!NetworkWatcher.started || NetworkWatcher.evaluating) { return; }
-    if (NetworkWatcher.deferReusedWifi(NetworkWatcher.queryCurrentEnvironment())) { return; }
+    const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+    if (NetworkWatcher.wifiPowerTimer >= 0 && !env.online) { return; }
+    if (NetworkWatcher.deferReusedWifi(env)) { return; }
     NetworkWatcher.cancelPending();
     NetworkWatcher.evaluateAndNotify(true, false);
   }
@@ -529,6 +534,15 @@ export class NetworkWatcher {
       }
     }
     if (sawWifi) {
+      // The old handle and SSID can outlive the radio. A new cellular
+      // default never goes through this check or waits for the power timer.
+      if (NetworkWatcher.wifiClosing) {
+        if (NetworkWatcher.wifiPowerTimer >= 0) { return offline; }
+        try {
+          if (!wifiManager.isWifiActive() || !wifiManager.isConnected()) { return offline; }
+        } catch (err) { return offline; }
+        NetworkWatcher.wifiClosing = false;
+      }
       const wifi: BearerProbe = {
         transport: NetworkTransportType.WIFI,
         ssid: NetworkWatcher.readSsid(),
@@ -588,38 +602,74 @@ export class NetworkWatcher {
     }
   }
 
+  /** Stop accepting the old Wi-Fi identity as soon as the radio starts
+   * shutting down. A canceled shutdown may lack a follow-up power event. */
+  private static onWifiPower(status: number): void {
+    const closing: boolean = status === 3 || status === 0;
+    if (closing) {
+      if (NetworkWatcher.wifiClosing || NetworkWatcher.lastEnv?.transport !== NetworkTransportType.WIFI) { return; }
+      NetworkWatcher.wifiClosing = true;
+      NetworkWatcher.cancelPending();
+    } else if (status !== 1 || !NetworkWatcher.wifiClosing) { return; }
+    const registration: number = NetworkWatcher.registration;
+    if (NetworkWatcher.wifiPowerTimer >= 0) { clearTimeout(NetworkWatcher.wifiPowerTimer); }
+    const timer: number = setTimeout((): void => {
+      if (registration !== NetworkWatcher.registration || timer !== NetworkWatcher.wifiPowerTimer) { return; }
+      NetworkWatcher.wifiPowerTimer = -1;
+      // Do not restart a settled cellular proof. If the default stayed on
+      // Wi-Fi, a live radio and association are required before reading it.
+      const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+      if (env.transport === NetworkTransportType.WIFI || NetworkWatcher.transitionPending) {
+        NetworkWatcher.handleSystemEvent();
+      }
+    }, closing ? OFFLINE_DEBOUNCE_MS : WIFI_SETTLE_RECHECK_MS);
+    NetworkWatcher.wifiPowerTimer = timer;
+    if (closing) { NetworkWatcher.handleSystemEvent(true); }
+  }
+
   private static registerWifiChannel(): void {
-    if (NetworkWatcher.wifiRegistered) {
-      return;
-    }
+    const registration: number = NetworkWatcher.registration;
+    const power = (status: number): void => {
+      if (registration === NetworkWatcher.registration) { NetworkWatcher.onWifiPower(status); }
+    };
     try {
-      const registration: number = NetworkWatcher.registration;
-      wifiManager.on('wifiConnectionChange', (status: number) => {
-        // 0 = disconnected, 1 = connected; both can flip the SSID.
-        if (registration !== NetworkWatcher.registration) { return; }
-        const previous: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
-        NetworkWatcher.handleSystemEvent(status === 0 &&
-          (previous === null || previous.transport === NetworkTransportType.WIFI), true);
-      });
-      NetworkWatcher.wifiRegistered = true;
+      wifiManager.on('wifiStateChange', power);
+      NetworkWatcher.wifiPower = power;
     } catch (err) {
-      // Devices without Wi-Fi STA or missing GET_WIFI_INFO: channel absent.
-      appLogger.warn('NetworkWatcher',
-        'wifi channel unavailable ' + JSON.stringify(err));
-      NetworkWatcher.wifiRegistered = false;
+      appLogger.warn('NetworkWatcher', 'Wi-Fi power events unavailable');
+    }
+    const link = (status: number): void => {
+      // 0 = disconnected, 1 = connected; both can flip the SSID.
+      if (registration !== NetworkWatcher.registration) { return; }
+      const previous: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
+      NetworkWatcher.handleSystemEvent(status === 0 &&
+        (previous === null || previous.transport === NetworkTransportType.WIFI), true);
+    };
+    try {
+      wifiManager.on('wifiConnectionChange', link);
+      NetworkWatcher.wifiLink = link;
+    } catch (err) {
+      appLogger.warn('NetworkWatcher', 'Wi-Fi connection events unavailable');
     }
   }
 
   private static unregisterWifiChannel(): void {
-    if (!NetworkWatcher.wifiRegistered) {
-      return;
+    const power: ((status: number) => void) | null = NetworkWatcher.wifiPower;
+    const link: ((status: number) => void) | null = NetworkWatcher.wifiLink;
+    NetworkWatcher.wifiPower = null;
+    NetworkWatcher.wifiLink = null;
+    NetworkWatcher.wifiClosing = false;
+    if (NetworkWatcher.wifiPowerTimer >= 0) { clearTimeout(NetworkWatcher.wifiPowerTimer); }
+    NetworkWatcher.wifiPowerTimer = -1;
+    if (power !== null) {
+      try { wifiManager.off('wifiStateChange', power); } catch (err) {
+        appLogger.warn('NetworkWatcher', 'Wi-Fi power events cleanup failed');
+      }
     }
-    try {
-      wifiManager.off('wifiConnectionChange');
-    } catch (err) {
-      appLogger.warn('NetworkWatcher', 'wifi channel off failed ' + JSON.stringify(err));
-    } finally {
-      NetworkWatcher.wifiRegistered = false;
+    if (link !== null) {
+      try { wifiManager.off('wifiConnectionChange', link); } catch (err) {
+        appLogger.warn('NetworkWatcher', 'Wi-Fi connection events cleanup failed');
+      }
     }
   }
 }
