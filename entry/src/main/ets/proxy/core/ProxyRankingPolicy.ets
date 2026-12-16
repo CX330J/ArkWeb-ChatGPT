@@ -48,10 +48,10 @@ export function orderByLatencyHint(names: Array<string>, hints: Map<string, numb
 /** A successful worker starts a comparison window. Never settle ahead of the incumbent. */
 export async function compareProbeWindow(names: Array<string>, concurrency: number, budgetMs: number,
   graceMs: number, incumbent: string, probe: (name: string, remainingMs: number) => Promise<number>,
-  current: () => boolean): Promise<Array<RouteSample>> {
+  current: () => boolean, compareBy: number = 0): Promise<Array<RouteSample>> {
   const rows: Array<RouteSample> = [];
   if (names.length === 0 || budgetMs <= 0) { return rows; }
-  const end: number = Date.now() + budgetMs;
+  let end: number = Date.now() + budgetMs;
   let cursor: number = 0;
   let closed: boolean = false;
   let compared: boolean = incumbent.length === 0;
@@ -72,7 +72,13 @@ export async function compareProbeWindow(names: Array<string>, concurrency: numb
         if (name === incumbent) { compared = true; }
         if (validLatency(delay)) { success = true; }
         if (success && compared && grace < 0 && graceMs > 0) {
-          grace = setTimeout(resolve, graceMs);
+          // During handoff the primary already ran in parallel. Preserve the
+          // full window for early results. A late reserve still gets 100 ms
+          // for close competitors, without adding a fresh 350 ms stall.
+          const now: number = Date.now();
+          const graceBudget: number = compareBy > 0 ? Math.min(graceMs, Math.max(100, compareBy - now)) : graceMs;
+          end = Math.min(end, now + graceBudget);
+          grace = setTimeout(resolve, graceBudget);
         }
       }
     };

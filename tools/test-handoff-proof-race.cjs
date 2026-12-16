@@ -76,19 +76,29 @@ function fixture(options = {}) {
     return result;
   };
   const destroyed = [];
-  const failures = [];
+  const failures = [], delayRequests = new Map(), delayReleases = [];
   if (options.realHead) {
     // Keep the production write / read / HTTP proof / read chain intact.
     // The losing network request may complete long after destruction.
     delete m.probeWebRoute;
     const { http } = require('@kit.NetworkKit');
     http.RequestMethod.HEAD = 'HEAD';
+    http.HttpDataType = { STRING: 0 };
     m.snapshot.mixedPort = 7891;
     m.stickyHealth.recordChainProbe = (name, delay) => failures.push([name, delay]);
     http.createHttp = () => {
       const node = active;
+      let requestName;
       return {
         async request(url, request) {
+          if (options.nativeDelays && request.method === 'GET') {
+            assert.equal(request.usingProxy, false);
+            const match = url.match(/\/proxies\/([A-Z])\/delay\?/);
+            assert.ok(match);
+            requestName = match[1];
+            return new Promise(resolve => delayRequests.set(requestName, ms =>
+              resolve({responseCode:200,result:JSON.stringify({delay:ms})})));
+          }
           assert.equal(request.method, 'HEAD');
           assert.equal(request.usingCache, false);
           assert.equal(request.usingProxy.host, '127.0.0.1');
@@ -100,7 +110,10 @@ function fixture(options = {}) {
           if (ms > request.readTimeout) throw Error('simulated read timeout');
           return { responseCode: code };
         },
-        destroy() { destroyed.push([node, now - start]); inProof = false; }
+        destroy() {
+          if (requestName) { delayReleases.push([requestName, now - start]); return; }
+          destroyed.push([node, now - start]); inProof = false;
+        }
       };
     };
   }
@@ -118,12 +131,13 @@ function fixture(options = {}) {
     await wait(ms);
     return rtt;
   };
+  if (options.nativeDelays) delete m.probeDelay;
   let result, at;
   const first = m.tryPipelinedRememberedBoot(7);
   const promise = (options.full ? first.then(ok => ok || m.verifyAndSelectInitialExit(7)) : first)
     .then(value => { result = value; at = now - start; });
   return { m, writes, reads, web, samples, probes, schedules, failures, destroyed, endpoints,
-    promise, result: () => result, at: () => at };
+    delayRequests, delayReleases, promise, result: () => result, at: () => at };
 }
 function noop() {}
 function blocked(f) {
@@ -291,6 +305,58 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     assert.ok(f.endpoints.every(e => e === f.endpoints[0]));
     blocked(f);
     console.log('PASS an untried node is measured before failed routes can be retried');
+  }
+  // Match the observed long tail: first usable reserve at 2109 ms, one
+  // stalled peer. The initial proof must still have its entire 2200 ms slice.
+  {
+    const f = fixture({ realHead: { A: [6000, 204], B: [1891, 204] },
+      delays: { B: [1859, 73], C: [5000, -1] } });
+    await advance(2199); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
+    await advance(6000); await f.promise;
+    console.log('MEASURE late-ready primary=' + f.writes[1][1] + ' total=' + f.at());
+    assert.equal(f.result(), true);
+    assert.deepEqual(f.writes, [['A', 0], ['B', 2209]]);
+    assert.equal(f.at(), 4100);
+    assert.deepEqual(f.reads, ['A', 'B', 'B']); assert.deepEqual(f.web, ['A', 'B']);
+    assert.deepEqual(f.samples, [['B', 73]]); blocked(f);
+  }
+  {
+    const f = fixture({ names: ['A', 'B', 'C', 'D'], realHead: { A: [6000, 204] },
+      delays: { B: [1940, 280], C: [2020, 46], D: [5000, -1] } });
+    await advance(5000); await f.promise;
+    assert.equal(f.result(), true); assert.deepEqual(f.samples, [['C', 46]]);
+    assert.deepEqual(f.writes, [['A', 0], ['C', 2290]]); blocked(f);
+    console.log('PASS a faster near-simultaneous response wins even beyond the short deadline');
+  }
+  {
+    const f = fixture({realHead:{A:[720,204]},nativeDelays:true});
+    await advance(300);
+    const external=f.m.probeDelay('Z',undefined,3500,false);
+    await advance(1);
+    assert.deepEqual([...f.delayRequests.keys()].sort(), ['B','C','Z']);
+    await advance(419); await f.promise; await advance(0);
+    assert.equal(f.result(),true); assert.equal(f.at(),720);
+    console.log('MEASURE after primary success outstanding=' + f.m.pendingNetworkProbes.size +
+      ' released=' + f.delayReleases.length);
+    assert.deepEqual(f.delayReleases, [['B',720],['C',720]]);
+    assert.equal(f.m.pendingNetworkProbes.size,1,'only an unrelated probe is left');
+    f.delayRequests.get('B')(21); f.delayRequests.get('C')(13); f.delayRequests.get('Z')(77);
+    assert.equal(await external,77); await advance(4000);
+    assert.deepEqual(f.delayReleases, [['B',720],['C',720],['Z',720]]);
+    assert.equal(f.m.pendingNetworkProbes.size,0);assert.equal(jobs.size,0);
+    assert.deepEqual(f.samples,[]);assert.deepEqual(f.web,['A']);blocked(f);
+    console.log('PASS completed handoff releases its own delay readers once without affecting unrelated requests');
+  }
+  {
+    const f=fixture({realHead:{A:[6000,204]},nativeDelays:true});
+    await advance(500); f.delayRequests.get('B')(45); await advance(350);
+    assert.deepEqual(f.delayReleases,[['B',500],['C',850]]);
+    assert.deepEqual(f.destroyed,[],'closing a comparison must not cancel the primary HEAD');
+    await advance(1700);await f.promise;
+    assert.equal(f.result(),true);assert.deepEqual(f.reads,['A','B','B']);
+    assert.deepEqual(f.destroyed,[['A',2200],['B',2460]]);
+    assert.deepEqual(f.samples,[['B',45]]);assert.equal(f.m.pendingNetworkProbes.size,0);blocked(f);
+    console.log('PASS a closed comparison drains slow delay sockets before proof completion');
   }
   done = true;
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });

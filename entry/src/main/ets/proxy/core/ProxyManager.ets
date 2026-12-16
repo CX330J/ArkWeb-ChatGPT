@@ -5725,7 +5725,8 @@ export class ProxyManagerImpl implements IProxyManager {
   // data surface
   // --------------------------------------------------------------------------
 
-  async probeDelay(nodeName: string, url?: string, timeoutMs?: number, cacheResult: boolean = true): Promise<number> {
+  async probeDelay(nodeName: string, url?: string, timeoutMs?: number, cacheResult: boolean = true,
+    pending?: Set<() => void>): Promise<number> {
     // P0-APP-5: builtin outbounds are not probeable proxies.
     if (isBuiltinProxyName(nodeName)) {
       return -1;
@@ -5749,7 +5750,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const result: ControlResult = await this.control(
       '/proxies/' + encodeURIComponent(nodeName) +
       '/delay?timeout=' + timeout.toString() + '&url=' + encodeURIComponent(probeUrl),
-      http.RequestMethod.GET, '', false, readTimeoutMs);
+      http.RequestMethod.GET, '', false, readTimeoutMs, pending);
     // A late response belongs to the network/configuration that started it.
     if (this.poolTasksStopped || probeContext !== this.poolProbeContext() ||
       !canProbeInCurrentState(this.state, this.standbyProbeActive)) {
@@ -6899,6 +6900,13 @@ export class ProxyManagerImpl implements IProxyManager {
     const started: number = Date.now();
     const deadline: HandoffProofDeadline = new HandoffProofDeadline(started,
       REMEMBERED_BOOT_PROBE_TIMEOUT_MS, PIPELINED_SLOT0_MAX_WALL_MS);
+    // Only this handoff owns these read-only /delay calls. A successful
+    // proof must not leave the other probes competing with the first page.
+    const reservesInFlight: Set<() => void> = new Set<() => void>();
+    const releaseReserves = (): void => {
+      reservesInFlight.forEach((cancel: () => void): void => { cancel(); });
+      reservesInFlight.clear();
+    };
     let readyMs: number = -1;
     let comparison: Promise<Array<RouteSample>> | null = null;
     const startReserve = (): Promise<Array<RouteSample>> => {
@@ -6906,15 +6914,20 @@ export class ProxyManagerImpl implements IProxyManager {
         comparison = compareProbeWindow(reserve, STARTUP_PROBE_CONCURRENCY - 1,
           STARTUP_PROBE_TIMEOUT_MS, PIPELINED_BG_VERIFY_HEADSTART_MS, '',
           (name: string, remaining: number): Promise<number> =>
-            this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false), current)
+            this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, reservesInFlight), current,
+          started + REMEMBERED_BOOT_PROBE_TIMEOUT_MS)
           .then((rows: Array<RouteSample>): Array<RouteSample> => {
+            releaseReserves();
             if (current() && rows.some((row: RouteSample): boolean =>
               validLatency(row.delay) && this.stickyHealth.eligible(row.name))) {
               readyMs = Math.max(0, Date.now() - started);
               deadline.markReserveReady();
             }
             return rows;
-          }).catch((_err: Error): Array<RouteSample> => []);
+          }).catch((_err: Error): Array<RouteSample> => {
+            releaseReserves();
+            return [];
+          });
       }
       return comparison;
     };
@@ -6980,6 +6993,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return true;
     } finally {
       closed = true;
+      releaseReserves();
       deadline.finish();
       if (timer !== -1) { clearTimeout(timer); }
       const elapsed: number = Math.max(0, Date.now() - started);
@@ -9126,19 +9140,24 @@ export class ProxyManagerImpl implements IProxyManager {
    * a callback. Each owning request is still destroyed exactly once in finally.
    * The losing operation keeps both handlers so late rejection is harmless. */
   private waitForNetworkProbe(operation: Promise<http.HttpResponse>,
-    deadline?: HandoffProofDeadline): Promise<http.HttpResponse | null> {
+    deadline?: HandoffProofDeadline, pending?: Set<() => void>): Promise<http.HttpResponse | null> {
     return new Promise<http.HttpResponse | null>((resolve, reject): void => {
-      const cancel = (): void => {
-        if (!this.pendingNetworkProbes.delete(cancel)) { return; }
+      const release = (task: () => void): boolean => {
+        if (!this.pendingNetworkProbes.delete(task)) { return false; }
+        pending?.delete(task);
         deadline?.finish();
-        resolve(null);
+        return true;
+      };
+      const cancel = (): void => {
+        if (release(cancel)) { resolve(null); }
       };
       this.pendingNetworkProbes.add(cancel);
+      pending?.add(cancel);
       deadline?.attach(cancel);
       operation.then((response: http.HttpResponse): void => {
-        if (this.pendingNetworkProbes.delete(cancel)) { deadline?.finish(); resolve(response); }
+        if (release(cancel)) { resolve(response); }
       }, (err: Error): void => {
-        if (this.pendingNetworkProbes.delete(cancel)) { deadline?.finish(); reject(err); }
+        if (release(cancel)) { reject(err); }
       });
     });
   }
@@ -9514,7 +9533,7 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private async control(path: string, method: http.RequestMethod = http.RequestMethod.GET,
     body: string = '', probe: boolean = false,
-    readTimeoutMs?: number): Promise<ControlResult> {
+    readTimeoutMs?: number, pending?: Set<() => void>): Promise<ControlResult> {
     const request = http.createHttp();
     const startedAt: number = Date.now();
     try {
@@ -9549,7 +9568,7 @@ export class ProxyManagerImpl implements IProxyManager {
       const limit: HandoffProofDeadline | undefined = readiness
         ? new HandoffProofDeadline(startedAt, readTimeout, readTimeout) : undefined;
       const response: http.HttpResponse | null = (delayProbe || readiness)
-        ? await this.waitForNetworkProbe(operation, limit) : await operation;
+        ? await this.waitForNetworkProbe(operation, limit, delayProbe ? pending : undefined) : await operation;
       if (response === null) {
         return { ok: false, body: '', error: 'cannot reach proxy controller', statusCode: -1 };
       }
