@@ -1,0 +1,140 @@
+'use strict';
+// Execute the real Coordinator action, bounded worker pool and proxy manager.
+// Only NetworkKit, the kernel and the controller response are simulated.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+const ts = require(process.env.ARKWEB_TYPESCRIPT || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+const file = path.join(__dirname, 'test-network-handoff.cjs');
+const harness = new Module(file, module);
+harness.filename = file;
+harness.paths = Module._nodeModulePaths(__dirname);
+const kit = fs.readFileSync(file, 'utf8');
+const boundary = kit.indexOf('(async () => {');
+assert.ok(boundary > 0);
+harness._compile(kit.slice(0,boundary) + '\nmodule.exports={managerFixture,ProxyMode,root,NetworkWatcher};',file);
+const { managerFixture, ProxyMode, root, NetworkWatcher } = harness.exports;
+const helpers = require(path.join(root,'app/CoordinatorHelpers.ets'));
+const { PROBE_OFFLINE } = require(path.join(root,'proxy/chain/HopAttribution.ets'));
+const { formatLandingChainName } = require(path.join(root,'proxy/chain/ChainModel.ets'));
+const { PRIMARY_PROBE_URL, FALLBACK_PROBE_URL } = require(path.join(root,'proxy/core/ProxyConstants.ets'));
+const uiFile = path.join(root,'ui/proxy/ProxyTabView.ets');
+const ui = fs.readFileSync(uiFile,'utf8');
+assert.match(ui,/batchTesting \? '停止测速' : '测速'/);
+assert.match(ui,/canBatchTest: !this\.autoSelecting/);
+const coordFile = ['GeminiCoordinator','AppCoordinator'].map(name=>path.join(root,'app',name+'.ets')).find(fs.existsSync);
+const source = fs.readFileSync(coordFile,'utf8');
+const ast = ts.createSourceFile(coordFile, source, ts.ScriptTarget.Latest, true);
+const members=ast.statements.filter(ts.isClassDeclaration).flatMap(d=>[...d.members]);
+const methods = ['batchPingVisibleNodes','flushPingBatch'].map(name=>{
+  const method=members.find(m=>m.name?.getText(ast)===name);
+  assert.ok(method,name);
+  return method.getText(ast);
+});
+const transpiled=ts.transpileModule('class BatchUI {\n'+methods.join('\n')+'\n}', {
+  compilerOptions:{target:ts.ScriptTarget.ES2021,module:ts.ModuleKind.CommonJS}
+}).outputText;
+const UI=Function('env','const {BATCH_PING_CONCURRENCY, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE});
+const node=(name,i)=>({name,airport:'fixture',type:'ss',port:8000+i,server:'stub-'+i+'.reserved.test',
+  regionCode:name.slice(0,2),regionLabel:'',lines:[],alive:false,delayMs:-1});
+const list=Array.from({length:220},(_,i)=>node((i<100?'US':i<140?'JP':i<180?'SG':'HK')+' '+String(i).padStart(3,'0'),i));
+const fast='SG 179';
+const delay=n=>n===fast?12:n.startsWith('US')?280:120+Number(n.slice(3))%30;
+const fixture=async(chained=false)=>{
+  const m=await managerFixture();
+  let nodes=list.slice();
+  m.mode=m.snapshot.mode=chained?ProxyMode.CHAINED:ProxyMode.STANDARD;
+  m.snapshot.activeNode='';
+  m.getLoadedNodes=()=>nodes;
+  m.scheduleValidatedPoolSave=m.persistStickyState=()=>{};
+  const events={flushed:0,notices:[],calls:[],writes:[],updates:0,settles:0,indexes:new Set()};
+  const record=m.recordMeasuredDelay.bind(m);
+  m.recordMeasuredDelay=(name,value,indexes)=>{
+    assert.ok(indexes?.byName instanceof Map,'one shared node index');
+    events.indexes.add(indexes);
+    events.writes.push([name,value]);record(name,value,indexes);
+  };
+  m.putSelection=async()=>{throw Error('measurement must never write a selection');};
+  const ui=Object.assign(new UI(),{
+    proxyManager:m,nodes,disposed:false,batchTesting:false,autoSelecting:false,subs:null,
+    ensureProbeAdmission:async()=>true,
+    toast:msg=>events.notices.push(msg),publish:()=>events.updates++,
+    refreshProxyData:()=>events.flushed++,
+    replenishChainedPoolAfterBatchPass:async()=>{events.settles++;return false;}
+  });
+  return {m,ui,events,replace(){nodes=nodes.slice();}};
+};
+(async()=>{
+  const {m,ui,events}=await fixture();
+  const plan=await m.getProbeTargets(true);
+  assert.equal(plan.length,220);
+  assert.equal(new Set(plan).size,220);
+  assert.deepEqual(plan.slice(0,3),['HK 180','JP 100','SG 140']);
+  assert.ok(plan.slice(0,120).every(n=>!n.startsWith('US')));
+  assert.ok(plan.slice(120).every(n=>n.startsWith('US')));
+  assert.ok(plan.includes(fast));
+  assert.equal((await m.getProbeTargets()).length,60,'bounded automatic comparison');
+  let active=0,peak=0;
+  m.probeDelay=async(name,url,timeout,cache)=>{
+    assert.equal(cache,false);assert.equal(url,PRIMARY_PROBE_URL);assert.ok(timeout>0);
+    events.calls.push(name);active++;peak=Math.max(active,peak);
+    await Promise.resolve(); active--;return delay(name);
+  };
+  await ui.batchPingVisibleNodes();
+  assert.deepEqual(events.calls,plan);
+  assert.equal(peak,4);assert.equal(active,0);
+  assert.equal(events.writes.length,220);assert.equal(events.indexes.size,1);
+  assert.equal(m.getMeasuredDelays().get(fast),12);
+  assert.equal((await m.getProbeTargets())[0],fast,'a late measured route can participate in the next race');
+  assert.equal(ui.batchTesting,false);
+  assert.equal(events.settles,1);
+  assert.ok(events.updates<20,'rapid replies must not publish per node');
+  assert.equal(events.notices.at(-1),helpers.formatBatchPingSummary(220,220));
+  console.log('PASS full manual scan: 220/220, nearby first, peak='+peak+', index builds='+events.indexes.size+
+    ', publishes='+events.updates+', fastest=12ms (synthetic)');
+  for(const invalidation of ['network','manual','subscription','stop','background','dispose']){
+    const f=await fixture();let release;
+    const waiting=new Promise(resolve=>{release=resolve;});
+    f.m.probeDelay=async(name)=>{ f.events.calls.push(name);await waiting;return 30; };
+    const work=f.ui.batchPingVisibleNodes();
+    for(let i=0;i<25&&f.events.calls.length<4;i++)await Promise.resolve();
+    assert.equal(f.events.calls.length,4,invalidation);
+    if(invalidation==='network')f.m.networkHandoffEpoch++;
+    if(invalidation==='manual')f.m.manualSelectionRevision++;
+    if(invalidation==='subscription')f.replace();
+    if(invalidation==='stop')await f.ui.batchPingVisibleNodes();
+    if(invalidation==='background')f.m.appForeground=false;
+    if(invalidation==='dispose')f.ui.disposed=true;
+    release();await work;
+    assert.equal(f.events.calls.length,4,invalidation);
+    assert.equal(f.events.writes.length,0,invalidation);
+    assert.equal(f.events.settles,0,invalidation);
+    assert.equal(f.ui.batchTesting,false);
+  }
+  const partial=await fixture();
+  partial.m.getProbeTargets=async()=>['HK 180','SG 179','JP 100'];
+  partial.m.probeDelay=async(n,url)=>{
+    partial.events.calls.push([n,url]);
+    return n==='HK 180'?PROBE_OFFLINE:n==='SG 179'&&url===FALLBACK_PROBE_URL?24:-1;
+  };
+  await partial.ui.batchPingVisibleNodes();
+  assert.equal(partial.events.calls.length,5);
+  assert.equal(partial.events.writes.length,2);
+  assert.ok(partial.events.notices.at(-1).includes('未完成 1'));
+  assert.equal(partial.events.settles,0);
+  const chain=await fixture(true);
+  const route=formatLandingChainName('fixture','SG 179');
+  chain.m.fetchGroupMembers=async()=>[route,'DIRECT','SG 179'];
+  chain.m.probeDelay=async n=>{chain.events.calls.push(n);return 97;};
+  await chain.ui.batchPingVisibleNodes();
+  assert.deepEqual(chain.events.calls,[route]);
+  assert.deepEqual(chain.events.writes,[[route,97]]);
+  assert.equal(chain.m.getMeasuredDelays().get(fast),97);
+  const empty=await fixture();
+  empty.ui.subs={list:()=>[]};
+  empty.ui.ensureProbeAdmission=()=>{throw Error('empty source must not start the kernel');};
+  await empty.ui.batchPingVisibleNodes();
+  assert.deepEqual(empty.events.notices,['请先添加订阅']);
+  console.log('PASS cancellation, six stale-result guards, offline separation, fallback, landing-only and empty state');
+})().catch(err=>{console.error(err.stack);process.exitCode=1;}).finally(()=>NetworkWatcher.stop());

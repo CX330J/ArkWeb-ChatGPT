@@ -756,10 +756,15 @@ function hasAsciiToken(text: string, token: string): boolean {
   return false;
 }
 
-/**
- * Region preference rank for auto-select: US (0) > JP (1) > SG (2) >
- * TW (3) > HK (4) > everything else (5). Name-based, deterministic.
- */
+/** A foreground, manually requested measurement pass. No selection or routing mutations. */
+export interface ManualProbeScan {
+  targets: Array<string>;
+  current: () => boolean;
+  measure: (name: string) => Promise<number>;
+  finish: () => void;
+}
+
+/** Probe nearby regions first. These values determine work order, never the live winner. */
 export function autoSelectRegionRank(name: string): number {
   const lower: string = name.toLowerCase();
   if (lower.indexOf('美国') >= 0 || lower.indexOf('united states') >= 0 ||
@@ -767,90 +772,80 @@ export function autoSelectRegionRank(name: string): number {
     lower.indexOf('洛杉矶') >= 0 || lower.indexOf('los angeles') >= 0 ||
     lower.indexOf('圣何塞') >= 0 || lower.indexOf('san jose') >= 0 ||
     lower.indexOf('西雅图') >= 0 || lower.indexOf('seattle') >= 0) {
-    return 0;
+    return 5;
   }
   if (lower.indexOf('日本') >= 0 || lower.indexOf('东京') >= 0 ||
     lower.indexOf('東京') >= 0 || lower.indexOf('大阪') >= 0 ||
     lower.indexOf('🇯🇵') >= 0 || lower.indexOf('japan') >= 0 ||
     lower.indexOf('tokyo') >= 0 || lower.indexOf('osaka') >= 0 ||
     hasAsciiToken(lower, 'jp')) {
-    return 1;
+    return 2;
   }
   if (lower.indexOf('新加坡') >= 0 || lower.indexOf('狮城') >= 0 ||
     lower.indexOf('獅城') >= 0 || lower.indexOf('🇸🇬') >= 0 ||
     lower.indexOf('singapore') >= 0 || hasAsciiToken(lower, 'sg')) {
-    return 2;
+    return 4;
   }
   if (lower.indexOf('台湾') >= 0 || lower.indexOf('台灣') >= 0 ||
     lower.indexOf('台北') >= 0 || lower.indexOf('🇹🇼') >= 0 ||
     lower.indexOf('taiwan') >= 0 || lower.indexOf('taipei') >= 0 ||
     hasAsciiToken(lower, 'tw')) {
-    return 3;
+    return 1;
   }
   if (lower.indexOf('香港') >= 0 || lower.indexOf('🇭🇰') >= 0 ||
     lower.indexOf('hong kong') >= 0 || lower.indexOf('hongkong') >= 0 ||
     hasAsciiToken(lower, 'hk')) {
-    return 4;
+    return 0;
   }
-  return 5;
+  return isNearRegionLabel(name) ? 3 : 6;
 }
 
-/**
- * Build the standard-mode auto-select candidate order (capped):
- * junk nodes removed, preferred regions first inside each airport bucket,
- * then airports alternated round-robin so every imported provider gets a
- * chance instead of one airport monopolising the probe budget.
- */
-export function prioritizeAutoSelectNodes(nodes: Array<ProxyNode>, cap: number): Array<string> {
-  const buckets: Map<string, Array<ProxyNode>> = new Map<string, Array<ProxyNode>>();
-  for (let i = 0; i < nodes.length; i++) {
-    const node: ProxyNode = nodes[i];
-    if (node.name.length === 0 || isInfoOrJunkNode(node) || isBuiltinProxyName(node.name)) {
-      continue;
+/** Fair turns within a region/provider pair keep a long first provider from taking every slot.
+ * Order is only a probe hint. Winners still require a fresh successful delay measurement. */
+function drainProbeBuckets(buckets: Map<string, Array<string>>, out: Array<string>, limit: number): void {
+  const keys: Array<string> = [];
+  buckets.forEach((_rows: Array<string>, key: string): void => { keys.push(key); });
+  keys.sort();
+  let active: Array<Array<string>> = [];
+  for (const key of keys) {
+    const rows: Array<string> | undefined = buckets.get(key);
+    if (rows !== undefined) { active.push(rows); }
+  }
+  for (let offset: number = 0; active.length > 0 && out.length < limit; offset++) {
+    const remaining: Array<Array<string>> = [];
+    for (const rows of active) {
+      out.push(rows[offset]);
+      if (out.length >= limit) { return; }
+      if (offset + 1 < rows.length) { remaining.push(rows); }
     }
-    const key: string = node.airport.trim().length > 0 ? node.airport.trim() : 'default';
-    let bucket: Array<ProxyNode> | undefined = buckets.get(key);
+    active = remaining;
+  }
+}
+
+export function prioritizeAutoSelectNodes(nodes: Array<ProxyNode>, cap: number): Array<string> {
+  const near: Map<string, Array<string>> = new Map<string, Array<string>>();
+  const far: Map<string, Array<string>> = new Map<string, Array<string>>();
+  const seen: Set<string> = new Set<string>();
+  for (const node of nodes) {
+    if (!node.name || seen.has(node.name) || isInfoOrJunkNode(node) || isBuiltinProxyName(node.name) ||
+      isGeneratedGroupName(node.name)) { continue; }
+    seen.add(node.name);
+    const region: string = node.regionCode || '';
+    const rank: number = autoSelectRegionRank(region.length > 0 && region !== 'ZZ' && region !== 'OTHER'
+      ? region : node.name);
+    const key: string = rank.toString() + '\n' + (node.airport || '').trim();
+    const buckets: Map<string, Array<string>> = rank <= 4 ? near : far;
+    let bucket: Array<string> | undefined = buckets.get(key);
     if (bucket === undefined) {
       bucket = [];
       buckets.set(key, bucket);
     }
-    bucket.push(node);
-  }
-  const airportNames: Array<string> = [];
-  buckets.forEach((bucket: Array<ProxyNode>, airport: string): void => {
-    airportNames.push(airport);
-  });
-  airportNames.sort();
-  const cursors: Map<string, number> = new Map<string, number>();
-  for (let i = 0; i < airportNames.length; i++) {
-    const airport: string = airportNames[i];
-    const bucket: Array<ProxyNode> = buckets.get(airport)!;
-    bucket.sort((a: ProxyNode, b: ProxyNode): number => {
-      const ra: number = autoSelectRegionRank(a.name);
-      const rb: number = autoSelectRegionRank(b.name);
-      if (ra !== rb) {
-        return ra - rb;
-      }
-      return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0);
-    });
-    cursors.set(airport, 0);
+    bucket.push(node.name);
   }
   const out: Array<string> = [];
   const size: number = cap > 0 ? cap : AUTO_PROBE_MAX_CANDIDATES;
-  let added: boolean = true;
-  while (out.length < size && added) {
-    added = false;
-    for (let i = 0; i < airportNames.length && out.length < size; i++) {
-      const airport: string = airportNames[i];
-      const bucket: Array<ProxyNode> = buckets.get(airport)!;
-      const cursor: number = cursors.get(airport)!;
-      if (cursor < bucket.length) {
-        out.push(bucket[cursor].name);
-        cursors.set(airport, cursor + 1);
-        added = true;
-      }
-    }
-  }
+  drainProbeBuckets(near, out, size);
+  drainProbeBuckets(far, out, size);
   return out;
 }
 
@@ -4824,7 +4819,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private async silentScreenStandardPass(generation: number,
     targetAlive?: number): Promise<number> {
     const target: number = this.resolveSilentScreenTarget(targetAlive);
-    const candidates: Array<string> = this.standardProbePool();
+    const candidates: Array<string> = this.standardProbePool(true);
     if (candidates.length === 0) {
       return 0;
     }
@@ -4949,7 +4944,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * AppCoordinator / NodeExplorerView use this instead of re-deriving the
    * pool, so a manual "全部测速" probes the same routes the runtime selected.
    */
-  async getProbeTargets(): Promise<Array<string>> {
+  async getProbeTargets(fullSweep: boolean = false): Promise<Array<string>> {
     // DIRECT-mode standby builds the same real config, so the target mode
     // (not the idle DIRECT snapshot) decides the probe set.
     if (this.effectiveProbeMode() === ProxyMode.CHAINED) {
@@ -4962,7 +4957,54 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       return chains;
     }
-    return this.standardProbePool();
+    return this.standardProbePool(fullSweep);
+  }
+
+  /** Share the lookup index and publish results in batches. A refresh, subscription switch,
+   * network handoff or manual selection invalidates every outstanding result. */
+  async prepareManualProbeScan(cancelled: () => boolean): Promise<ManualProbeScan> {
+    const nodes: Array<ProxyNode> = this.getLoadedNodes();
+    const context: string = this.poolProbeContext();
+    const tap: number = this.manualSelectionRevision;
+    const selection: number = this.selectionRevision;
+    const subscription: string = this.snapshot.activeSubscriptionId;
+    const chained: boolean = this.effectiveProbeMode() === ProxyMode.CHAINED;
+    let open: boolean = true;
+    let recorded: number = 0;
+    const current = (): boolean => open && !cancelled() && this.appForeground && !this.poolTasksStopped &&
+      !this.snapshot.networkTransitionPending && !this.routeWriting && !this.autoSelecting &&
+      canProbeInCurrentState(this.state, this.standbyProbeActive) &&
+      tap === this.manualSelectionRevision && selection === this.selectionRevision &&
+      subscription === this.snapshot.activeSubscriptionId &&
+      (nodes.length === 0 || nodes === this.getLoadedNodes()) && context === this.poolProbeContext();
+    const targets: Array<string> = current() ? await this.getProbeTargets(true) : [];
+    const eligible: Set<string> = new Set<string>(targets);
+    const indexes: NodeLookupIndexes = buildNodeLookupIndexes(nodes);
+    const measure = async (name: string): Promise<number> => {
+      if (!current() || !eligible.delete(name) || (chained && !isStrictLandingChainName(name))) {
+        return STICKY_PROBE_OFFLINE;
+      }
+      let delay: number = await this.probeDelay(name, PRIMARY_PROBE_URL, PROBE_TIMEOUT_MS, false);
+      if (!current()) { return STICKY_PROBE_OFFLINE; }
+      if (delay !== STICKY_PROBE_OFFLINE && !validLatency(delay)) {
+        delay = await this.probeDelay(name, FALLBACK_PROBE_URL, PROBE_TIMEOUT_MS, false);
+      }
+      if (!current() || delay === STICKY_PROBE_OFFLINE) { return STICKY_PROBE_OFFLINE; }
+      const result: number = validLatency(delay) ? delay : -1;
+      this.recordMeasuredDelay(name, result, indexes);
+      if (chained) { this.stickyHealth.recordChainProbe(name, result); }
+      else { this.stickyHealth.recordProbe(name, result); }
+      recorded++;
+      return result;
+    };
+    const finish = (): void => {
+      if (!open) { return; }
+      open = false;
+      if (recorded > 0 && context === this.poolProbeContext() && !this.poolTasksStopped) {
+        this.persistStickyState(true);
+      }
+    };
+    return { targets: targets, current: current, measure: measure, finish: finish };
   }
 
   /**
@@ -5300,7 +5342,7 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /** Store only the measured route. Transit and plain aliases belong to the display view. */
-  private recordMeasuredDelay(nodeName: string, delayMs: number): void {
+  private recordMeasuredDelay(nodeName: string, delayMs: number, sharedIndexes?: NodeLookupIndexes): void {
     if (this.poolTasksStopped || nodeName.length === 0 || delayMs === STICKY_PROBE_OFFLINE) { return; }
     const cacheEligible: boolean = this.effectiveProbeMode() === ProxyMode.CHAINED
       ? isStrictLandingChainName(nodeName) : parseStructuredName(nodeName).role === 'plain' ||
@@ -5308,7 +5350,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // A plain 1-hop fallback and a UI mirror never replace a verified 2-hop sample.
     if (!cacheEligible || !Number.isFinite(delayMs)) { return; }
     this.restoredPoolNames.delete(nodeName);
-    const indexes: NodeLookupIndexes = buildNodeLookupIndexes(this.getLoadedNodes());
+    const indexes: NodeLookupIndexes = sharedIndexes ?? buildNodeLookupIndexes(this.getLoadedNodes());
     const node: ProxyNode | undefined = resolveFrontNodeForCandidate(nodeName,
       indexes.byName, indexes.byAirportLabel, indexes.byLabel);
     // A restored plain alias must never mask a newer chain failure or RTT.
@@ -6128,7 +6170,7 @@ export class ProxyManagerImpl implements IProxyManager {
       groupSelections: selections,
       mode: this.mode,
       chainInjection: chain !== undefined && chain !== null ? chain : undefined,
-      preferUsOrder: true
+      preferUsOrder: false
     };
     const yamlStartedAt: number = Date.now();
     const yaml: string = ConfigBuilder.buildMihomoConfig(input);
@@ -7271,9 +7313,10 @@ export class ProxyManagerImpl implements IProxyManager {
     return plan;
   }
 
-  private standardProbePool(): Array<string> {
+  private standardProbePool(fullSweep: boolean = false): Array<string> {
     const loaded: Array<ProxyNode> = this.getLoadedNodes();
     const all: Array<string> = prioritizeAutoSelectNodes(loaded, loaded.length);
+    if (fullSweep) { return all; }
     return this.cappedProbePool(all, loaded);
   }
 

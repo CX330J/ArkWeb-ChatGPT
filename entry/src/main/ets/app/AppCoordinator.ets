@@ -152,6 +152,7 @@ import {
   NodeLookupIndexes,
   HopProbeContext,
   ProxyManagerImpl,
+  ManualProbeScan,
   resolveFrontNodeForCandidate,
   shouldAutoPrewarmDirectStandby,
   shouldContinueDirectPrewarm
@@ -259,7 +260,6 @@ import {
   ChainSecretField,
   ChainSecretSavePlan,
   copyProxyNode,
-  countPositiveDelays,
   DelayBatchCollector,
   formatBatchPingSummary,
   formatConfigSavedToast,
@@ -304,10 +304,9 @@ const DOWNLOAD_NAME_EVENT: string = 'webDownloadName';
 const DOWNLOAD_STATE_DOWNLOADING: number = 1;
 const DOWNLOAD_STATE_SUCCESS: number = 2;
 const DOWNLOAD_STATE_FAILED: number = 3;
-/** Smart screening slots / batch ping cap. */
+/** Smart screening shortlist. Manual measurements visit every eligible node. */
 const SCREENING_SLOTS: number = 5;
 const SCREENING_PUBLISH_INTERVAL_MS: number = 180;
-const BATCH_PING_LIMIT: number = 60;
 /** Live traffic/connection counter refresh cadence while RUNNING + visible. */
 const TRAFFIC_REFRESH_INTERVAL_MS: number = 5000;
 /**
@@ -1224,6 +1223,7 @@ export class AppCoordinator {
   private lastSubscriptionsSignature: string = '';
   private purityEntries: Array<NodePurityEntry> = [];
   private batchTesting: boolean = false;
+  private batchStopRequested: boolean = false;
   private batchTestStatusText: string = '';
 
   private automationConfig: NetworkAutomationConfig = createDefaultAutomationConfig();
@@ -4150,100 +4150,81 @@ export class AppCoordinator {
   }
 
   async batchPingVisibleNodes(): Promise<void> {
+    if (this.disposed) { return; }
     if (this.batchTesting) {
+      this.batchStopRequested = true;
+      this.batchTestStatusText = '正在停止测速…';
+      this.publish();
       return;
     }
-    // Failed pings against a stopped kernel are pure noise: gate first. A
-    // DIRECT-mode standby kernel makes the pass valid without routing ArkWeb.
-    if (!await this.ensureProbeAdmission('请先开启代理再测速')) {
+    if (this.autoSelecting) { return; }
+    if (this.subs !== null && this.subs.list().length === 0) {
+      this.toast('请先添加订阅');
       return;
     }
-    // DOUBLE-TAP GUARD: hold `batchTesting` BEFORE the first await. The old
-    // code only set it after `getProbeTargets()` (a localhost controller read),
-    // so two rapid 全部测速 taps both passed the `if (this.batchTesting)` check
-    // and launched overlapping probe storms.
     this.batchTesting = true;
+    this.batchStopRequested = false;
     this.batchTestStatusText = '正在准备测速…';
     this.publish();
-    let replenishHandled: boolean = false;
-    // iter31g: `batchTesting` stays held across the replenish pass too. The
-    // replenish can hot-reload the kernel for several seconds; releasing the
-    // guard before it finishes would let a second 全部测速 tap overlap it.
+    const stopped = (): boolean => this.disposed || this.batchStopRequested;
     try {
-      // P1-APP-2: probe the SAME live targets the runtime uses. In CHAINED mode
-      // these are the real 2-hop `落地出口 | ...` chains (ProxyManager.pingNode
-      // maps the results back onto the plain rows); otherwise the prioritized
-      // 60-candidate pool spread across every airport.
-      const probeTargets: Array<string> = await this.proxyManager.getProbeTargets();
-      const names: Array<string> = probeTargets.length > BATCH_PING_LIMIT
-        ? probeTargets.slice(0, BATCH_PING_LIMIT) : probeTargets;
-      if (names.length === 0) {
-        this.batchTestStatusText = '';
-        this.toast('暂无可测速节点');
-        return;
-      }
-      this.batchTestStatusText = '正在测速 (0/' + names.length.toString() + ')…';
-      this.publish();
-      CoreServices.logger.info(TAG, 'batch ping start: ' + names.length.toString() + ' targets');
+      if (!await this.ensureProbeAdmission('请先开启代理再测速') || stopped()) { return; }
+      const plan: ManualProbeScan = await this.proxyManager.prepareManualProbeScan(stopped);
+      const names: Array<string> = plan.targets;
+      let finished: number = 0;
+      let unavailable: number = 0;
+      let alive: number = 0;
+      let lastUpdate: number = 0;
       const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
-      // iter34a: the summary MUST be derived from the probe OUTCOMES. In CHAINED
-      // mode `names` are structured chain names while `this.nodes` holds plain
-      // names, so any name-based recount (findNodeByName) matched zero rows and
-      // pinned the caption at `0 / 49 可用` even when dozens probed alive.
-      const probeResults: Array<number> = [];
       try {
+        if (!plan.current()) { this.batchTestStatusText = '测速已停止'; return; }
+        if (names.length === 0) { this.toast('暂无可测速节点'); return; }
+        this.batchTestStatusText = '正在测速 (0/' + names.length.toString() + ')…';
+        this.publish();
         await runBoundedBatch<string>(names, BATCH_PING_CONCURRENCY,
-          async (nodeName: string, index: number): Promise<void> => {
-            let delay: number = -1;
-            try {
-              delay = await this.proxyManager.pingNode(nodeName);
-            } catch (err) {
-              delay = -1;
+          async (name: string, _index: number): Promise<void> => {
+            if (!plan.current()) { return; }
+            let delay: number = PROBE_OFFLINE;
+            try { delay = await plan.measure(name); } catch (_) { delay = PROBE_OFFLINE; }
+            if (!plan.current()) { return; }
+            finished++;
+            if (delay === PROBE_OFFLINE) { unavailable++; }
+            else {
+              if (delay > 0) { alive++; }
+              collector.record(name, delay);
             }
-            // Count the outcome BEFORE any mirroring/publishing work so a
-            // failed sync can never drop a completed probe from the summary.
-            probeResults.push(delay);
-            if (delay === PROBE_OFFLINE) {
-              // Controller-offline is not a node verdict: never record a fake
-              // timeout or paint a 超时 row for a probe that never ran.
-              return;
-            }
-            this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
-            if (collector.record(nodeName, delay)) {
-              // Update the live caption BEFORE the flush publish so the UI
-              // never renders a stale `(x/60)` progress line.
-              this.batchTestStatusText = '正在测速 (' + collector.completedCount().toString()
-                + '/' + names.length.toString() + ')…';
-              this.flushPingBatch(collector);
+            const now: number = Date.now();
+            if (finished < names.length && now - lastUpdate >= 120) {
+              lastUpdate = now;
+              this.batchTestStatusText = '正在测速 (' + finished.toString() + '/' + names.length.toString() + ')…';
+              if (collector.hasPending()) { this.flushPingBatch(collector); }
+              else { this.publish(); }
             }
           });
-        // Final flush of any partial batch (targets not a multiple of the
-        // worker-pool width).
-        if (collector.hasPending()) {
-          this.flushPingBatch(collector);
+        if (!plan.current()) {
+          this.batchTestStatusText = this.batchStopRequested ? '测速已停止' : '网络或节点已变化，测速已结束';
+          if (!this.disposed) { this.toast(this.batchTestStatusText); }
+          return;
         }
+        if (collector.hasPending()) { this.flushPingBatch(collector); }
+        this.batchTestStatusText = unavailable === finished ? '控制接口暂不可用，请稍后重试' :
+          formatBatchPingSummary(alive, finished - unavailable) +
+            (unavailable > 0 ? ' · 未完成 ' + unavailable.toString() : '');
       } finally {
-        // Re-project the manager's measured delays onto the plain rows BEFORE
-        // the summary publish: refreshProxyData() mirrors every chain sample
-        // (positive or timeout) onto its matching ProxyNode.name, so the list
-        // and the caption always agree.
-        this.refreshProxyData();
-        const aliveCount: number = countPositiveDelays(probeResults);
-        this.batchTestStatusText = formatBatchPingSummary(aliveCount, names.length);
-        this.publish();
-        CoreServices.logger.info(TAG, 'batch ping complete: ' + aliveCount.toString()
-          + '/' + names.length.toString() + ' alive');
+        plan.finish();
       }
-      // iter31g: a finished pass is the natural point to evict confirmed-dead
-      // chained slots and admit fresh spares. Opportunistic — a replenish
-      // failure must never turn a successful speed-test pass into an error.
-      replenishHandled = await this.replenishChainedPoolAfterBatchPass();
+      if (stopped()) { return; }
+      const replenished: boolean = unavailable === 0 && await this.replenishChainedPoolAfterBatchPass();
+      if (!replenished && !stopped()) { this.toast(this.batchTestStatusText); }
+    } catch (_) {
+      if (!stopped()) { this.toast('测速未完成，请稍后重试'); }
     } finally {
       this.batchTesting = false;
-      this.publish();
-    }
-    if (!replenishHandled) {
-      this.toast(this.batchTestStatusText);
+      this.batchStopRequested = false;
+      if (!this.disposed) {
+        this.refreshProxyData();
+        this.publish();
+      }
     }
   }
 
