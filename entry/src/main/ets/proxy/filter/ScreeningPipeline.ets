@@ -399,6 +399,9 @@ export class ScreeningPipeline {
     verified.sort((a: ScreeningVerdict, b: ScreeningVerdict): number => {
       const tier: number = (safety.get(a.node.name) ?? 0) - (safety.get(b.node.name) ?? 0);
       if (tier !== 0) { return tier; }
+      const left: number = this.preferenceDelay(a.node);
+      const right: number = this.preferenceDelay(b.node);
+      if (left !== right) { return left - right; }
       if (a.node.delayMs !== b.node.delayMs) { return a.node.delayMs - b.node.delayMs; }
       if (weighted && a.compositeScore !== b.compositeScore) { return b.compositeScore - a.compositeScore; }
       return tierRank(a.node.regionTier) - tierRank(b.node.regionTier) || compareNames(a.node.name, b.node.name);
@@ -425,9 +428,19 @@ export class ScreeningPipeline {
   }
 
   /** Shortlist ordering: alive nodes by delay, then tier, then name. */
+  private preferenceDelay(node: ProxyNode): number {
+    const preferred: Array<string> = this.config.preferredRegions;
+    if (!preferred || preferred.length === 0) { return node.delayMs; }
+    const index: number = preferred.indexOf(node.regionCode);
+    return node.delayMs + (index < 0 ? 30 : Math.min(30, index * 10));
+  }
+
   private rankForShortlist(alive: Array<ProxyNode>): Array<ProxyNode> {
     const ranked = alive.slice();
     ranked.sort((a: ProxyNode, b: ProxyNode): number => {
+      const left: number = this.preferenceDelay(a);
+      const right: number = this.preferenceDelay(b);
+      if (left !== right) { return left - right; }
       if (a.delayMs !== b.delayMs) {
         return a.delayMs - b.delayMs;
       }

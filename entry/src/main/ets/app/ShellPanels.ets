@@ -245,7 +245,7 @@ export struct AdvancedTabHost {
         this.coordinator?.applyScreeningResult();
       },
       onApplyScreenedNode: (nodeName: string): void => {
-        this.coordinator?.selectNode(this.ui.proxySnapshot.activeGroup, nodeName);
+        this.coordinator?.applyScreeningResult(nodeName);
       },
       onFilterConfigChange: (config: NodeFilterConfig): void => {
         this.coordinator?.updateFilterConfigDraft(config);

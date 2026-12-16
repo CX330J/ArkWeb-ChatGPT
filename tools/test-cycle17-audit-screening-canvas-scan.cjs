@@ -24,13 +24,14 @@ let nextTimerId = 0;
 const file = ts.createSourceFile('coordinator.ts', coordinatorSource, ts.ScriptTarget.Latest, true);
 const coordinator = file.statements.find(n => ts.isClassDeclaration(n) && n.name.text === 'AppCoordinator');
 const methods = ['clearScreeningPublishTimer', 'updateScreeningProgress', 'setScreeningError',
-  'startSmartScreening', 'cancelSmartScreening', 'dispose'].map(name =>
+  'startSmartScreening', 'clearScreeningReport', 'cancelSmartScreening', 'dispose'].map(name =>
   coordinator.members.find(m => m.name?.text === name).getText(file));
 const interval = coordinatorSource.match(/const SCREENING_PUBLISH_INTERVAL_MS: number = (\d+);/);
 let runPipeline;
 const dependencies = {
   ScreeningPhase: phase, ProxyMode, SCREENING_PUBLISH_INTERVAL_MS: Number(interval[1]),
-  SCREENING_SLOTS: 5, DEFAULT_CONCURRENCY: 4,
+  DIRECT_PREWARM_TRANSITION_DELAY_MS: 800, copyProxyNode: value => ({...value}),
+  SCREENING_SLOTS: 5, DEFAULT_CONCURRENCY: 4, PRIMARY_PROBE_URL: 'https://example.invalid/probe',
   CancellationToken: class {
     cancel() { this.cancelled = true; }
     isCancelled() { return !!this.cancelled; }
@@ -61,7 +62,9 @@ async function checkScreeningThrottle() {
     disposed: false, screeningActive: false, screeningPublishTimerId: -1,
     screeningProgress: idle, filterError: '', snapshot: { screeningProgress: idle },
     ensureProbeAdmission: async () => true, cloneFilterConfig: () => ({}), clampMinAliveThreshold: () => 1,
-    proxySnapshot: { mode: ProxyMode.STANDARD }, proxyManager: { getLoadedNodes: () => [], shutdown: noop },
+    proxySnapshot: { mode: ProxyMode.STANDARD }, proxyManager: { getLoadedNodes: () => [{ name: 'sample' }], shutdown: noop,
+      screeningRunKey: () => 'current', screeningSourceKey: () => 'source', screeningMode: () => ProxyMode.STANDARD,
+      commitScreeningMeasurements: () => true }, refreshProxyData: noop, scheduleDirectPrewarm: noop,
     collectPreviouslyVettedNodes: () => [], errText: e => e.message, publishScreeningNotification: noop,
     context: null, lifecycleQueue: { dispose: noop }, proxyUnsubscribe: null, listeners: [],
     downloadProgressListener: null, downloadStateListener: null, downloadNameListener: null,
@@ -114,7 +117,8 @@ async function checkScreeningThrottle() {
   emit(progress(phase.NETWORK, 13, 80, 'probe batch'));
   fail(new Error('probe failed'));
   await errorRun.pending;
-  assert.match(page.filterError, /probe failed/, 'error detail is retained');
+  assert.match(page.filterError, /筛选未完成/, 'failure is visible without forwarding controller details');
+  assert.doesNotMatch(page.filterError, /probe failed/);
   assert.equal(page.snapshot.screeningProgress.phase, phase.ERROR, 'error state publishes immediately');
   assert.equal(timerRows.size, 0, 'error cancels the pending timer');
   const cancelled = await start();

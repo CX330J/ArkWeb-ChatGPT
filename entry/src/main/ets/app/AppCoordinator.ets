@@ -73,7 +73,7 @@ import {
   serializeLastSessionIncognito,
   shouldAutomationOverrideLastExit
 } from './LastExitMemory';
-import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../proxy/core/ProxyConstants';
+import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT, PRIMARY_PROBE_URL } from '../proxy/core/ProxyConstants';
 import { HUKS_PAYLOAD_PREFIX } from '../core/security/HuksVault';
 import {
   ILogger,
@@ -188,6 +188,7 @@ import {
 } from '../proxy/chain/ChainModel';
 import { attributeChainHealth, PROBE_OFFLINE } from '../proxy/chain/HopAttribution';
 import {
+  applyStaticFilters,
   applyStaticFiltersNeverEmpty,
   defaultFilterConfig,
   enrichNodeMetadata,
@@ -1247,6 +1248,8 @@ export class AppCoordinator {
   private screeningTopNodes: Array<ScreenedNodeBrief> = [];
   private screeningToken: CancellationToken | null = null;
   private screeningReport: ScreeningReport | null = null;
+  private screeningResultSource: string = '';
+  private applyingScreeningResult: boolean = false;
   private autoProbeIntervalSec: number = DEFAULT_AUTO_PROBE_INTERVAL_SEC;
   private autoSwitchCooldownSec: number = DEFAULT_AUTO_SWITCH_COOLDOWN_SEC;
   private autoSwitchGainMs: number = DEFAULT_AUTO_GAIN_MS;
@@ -1941,7 +1944,12 @@ export class AppCoordinator {
   private handleProxySnapshot(snap: ProxySnapshot): void {
     const previousState: ProxyRuntimeState = this.proxySnapshot.state;
     const wasChanging: boolean = this.proxySnapshot.networkTransitionPending === true;
+    const previousSub: string = this.proxySnapshot.activeSubscriptionId;
     this.proxySnapshot = this.withActiveSubscription(snap);
+    if (snap.networkTransitionPending || previousSub !== this.proxySnapshot.activeSubscriptionId) {
+      this.screeningToken?.cancel();
+      if (this.screeningReport) { this.clearScreeningReport(); }
+    }
     if (snap.state === ProxyRuntimeState.RUNNING &&
       previousState !== ProxyRuntimeState.RUNNING) {
       // A fresh kernel boot just completed: remember exactly which chain
@@ -2943,14 +2951,12 @@ export class AppCoordinator {
     const rawNodes: Array<ProxyNode> = this.proxyManager.getLoadedNodes();
     const candidates: Array<ProxyNode> = [];
     for (let i = 0; i < rawNodes.length; i++) {
-      candidates.push(enrichNodeMetadata(rawNodes[i], filter));
+      candidates.push(copyProxyNode(rawNodes[i]));
     }
-    // Iter 51: never collapse the chain-build input to zero. If the strict /
-    // user-explicit rules reject the whole pool, the relaxed fallback ladder
-    // keeps every non-metadata node so the candidate pool always has something
-    // to compose a 2-hop chain from.
-    const staticReport: StaticFilterReport =
-      applyStaticFiltersNeverEmpty(candidates, filter);
+    // Explicit native/residential restrictions must not be silently relaxed
+    // just because no currently loaded route matches them.
+    const staticReport: StaticFilterReport = filter.nativeOnly
+      ? applyStaticFilters(candidates, filter) : applyStaticFiltersNeverEmpty(candidates, filter);
     // A user tap on a node outside the normal 60-slot pool sets a temporary
     // preferred transit. The static filter may have dropped that row, so add
     // it back explicitly; ChainBuilder then guarantees its 2-hop chain.
@@ -2973,8 +2979,8 @@ export class AppCoordinator {
           break;
         }
       }
-      if (preferred !== null && !alreadyKept) {
-        staticReport.kept.push(enrichNodeMetadata(preferred, filter));
+      if (preferred !== null && !alreadyKept && !filter.nativeOnly) {
+        staticReport.kept.push(enrichNodeMetadata(copyProxyNode(preferred), filter));
       }
     }
     // P2-PROXY-3: real live health scores + degraded hosts feed the composer,
@@ -4028,7 +4034,7 @@ export class AppCoordinator {
    * enable / mode change after scheduling simply makes it a no-op.
    */
   private scheduleDirectPrewarm(delayMs: number): void {
-    if (this.disposed || !this.initialized || !this.pageVisible) {
+    if (this.disposed || !this.initialized || !this.pageVisible || this.screeningActive) {
       return;
     }
     if (this.directPrewarmRunning) {
@@ -4976,6 +4982,10 @@ export class AppCoordinator {
     // P2-APP-2: draft only. The committed `filterConfig` (which feeds the
     // chain pool and screening) changes ONLY through saveFilterConfig().
     this.filterDraft = this.cloneFilterConfig(config);
+    if (this.screeningReport || this.screeningActive) {
+      this.screeningToken?.cancel();
+      this.clearScreeningReport();
+    }
     this.publish();
   }
 
@@ -4997,6 +5007,8 @@ export class AppCoordinator {
       return;
     }
     this.filterDraft = next;
+    this.screeningToken?.cancel();
+    if (this.screeningReport) { this.clearScreeningReport(); }
     this.publish();
   }
 
@@ -5460,152 +5472,156 @@ export class AppCoordinator {
   }
 
   async startSmartScreening(overrideConfig?: NodeFilterConfig): Promise<void> {
-    if (this.disposed || this.screeningActive) {
-      return;
-    }
-    // P1-APP-2: every screening phase probes the live kernel. A stopped
-    // runtime would fail every probe and wrongly mark the whole pool dead.
-    // Iter 53: in DIRECT mode a probe-only standby kernel is booted first, so
-    // screening works while ArkWeb browsing stays 100% direct.
-    if (!await this.ensureProbeAdmission('请先开启代理再筛查')) {
-      return;
-    }
-    // A concurrent tap may have started screening while the standby kernel
-    // booted: never run two pipelines at once.
-    if (this.disposed || this.screeningActive) {
-      return;
-    }
-    // Iter 51: screen the EXACT draft the user is looking at (including the
-    // multi-verify / scoring / advanced-rules toggles). A zero-arg caller
-    // (older wiring) falls back to the current draft.
-    const effectiveConfig: NodeFilterConfig = this.cloneFilterConfig(
-      overrideConfig !== undefined ? overrideConfig : this.filterDraft);
+    if (this.disposed || this.screeningActive || this.filterSaving || this.applyingScreeningResult) { return; }
+    const effectiveConfig: NodeFilterConfig = this.cloneFilterConfig(overrideConfig ?? this.filterDraft);
     effectiveConfig.autoSilentScreen = effectiveConfig.autoSilentScreen !== false;
-    effectiveConfig.minAliveThreshold =
-      this.clampMinAliveThreshold(effectiveConfig.minAliveThreshold);
+    effectiveConfig.minAliveThreshold = this.clampMinAliveThreshold(effectiveConfig.minAliveThreshold);
     effectiveConfig.enableMultiVerify = effectiveConfig.enableMultiVerify === true;
     effectiveConfig.enableScoring = effectiveConfig.enableScoring === true;
     effectiveConfig.enableAdvancedRules = effectiveConfig.enableAdvancedRules === true;
-    this.screeningActive = true;
-    this.hasPendingScreeningResult = false;
-    this.screeningReport = null;
-    this.screeningTopNodes = [];
-    this.purityEntries = [];
-    const starting: ScreeningProgress = {
-      phase: ScreeningPhase.SCREEN,
-      completed: 0,
-      total: 0,
-      qualifiedCount: 0,
-      message: '准备筛查…'
-    };
-    this.screeningProgress = starting;
-    this.filterError = '';
-    this.publish();
     const token: CancellationToken = new CancellationToken();
+    this.cancelDirectPrewarm();
     this.screeningToken = token;
-    const pipeline: ScreeningPipeline = new ScreeningPipeline(
-      effectiveConfig,
-      (name: string, url: string, timeoutMs: number): Promise<number> =>
-        this.proxyManager.probeDelay(name, url, timeoutMs),
-      token,
-      undefined,
-      undefined,
-      (progress: ScreeningProgress): void => {
-        if (!this.disposed && this.screeningToken === token && !token.isCancelled()) {
-          this.updateScreeningProgress(progress);
-        }
-      },
-      SCREENING_SLOTS,
-      DEFAULT_CONCURRENCY);
-    // Iter 51: a full 0-alive sweep must never erase the known-good list.
-    // Hand the pipeline the REAL currently-alive nodes as `previousVetted`.
-    const previous: Array<ProxyNode> = this.collectPreviouslyVettedNodes();
+    this.screeningActive = true;
+    this.clearScreeningReport();
+    this.filterError = '';
+    this.screeningProgress = { phase: ScreeningPhase.SCREEN, completed: 0, total: 0, qualifiedCount: 0,
+      message: '正在准备测速…' };
+    this.publish();
+    const owns = (): boolean => !this.disposed && this.screeningToken === token && !token.isCancelled();
     try {
-      // P1-APP-2: CHAINED mode screens the live landing-chain targets (the
-      // real 2-hop routes), never the plain 1-hop subscription names.
-      let inputs: Array<ProxyNode> = this.proxyManager.getLoadedNodes().slice();
-      if (this.proxySnapshot.mode === ProxyMode.CHAINED) {
+      if (!await this.ensureProbeAdmission('代理正在切换，请稍后重试') || !owns()) {
+        if (owns()) { this.screeningProgress = buildIdleScreeningProgress(); }
+        return;
+      }
+      const key: string = this.proxyManager.screeningRunKey();
+      const source: string = this.proxyManager.screeningSourceKey();
+      const chained: boolean = this.proxyManager.screeningMode() === ProxyMode.CHAINED;
+      const current = (): boolean => {
+        if (!owns()) { return false; }
+        if (!key || !source || key !== this.proxyManager.screeningRunKey()) {
+          token.cancel();
+          return false;
+        }
+        return true;
+      };
+      const previous: Array<ProxyNode> = this.collectPreviouslyVettedNodes();
+      let inputs: Array<ProxyNode> = [];
+      if (chained) {
         const targets: Array<string> = await this.proxyManager.getProbeTargets();
+        if (!current()) { return; }
         inputs = this.buildChainedScreeningInputs(targets);
-        if (inputs.length === 0) {
-          this.setScreeningError('链式候选池尚未就绪，请稍后再试');
-          return;
-        }
-      }
-      const report: ScreeningReport = await pipeline.run(inputs, previous);
-      if (report.cancelled) {
-        this.screeningProgress = buildIdleScreeningProgress();
       } else {
-        this.screeningReport = report;
-        this.hasPendingScreeningResult = report.evaluated.length > 0;
-        // P2-24: in CHAINED mode the report carries STRUCTURED chain names
-        // (`落地出口 | 机场 | 标签`) while NodeExplorer rows are PLAIN node
-        // names. Emitting the raw names produced purity chips / score sort
-        // that never lit up. Resolve every evaluated chain back to its plain
-        // pool node through the shared lookup indexes, then let the pure
-        // mapper keep unresolved names unchanged (fail-safe: the chip stays
-        // hidden rather than lighting up an unrelated row).
-        const chained: boolean = this.proxySnapshot.mode === ProxyMode.CHAINED;
-        const indexes: NodeLookupIndexes | null = chained
-          ? buildNodeLookupIndexes(this.proxyManager.getLoadedNodes()) : null;
-        const evaluatedNames: Array<string> = [];
-        const plainNameByChain: Map<string, string> = new Map<string, string>();
-        for (let i = 0; i < report.evaluated.length; i++) {
-          const evaluatedName: string = report.evaluated[i].node.name;
-          evaluatedNames.push(evaluatedName);
-          if (indexes === null) {
-            continue;
-          }
-          const front: ProxyNode | undefined = resolveFrontNodeForCandidate(evaluatedName,
-            indexes.byName, indexes.byAirportLabel, indexes.byLabel);
-          if (front !== undefined && front.name.length > 0) {
-            plainNameByChain.set(evaluatedName, front.name);
-          }
-        }
-        const purityNames: Array<string> =
-          mapPurityNamesToPlain(evaluatedNames, plainNameByChain);
-        const entries: Array<NodePurityEntry> = [];
-        for (let i = 0; i < purityNames.length; i++) {
-          const entry: NodePurityEntry = {
-            nodeName: purityNames[i],
-            compositeScore: report.evaluated[i].compositeScore
-          };
-          entries.push(entry);
-        }
-        this.purityEntries = entries;
-        // Actionable winners: the ranked report is already best-first.
-        const top: Array<ScreenedNodeBrief> = [];
-        const topLimit: number = report.evaluated.length < 3 ? report.evaluated.length : 3;
-        for (let i = 0; i < topLimit; i++) {
-          const verdict = report.evaluated[i];
-          const label: string = verdict.node.regionLabel.length > 0
-            ? verdict.node.regionLabel : verdict.node.regionCode;
-          const brief: ScreenedNodeBrief = {
-            name: verdict.node.name,
-            delayMs: verdict.node.delayMs,
-            score: verdict.compositeScore,
-            regionLabel: label
-          };
-          top.push(brief);
-        }
-        this.screeningTopNodes = top;
-        const done: ScreeningProgress = {
-          phase: ScreeningPhase.EVALUATED,
-          completed: report.evaluated.length,
-          total: report.evaluated.length,
-          qualifiedCount: report.evaluated.length,
-          message: report.preservedPrevious ? '无合格节点，保留既有名单' : '筛查完成'
-        };
-        this.screeningProgress = done;
-        this.publishScreeningNotification(report.evaluated.length);
+        inputs = this.proxyManager.getLoadedNodes().map((node: ProxyNode): ProxyNode => copyProxyNode(node));
       }
+      if (!current()) { return; }
+      if (inputs.length === 0) {
+        this.screeningProgress = buildIdleScreeningProgress();
+        this.filterError = chained ? '暂无可测速的完整链路' : '请先导入可用订阅';
+        return;
+      }
+      const measured: Map<string, number> = new Map<string, number>();
+      const pipeline: ScreeningPipeline = new ScreeningPipeline(effectiveConfig,
+        async (name: string, url: string, timeoutMs: number): Promise<number> => {
+          if (!current()) { return PROBE_OFFLINE; }
+          const delay: number = await this.proxyManager.probeDelay(name, url, timeoutMs, false);
+          if (!current()) { return PROBE_OFFLINE; }
+          if (delay !== PROBE_OFFLINE && (delay > 0 || !measured.has(name))) { measured.set(name, delay); }
+          return delay;
+        }, token, undefined, undefined, (progress: ScreeningProgress): void => {
+          if (!current()) { return; }
+          this.updateScreeningProgress(progress);
+        }, Math.max(SCREENING_SLOTS, this.clampMinAliveThreshold(effectiveConfig.minAliveThreshold)),
+        DEFAULT_CONCURRENCY, PRIMARY_PROBE_URL);
+      const report: ScreeningReport = await pipeline.run(inputs, previous);
+      if (!current() || report.cancelled || source !== this.proxyManager.screeningSourceKey()) {
+        token.cancel();
+        return;
+      }
+      for (const verdict of report.evaluated) {
+        measured.set(verdict.node.name, Math.max(1, verdict.node.delayMs));
+      }
+      if (!report.preservedPrevious && !this.proxyManager.commitScreeningMeasurements(key, measured)) {
+        token.cancel();
+        return;
+      }
+      this.refreshProxyData();
+      this.screeningResultSource = source;
+      this.screeningReport = report;
+      this.hasPendingScreeningResult = report.evaluated.length > 0;
+      // P2-24: in CHAINED mode the report carries STRUCTURED chain names
+      // (`落地出口 | 机场 | 标签`) while NodeExplorer rows are PLAIN node
+      // names. Emitting the raw names produced purity chips / score sort
+      // that never lit up. Resolve every evaluated chain back to its plain
+      // pool node through the shared lookup indexes, then let the pure
+      // mapper keep unresolved names unchanged (fail-safe: the chip stays
+      // hidden rather than lighting up an unrelated row).
+      const indexes: NodeLookupIndexes | null = chained
+        ? buildNodeLookupIndexes(this.proxyManager.getLoadedNodes()) : null;
+      const evaluatedNames: Array<string> = [];
+      const plainNameByChain: Map<string, string> = new Map<string, string>();
+      for (let i = 0; i < report.evaluated.length; i++) {
+        const evaluatedName: string = report.evaluated[i].node.name;
+        evaluatedNames.push(evaluatedName);
+        if (indexes === null) {
+          continue;
+        }
+        const front: ProxyNode | undefined = resolveFrontNodeForCandidate(evaluatedName,
+          indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+        if (front !== undefined && front.name.length > 0) {
+          plainNameByChain.set(evaluatedName, front.name);
+        }
+      }
+      const purityNames: Array<string> =
+        mapPurityNamesToPlain(evaluatedNames, plainNameByChain);
+      const entries: Array<NodePurityEntry> = [];
+      for (let i = 0; i < purityNames.length; i++) {
+        const entry: NodePurityEntry = {
+          nodeName: purityNames[i],
+          compositeScore: report.evaluated[i].compositeScore
+        };
+        entries.push(entry);
+      }
+      this.purityEntries = entries;
+      // Actionable winners: the ranked report is already best-first.
+      const top: Array<ScreenedNodeBrief> = [];
+      const topLimit: number = report.evaluated.length < 3 ? report.evaluated.length : 3;
+      for (let i = 0; i < topLimit; i++) {
+        const verdict = report.evaluated[i];
+        const label: string = verdict.node.regionLabel.length > 0
+          ? verdict.node.regionLabel : verdict.node.regionCode;
+        const brief: ScreenedNodeBrief = {
+          name: verdict.node.name,
+          delayMs: verdict.node.delayMs,
+          score: verdict.compositeScore,
+          regionLabel: label
+        };
+        top.push(brief);
+      }
+      this.screeningTopNodes = top;
+      const done: ScreeningProgress = {
+        phase: ScreeningPhase.EVALUATED,
+        completed: inputs.length,
+        total: inputs.length,
+        qualifiedCount: report.evaluated.length,
+        message: report.evaluated.length > 0 ? '' : report.preservedPrevious
+          ? '没有匹配节点，已保留原名单' : '没有匹配节点'
+      };
+      this.screeningProgress = done;
+      this.publishScreeningNotification(report.evaluated.length);
     } catch (err) {
-      this.setScreeningError('筛查失败：' + this.errText(err));
+      if (owns()) {
+        this.setScreeningError('筛选未完成，请检查网络后重试');
+      }
     } finally {
-      this.clearScreeningPublishTimer();
-      this.screeningActive = false;
-      this.screeningToken = null;
-      this.publish();
+      if (!this.disposed && this.screeningToken === token) {
+        if (token.isCancelled()) { this.screeningProgress = buildIdleScreeningProgress(); }
+        this.clearScreeningPublishTimer();
+        this.screeningActive = false;
+        this.screeningToken = null;
+        this.publish();
+        this.scheduleDirectPrewarm(DIRECT_PREWARM_TRANSITION_DELAY_MS);
+      }
     }
   }
 
@@ -5623,48 +5639,84 @@ export class AppCoordinator {
       });
   }
 
-  cancelSmartScreening(): void {
-    const token: CancellationToken | null = this.screeningToken;
-    if (token !== null) {
-      token.cancel();
-      this.clearScreeningPublishTimer();
-      const progress: ScreeningProgress = {
-        phase: ScreeningPhase.IDLE,
-        completed: 0,
-        total: 0,
-        qualifiedCount: 0,
-        message: '正在取消…'
-      };
-      this.screeningProgress = progress;
-      this.publish();
-    }
+  private clearScreeningReport(): void {
+    this.screeningReport = null;
+    this.screeningResultSource = '';
+    this.hasPendingScreeningResult = false;
+    this.screeningTopNodes = [];
+    this.purityEntries = [];
+    this.screeningProgress = buildIdleScreeningProgress();
   }
 
-  async applyScreeningResult(): Promise<void> {
+  cancelSmartScreening(): void {
+    if (!this.screeningToken || this.disposed) { return; }
+    this.screeningToken.cancel();
+    this.clearScreeningPublishTimer();
+    this.screeningToken = null;
+    this.screeningActive = false;
+    this.clearScreeningReport();
+    this.publish();
+    this.scheduleDirectPrewarm(DIRECT_PREWARM_TRANSITION_DELAY_MS);
+  }
+
+  async applyScreeningResult(requested: string = ''): Promise<void> {
     const report: ScreeningReport | null = this.screeningReport;
-    if (report === null || report.evaluated.length === 0) {
-      this.toast('暂无可应用的筛查结果');
+    if (this.disposed || this.screeningActive || this.applyingScreeningResult) { return; }
+    if (!report || report.evaluated.length === 0) {
+      this.toast('暂无可应用的筛选结果');
       return;
     }
-    const topNode: string = report.evaluated[0].node.name;
-    // P1-APP-2: only claim success when the kernel really accepted the
-    // selection. On failure the pending report is kept so the user can retry.
-    const applied: boolean =
-      await this.proxyManager.selectNode(this.proxySnapshot.activeGroup, topNode);
-    this.refreshProxyData();
-    if (!applied) {
-      this.toast('应用筛查结果失败，请稍后重试');
+    if (!this.screeningResultSource || this.screeningResultSource !== this.proxyManager.screeningSourceKey()) {
+      this.clearScreeningReport();
+      this.toast('网络或订阅已变化，请重新筛选');
       this.publish();
       return;
     }
-    this.hasPendingScreeningResult = false;
-    this.screeningReport = null;
-    this.toast('已应用筛查结果：' + topNode);
-    this.publish();
+    let chosen: string = requested || report.evaluated[0].node.name;
+    if (requested) {
+      let found: boolean = false;
+      for (const verdict of report.evaluated) { if (verdict.node.name === requested) { found = true; break; } }
+      if (!found) { this.toast('候选节点已更新，请重新选择'); return; }
+    }
+    const idle: boolean = this.proxySnapshot.state === ProxyRuntimeState.IDLE;
+    if (idle) {
+      const indexes: NodeLookupIndexes = buildNodeLookupIndexes(this.proxyManager.getLoadedNodes());
+      const node: ProxyNode | undefined = resolveFrontNodeForCandidate(chosen, indexes.byName,
+        indexes.byAirportLabel, indexes.byLabel);
+      if (!node) { this.toast('当前订阅中已没有此节点'); return; }
+      chosen = node.name;
+    }
+    this.applyingScreeningResult = true;
+    try {
+      const ok: boolean = await this.proxyManager.selectNode(this.proxySnapshot.activeGroup, chosen);
+      if (this.disposed) { return; }
+      this.refreshProxyData();
+      if (!ok) {
+        this.toast('应用筛选结果失败，请稍后重试');
+      } else if (this.screeningReport === report) {
+        this.hasPendingScreeningResult = false;
+        this.toast(idle ? '已保存，下次开启代理时优先使用' : '已切换到所选节点');
+      }
+    } catch (err) {
+      if (!this.disposed) { this.toast('未能应用筛选结果，请重试'); }
+    } finally {
+      this.applyingScreeningResult = false;
+      if (!this.disposed) { this.publish(); }
+    }
   }
 
   async saveFilterConfig(config: NodeFilterConfig): Promise<void> {
-    if (this.disposed || this.filterSaving) { return; }
+    if (this.disposed || this.filterSaving || this.screeningActive) { return; }
+    if (config.nativeOnly && this.proxySnapshot.mode === ProxyMode.CHAINED &&
+      this.proxySnapshot.state === ProxyRuntimeState.RUNNING) {
+      const candidates: Array<ProxyNode> = this.proxyManager.getLoadedNodes().map(
+        (node: ProxyNode): ProxyNode => copyProxyNode(node));
+      if (applyStaticFilters(candidates, config).kept.length === 0) {
+        this.filterError = '当前没有匹配的原生或家宽节点，已保留原设置';
+        this.publish();
+        return;
+      }
+    }
     this.filterDraft = this.cloneFilterConfig(config);
     const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
     const requestSeq: number = ++this.filterSaveRequestSeq;
@@ -6848,6 +6900,8 @@ export class AppCoordinator {
       return;
     }
     this.disposed = true;
+    this.screeningToken?.cancel();
+    this.screeningToken = null;
     if (this.screeningPublishTimerId >= 0) {
       this.clearScreeningPublishTimer();
     }

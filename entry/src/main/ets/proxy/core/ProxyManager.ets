@@ -4934,6 +4934,45 @@ export class ProxyManagerImpl implements IProxyManager {
     return mirrored;
   }
 
+  /** The probe-only kernel can be chained while the browser remains in DIRECT. */
+  screeningMode(): ProxyMode {
+    return this.effectiveProbeMode();
+  }
+
+  screeningRunKey(): string {
+    if (this.poolTasksStopped || this.snapshot.networkTransitionPending ||
+      !canProbeInCurrentState(this.state, this.standbyProbeActive)) { return ''; }
+    return this.poolProbeContext() + '|' + this.selectionRevision.toString() + '|' +
+      this.manualSelectionRevision.toString() + '|' + this.snapshot.activeSubscriptionId;
+  }
+
+  /** The idle probe kernel may exit after a valid report. Bind that report
+   * to the actual network, provider pool and saved chain, not its process. */
+  screeningSourceKey(): string {
+    if (this.poolTasksStopped || this.snapshot.networkTransitionPending) { return ''; }
+    return poolFingerprint(JSON.stringify([this.networkHandoffEpoch.toString(),
+      NetworkWatcher.currentNetId().toString(), this.getCurrentNetwork().networkKey,
+      this.snapshot.activeSubscriptionId, this.poolViewMode().toString(), this.poolTopologyFingerprint(),
+      computePoolSignature(this.getLoadedNodes())]));
+  }
+
+  commitScreeningMeasurements(key: string, samples: Map<string, number>): boolean {
+    if (!key || key !== this.screeningRunKey() || this.routeWriting) { return false; }
+    const chained: boolean = this.effectiveProbeMode() === ProxyMode.CHAINED;
+    const indexes: NodeLookupIndexes = buildNodeLookupIndexes(this.getLoadedNodes());
+    let recorded: number = 0;
+    samples.forEach((delay: number, name: string): void => {
+      if (delay === STICKY_PROBE_OFFLINE || !Number.isFinite(delay) || isBuiltinProxyName(name) ||
+        (chained && !isStrictLandingChainName(name))) { return; }
+      this.recordMeasuredDelay(name, delay, indexes);
+      if (chained) { this.stickyHealth.recordChainProbe(name, delay); }
+      else { this.stickyHealth.recordProbe(name, delay); }
+      recorded++;
+    });
+    if (recorded > 0) { this.persistStickyState(true); }
+    return true;
+  }
+
   /**
    * P1-APP-2 helper: the EXACT live probe targets for the current mode.
    *
