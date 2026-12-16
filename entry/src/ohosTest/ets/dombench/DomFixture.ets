@@ -32,21 +32,29 @@ const WORKLOAD: string =
   + "list.innerHTML=rows.join('');"
   + "let total=0, auto=0, ready=0, measuring=false, busy=false,diag=[0,0,0,0,0,0];"
   + "let input=[], frames=[], lastFrame=0, manualTimer=0, actionCount=0;"
+  + "let pointerAt=0, lastInput=[0,0,0,0,0,0,0];"
+  + "tap.addEventListener('pointerdown',()=>{pointerAt=performance.now();},{passive:true});"
+  + "tap.addEventListener('pointercancel',()=>{pointerAt=0;},{passive:true});"
   + "const tick=()=>new Promise(resolve=>requestAnimationFrame(resolve));"
   + "const rounded=x=>Math.round(x||0);"
   + "const percentile=(values,p)=>rounded(values.slice().sort((a,b)=>a-b)[Math.ceil(values.length*p)-1]);"
   + "function report(status){"
   + " const summary=[generation,'qa/'+variant+'/'+(nested?'nested':'flat')+'/'+status+'/'+total+'/'+ready+'/'+auto+'/'+scroll.scrollHeight,"
   + "  'tap/'+actionCount+'/'+percentile(input,0.5)+'/'+percentile(input,0.95)+'/'+rounded(input[input.length-1]),"
-  + "  'scroll/'+frames.length+'/'+percentile(frames,0.95)+'/'+frames.filter(x=>x>25).length+'/'+percentile(frames,1)+'/'+rounded(Math.max(0,scroll.scrollTop)),'diag/'+diag.join('/')];"
+  + "  'scroll/'+frames.length+'/'+percentile(frames,0.95)+'/'+frames.filter(x=>x>25).length+'/'+percentile(frames,1)+'/'+rounded(Math.max(0,scroll.scrollTop)),'diag/'+diag.join('/'),'input/'+lastInput.join('/')];"
   + " document.title=summary.join('|');"
   + "}"
   + "function fail(){report('error');}"
-  + "async function action(){"
-  + " const start=performance.now();"
-  + " scroll.classList.toggle('narrow');"
-  + " await tick();await tick();"
-  + " input.push(performance.now()-start);"
+  + "async function action(source=0){"
+  + " const start=performance.now(),focus=document.hasFocus()?1:0;"
+  + " const down=source===1&&pointerAt>0?rounded(start-pointerAt):0;pointerAt=0;"
+  + " const paint=paintOnly&&source!==0;"
+  + " if(paint){tap.style.backgroundColor=actionCount%2?'#dceaff':'#c7f5e9';}"
+  + " else{scroll.classList.toggle('narrow');}"
+  + " const changed=performance.now();await tick();const first=performance.now();await tick();"
+  + " const end=performance.now();"
+  + " lastInput=[source,paint?1:0,focus,down,rounded(changed-start),rounded(first-changed),rounded(end-first)];"
+  + " input.push(end-start);"
   + " if(input.length>32)input.shift();"
   + " actionCount++;"
   + "}"
@@ -63,11 +71,13 @@ const WORKLOAD: string =
   + " if(manualTimer)clearTimeout(manualTimer);"
   + " manualTimer=setTimeout(()=>{stopManual();if(!busy&&!measuring)report('done');},160);"
   + "},{passive:true});"
-  + "tap.addEventListener('click',async()=>{"
+  + "async function single(source){"
   + " if(!total||busy||measuring)return;"
   + " stopManual();busy=true;"
-  + " try{await action();report('done');}catch(e){fail();}finally{busy=false;}"
-  + "});"
+  + " try{await action(source);report('done');}catch(e){fail();}finally{busy=false;}"
+  + "}"
+  + "tap.addEventListener('click',()=>single(1));"
+  + "window.runDomSingle=()=>single(2);"
   + "window.runDomBatch=async()=>{"
   + " if(!total||busy||measuring)return;"
   + " stopManual();measuring=true;input=[];frames=[];actionCount=0;"
@@ -100,11 +110,11 @@ const WORKLOAD: string =
   + "setTimeout(()=>sample(0),700);"
   + "})();";
 
-export function buildDomFixture(fixed: boolean, nested: boolean, generation: number): string {
+export function buildDomFixture(fixed: boolean, nested: boolean, generation: number, paintOnly: boolean = false): string {
   const render: string = fixed ? CURRENT_MEASURED_RENDER_JS : LEGACY_MEASURED_RENDER_JS;
   const linked: string = MEASURED_RENDER_JS === CURRENT_MEASURED_RENDER_JS ? '1' : '0';
   return HTML + PASSIVE_ROOT_LISTENERS_JS +
     'const linked=' + linked + ',generation=' + generation.toString() + ',variant="' + (fixed ? 'fixed' : 'base') +
-    '",nested=' + (nested ? 'true' : 'false') + ';' +
+    '",nested=' + (nested ? 'true' : 'false') + ',paintOnly=' + (paintOnly ? 'true' : 'false') + ';' +
     WORKLOAD + HAS_INVALIDATION_GUARD_JS + SCROLL_PERF_JS + render + '</script></body></html>';
 }
