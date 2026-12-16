@@ -120,7 +120,7 @@ function fixture(target = chat, verb = 'GET') {
 }
 
 test('terminal error fences late End/FCP in either order and retries one safe GET at 180 ms', () => {
-  for (const code of [-100, -101, -21, -118]) {
+  for (const code of [-100, -101, -21, -118, -324]) {
     for (const order of [['end', 'paint'], ['paint', 'end']]) {
       const f = fixture();
       f.fail(f.current, code);
@@ -221,7 +221,9 @@ test('a redirect without method, external site and auth callback are not automat
   assert.equal(unknown.h.handoffNav.canReplay(), false);
   unknown.fail(req(next)); unknown.cut(); unknown.open(); unknown.route();
   assert.deepEqual(unknown.loads, []);
-  for (const target of ['https://example.invalid/', home + '/auth/callback', home + '/?code=fixture']) {
+  for (const target of ['https://example.invalid/', home + '/auth/callback', home + '/?code=fixture',
+    home + '/oauth2', home + '/logout', home + '/signin', home + '/#access_token=fixture',
+    home + '/?ticket=fixture', home + '/?refresh_token=fixture']) {
     const f = fixture(target);
     f.fail(); f.tick(300); f.cut(); f.open(); f.route();
     assert.deepEqual(f.loads, []);
@@ -294,7 +296,8 @@ test('account changes drop stale errors, retries and targets', () => {
 
 test('ignore subresources, cancelled loads and stale errors while a valid main frame completes', () => {
   const f = fixture();
-  f.fail(req(chat, 'GET', false)); f.http(req(chat, 'GET', false)); f.http(f.current, 404);
+  f.fail(req(chat, 'GET', false)); f.fail(req(chat, 'GET', false), -324);
+  f.http(req(chat, 'GET', false)); f.http(f.current, 404);
   for (const code of [-3, -400]) f.fail(f.current, code);
   f.tick(2000); f.end();
   assert.equal(f.h.handoffNav.hasContent, true);

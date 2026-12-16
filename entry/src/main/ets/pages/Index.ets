@@ -965,7 +965,7 @@ struct WebComponent {
   private isRetryableDocument(target: string): boolean {
     // An auth callback can be a one-time exchange even if it arrived via GET.
     return isChatGptOrigin(target) && /^https:\/\/(www\.)?chatgpt\.com(:443)?([/?#]|$)/i.test(target) &&
-      !/\/(auth|oauth|callback)([/?#]|$)|[?&](code|token|access_token|id_token)=/i.test(target);
+      !/\/(auth|oauth|oauth2|callback|logout|signin|signout|login)([/?#]|$)|[?&#](code|token|access_token|id_token|refresh_token|ticket|assertion)=/i.test(target);
   }
 
   private cancelDocumentRetry(): void {
@@ -2208,7 +2208,7 @@ struct WebComponent {
       if (this.pageVisible) { this.showToast('新页面加载失败'); }
       return;
     }
-    const transient: boolean = code === -100 || code === -101 || code === -21 || code === -118;
+    const transient: boolean = code === -100 || code === -101 || code === -21 || code === -118 || code === -324;
     if (!safeGet || !transient || this.retriedInitialGet) {
       // Native recovery also works if a local HTML error document cannot load.
       // Never send the failed URL or form details to an error page.
