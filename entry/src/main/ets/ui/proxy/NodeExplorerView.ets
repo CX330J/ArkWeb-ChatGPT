@@ -1194,7 +1194,7 @@ export struct NodeExplorerView {
     if (this.timedOutRows.length > 0) {
       return '当前筛选结果均为超时节点，可重新筛查测速';
     }
-    return '当前订阅没有可显示的节点，可先刷新订阅或筛查测速';
+    return '请添加或启用可用订阅';
   }
 
   /**
@@ -1243,21 +1243,23 @@ export struct NodeExplorerView {
         .width('100%')
         .textAlign(TextAlign.Center)
       Row({ space: 8 }) {
-        Button('显示全部节点', { type: ButtonType.Normal })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .fontSize(BUTTON_COMPACT)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(ProxyUiColors.primary(this.darkMode))
-          .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-          .layoutWeight(1)
-          .stateEffect(true)
-          .height(BUTTON_COMPACT_HEIGHT)
-          .borderRadius(BUTTON_COMPACT_RADIUS)
-          .padding(COMPACT_INSETS)
-          .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
-          .onClick(() => this.showAllNodes())
-          .accessibilityText('显示全部节点，清除筛选')
-        Button(this.batchTesting ? '筛查测速中…' : '立即筛查测速', { type: ButtonType.Normal })
+        if (this.nodes.length > 0) {
+          Button('显示全部节点', { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_COMPACT)
+            .fontWeight(WEIGHT_MEDIUM)
+            .fontColor(ProxyUiColors.primary(this.darkMode))
+            .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+            .layoutWeight(1)
+            .stateEffect(true)
+            .height(BUTTON_COMPACT_HEIGHT)
+            .borderRadius(BUTTON_COMPACT_RADIUS)
+            .padding(COMPACT_INSETS)
+            .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
+            .onClick(() => this.showAllNodes())
+            .accessibilityText('显示全部节点，清除筛选')
+        }
+        Button(this.nodes.length === 0 ? '管理订阅' : (this.batchTesting ? '测速中…' : '立即筛查测速'), { type: ButtonType.Normal })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .fontSize(BUTTON_COMPACT)
           .fontWeight(WEIGHT_MEDIUM)
@@ -1271,7 +1273,8 @@ export struct NodeExplorerView {
           .padding(COMPACT_INSETS)
           .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
           .onClick(() => this.onRequestAutoScreen())
-          .accessibilityText(this.batchTesting ? '正在筛查测速' : '立即筛查测速')
+          .accessibilityText(this.nodes.length === 0 ? '打开订阅管理' :
+            (this.batchTesting ? '正在筛查测速' : '立即筛查测速'))
       }
       .width('100%')
     }

@@ -501,6 +501,8 @@ export struct ProxyTabView {
    */
   private heroCardModel(): HeroCardModel {
     const snapshot: ProxySnapshot = this.snapshot;
+    const hasSource: boolean = this.batchTesting || (this.nodes?.length ?? 0) > 0 ||
+      (this.subscriptions?.length ?? 0) > 0;
     const dark: boolean = this.darkMode;
     const verified: boolean = hasVerifiedProxyRoute(snapshot);
     const running: boolean = snapshot.state === ProxyRuntimeState.RUNNING;
@@ -549,8 +551,8 @@ export struct ProxyTabView {
       autoSelectAccessibility: this.autoSelecting ? '正在自动选优' : '自动选优',
       batchLabel: this.batchTesting ? '停止' : '测速',
       batchAccessibility: this.batchTesting ? '停止测速' : '测速',
-      canAutoSelect: !this.autoSelecting && !this.batchTesting,
-      canBatchTest: !this.autoSelecting,
+      canAutoSelect: running && !this.autoSelecting && !this.batchTesting,
+      canBatchTest: !this.autoSelecting && hasSource,
       busy: busy,
       progressText: busy ? this.progressStatusText() : '',
       showIdleSummary: !busy && this.batchTestStatusText.length > 0,
@@ -801,10 +803,12 @@ export struct ProxyTabView {
             this.onManageSubscriptions();
           }
         })
-        GhostButton({
-          label: '刷新',
-          onButtonClick: () => this.onRefreshSubscription()
-        })
+        if (this.subscriptions.length > 0) {
+          GhostButton({
+            label: this.subscriptions.length > 1 ? '全部刷新' : '刷新',
+            onButtonClick: () => this.onRefreshSubscription()
+          })
+        }
       }
     }
     .width('100%')
@@ -837,7 +841,7 @@ export struct ProxyTabView {
         this.onAutoScheduleChange(seconds, this.autoSwitchCooldownSec,
           this.autoSwitchEnabled, this.autoSwitchGainMs);
       })
-      .accessibilityText('自动测速间隔 ' + label
+      .accessibilityText('巡检间隔 ' + label
         + (this.autoProbeIntervalSec === seconds ? '，已选中' : ''))
   }
 
@@ -968,7 +972,7 @@ export struct ProxyTabView {
           .alignItems(HorizontalAlign.Start)
 
           Column({ space: 5 }) {
-            Text('自动测速间隔')
+            Text('巡检间隔')
               .fontSize(TITLE_ROW)
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(ProxyUiColors.textSecondary(this.darkMode))
@@ -1068,7 +1072,10 @@ export struct ProxyTabView {
               // Empty-state recovery: one tap runs the silent pool screen
               // (the host wires the coordinator; the fallback keeps older
               // hosts functional through the batch test).
-              onRequestAutoScreen: (): void => this.onRequestAutoScreen(),
+              onRequestAutoScreen: (): void => {
+              if (this.nodes.length === 0) { this.onManageSubscriptions(); }
+              else { this.onRequestAutoScreen(); }
+            },
               onSelectNode: (nodeName: string) => this.onSelectNode(nodeName),
               onPingNode: (nodeName: string) => this.onPingNode(nodeName)
             })

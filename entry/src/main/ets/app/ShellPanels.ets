@@ -143,7 +143,7 @@ export struct ProxyTabHost {
       // Iter 51: the empty-state recovery CTA runs the gentle silent pool
       // screen (bounded concurrency) instead of a full 60-target batch.
       onRequestAutoScreen: (): void => {
-        this.coordinator?.triggerSilentPoolScreenNow();
+        this.coordinator?.batchPingVisibleNodes();
       },
       onRefreshSubscription: (): void => {
         this.coordinator?.refreshActiveSubscription();

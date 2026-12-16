@@ -9,7 +9,7 @@
  *   3. `中转方式` (auto pool vs one pinned node), the `链路检测` attribution
  *      pill and equal-width save/probe buttons.
  *   4. The default-collapsed `高级设置` drawer (容灾池大小 60 / 连续故障阈值 /
- *      切换冷却时间 / 机场域名直连 / 拒绝海外 QUIC / 严格协议门控 /
+ *      中转服务器直连 / 限制 QUIC / 严格校验中转协议 /
  *      跳过证书验证).
  *
  * Every surface is a sibling HarmonyOS 7 card (unified CARD_RADIUS 14 /
@@ -1294,7 +1294,7 @@ export struct ChainedProxyCard {
       if (this.advancedExpanded) {
         Column({ space: CARD_GAP }) {
           ToggleRow({
-            label: '严格协议门控',
+            label: '严格校验中转协议',
             isOn: this.config.strictProtocolGate,
             onToggle: (on: boolean) => {
               this.config.strictProtocolGate = on;
@@ -1314,7 +1314,7 @@ export struct ChainedProxyCard {
           })
 
           ToggleRow({
-            label: '拒绝海外 QUIC',
+            label: '限制 QUIC（UDP/443）',
             isOn: this.config.rejectOverseasQuic,
             onToggle: (on: boolean) => {
               this.config.rejectOverseasQuic = on;
@@ -1323,19 +1323,10 @@ export struct ChainedProxyCard {
           })
 
           ToggleRow({
-            label: '机场域名直连',
+            label: '中转服务器直连',
             isOn: this.config.bypassAirportDomains,
             onToggle: (on: boolean) => {
               this.config.bypassAirportDomains = on;
-              this.emitConfig();
-            }
-          })
-
-          NumberFieldRow({
-            label: '容灾池大小',
-            fieldValue: this.config.fallbackPoolSize.toString(),
-            onFieldChange: (value: string) => {
-              this.config.fallbackPoolSize = clampInt(value, 4, 80, 60);
               this.emitConfig();
             }
           })

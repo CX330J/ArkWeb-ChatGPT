@@ -481,7 +481,7 @@ export struct SmartFilterPanel {
         .transition(dropdownExpandTransition())
       }
 
-      if (this.hasPendingResult) {
+      if (this.hasPendingResult && this.topNodes.length === 0) {
         Button('应用筛选结果', { type: ButtonType.Normal })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .fontSize(BUTTON_PRIMARY)
@@ -586,7 +586,7 @@ export struct SmartFilterPanel {
           .alignItems(HorizontalAlign.Start)
 
           ToggleRow({
-            label: '过滤无效节点',
+            label: '过滤无效节点（公告等）',
             isOn: this.draftConfig.excludeMetadataNodes,
             onToggle: (on: boolean) => {
               if (this.disposed || this.draftConfig.excludeMetadataNodes === on) {
@@ -599,7 +599,7 @@ export struct SmartFilterPanel {
           })
 
           ToggleRow({
-            label: '仅原生 / 家宽',
+            label: '仅原生 / 家宽标签',
             isOn: this.draftConfig.nativeOnly,
             onToggle: (on: boolean) => {
               if (this.disposed || this.draftConfig.nativeOnly === on) {
