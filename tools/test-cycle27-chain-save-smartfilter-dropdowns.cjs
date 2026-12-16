@@ -210,16 +210,21 @@ function checkRunner() {
   assert.ok(row, 'title and action must share a Row');
   const [title, action] = row.split('        Button(');
   assert.match(title, /\.fontSize\(TITLE_SECTION\)\s*\.fontWeight\(WEIGHT_SEMI\)[\s\S]*?\.layoutWeight\(1\)/);
-  assert.match(action, /^this\.screeningActive \? '停止' : '筛选', \{ type: ButtonType.Normal \}/);
-  for (const attr of ['fontSize(BUTTON_COMPACT)', 'fontWeight(WEIGHT_MEDIUM)', 'height(BUTTON_COMPACT_HEIGHT)',
-    'borderRadius(BUTTON_COMPACT_RADIUS)', 'padding(COMPACT_INSETS)', 'clickEffect(', 'accessibilityText(',
+  assert.match(action, /^this\.screeningActive \? '停止筛选' : '开始筛选', \{ type: ButtonType.Normal \}/);
+  for (const attr of ['fontSize(BUTTON_PRIMARY)', 'fontWeight(WEIGHT_MEDIUM)', 'height(BUTTON_PRIMARY_HEIGHT)',
+    'borderRadius(BUTTON_PRIMARY_RADIUS)', 'padding(PRIMARY_INSETS)', 'clickEffect(', 'accessibilityText(',
     'readableForegroundOn(ProxyUiColors.danger(', 'ProxyUiColors.chipSelected(']) assert.ok(action.includes(attr), attr);
   assert.doesNotMatch(action, /\.width\('100%'\)|\.layoutWeight\(/);
   assert.doesNotMatch(smart, /一键智能筛选|PrimaryButton\(/);
-  for (const text of ['this.isChainedMode', '后台自动补池', 'Progress({', '筛选胜出节点（Top 3）',
-    'this.onApplyScreenedNode(node.name)', '应用筛选结果', 'this.onApplyResult()', 'this.setAutoSilentScreen(on)']) {
+  for (const text of ['Progress({', '推荐节点 · Top 3',
+    'this.onApplyScreenedNode(node.name)', '应用筛选结果', 'this.onApplyResult()']) {
     assert.ok(runner.includes(text), text);
   }
+  const poolCard = read('ui/advanced/PoolTargetCard');
+  assert.doesNotMatch(runner, /后台自动补池/);
+  assert.match(poolCard, /后台自动补池[\s\S]*?pending: this\.saving[\s\S]*?this\.onToggleAutoSilentScreen\(on\)/);
+  assert.match(smart, /if \(this\.preferencesExpanded\)[\s\S]*?过滤无效节点[\s\S]*?仅原生[\s\S]*?多次验证[\s\S]*?保存偏好/);
+  assert.match(smart, /this\.disposed \|\| epoch !== this\.lifecycleEpoch[\s\S]*?this\.preferencesExpanded = !this\.preferencesExpanded/);
   const handler = action.match(/\.onClick\(\(\) => \{([\s\S]*?)\n          \}\)/)[1];
   const Runner = compile(`class Harness { tap() { ${handler} } }`, { cloneFilterConfig: structuredClone });
   const events = [], draft = { preferredRegions: ['JP'] };
@@ -261,7 +266,7 @@ function checkMotion() {
     ['advanced/ChainedProxyCard', ['landingExpanded', 'advancedExpanded'], 6],
     ['advanced/AutoSelectScoreCard', ['expanded'], 1],
     ['advanced/PoolTargetCard', ['expanded'], 1],
-    ['advanced/SmartFilterPanel', [], 4],
+    ['advanced/SmartFilterPanel', ['preferencesExpanded'], 4],
     ['accounts/AccountTabView', [], 2],
     ['accounts/FingerprintDetailSheet', ['advancedExpanded'], 3],
     ['hub/CapsuleBackupPanel', ['diagExpanded'], 2],
@@ -321,8 +326,8 @@ function checkActions() {
     SubscriptionSheet: 'onRefreshSubscription onDeleteSubscription onAddSubscription onActivateSubscription onToggleSubscriptionEnabled onClose',
     AdvancedProxyTabView: 'onChainToggle onRunAttributionProbe onChainConfigChange onChainSave onPoolTargetSave onAutoSelectWeightsSave onStartScreening onCancelScreening onApplyResult onApplyScreenedNode onFilterConfigChange onFilterSave onToggleAutoSilentScreen',
     ChainedProxyCard: 'onChainToggle onRunAttributionProbe onConfigChange onSave saveNow runQuickImport',
-    PoolTargetCard: 'onSave', AutoSelectScoreCard: 'onSave',
-    SmartFilterPanel: 'onSave onToggleAutoSilentScreen onStartScreening onCancelScreening onApplyResult onApplyScreenedNode',
+    PoolTargetCard: 'onSave onToggleAutoSilentScreen', AutoSelectScoreCard: 'onSave',
+    SmartFilterPanel: 'onSave onStartScreening onCancelScreening onApplyResult onApplyScreenedNode',
     CapsuleBackupPanel: 'onBack pickBackup unlockLegacy refreshDiagnostics copyDiagnostics clearDiagnostics',
     EdgeControlPill: 'onOpenHub onPositionCommitted'
   };

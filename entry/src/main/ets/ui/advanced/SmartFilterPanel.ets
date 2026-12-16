@@ -36,10 +36,10 @@ import {
   ScoreWeights
 } from '../../contracts/ProxyContracts';
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
-import { normalizePoolTargetCount } from '../../proxy/core/PoolTargetPolicy';
 import { normalizeAutoSelectScoreWeights } from '../../proxy/core/AutoSelectScorePolicy';
 import {
   dropdownExpandTransition,
+  DROPDOWN_ANIM_MS,
   dropdownAnimation,
   CARD_RADIUS,
   CARD_BORDER,
@@ -72,7 +72,7 @@ import {
   ScreenedNodeBrief,
   stripInvisibleTwFlag
 } from '../proxy/ProxyUiModels';
-import { ToggleRow, ErrorBanner } from '../proxy/ProxyUiWidgets';
+import { DropdownLabel, ToggleRow, ErrorBanner } from '../proxy/ProxyUiWidgets';
 
 /** Preferred-region presets (plain-language, no region jargon). */
 const PREF_US: Array<string> = ['US', 'JP', 'SG'];
@@ -214,7 +214,6 @@ export struct SmartFilterPanel {
   onConfigChange: (config: NodeFilterConfig) => void = () => {};
   /** Optional argument carries the exact draft being saved. */
   onSave: (config?: NodeFilterConfig) => void = () => {};
-  onToggleAutoSilentScreen: (enabled: boolean) => void = () => {};
   onToggleMultiVerify: (enabled: boolean) => void = () => {};
   onToggleScoring: (enabled: boolean) => void = () => {};
   onToggleAdvancedRules: (enabled: boolean) => void = () => {};
@@ -227,6 +226,7 @@ export struct SmartFilterPanel {
   @State private draftConfig: NodeFilterConfig = defaultFilterConfig();
   /** Bumped on every draft publish so chip ForEach keys always refresh. */
   @State private draftRev: number = 0;
+  @State private preferencesExpanded: boolean = false;
   /** Frame-0 mirrors of the optional host toggles. */
   @State private autoSilentScreenOn: boolean = true;
   @State private multiVerifyOn: boolean = false;
@@ -332,40 +332,38 @@ export struct SmartFilterPanel {
       });
   }
 
-  /** Frame-0 toggle handler: local mirror first, host callback after. */
-  private setAutoSilentScreen(on: boolean): void {
-    if (this.autoSilentScreenOn === on) {
-      return;
+  private preferredLabel(): string {
+    for (const item of PREF_PRESETS) {
+      if (this.isPrefSelected(item.order)) { return item.label; }
     }
-    this.autoSilentScreenOn = on;
-    this.onToggleAutoSilentScreen(on);
+    return '自定义';
   }
 
   @Builder
   runnerCard() {
     Column({ space: CARD_GAP }) {
-      Row({ space: 8 }) {
+      Row({ space: CARD_GAP }) {
         Text('智能筛选')
           .fontSize(TITLE_SECTION)
           .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
           .layoutWeight(1)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Button(this.screeningActive ? '停止' : '筛选', { type: ButtonType.Normal })
+        Button(this.screeningActive ? '停止筛选' : '开始筛选', { type: ButtonType.Normal })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .fontSize(BUTTON_COMPACT)
+          .fontSize(BUTTON_PRIMARY)
           .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(this.screeningActive ? readableForegroundOn(ProxyUiColors.danger(this.darkMode)) : '#FFFFFF')
+          .height(BUTTON_PRIMARY_HEIGHT)
+          .borderRadius(BUTTON_PRIMARY_RADIUS)
+          .padding(PRIMARY_INSETS)
+          .constraintSize({ minWidth: 96 })
+          .enabled(this.screeningActive || !this.saving)
+          .fontColor(this.screeningActive ? readableForegroundOn(ProxyUiColors.danger(this.darkMode))
+            : ProxyUiColors.chipSelectedText(this.darkMode))
           .backgroundColor(this.screeningActive ? ProxyUiColors.danger(this.darkMode)
             : ProxyUiColors.chipSelected(this.darkMode))
-          .height(BUTTON_COMPACT_HEIGHT)
-          .constraintSize({ minWidth: 56 })
-          .borderRadius(BUTTON_COMPACT_RADIUS)
-          .padding(COMPACT_INSETS)
-          .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-          .accessibilityText(this.screeningActive ? '停止智能筛选' : '开始智能筛选')
+          .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .accessibilityText(this.screeningActive ? '停止筛选' : '开始智能筛选')
           .onClick(() => {
             if (this.disposed) { return; }
             if (this.screeningActive) {
@@ -379,64 +377,50 @@ export struct SmartFilterPanel {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      // Mode-specific guidance: a chain screens a landing exit, standard
-      // mode screens a single-hop direct exit.
-      Text(this.isChainedMode
-        ? '链式代理模式：筛选结果作为落地出口加入链式池'
-        : '普通模式：筛选结果作为单跳直连出口')
-        .fontSize(CAPTION)
-        .fontWeight(WEIGHT_REGULAR)
-        .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-        .maxLines(2)
+      if (this.screeningActive || this.progress.total > 0 || this.progress.message.length > 0) {
+        Column({ space: 6 }) {
+          Text('已筛 ' + this.progress.completed.toString() + ' / '
+            + this.progress.total.toString() + ' · 合格 '
+            + this.progress.qualifiedCount.toString())
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
+            .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+
+          // Live runner message (phase / per-node status) — never swallowed.
+          if (this.progress.message.length > 0) {
+            Text(this.progress.message)
+              .fontSize(CAPTION)
+              .fontWeight(WEIGHT_REGULAR)
+              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+              .accessibilityText('筛选进度 ' + this.progress.message)
+          }
+
+          Progress({
+            value: screeningPercent(this.progress.completed, this.progress.total),
+            total: 100,
+            type: ProgressType.Linear
+          })
+            .width('100%')
+            .height(6)
+            .color(ProxyUiColors.primary(this.darkMode))
+            .backgroundColor(ProxyUiColors.field(this.darkMode))
+        }
         .width('100%')
-
-      ToggleRow({
-        label: '后台自动补池（可用不足 ' +
-          normalizePoolTargetCount(this.draftConfig.minAliveThreshold).toString() + ' 个时补充）',
-        isOn: this.autoSilentScreenOn,
-        onToggle: (on: boolean) => this.setAutoSilentScreen(on)
-      })
-
-      Text('已筛 ' + this.progress.completed.toString() + ' / '
-        + this.progress.total.toString() + ' · 合格 '
-        + this.progress.qualifiedCount.toString())
-        .fontSize(CAPTION)
-        .fontWeight(WEIGHT_REGULAR)
-        .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%')
-
-      // Live runner message (phase / per-node status) — never swallowed.
-      if (this.progress.message.length > 0) {
-        Text(this.progress.message)
-          .fontSize(CAPTION)
-          .fontWeight(WEIGHT_REGULAR)
-          .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-          .accessibilityText('筛选进度 ' + this.progress.message)
-          .clip(true)
-          .transition(dropdownExpandTransition())
+        .clip(true)
+        .transition(dropdownExpandTransition())
       }
-
-      Progress({
-        value: screeningPercent(this.progress.completed, this.progress.total),
-        total: 100,
-        type: ProgressType.Linear
-      })
-        .width('100%')
-        .height(6)
-        .color(ProxyUiColors.primary(this.darkMode))
-        .backgroundColor(ProxyUiColors.field(this.darkMode))
-        .animation(dropdownAnimation())
 
       // Actionable Top-3 winners: the user can jump straight to a screened
       // node without opening the explorer and hunting for the name.
       if (this.topNodes.length > 0) {
         Column({ space: 6 }) {
-          Text('筛选胜出节点（Top 3）')
+          Text('推荐节点 · Top 3')
             .fontSize(TITLE_ROW)
             .fontWeight(WEIGHT_MEDIUM)
             .fontColor(ProxyUiColors.text(this.darkMode))
@@ -550,72 +534,119 @@ export struct SmartFilterPanel {
   @Builder
   preferenceCard() {
     Column({ space: CARD_GAP }) {
-      Text('筛选偏好')
-        .fontSize(TITLE_SECTION)
-        .fontWeight(WEIGHT_SEMI)
-        .fontColor(ProxyUiColors.text(this.darkMode))
-
-      Column({ space: 6 }) {
-        Text('地区偏好')
-          .fontSize(TITLE_ROW)
-          .fontWeight(WEIGHT_MEDIUM)
+      Row({ space: 8 }) {
+        Text('筛选偏好')
+          .fontSize(TITLE_SECTION)
+          .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
-
-        Row({ space: 8 }) {
-          // draftRev in the key recreates the chips on every draft publish, so
-          // the selected highlight lands on the tap frame even if a builder
-          // argument were ever captured by value.
-          ForEach(PREF_PRESETS, (preset: PrefPreset) => {
-            this.prefChip(preset.label, preset.order)
-          }, (preset: PrefPreset) => preset.label
-            + (this.isPrefSelected(preset.order) ? '_1' : '_0')
-            + '_' + this.draftRev.toString())
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
+          .layoutWeight(1)
+        Text(this.preferredLabel())
+          .fontSize(CAPTION)
+          .fontWeight(WEIGHT_REGULAR)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+          .maxLines(1)
+        DropdownLabel({ isOpen: this.preferencesExpanded, closedLabel: '展开',
+          ink: ProxyUiColors.primary(this.darkMode) })
       }
       .width('100%')
-      .alignItems(HorizontalAlign.Start)
-
-      ToggleRow({
-        label: '过滤无效节点',
-        isOn: this.draftConfig.excludeMetadataNodes,
-        onToggle: (on: boolean) => {
-          const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
-          next.excludeMetadataNodes = on;
-          this.commitDraft(next);
-        }
+      .height(BUTTON_PRIMARY_HEIGHT)
+      .accessibilityText('筛选偏好，' + this.preferredLabel() + (this.preferencesExpanded ? '，收起' : '，展开'))
+      .onClick(() => {
+        if (this.disposed) { return; }
+        const epoch: number = this.lifecycleEpoch;
+        animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS,
+          curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+            if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
+            this.preferencesExpanded = !this.preferencesExpanded;
+          });
       })
 
-      ToggleRow({
-        label: '仅原生 / 家宽',
-        isOn: this.draftConfig.nativeOnly,
-        onToggle: (on: boolean) => {
-          const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
-          next.nativeOnly = on;
-          this.commitDraft(next);
-        }
-      })
+      if (this.preferencesExpanded) {
+        Column({ space: CARD_GAP }) {
+          Column({ space: 6 }) {
+            Text('地区偏好')
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(ProxyUiColors.text(this.darkMode))
 
-      Button(this.saving ? '保存中…' : '保存偏好', { type: ButtonType.Normal })
-        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-        .fontSize(BUTTON_PRIMARY)
-        .fontWeight(WEIGHT_MEDIUM)
-        .fontColor(this.saving ? ProxyUiColors.textSecondary(this.darkMode)
-          : ProxyUiColors.primary(this.darkMode))
-        .backgroundColor(this.saving ? ProxyUiColors.divider(this.darkMode)
-          : ProxyUiColors.primarySoft(this.darkMode))
+            Row({ space: 8 }) {
+              // draftRev in the key recreates the chips on every draft publish, so
+              // the selected highlight lands on the tap frame even if a builder
+              // argument were ever captured by value.
+              ForEach(PREF_PRESETS, (preset: PrefPreset) => {
+                this.prefChip(preset.label, preset.order)
+              }, (preset: PrefPreset) => preset.label
+                + (this.isPrefSelected(preset.order) ? '_1' : '_0')
+                + '_' + this.draftRev.toString())
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
+          ToggleRow({
+            label: '过滤无效节点',
+            isOn: this.draftConfig.excludeMetadataNodes,
+            onToggle: (on: boolean) => {
+              if (this.disposed || this.draftConfig.excludeMetadataNodes === on) {
+                return;
+              }
+              const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+              next.excludeMetadataNodes = on;
+              this.commitDraft(next);
+            }
+          })
+
+          ToggleRow({
+            label: '仅原生 / 家宽',
+            isOn: this.draftConfig.nativeOnly,
+            onToggle: (on: boolean) => {
+              if (this.disposed || this.draftConfig.nativeOnly === on) {
+                return;
+              }
+              const next: NodeFilterConfig = cloneFilterConfig(this.draftConfig);
+              next.nativeOnly = on;
+              this.commitDraft(next);
+            }
+          })
+
+          ToggleRow({
+            label: '多次验证',
+            isOn: this.multiVerifyOn,
+            onToggle: (on: boolean) => {
+              if (this.disposed || this.multiVerifyOn === on) { return; }
+              this.multiVerifyOn = on;
+              this.onToggleMultiVerify(on);
+            }
+          })
+
+          Button(this.saving ? '保存中…' : '保存偏好', { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_PRIMARY)
+            .fontWeight(WEIGHT_MEDIUM)
+            .fontColor(this.saving ? ProxyUiColors.textSecondary(this.darkMode)
+              : ProxyUiColors.primary(this.darkMode))
+            .backgroundColor(this.saving ? ProxyUiColors.divider(this.darkMode)
+              : ProxyUiColors.primarySoft(this.darkMode))
+            .width('100%')
+            .enabled(!this.saving)
+            .height(BUTTON_PRIMARY_HEIGHT)
+            .borderRadius(BUTTON_PRIMARY_RADIUS)
+            .padding(PRIMARY_INSETS)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+            .accessibilityText('保存筛选偏好' + (this.saving ? '，保存中' : ''))
+            .onClick(() => {
+              const config: NodeFilterConfig = this.emitDraft();
+              this.onSave(cloneFilterConfig(config));
+            })
+        }
         .width('100%')
+        .alignItems(HorizontalAlign.Start)
         .enabled(!this.saving)
-        .height(BUTTON_PRIMARY_HEIGHT)
-        .borderRadius(BUTTON_PRIMARY_RADIUS)
-        .padding(PRIMARY_INSETS)
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-        .accessibilityText('保存筛选偏好' + (this.saving ? '，保存中' : ''))
-        .onClick(() => {
-          const config: NodeFilterConfig = this.emitDraft();
-          this.onSave(cloneFilterConfig(config));
-        })
+        .clip(true)
+        .transition(dropdownExpandTransition())
+      }
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
@@ -646,10 +677,7 @@ export struct SmartFilterPanel {
       .border({ width: CARD_BORDER, color: ProxyUiColors.divider(this.darkMode) })
       .borderRadius(CARD_RADIUS)
       .alignItems(HorizontalAlign.Start)
-      .clip(true)
-      .transition(dropdownExpandTransition())
 
-      Blank().height(8)
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)

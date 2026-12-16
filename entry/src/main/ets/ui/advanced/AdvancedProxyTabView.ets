@@ -61,6 +61,11 @@ export struct AdvancedProxyTabView {
   @Prop chainConfig: ChainAdvancedConfig = defaultChainConfigRef();
   @Prop attribution: HopAttributionResult = defaultAttributionRef();
   @Prop transitCandidates: Array<ProxyNode> = [];
+  @Prop eligibleNames: Array<string> = [];
+  private countedNodes: Array<ProxyNode> | null = null;
+  private countedNames: Array<string> | null = null;
+  private countedChained: boolean = false;
+  private countedAvailable: number = 0;
   @Prop filterConfig: NodeFilterConfig = defaultFilterConfigRef();
   @Prop screeningProgress: ScreeningProgress = defaultProgressRef();
   @Prop screeningActive: boolean = false;
@@ -142,6 +147,26 @@ export struct AdvancedProxyTabView {
     return this.isChainedMode || this.chainEnabled;
   }
 
+  private availableCount(): number {
+    const nodes: Array<ProxyNode> = this.transitCandidates;
+    const names: Array<string> = this.eligibleNames;
+    const chained: boolean = this.effectiveChainedMode();
+    if (this.countedNodes !== nodes || this.countedNames !== names || this.countedChained !== chained) {
+      const members: Set<string> = new Set<string>();
+      if (chained) { for (const name of names) { members.add(name); } }
+      let total: number = 0;
+      for (const node of nodes) {
+        if (node.delayMs > 0 && Number.isFinite(node.delayMs) &&
+          (members.size === 0 || members.has(node.name))) { total++; }
+      }
+      this.countedNodes = nodes;
+      this.countedNames = names;
+      this.countedChained = chained;
+      this.countedAvailable = total;
+    }
+    return this.countedAvailable;
+  }
+
   build() {
     Column({ space: CARD_GAP }) {
       // Sub-segment bar — inset 16vp so it aligns flush with the cards below.
@@ -192,20 +217,6 @@ export struct AdvancedProxyTabView {
               ? HitTestMode.Default : HitTestMode.None)
 
             Column({ space: CARD_GAP }) {
-              PoolTargetCard({
-                targetCount: this.filterConfig.minAliveThreshold !== undefined
-                  ? this.filterConfig.minAliveThreshold : 10,
-                autoScreenEnabled: this.autoSilentScreen,
-                saving: this.filterSaving,
-                lastError: this.filterError,
-                onSave: (count: number): void => this.onPoolTargetSave(count)
-              })
-              AutoSelectScoreCard({
-                weights: normalizeAutoSelectScoreWeights(this.filterConfig.autoSelectWeights),
-                saving: this.filterSaving,
-                lastError: this.filterError,
-                onSave: (weights: AutoSelectScoreWeights): void => this.onAutoSelectWeightsSave(weights)
-              })
               SmartFilterPanel({
                 filterConfig: this.filterConfig,
                 progress: this.screeningProgress,
@@ -229,14 +240,26 @@ export struct AdvancedProxyTabView {
                   this.onApplyScreenedNode(nodeName),
                 onConfigChange: (config: NodeFilterConfig) => this.onFilterConfigChange(config),
                 onSave: (config?: NodeFilterConfig): void => this.onFilterSave(config),
-                onToggleAutoSilentScreen: (enabled: boolean): void =>
-                  this.onToggleAutoSilentScreen(enabled),
                 onToggleMultiVerify: (enabled: boolean): void =>
                   this.onToggleMultiVerify(enabled),
                 onToggleScoring: (enabled: boolean): void =>
                   this.onToggleScoring(enabled),
                 onToggleAdvancedRules: (enabled: boolean): void =>
                   this.onToggleAdvancedRules(enabled)
+              })
+              PoolTargetCard({
+                targetCount: this.filterConfig.minAliveThreshold !== undefined
+                  ? this.filterConfig.minAliveThreshold : 10,
+                availableCount: this.availableCount(),
+                autoScreenEnabled: this.autoSilentScreen,
+                onToggleAutoSilentScreen: (enabled: boolean): void => this.onToggleAutoSilentScreen(enabled),
+                saving: this.filterSaving,
+                onSave: (count: number): void => this.onPoolTargetSave(count)
+              })
+              AutoSelectScoreCard({
+                weights: normalizeAutoSelectScoreWeights(this.filterConfig.autoSelectWeights),
+                saving: this.filterSaving,
+                onSave: (weights: AutoSelectScoreWeights): void => this.onAutoSelectWeightsSave(weights)
               })
             }
             .width('100%')

@@ -668,6 +668,7 @@ export struct ToggleRow {
   @Prop label: string = '';
   @Prop hint: string = '';
   @Prop @Watch('onIsOnPropChanged') isOn: boolean = false;
+  @Prop @Watch('onPendingChanged') pending: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onToggle: (on: boolean) => void = () => {};
 
@@ -679,6 +680,12 @@ export struct ToggleRow {
   }
 
   /** Host echo / rejection arrived → adopt it as the new truth. */
+  private onPendingChanged(): void {
+    // A failed durable write leaves isOn unchanged, so its watcher alone
+    // cannot roll back the immediate visual feedback.
+    if (!this.pending) { this.localOn = this.isOn; }
+  }
+
   private onIsOnPropChanged(): void {
     this.localOn = this.isOn;
   }
@@ -689,7 +696,7 @@ export struct ToggleRow {
    * a real user flip always differs from the mirror.
    */
   private applyToggle(on: boolean): void {
-    if (on === this.localOn) {
+    if (this.pending || on === this.localOn) {
       return;
     }
     this.localOn = on;
@@ -736,6 +743,7 @@ export struct ToggleRow {
     .width('100%')
     .padding({ top: 4, bottom: 4 })
     .constraintSize({ minHeight: 40 })
+    .enabled(!this.pending)
     // Label block and switch share one optical center line.
     .alignItems(VerticalAlign.Center)
   }

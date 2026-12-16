@@ -6,7 +6,7 @@ import {
   ProxyUiColors,
   isProxyUiDark
 } from '../proxy/ProxyUiModels';
-import { DropdownLabel, NumberFieldRow, ErrorBanner } from '../proxy/ProxyUiWidgets';
+import { DropdownLabel, NumberFieldRow, ToggleRow } from '../proxy/ProxyUiWidgets';
 import {
   DROPDOWN_ANIM_MS,
   dropdownExpandTransition,
@@ -15,11 +15,11 @@ import {
   CARD_PADDING,
   CARD_GAP,
   TITLE_SECTION,
-  BUTTON_COMPACT,
+  BUTTON_PRIMARY,
   CAPTION,
-  BUTTON_COMPACT_HEIGHT,
-  BUTTON_COMPACT_RADIUS,
-  COMPACT_INSETS,
+  BUTTON_PRIMARY_HEIGHT,
+  BUTTON_PRIMARY_RADIUS,
+  PRIMARY_INSETS,
   WEIGHT_REGULAR,
   WEIGHT_MEDIUM,
   WEIGHT_SEMI
@@ -31,7 +31,8 @@ export struct PoolTargetCard {
   @Prop @Watch('syncTarget') targetCount: number = 10;
   @Prop autoScreenEnabled: boolean = true;
   @Prop saving: boolean = false;
-  @Prop lastError: string = '';
+  @Prop availableCount: number = 0;
+  onToggleAutoSilentScreen: (enabled: boolean) => void = () => {};
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   onSave: (count: number) => void = () => {};
   @State private draftCount: number = 10;
@@ -79,7 +80,8 @@ export struct PoolTargetCard {
           .fontSize(TITLE_SECTION)
           .fontWeight(WEIGHT_SEMI)
           .fontColor(ProxyUiColors.text(this.darkMode))
-        Text('目标 ' + normalizePoolTargetCount(this.targetCount).toString() + ' 个')
+        Text((this.autoScreenEnabled ? '可用 ' : '已暂停 · ') +
+          this.availableCount.toString() + ' / ' + normalizePoolTargetCount(this.targetCount).toString())
           .fontSize(CAPTION)
           .fontWeight(WEIGHT_REGULAR)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
@@ -96,37 +98,33 @@ export struct PoolTargetCard {
 
       if (this.expanded) {
         Column({ space: CARD_GAP }) {
+          ToggleRow({
+            label: '后台自动补池',
+            isOn: this.autoScreenEnabled,
+            pending: this.saving,
+            onToggle: (on: boolean): void => {
+              if (!this.disposed && !this.saving && on !== this.autoScreenEnabled) { this.onToggleAutoSilentScreen(on); }
+            }
+          })
           NumberFieldRow({
-            label: '可用节点目标数',
-            hint: '1–60 个',
+            label: '目标数量（1–60）',
             fieldValue: this.draftCount.toString(),
             onFieldChange: (value: string) => this.updateCount(value)
           })
 
-          Text(this.autoScreenEnabled
-            ? '低于目标时自动补充，已有可用节点继续保留。'
-            : '开启后台自动补池后，按此数量补充可用节点。')
-            .fontSize(CAPTION)
-            .fontWeight(WEIGHT_REGULAR)
-            .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-            .width('100%')
-
-          if (this.lastError.length > 0) {
-            ErrorBanner({ message: this.lastError })
-          }
-
           Row() {
-            Button(this.saving ? '保存中…' : '保存', { type: ButtonType.Normal })
+            Button(this.saving ? '保存中…' : '保存目标', { type: ButtonType.Normal })
               .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-              .fontSize(BUTTON_COMPACT)
+              .fontSize(BUTTON_PRIMARY)
               .fontWeight(WEIGHT_MEDIUM)
               .fontColor(ProxyUiColors.primary(this.darkMode))
               .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
               .enabled(!this.saving)
-              .height(BUTTON_COMPACT_HEIGHT)
-              .borderRadius(BUTTON_COMPACT_RADIUS)
-              .padding(COMPACT_INSETS)
-              .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
+              .height(BUTTON_PRIMARY_HEIGHT)
+              .borderRadius(BUTTON_PRIMARY_RADIUS)
+              .padding(PRIMARY_INSETS)
+              .width('100%')
+              .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => this.onSave(this.draftCount))
               .accessibilityText('保存节点池数量')

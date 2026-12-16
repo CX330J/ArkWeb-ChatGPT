@@ -5061,12 +5061,8 @@ export class AppCoordinator {
     this.filterError = '';
     this.publish();
     try {
-      const prefs: IPreferencesStore = CoreServices.prefs;
-      if (prefs.putStringDurable !== undefined) {
-        await prefs.putStringDurable(FILTER_CONFIG_JSON, JSON.stringify(committed));
-      } else {
-        await prefs.putString(FILTER_CONFIG_JSON, JSON.stringify(committed));
-      }
+      await CoreServices.prefs.putStringDurable(FILTER_CONFIG_JSON, JSON.stringify(committed));
+      if (this.disposed) { return; }
       this.filterConfig = committed;
       const draft: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
       draft.minAliveThreshold = target;
@@ -5074,12 +5070,13 @@ export class AppCoordinator {
       this.syncSilentScreenPolicy(committed);
       this.toast('已保存：目标 ' + target.toString() + ' 个可用节点');
     } catch (err) {
+      if (this.disposed) { return; }
       this.filterError = '可用节点数量保存失败，请重试';
       this.toast(this.filterError);
       CoreServices.logger.warn(TAG, 'persist pool target failed');
     } finally {
       this.filterSaving = false;
-      this.publish();
+      if (!this.disposed) { this.publish(); }
     }
   }
 
@@ -5686,6 +5683,7 @@ export class AppCoordinator {
   }
 
   async saveFilterConfig(config: NodeFilterConfig): Promise<void> {
+    if (this.disposed || this.filterSaving) { return; }
     this.filterDraft = this.cloneFilterConfig(config);
     const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
     const requestSeq: number = ++this.filterSaveRequestSeq;
@@ -5737,7 +5735,8 @@ export class AppCoordinator {
       return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
     }
     try {
-      await CoreServices.prefs.putString(FILTER_CONFIG_JSON, JSON.stringify(committed));
+      await CoreServices.prefs.putStringDurable(FILTER_CONFIG_JSON, JSON.stringify(committed));
+      if (this.disposed) { return this.filterTransitionOutcome(proxyTransitionDone(), true, ''); }
       this.filterConfig = committed;
       // The auto-silent toggle takes effect as soon as the save commits; the
       // screening engine reads the committed config, so no kernel restart is
