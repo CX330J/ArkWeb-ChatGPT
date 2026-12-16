@@ -8,6 +8,16 @@
       "2in1",
       "wearable"
     ],
+    "pages": "$profile:dom_bench_pages",
+    "abilities": [
+      {
+        "name": "DomBenchAbility",
+        "srcEntry": "./ets/dombench/DomBenchAbility.ets",
+        "startWindowIcon": "$media:start_icon",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": true
+      }
+    ],
     "deliveryWithInstall": true,
     "installationFree": false
   }

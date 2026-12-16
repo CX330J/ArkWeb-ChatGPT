@@ -1,0 +1,110 @@
+import {
+  PASSIVE_ROOT_LISTENERS_JS, MEASURED_RENDER_JS, HAS_INVALIDATION_GUARD_JS, SCROLL_PERF_JS
+} from '../../../main/ets/component/WebPerformanceScripts';
+import { CURRENT_MEASURED_RENDER_JS } from './CurrentMeasuredRender';
+import { LEGACY_MEASURED_RENDER_JS } from './LegacyMeasuredRender';
+
+// Only fixed synthetic text. No network targets, profile, bridge or incoming URL.
+const HTML: string =
+  "<!doctype html><html><head>"
+  + "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+  + "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'\">"
+  + "<title>Offline DOM test</title>"
+  + "<style>"
+  + "body{margin:0;font:14px/20px sans-serif;color:#1e2533;background:white}"
+  + "main{width:100%;height:calc(100vh - 53px);overflow:auto;overflow-anchor:none}main.narrow{width:82%}"
+  + "#turns>*{padding:8px 6px 10px;border-bottom:1px solid #ddd}p{margin:0 0 8px}pre{padding:2px;white-space:pre-wrap}"
+  + "table{width:100%;table-layout:fixed}small{font-variant-numeric:tabular-nums}"
+  + "#tap{height:50px;width:100%;border:0;background:#dceaff;color:#153162;font-size:17px;touch-action:manipulation}"
+  + "</style></head><body><button id=\"tap\">Tap once</button><main id=\"chat\"><div id=\"turns\"></div></main><script>";
+
+const WORKLOAD: string =
+  "(function(){"
+  + "'use strict';"
+  + "const scroll=document.getElementById('chat'), list=document.getElementById('turns'), tap=document.getElementById('tap');"
+  + "const words='<span>short line. </span><em>case </em><small>64.21</small><span>test</span><span> 42 </span><strong>value</strong>';"
+  + "const inner='<div class=\"markdown\">'+('<p>'+words.repeat(3)+'</p>').repeat(11)+'<pre>'+words.repeat(2)+'</pre><table><tbody><tr><td>alpha</td><td>beta</td></tr></tbody></table></div><button>Copy</button>';"
+  + "const rows=[];"
+  + "for(let i=0;i<252;i++){"
+  + "  const row='<article><div data-message-id=\"m'+i+'\">'+inner+'</div></article>';"
+  + "  rows.push(nested?'<section data-turn-id=\"t'+i+'\" data-testid=\"conversation-turn-'+i+'\"><div>'+row+'</div></section>':row);"
+  + "}"
+  + "list.innerHTML=rows.join('');"
+  + "let total=0, auto=0, ready=0, measuring=false, busy=false,diag=[0,0,0,0,0,0];"
+  + "let input=[], frames=[], lastFrame=0, manualTimer=0, actionCount=0;"
+  + "const tick=()=>new Promise(resolve=>requestAnimationFrame(resolve));"
+  + "const rounded=x=>Math.round(x||0);"
+  + "const percentile=(values,p)=>rounded(values.slice().sort((a,b)=>a-b)[Math.ceil(values.length*p)-1]);"
+  + "function report(status){"
+  + " const summary=[generation,'qa/'+variant+'/'+(nested?'nested':'flat')+'/'+status+'/'+total+'/'+ready+'/'+auto+'/'+scroll.scrollHeight,"
+  + "  'tap/'+actionCount+'/'+percentile(input,0.5)+'/'+percentile(input,0.95)+'/'+rounded(input[input.length-1]),"
+  + "  'scroll/'+frames.length+'/'+percentile(frames,0.95)+'/'+frames.filter(x=>x>25).length+'/'+percentile(frames,1)+'/'+rounded(Math.max(0,scroll.scrollTop)),'diag/'+diag.join('/')];"
+  + " document.title=summary.join('|');"
+  + "}"
+  + "function fail(){report('error');}"
+  + "async function action(){"
+  + " const start=performance.now();"
+  + " scroll.classList.toggle('narrow');"
+  + " await tick();await tick();"
+  + " input.push(performance.now()-start);"
+  + " if(input.length>32)input.shift();"
+  + " actionCount++;"
+  + "}"
+  + "function stopManual(){"
+  + " if(manualTimer){clearTimeout(manualTimer);manualTimer=0;}"
+  + " lastFrame=0;"
+  + "}"
+  + "scroll.addEventListener('scroll',()=>{"
+  + " if(measuring||busy||!total)return;"
+  + " const now=performance.now();"
+  + " if(!lastFrame)frames=[];"
+  + " else if(now>lastFrame){frames.push(now-lastFrame);if(frames.length>256)frames.shift();}"
+  + " lastFrame=now;"
+  + " if(manualTimer)clearTimeout(manualTimer);"
+  + " manualTimer=setTimeout(()=>{stopManual();if(!busy&&!measuring)report('done');},160);"
+  + "},{passive:true});"
+  + "tap.addEventListener('click',async()=>{"
+  + " if(!total||busy||measuring)return;"
+  + " stopManual();busy=true;"
+  + " try{await action();report('done');}catch(e){fail();}finally{busy=false;}"
+  + "});"
+  + "window.runDomBatch=async()=>{"
+  + " if(!total||busy||measuring)return;"
+  + " stopManual();measuring=true;input=[];frames=[];actionCount=0;"
+  + " try{"
+  + "   report('running');scroll.scrollTop=0;"
+  + "   await tick();await tick();"
+  + "   for(let i=0;i<8;i++){await action();await new Promise(resolve=>setTimeout(resolve,70));}"
+  + "   let last=await tick();"
+  + "   for(let i=0;i<72;i++){"
+  + "     scroll.scrollTop+=(i<36?1:-1)*245;"
+  + "     const stamp=await tick();frames.push(stamp-last);last=stamp;"
+  + "   }"
+  + "   await tick();await tick();report('done');"
+  + " }catch(e){fail();}finally{measuring=false;}"
+  + "};"
+  + "function sample(attempt){"
+  + " const marked=list.querySelectorAll('[data-ohos-render-skip=ready]');"
+  + " if(marked.length!==252&&attempt<30){setTimeout(()=>sample(attempt+1),100);return;}"
+  + " ready=marked.length;"
+  + " auto=Array.from(marked).filter(el=>getComputedStyle(el).contentVisibility==='auto').length;"
+  + " const style=document.getElementById('ohos-measured-render');"
+  + " const sheet=style&&style.sheet;"
+  + " const css=Array.from(marked).filter(el=>getComputedStyle(el).getPropertyValue('content-visibility')==='auto').length;"
+  + " diag=[linked,style&&style.textContent.includes('data-ohos-live-turn')?1:0,"
+  + " list.querySelectorAll('[data-turn-id][data-ohos-render-skip=ready]').length,"
+  + " list.querySelectorAll('[data-ohos-live-turn]').length,sheet?sheet.cssRules.length:0,css];"
+  + " total=document.getElementsByTagName('*').length;"
+  + " report(ready===252?'ready':'error');"
+  + "}"
+  + "setTimeout(()=>sample(0),700);"
+  + "})();";
+
+export function buildDomFixture(fixed: boolean, nested: boolean, generation: number): string {
+  const render: string = fixed ? CURRENT_MEASURED_RENDER_JS : LEGACY_MEASURED_RENDER_JS;
+  const linked: string = MEASURED_RENDER_JS === CURRENT_MEASURED_RENDER_JS ? '1' : '0';
+  return HTML + PASSIVE_ROOT_LISTENERS_JS +
+    'const linked=' + linked + ',generation=' + generation.toString() + ',variant="' + (fixed ? 'fixed' : 'base') +
+    '",nested=' + (nested ? 'true' : 'false') + ';' +
+    WORKLOAD + HAS_INVALIDATION_GUARD_JS + SCROLL_PERF_JS + render + '</script></body></html>';
+}
