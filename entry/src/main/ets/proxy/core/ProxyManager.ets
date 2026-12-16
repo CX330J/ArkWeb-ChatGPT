@@ -8313,14 +8313,13 @@ export class ProxyManagerImpl implements IProxyManager {
     }
   }
 
-  /**
-   * Releases rebuildable in-memory proxy caches under system memory pressure.
-   * Persisted settings, cookies, the live kernel and the active route are
-   * untouched; only diagnostic log history and latency ranking samples shrink.
-   */
+  /** Drop derived data only. A later background save must still contain
+   * every retained measurement, including entries restored from disk. */
   trimMemoryCaches(): void {
     ProxyDiagnostics.trimForMemoryPressure();
-    this.validatedPool.trimForMemoryPressure();
+    this.cachedMirroredDelays = null;
+    this.cachedMirroredVersion = -1;
+    this.cachedMirroredNodesRef = null;
   }
 
   /**

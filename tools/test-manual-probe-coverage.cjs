@@ -328,6 +328,42 @@ const fixture=async(chained=false)=>{
   linked.m.probeDelay=async n=>{linked.events.calls.push(n);return 88;};
   await linked.ui.batchPingVisibleNodes();assert.deepEqual(linked.events.calls,chained);
   console.log('PASS restart, timeout vs unavailable, repeated cuts, private durable storage, bad data, source and landing changes');
+  // The OS may apply moderate/critical pressure between onPageHide and
+  // onPageShow. It must never convert active, failed or untested rows to an
+  // empty persisted pool. Verify both fresh and previously restored samples.
+  const background=await fixture();const bg=background.m;
+  const catalogue=bg.getLoadedNodes();
+  const counted=await bg.prepareManualProbeScan(()=>false);
+  bg.probeDelay=async name=>name===counted.targets[171]?-1:53;
+  for(const name of counted.targets.slice(0,172))await counted.measure(name);
+  counted.finish();
+  const priorName=counted.targets[0];
+  bg.restoredPoolNames.add(priorName);
+  const savedPool=bg.validatedPool.exportJson();
+  const beforeList=Array.from(bg.getMeasuredDelays());
+  assert.equal(beforeList.length,172);
+  const beforeProgress=bg.manualProbeResumeText();assert.equal(beforeProgress,'已测 172/220');
+  for(let round=0;round<3;round++){
+    bg.setAppForeground(false);
+    if (typeof bg.trimMemoryCaches==='function')bg.trimMemoryCaches();else bg.trimDisposableCaches();
+    bg.setAppForeground(true);
+    const next=bg.getMeasuredDelays();
+    const priorSamples=JSON.parse(bg.validatedPool.exportJson()).samples.length;
+    console.log('MEASURE background round='+round+' catalogue='+bg.getLoadedNodes().length+
+      ' measured='+next.size+' saved='+priorSamples);
+    assert.equal(bg.getLoadedNodes(),catalogue,'subscription catalogue stays loaded');
+    assert.equal(next.size,172,'background must retain all 172 tested rows');
+    assert.equal(priorSamples,171,'pressure cannot evict earlier successful results');
+    assert.equal(bg.validatedPool.exportJson(),savedPool);
+    assert.ok(bg.restoredPoolNames.has(priorName));
+    assert.deepEqual(Array.from(next),beforeList);
+    assert.equal(next.get(counted.targets[171]),0,'confirmed timeout survives');
+    assert.equal(next.has(counted.targets[172]),false,'unmeasured is distinct from timeout');
+    assert.equal(bg.manualProbeResumeText(),beforeProgress);
+  }
+  const resumedPlan=await bg.prepareManualProbeScan(()=>false);
+  assert.equal(resumedPlan.remaining.length,48);resumedPlan.finish();
+  console.log('PASS 3 background/pressure/return cycles preserve the catalogue, prior results, timeout and remaining work');
   const partial=await fixture();
   partial.m.getProbeTargets=async()=>['HK 180','SG 179','JP 100'];
   partial.m.probeDelay=async(n,url)=>{
