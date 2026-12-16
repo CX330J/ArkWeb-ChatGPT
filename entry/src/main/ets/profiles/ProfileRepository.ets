@@ -1,3 +1,7 @@
+import { CapsuleApp } from '../core/backup/CapsuleAppPolicy';
+import {
+  PortableAccount, PortableSession, encodePortableAccounts, decodePortableAccounts, portableAccountKey
+} from '../core/backup/PortableAccounts';
 /**
  * ProfileRepository.ets — Phase 1B per-account profile persistence.
  *
@@ -40,6 +44,8 @@ export const FALLBACK_LAST_URL: string = 'https://chatgpt.com';
 
 /** Metadata entry persisted inside index.json. */
 export interface ProfileIndexEntry {
+  /** Source application, service and original ID. Never used as a filesystem path. */
+  importedFrom?: string;
   id: string;
   name: string;
   badgeText: string;
@@ -196,6 +202,10 @@ export function normalizeProfileIndex(parsed: ProfileIndexFile): ProfileIndexFil
       fingerprint: fp,
       isIncognito: e.isIncognito === true
     };
+    if (typeof e.importedFrom === 'string' &&
+      /^(omni|muse|chatgpt|gemini)\/(muse|chatgpt|gemini)\/[A-Za-z0-9_-]{1,180}$/.test(e.importedFrom)) {
+      entry.importedFrom = e.importedFrom;
+    }
     entries.push(entry);
   }
   out.profiles = entries;
@@ -302,7 +312,168 @@ export class ProfileRepository implements IProfileRepository {
     this.ensureDir(this.profilesDir);
     await this.loadOrCreateIndex();
     this.initialized = true;
+    this.recoverPortableProfiles();
     this.logger.info(TAG, 'init ok, profiles=' + this.index.profiles.length.toString());
+  }
+
+  private readAccountFile(path: string): string | null {
+    try {
+      if (!fileIo.accessSync(path)) { return null; }
+      return fileIo.readTextSync(path);
+    } catch (err) {
+      throw new Error('Cannot read account storage');
+    }
+  }
+
+  async loadVaultStrict(id: string): Promise<ProfileVaultPayload | null> {
+    const entry: ProfileIndexEntry | null = this.findEntry(id);
+    if (!entry || !/^[a-zA-Z0-9_-]{1,180}$/.test(id)) { throw new Error('Unknown account'); }
+    const path: string = this.vaultPath(id);
+    const cipher: string | null = this.readAccountFile(path);
+    if (cipher === null) {
+      if (entry.cookieCount > 0) { throw new Error('Missing saved session'); }
+      return null;
+    }
+    if (cipher.length === 0) { throw new Error('Empty session file'); }
+    const value: ProfileVaultPayload = JSON.parse(await this.vault.decryptString(cipher)) as ProfileVaultPayload;
+    if (!value || value.profileId !== id || !Array.isArray(value.cookies) || !value.storage ||
+      !Array.isArray(value.storage.localStorage) || !Array.isArray(value.storage.sessionStorage)) {
+      throw new Error('Invalid saved session');
+    }
+    return value;
+  }
+
+  /** Export snapshots only after the UI has collected an explicit selection. */
+  async exportPortableProfiles(ids: Array<string>): Promise<string> {
+    this.assertInitialized();
+    if (!Array.isArray(ids) || !ids.length || new Set<string>(ids).size !== ids.length) {
+      throw new Error('请选择需要备份的账号');
+    }
+    const rows: Array<PortableAccount> = [];
+    for (const id of ids) {
+      const entry: ProfileIndexEntry | null = this.findEntry(id);
+      if (!entry || entry.isIncognito) { throw new Error('账号已变更，请重新选择'); }
+      const session: ProfileVaultPayload | null = await this.loadVaultStrict(id);
+      if (entry !== this.findEntry(id)) { throw new Error('账号已变更，请重新选择'); }
+      const row: PortableAccount = { id: entry.id, service: 'chatgpt', name: entry.name, accentColor: entry.accentColor,
+        isIncognito: false, session: session as PortableSession | null };
+      rows.push(row);
+    }
+    return encodePortableAccounts('chatgpt', rows);
+  }
+
+  /** This marker contains local generated IDs only. Never use a path from a backup. */
+  private recoverPortableProfiles(): void {
+    const marker: string = this.indexPath + '.adding';
+    const raw: string | null = this.readAccountFile(marker);
+    if (raw === null) { return; }
+    let ids: Array<string>;
+    try { ids = JSON.parse(raw) as Array<string>; } catch (_) { throw new Error('无法核对待恢复账号'); }
+    if (!Array.isArray(ids) || ids.length > 1024 || !ids.every((id: string): boolean =>
+      typeof id === 'string' && /^chatgpt-restore-[a-z0-9]+-[a-z0-9]+-[0-9]+$/.test(id))) {
+      throw new Error('无法核对待恢复账号');
+    }
+    for (const id of ids) {
+      if (this.findEntry(id)) { continue; }
+      const folder: string = this.profilesDir + '/' + id;
+      const path: string = this.vaultPath(id);
+      try {
+        if (fileIo.accessSync(path + '.tmp')) { fileIo.unlinkSync(path + '.tmp'); }
+        if (fileIo.accessSync(path)) { fileIo.unlinkSync(path); }
+        if (fileIo.accessSync(folder) && fileIo.listFileSync(folder).length === 0) {
+          fileIo.rmdirSync(folder);
+        }
+      } catch (_) { throw new Error('无法清理未完成的账号导入'); }
+    }
+    try { fileIo.unlinkSync(marker); } catch (_) { throw new Error('无法清理账号导入标记'); }
+  }
+
+  private writeTransferFile(path: string, text: string): void {
+    const temp: string = path + '.tmp';
+    let file: fileIo.File | null = null;
+    try {
+      file = fileIo.openSync(temp, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      fileIo.writeSync(file.fd, text);
+      fileIo.fsyncSync(file.fd);
+      fileIo.closeSync(file);
+      file = null;
+      if (fileIo.readTextSync(temp) !== text) { throw new Error('Incomplete transfer'); }
+      fileIo.renameSync(temp, path);
+    } catch (_) {
+      if (file !== null) {
+        try { fileIo.closeSync(file); } catch (_) { /* closed during failure */ }
+      }
+      this.unlinkQuietly(temp);
+      throw new Error('无法完整保存导入的账号');
+    }
+  }
+
+  /** Add inactive profiles, leaving existing sessions, selections and shortcuts untouched. */
+  async importPortableProfiles(source: CapsuleApp, raw: string): Promise<number> {
+    this.assertInitialized();
+    const accounts: Array<PortableAccount> = decodePortableAccounts(source, 'chatgpt', raw);
+    if (accounts.length === 0) { return 0; }
+    this.recoverPortableProfiles();
+    const before: string = JSON.stringify(this.index);
+    const next: ProfileIndexFile = JSON.parse(before) as ProfileIndexFile;
+    const created: Array<string> = [];
+    const sealed: Map<string, string> = new Map<string, string>();
+    for (const row of accounts) {
+      const key: string = portableAccountKey(source, row);
+      if (next.profiles.some((entry: ProfileIndexEntry): boolean =>
+        entry.importedFrom === key || (source === 'chatgpt' && entry.id === row.id))) { continue; }
+      const slot: number = next.nextBadgeNumber++;
+      const now: number = Date.now();
+      const suffix: string = '-restore-' + now.toString(36) + '-' + Math.floor(Math.random() * 1679616).toString(36)
+        + '-' + slot.toString();
+      const id: string = 'chatgpt' + suffix;
+      if (this.findEntry(id) || created.indexOf(id) >= 0) { throw new Error('账号标识冲突，请重试'); }
+      const entry: ProfileIndexEntry = {
+        id: id, importedFrom: key,
+        name: row.name, badgeText: buildBadgeText(slot), accentColor: row.accentColor,
+        createdAt: now, lastUsedAt: now, cookieCount: 0, lastUrl: '', isIncognito: false,
+        fingerprint: generateUniqueMobileFingerprint(next.profiles.map((e: ProfileIndexEntry): MobileUsFingerprint =>
+          e.fingerprint), undefined, 'America/New_York')
+      };
+      if (row.session !== null) {
+        row.session.profileId = id;
+        const plain: string = JSON.stringify(row.session);
+        const cipher: string = await this.vault.encryptString(plain);
+        if (!cipher || cipher === plain || await this.vault.decryptString(cipher) !== plain) {
+          throw new Error('无法验证账号加密存储');
+        }
+        sealed.set(id, cipher);
+        entry.cookieCount = row.session.cookies.length;
+        entry.lastUrl = row.session.lastUrl;
+      }
+      next.profiles.push(entry);
+      created.push(id);
+    }
+    if (!created.length) { return 0; }
+    if (before !== JSON.stringify(this.index)) { throw new Error('账号状态已变更，请重试'); }
+    for (const id of created) {
+      try {
+        if (fileIo.accessSync(this.profilesDir + '/' + id)) { throw new Error('Occupied'); }
+      } catch (_) { throw new Error('账号目录不可用，请重试'); }
+    }
+    const marker: string = this.indexPath + '.adding';
+    this.writeTransferFile(marker, JSON.stringify(created));
+    try {
+      for (const id of created) {
+        const cipher: string | undefined = sealed.get(id);
+        if (cipher !== undefined) {
+          this.ensureDir(this.profilesDir + '/' + id);
+          this.writeTransferFile(this.vaultPath(id), cipher);
+        }
+      }
+      this.writeTransferFile(this.indexPath, JSON.stringify(next));
+      this.index = next;
+    } catch (_) {
+      this.recoverPortableProfiles();
+      throw new Error('导入中断，原账号未修改');
+    }
+    this.unlinkQuietly(marker);
+    return created.length;
   }
 
   private assertInitialized(): void {
