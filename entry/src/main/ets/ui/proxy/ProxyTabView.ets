@@ -329,6 +329,7 @@ export struct ProxyTabView {
    * unchanged; while testing it replaces the generic `正在测速…` label.
    */
   @Prop batchTestStatusText: string = '';
+  @Prop batchResumeText: string = '';
   /**
    * Live "auto-select in flight" flag (Wave 1B wires it from the coordinator).
    * Safe default keeps every existing host call site compiling untouched.
@@ -510,6 +511,7 @@ export struct ProxyTabView {
       ? readableForegroundOn(delayBackground)
       : ProxyUiColors.neutralText(dark);
     const busy: boolean = this.autoSelecting || this.batchTesting;
+    const resume: boolean = !!this.batchResumeText && hasSource;
     const showErrorBanner: boolean = snapshot.lastError.length > 0 &&
       !(busy && snapshot.lastError === SELECTION_BUSY_ERROR);
     const model: HeroCardModel = {
@@ -534,13 +536,13 @@ export struct ProxyTabView {
       toggleInk: running ? readableForegroundOn(ProxyUiColors.danger(dark)) : '#FFFFFF',
       autoSelectLabel: this.autoSelecting ? '选优中' : '立即选优',
       autoSelectAccessibility: this.autoSelecting ? '正在自动选优' : '自动选优',
-      batchLabel: this.batchTesting ? '停止' : '测速',
-      batchAccessibility: this.batchTesting ? '停止测速' : '测速',
+      batchLabel: this.batchTesting ? '停止' : (resume ? '继续测速' : '测速'),
+      batchAccessibility: this.batchTesting ? '停止测速' : (resume ? '继续测速，' + this.batchResumeText : '测速'),
       canAutoSelect: running && !this.autoSelecting && !this.batchTesting,
       canBatchTest: !this.autoSelecting && hasSource,
       busy: busy,
       progressText: busy ? this.progressStatusText() : '',
-      idleSummary: busy ? '' : this.batchTestStatusText,
+      idleSummary: busy ? '' : (this.batchTestStatusText || (resume ? this.batchResumeText : '')),
       rootAccessibility: '代理主控卡片' + (idleDirect ? '' : '，状态' + statusText)
         + (modeText.length > 0 ? '，模式' + modeText : '')
     };

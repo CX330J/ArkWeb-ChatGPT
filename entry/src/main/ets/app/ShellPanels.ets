@@ -105,6 +105,7 @@ export struct ProxyTabHost {
       activeSubscriptionNodeCount: this.ui.activeSubNodeCount,
       batchTesting: this.ui.batchTesting,
       batchTestStatusText: this.ui.batchTestStatusText,
+      batchResumeText: this.ui.batchResumeText,
       autoSelecting: this.ui.autoSelecting,
       pingingNodeName: this.ui.pingingNodeName,
       nodes: this.ui.nodes,

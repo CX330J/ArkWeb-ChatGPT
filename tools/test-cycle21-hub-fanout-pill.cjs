@@ -97,7 +97,7 @@ async function checkFanout() {
   let traffic = { ...c.proxySnapshot.traffic };
   Object.assign(c, {
     hubVisible: true, isAppForeground: () => true, trafficRefreshTimerId: -1,
-    proxyManager: { refreshTraffic: async () => traffic }, syncTrafficRefresh() {},
+    proxyManager: { refreshTraffic: async () => traffic, manualProbeResumeText: () => '已测 3/4' }, syncTrafficRefresh() {},
     chainConfig: { enabled: false }, activeProfile: { id: 'a' }, updateState: {}
   });
   c.proxySnapshot = c.withActiveSubscription({ ...c.proxySnapshot, state: 1 });
@@ -163,6 +163,7 @@ async function checkFanout() {
     checkVisibleOnly();
     assert.equal(inputs[tab].proxySnapshot, last.proxySnapshot);
     assert.equal(inputs[tab].batchTestStatusText, `batch-${tab}`);
+    assert.equal(inputs[tab].batchResumeText, c.batchTesting ? '' : '已测 3/4');
   }
   view.aboutToDisappear();
   assert.equal(c.listeners.length, 0);

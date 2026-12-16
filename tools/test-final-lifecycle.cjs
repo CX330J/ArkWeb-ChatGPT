@@ -62,6 +62,7 @@ function managerFixture() {
     ensureCoreLoadedAsync: async () => ({ ok: true }),
     buildActiveConfig: async () => ({ ok: true, configPath: '/app/active.yaml', exitGroup: 'proxy', mixedPort: 7890, controllerPort: 9090 }),
     applyWebProxy: async () => { events.push('apply'); },
+    manualProgress: { flush: noop },
     persistValidatedPool: noop, stopStandbyProbeKernel: noop, stopStickyHeartbeat: noop,
     clearPostBootPoolReplenish: noop, clearPostBootSilentWarmup: noop, stopNetworkWatcher: noop,
     logInfo: noop, logWarn: noop, schedulePendingLifecycleDrain: noop,
