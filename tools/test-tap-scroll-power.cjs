@@ -80,9 +80,11 @@ Object.assign(hidePage, {
   lastTouchDownXvp: 20, lastTouchDownYvp: 30, stopped: false,
   frameBooster: { stop() { hidePage.stopped = true; } },
   setWebActive(active) { hidePage.webActive = active; },
+  handoffToast: { setVisible(value) { hidePage.toastVisible = value; } },
   coordinator: { onPageHide() { hidePage.coordinatorHidden = true; } }
 });
 hidePage.onPageHide();
+assert.equal(hidePage.toastVisible, false, 'the page must dismiss its handoff toast before hiding');
 assert.equal(hidePage.frameBoostGestureActive, false, 'background clears any in-flight gesture');
 assert.deepEqual([hidePage.lastTouchDownXvp, hidePage.lastTouchDownYvp], [-1, -1],
   'background clears stale hit-test coordinates');

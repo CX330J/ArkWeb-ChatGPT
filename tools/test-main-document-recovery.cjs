@@ -71,6 +71,7 @@ function fixture(target = chat, verb = 'GET') {
   const h = new ctx.Host();
   const current = req(target, verb);
   Object.assign(h, {
+    handoffToast: { setVisible: noop, dispose: noop },
     pageDisposed: false, pageVisible: true, firstShowDone: false, benchMode: false, webAttached: true,
     initialNavigationStarted: true, failedTarget: '', retriedInitialGet: false, deferredDocumentRetry: false,
     documentRetryTimerId: -1, dispatchFailed: false, firstPaintSeen: false, showingPreview: false,

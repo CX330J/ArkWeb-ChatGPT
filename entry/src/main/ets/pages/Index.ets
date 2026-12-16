@@ -1,4 +1,5 @@
 import { StartupLoadingView } from '../ui/shell/StartupLoadingView';
+import { NetworkHandoffToast } from '../ui/shell/NetworkHandoffToast';
 import { ProxyMode, ScreeningPhase, ProxyRuntimeState as CapsuleProxyState } from '../contracts/ProxyContracts';
 //这个框架是github框架的上载版本
 
@@ -649,6 +650,7 @@ struct WebComponent {
    * 重挂载，所以在变化时主动把 Web 导航到新账号的 lastUrl（或主站）。
    */
   private lastWebMountKey: string = '';
+  private handoffToast: NetworkHandoffToast = new NetworkHandoffToast();
   private initialNavigationStarted: boolean = false;
   private pageDisposed: boolean = false;
   // 仅供同步 onBackPress 判定，不参与 ArkUI 组件状态更新。
@@ -2267,6 +2269,8 @@ struct WebComponent {
     this.coordinatorUnsub = this.coordinator.subscribe((snap: AppUiSnapshot): void => {
       this.syncComposedStartScripts(snap);
       this.ui = snap;
+      this.handoffToast.update(this.uiContext, snap.proxyGateReady,
+        snap.proxySnapshot.networkTransitionPending === true, snap.proxyGateError.length > 0);
     });
     // 冷启动加速基线：以当前快照为准。门禁若已打开（例如 DIRECT / 已恢复），
     // 挂载即分配一个 gate-open epoch，后续 FCP/onPageEnd 才能排程预连接。
@@ -2309,6 +2313,7 @@ struct WebComponent {
   // 不需要再额外订阅 Ability 生命周期。
   // 注意：这里只做 controller 的一次轻量调用（内核侧挂起/恢复），不在回调里做任何耗时操作。
   onPageShow(): void {
+    this.handoffToast.setVisible(true);
     this.perfMark('pageShow');
     // Camera/photo/document pickers briefly hide the page without a real app
     // background transition. Keep the already-live Web surface and proxy
@@ -2389,6 +2394,7 @@ struct WebComponent {
    * coordinator 的 onPageShow/onPageHide 里统一调度），页面不再持有这些服务。
    */
   onPageHide(): void {
+    this.handoffToast.setVisible(false);
     this.perfMark('pageHide');
     this.pageVisible = false;
     if (this.documentRetryTimerId >= 0) {
@@ -2571,6 +2577,7 @@ struct WebComponent {
   }
 
   aboutToDisappear(): void {
+    this.handoffToast.dispose();
     this.pageDisposed = true;
     this.cancelDocumentRetry();
     this.handoffNav.clear();
@@ -3481,24 +3488,6 @@ struct WebComponent {
           .padding(20).width('88%').backgroundColor(this.palette().bgCard).borderRadius(20)
           .position({ x: '6%', y: '35%' })
         }
-      }
-
-      // ===== 网络切换（handoff）文档保留提示 =====
-      // 门禁关闭、文档被原地保留、且原生入口正在等待新路由时：只在左上角叠一个
-      // 不拦截触摸的小胶囊，绝不遮住被保留的会话页面。
-      // 必须是根 Stack 的直接子节点 + position（脱离文档流）：放进 Web 所在的 Column
-      // 会占掉 layoutWeight(1) 的高度，Web 视口一变，被保留的页面就会重排。
-      // 等待路由时保留文档；明确错误由恢复卡片处理。
-      if (!this.ui.proxyGateReady && !this.benchMode && this.retainedNetworkDocument &&
-        WebEgressGate.isWaitingForRoute() && this.ui.proxyGateError.length === 0) {
-        Text('正在切换网络…')
-          .fontSize(13)
-          .fontColor(this.palette().textPrimary)
-          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-          .backgroundColor(this.palette().bgCard)
-          .borderRadius(16)
-          .position({ x: 12, y: this.topInsetVp() + 8 })
-          .hitTestBehavior(HitTestMode.None)
       }
     }
     // 【重要】关闭裁剪：浮窗贴在最右边缘，边框与阴影会有 1~6vp 的视觉外扩。
