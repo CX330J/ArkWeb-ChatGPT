@@ -5,9 +5,14 @@ import { curves } from '@kit.ArkUI';
 import { ProxyUiColors } from '../proxy/ProxyUiModels';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
+import lazy { AppCoordinator } from '../../app/AppCoordinator';
+import { BackupAccountOption } from '../../core/backup/PortableAccounts';
+import { CapsuleApp } from '../../core/backup/CapsuleAppPolicy';
+import { PORTABLE_VERSION, validCapsulePassword } from '../../core/backup/PortableCapsule';
 import { CapsuleSnapshot } from '../../core/backup/CapsuleBackupCodec';
 import {
-  CapsuleImportFile, decryptCapsuleSnapshot, exportCapsule, openCapsule, scheduleCapsuleRestore
+  CapsuleContents, CapsuleImportFile, CapsulePreview, CapsuleRestoreResult, decryptCapsuleSnapshot,
+  exportCapsule, openCapsule, previewCapsuleRestore, scheduleCapsuleRestore, unlockPortableBackup
 } from '../../core/backup/CapsuleBackupService';
 import { CoreServices } from '../../core/CoreServices';
 import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
@@ -82,8 +87,14 @@ export struct CapsuleBackupPanel {
   onBack: () => void = (): void => {};
 
   @State private busy: boolean = false;
-  @State private legacyPassword: string = '';
-  @State private legacyArchive: string = '';
+  @State private formMode: string = '';
+  @State private backupPassword: string = '';
+  @State private repeatPassword: string = '';
+  @State private accountOptions: Array<BackupAccountOption> = [];
+  @State private accountsExpanded: boolean = false;
+  @State private selectedIds: Array<string> = [];
+  private lockedArchive: string = '';
+  private lockedVersion: number = 0;
   /** 本地诊断日志 expanded? Collapsed by default, loaded on demand. */
   @State private diagExpanded: boolean = false;
   @State private diagLines: Array<string> = [];
@@ -99,24 +110,19 @@ export struct CapsuleBackupPanel {
   aboutToAppear(): void {
     this.disposed = false;
     this.lifecycleEpoch++;
-    // A freshly created panel always starts with empty legacy inputs; doing
-    // this here (not in aboutToDisappear) keeps the exit frame free of state
-    // mutations, so the 120 Hz slide never stalls on a teardown re-render.
     this.busy = false;
-    this.clearLegacy();
+    if (this.formMode) { this.resetTransfer(); }
     this.diagCount = ProxyDiagnostics.count();
   }
 
   aboutToDisappear(): void {
     this.disposed = true;
     this.lifecycleEpoch++;
-    // No state writes / disk reads on the exit frame: the component is about
-    // to be destroyed, and the opaque slide already covers its removal.
-  }
-
-  private clearLegacy(): void {
-    this.legacyPassword = '';
-    this.legacyArchive = '';
+    // Ordinary settings exits do not touch reactive state during the slide.
+    this.lockedArchive = '';
+    this.lockedVersion = 0;
+    if (this.backupPassword) { this.backupPassword = ''; }
+    if (this.repeatPassword) { this.repeatPassword = ''; }
   }
 
   private refreshDiagnostics(): void {
@@ -171,90 +177,197 @@ export struct CapsuleBackupPanel {
     }
   }
 
-  private async confirmRestore(context: common.Context, backup: CapsuleSnapshot): Promise<void> {
-    if (this.disposed) {
-      return;
-    }
+  private current(epoch: number): boolean {
+    return !this.disposed && epoch === this.lifecycleEpoch;
+  }
+
+  private resetTransfer(): void {
+    this.backupPassword = '';
+    this.repeatPassword = '';
+    this.lockedArchive = '';
+    this.lockedVersion = 0;
+    this.formMode = '';
+    this.accountOptions = [];
+    this.accountsExpanded = false;
+    this.selectedIds = [];
+  }
+
+  private updateForm(mode: string, file?: CapsuleImportFile): void {
+    const epoch: number = this.lifecycleEpoch;
+    animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS, curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+      if (!this.current(epoch)) { return; }
+      this.resetTransfer();
+      if (mode === 'export') {
+        this.accountOptions = AppCoordinator.peekShared()?.listBackupAccounts() ?? [];
+      } else if (file !== undefined) {
+        this.lockedArchive = file.encryptedArchive;
+        this.lockedVersion = file.version;
+      }
+      this.formMode = mode;
+    });
+  }
+
+  private toggleBackupAccounts(): void {
+    if (this.disposed || this.busy || this.formMode !== 'export') { return; }
+    const epoch: number = this.lifecycleEpoch;
+    animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS, curves.responsiveSpringMotion(0.3, 0.9), (): void => {
+      if (!this.current(epoch) || this.formMode !== 'export') { return; }
+      this.accountsExpanded = !this.accountsExpanded;
+    });
+  }
+
+  private selectAccount(id: string, selected: boolean): void {
+    if (this.disposed || this.busy || this.formMode !== 'export' || selected === this.selectedIds.includes(id)) { return; }
+    this.selectedIds = selected ? this.selectedIds.concat([id]) :
+      this.selectedIds.filter((value: string): boolean => value !== id);
+  }
+
+  private accountLabel(account: BackupAccountOption): string {
+    const service: string = account.service === 'chatgpt' ? 'ChatGPT' : account.service === 'muse' ? 'Muse' : 'Gemini';
+    return service + ' · ' + account.name;
+  }
+
+  private async confirmRestore(context: common.Context, backup: CapsuleContents): Promise<void> {
+    if (this.disposed) { return; }
     const epoch: number = this.lifecycleEpoch;
     try {
-      const choice = await this.getUIContext().getPromptAction().showDialog({
-        title: '导入代理备份',
-        message: '恢复备份中的代理设置和 ' + backup.subscriptions.length + ' 条订阅。应用会重新启动。',
-        buttons: [
-          { text: '取消', color: this.palette().textSecondary },
-          { text: '导入', color: this.palette().accent }
-        ]
-      });
-      if (choice.index === 1 && !this.disposed && epoch === this.lifecycleEpoch) {
-        if (!await scheduleCapsuleRestore(context, backup) && epoch === this.lifecycleEpoch) {
-          this.toast('备份将在下次打开应用时生效。');
-        }
+      const preview: CapsulePreview = await previewCapsuleRestore(context, backup);
+      if (!this.current(epoch)) { return; }
+      const accounts: string = backup.skippedAccounts ? '仅导入代理和设置，已跳过其他应用的账号。' :
+        backup.accountCount > 0 ? '含 ' + backup.accountCount + ' 个账号，已有账号会保留。' : '';
+      if (!preview.changed && preview.conflicts === 0 && backup.accountCount === 0) {
+        this.toast(backup.skippedAccounts ? '代理和设置相同，已跳过其他应用的账号' : '本机已包含这些数据');
+        return;
       }
+      const summary: string = '新增 ' + preview.added + ' 条订阅。' + accounts +
+        (preview.changed || preview.conflicts > 0 ? '代理设置变更后将重启应用。' : '');
+      let replace: boolean = false;
+      if (preview.conflicts > 0) {
+        const choice = await this.getUIContext().getPromptAction().showDialog({
+          title: preview.conflicts + ' 项代理数据冲突',
+          message: '选择如何处理冲突，其余数据会合并。' + summary,
+          buttons: [
+            { text: '取消', color: this.palette().textSecondary },
+            { text: '保留本机', color: ProxyUiColors.primary(this.isDark) },
+            { text: '采用备份', color: ProxyUiColors.primary(this.isDark) }
+          ]
+        });
+        if (choice.index !== 1 && choice.index !== 2) { return; }
+        replace = choice.index === 2;
+      } else {
+        const choice = await this.getUIContext().getPromptAction().showDialog({
+          title: '导入备份', message: summary,
+          buttons: [
+            { text: '取消', color: this.palette().textSecondary },
+            { text: '导入', color: ProxyUiColors.primary(this.isDark) }
+          ]
+        });
+        if (choice.index !== 1) { return; }
+      }
+      if (!this.current(epoch)) { return; }
+      const result: CapsuleRestoreResult = await scheduleCapsuleRestore(context, preview, replace,
+        async (source: CapsuleApp, data: string): Promise<number> => {
+          const coordinator: AppCoordinator | null = AppCoordinator.peekShared();
+          if (!coordinator || !this.current(epoch)) { throw new Error('账号服务暂不可用'); }
+          return await coordinator.importBackupAccounts(source, data);
+        }, (): boolean => this.current(epoch));
+      if (!this.current(epoch)) { return; }
+      const added: string = '已添加 ' + result.accountsAdded + ' 个账号';
+      if (result.proxy === 'failed') { this.toast(added + '，代理设置未保存，请重新导入'); }
+      if (result.proxy === 'pending') { this.toast('备份将在下次打开应用时生效'); }
+      if (result.proxy === 'unchanged') { this.toast(result.accountsAdded ? added : '已保留本机数据'); }
     } catch (err) {
-      throw err as Error;
+      if (!this.current(epoch)) { return; }
+      const message: string = err instanceof Error ? err.message : '';
+      this.toast(message === '请先重启应用，完成上次导入' || message === '本机数据已变更，请重新导入' ?
+        message : '未能导入，请检查备份文件和本机存储');
     }
   }
 
   private async pickBackup(exporting: boolean): Promise<void> {
-    if (this.disposed) { return; }
+    if (this.disposed || this.busy) { return; }
     const epoch: number = this.lifecycleEpoch;
     const context: common.Context | undefined = this.getUIContext().getHostContext();
-    if (!context || this.busy) {
+    if (!context) { return; }
+    if (exporting) {
+      this.updateForm(this.formMode === 'export' ? '' : 'export');
       return;
     }
-    this.clearLegacy();
+    this.resetTransfer();
     this.busy = true;
     try {
-      if (exporting) {
-        if (await exportCapsule(context) && epoch === this.lifecycleEpoch) {
-          this.toast('备份已保存。文件含代理凭据，请妥善保管。');
-        }
-      } else {
-        const file: CapsuleImportFile | null = await openCapsule(context);
-        if (!this.disposed && epoch === this.lifecycleEpoch && file !== null) {
-          if (file.snapshot === null) {
-            this.legacyArchive = file.encryptedArchive;
-          } else {
-            await this.confirmRestore(context, file.snapshot);
-          }
-        }
-      }
+      const file: CapsuleImportFile | null = await openCapsule(context);
+      if (!this.current(epoch) || file === null) { return; }
+      if (file.snapshot === null) { this.updateForm('import', file); }
+      else { await this.confirmRestore(context, { snapshot: file.snapshot, accountCount: 0, skippedAccounts: false }); }
     } catch (err) {
-      CoreServices.logger.warn('CapsuleBackup', exporting ? 'export did not complete' : 'import did not complete');
-      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
-      this.toast(exporting ? '未能导出备份，请检查存储位置。' : '未能导入备份，请检查文件后重试。');
+      if (this.current(epoch)) { this.toast('未能打开备份，请检查文件'); }
     } finally {
-      if (!this.disposed && epoch === this.lifecycleEpoch) { this.busy = false; }
+      if (this.current(epoch)) { this.busy = false; }
     }
   }
 
-  private async unlockLegacy(): Promise<void> {
-    if (this.disposed) { return; }
-    const epoch: number = this.lifecycleEpoch;
+  private async saveBackup(): Promise<void> {
+    if (this.disposed || this.busy || this.formMode !== 'export' ||
+      !validCapsulePassword(this.backupPassword) || this.backupPassword !== this.repeatPassword) { return; }
     const context: common.Context | undefined = this.getUIContext().getHostContext();
-    if (!context || this.busy || this.legacyPassword.length === 0 || this.legacyArchive.length === 0) {
-      return;
-    }
+    if (!context) { return; }
+    const epoch: number = this.lifecycleEpoch;
+    const password: string = this.backupPassword;
+    const selected: Array<string> = this.selectedIds.slice();
+    this.backupPassword = '';
+    this.repeatPassword = '';
     this.busy = true;
-    const password: string = this.legacyPassword;
-    this.legacyPassword = '';
     try {
-      const backup: CapsuleSnapshot = await decryptCapsuleSnapshot(this.legacyArchive, password);
-      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
-      this.clearLegacy();
+      let accounts: string | undefined = undefined;
+      if (selected.length > 0) {
+        const coordinator: AppCoordinator | null = AppCoordinator.peekShared();
+        if (!coordinator) { throw new Error('账号尚未就绪'); }
+        accounts = await coordinator.exportBackupAccounts(selected, (): boolean => this.current(epoch));
+      }
+      if (!this.current(epoch)) { return; }
+      if (await exportCapsule(context, password, accounts, (): boolean => this.current(epoch)) && this.current(epoch)) {
+        this.updateForm('');
+        this.toast(selected.length ? '已保存加密备份，含 ' + selected.length + ' 个账号' : '已保存加密代理备份');
+      }
+    } catch (err) {
+      if (!this.current(epoch)) { return; }
+      this.toast(selected.length ? '未能导出，请确认所选账号已加载并检查存储位置' : '未能导出，请检查存储位置');
+    } finally {
+      if (this.current(epoch)) { this.busy = false; }
+    }
+  }
+
+  private async unlockLegacy(password: string): Promise<CapsuleContents> {
+    const snapshot: CapsuleSnapshot = await decryptCapsuleSnapshot(this.lockedArchive, password);
+    return { snapshot: snapshot, accountCount: 0, skippedAccounts: false };
+  }
+
+  private async unlockBackup(): Promise<void> {
+    if (this.disposed || this.busy || this.formMode !== 'import' || !this.backupPassword || !this.lockedArchive) { return; }
+    const context: common.Context | undefined = this.getUIContext().getHostContext();
+    if (!context) { return; }
+    const epoch: number = this.lifecycleEpoch;
+    this.busy = true;
+    const password: string = this.backupPassword;
+    this.backupPassword = '';
+    try {
+      const backup: CapsuleContents = this.lockedVersion === PORTABLE_VERSION ?
+        await unlockPortableBackup(this.lockedArchive, password) : await this.unlockLegacy(password);
+      if (!this.current(epoch)) { return; }
+      this.resetTransfer();
       await this.confirmRestore(context, backup);
     } catch (err) {
-      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
-      this.toast('无法恢复旧版备份，请核对密码和文件。');
+      if (this.current(epoch)) { this.toast('密码不正确或备份文件已损坏'); }
     } finally {
-      if (!this.disposed && epoch === this.lifecycleEpoch) { this.busy = false; }
+      if (this.current(epoch)) { this.busy = false; }
     }
   }
 
   @Builder
   private backupRow() {
     Row({ space: SPACE_SM }) {
-      Text('代理备份')
+      Text('加密备份')
         .fontSize(TITLE_ROW)
         .fontWeight(WEIGHT_MEDIUM)
         .fontColor(this.palette().textPrimary)
@@ -270,7 +383,7 @@ export struct CapsuleBackupPanel {
         .height(BUTTON_COMPACT_HEIGHT)
         .borderRadius(BUTTON_COMPACT_RADIUS)
         .padding(COMPACT_INSETS)
-        .accessibilityText('导出代理备份')
+        .accessibilityText('导出代理和账号备份')
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => { this.pickBackup(true); })
       Button('导入', { type: ButtonType.Normal })
@@ -284,7 +397,7 @@ export struct CapsuleBackupPanel {
         .height(BUTTON_COMPACT_HEIGHT)
         .borderRadius(BUTTON_COMPACT_RADIUS)
         .padding(COMPACT_INSETS)
-        .accessibilityText('导入代理备份')
+        .accessibilityText('导入代理和账号备份')
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => { this.pickBackup(false); })
     }
@@ -296,23 +409,90 @@ export struct CapsuleBackupPanel {
   }
 
   @Builder
-  private legacyUnlock() {
+  private passwordField(repeat: boolean) {
+    TextInput({ text: repeat ? this.repeatPassword : this.backupPassword,
+      placeholder: repeat ? '再次输入密码' : this.formMode === 'export' ? '设置备份密码（至少 8 位）' : '输入备份密码' })
+      .fontSize(BODY)
+      .fontWeight(WEIGHT_REGULAR)
+      .type(InputType.Password)
+      .maxLength(256)
+      .enableAutoFill(false)
+      .enabled(!this.busy)
+      .height(FIELD_HEIGHT)
+      .padding({ left: SPACE_MD, right: SPACE_MD })
+      .fontColor(this.palette().textPrimary)
+      .backgroundColor(this.palette().bgElevated)
+      .borderRadius(CONTROL_RADIUS)
+      .placeholderFont(FIELD_PLACEHOLDER)
+      .placeholderColor(this.palette().textMuted)
+      .onChange((value: string): void => {
+        if (this.disposed || this.busy) { return; }
+        if (repeat) { this.repeatPassword = value; } else { this.backupPassword = value; }
+      })
+  }
+
+  @Builder
+  private transferForm() {
     Column({ space: SPACE_SM }) {
-      TextInput({ text: this.legacyPassword, placeholder: '旧版备份密码' })
-        .fontSize(BODY)
-        .fontWeight(WEIGHT_REGULAR)
-        .type(InputType.Password)
-        .maxLength(128)
-        .enableAutoFill(false)
-        .enabled(!this.busy)
-        .height(FIELD_HEIGHT)
-        .padding({ left: SPACE_MD, right: SPACE_MD })
-        .fontColor(this.palette().textPrimary)
-        .backgroundColor(this.palette().bgElevated)
-        .borderRadius(CONTROL_RADIUS)
-        .placeholderFont(FIELD_PLACEHOLDER)
-        .placeholderColor(this.palette().textMuted)
-        .onChange((value: string) => { this.legacyPassword = value; })
+      if (this.formMode === 'export' && this.accountOptions.length > 0) {
+        Row({ space: SPACE_SM }) {
+          Text(this.selectedIds.length ? '账号及登录会话 · 已选 ' + this.selectedIds.length + ' 个' : '账号及登录会话（可选）')
+            .fontSize(TITLE_ROW)
+            .fontWeight(WEIGHT_MEDIUM)
+            .fontColor(this.palette().textPrimary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          DropdownLabel({ isOpen: this.accountsExpanded, closedLabel: '选择',
+            ink: ProxyUiColors.primary(this.isDark) })
+        }
+        .width('100%')
+        .height(40)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+        .onClick(() => { this.toggleBackupAccounts(); })
+        if (this.accountsExpanded) {
+          Column() {
+            ForEach(this.accountOptions, (account: BackupAccountOption) => {
+              Row({ space: SPACE_SM }) {
+                Row() {
+                  Text(this.accountLabel(account))
+                    .fontSize(BODY)
+                    .fontWeight(WEIGHT_REGULAR)
+                    .fontColor(this.palette().textPrimary)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                }
+                .layoutWeight(1)
+                .height(44)
+                .onClick(() => { this.selectAccount(account.id, !this.selectedIds.includes(account.id)); })
+                Checkbox({ name: account.id })
+                  .select(this.selectedIds.includes(account.id))
+                  .selectedColor(this.palette().accentSolid)
+                  .enabled(!this.busy)
+                  .accessibilityText(this.accountLabel(account))
+                  .onChange((checked: boolean): void => { this.selectAccount(account.id, checked); })
+              }
+              .width('100%')
+              .height(44)
+            }, (account: BackupAccountOption): string => account.id)
+          }
+          .width('100%')
+          .clip(true)
+          .transition(dropdownExpandTransition())
+        }
+      }
+      this.passwordField(false)
+      if (this.formMode === 'export') {
+        this.passwordField(true)
+        if (this.repeatPassword.length > 0 && this.repeatPassword !== this.backupPassword) {
+          Text('两次输入的密码不一致')
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
+            .fontColor(this.palette().textSecondary)
+            .width('100%')
+        }
+      }
       Row({ space: SPACE_SM }) {
         Button('取消', { type: ButtonType.Normal })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
@@ -325,19 +505,23 @@ export struct CapsuleBackupPanel {
           .borderRadius(BUTTON_PRIMARY_RADIUS)
           .padding(PRIMARY_INSETS)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          .onClick(() => { this.clearLegacy(); })
-        Button('解锁并导入', { type: ButtonType.Normal })
+          .onClick(() => { this.updateForm(''); })
+        Button(this.busy ? '处理中…' : this.formMode === 'export' ? '加密并保存' : '解锁并预览', { type: ButtonType.Normal })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .fontSize(BUTTON_PRIMARY)
           .fontWeight(WEIGHT_MEDIUM)
           .fontColor('#FFFFFF')
           .backgroundColor(this.palette().accentSolid)
-          .enabled(!this.busy && this.legacyPassword.length > 0)
+          .enabled(!this.busy && (this.formMode === 'export' ?
+            validCapsulePassword(this.backupPassword) && this.repeatPassword === this.backupPassword :
+            this.backupPassword.length > 0))
           .height(BUTTON_PRIMARY_HEIGHT)
           .borderRadius(BUTTON_PRIMARY_RADIUS)
           .padding(PRIMARY_INSETS)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          .onClick(() => { this.unlockLegacy(); })
+          .onClick(() => {
+            if (this.formMode === 'export') { this.saveBackup(); } else { this.unlockBackup(); }
+          })
       }
       .justifyContent(FlexAlign.End)
       .width('100%')
@@ -519,16 +703,16 @@ export struct CapsuleBackupPanel {
 
       Scroll() {
         Column({ space: CARD_GAP }) {
-          PillFadeCard({ isDark: this.isDark })
           this.backupRow()
-          if (this.legacyArchive.length > 0) {
+          if (this.formMode.length > 0) {
             Column() {
-              this.legacyUnlock()
+              this.transferForm()
             }
             .width('100%')
             .clip(true)
             .transition(dropdownExpandTransition())
           }
+          PillFadeCard({ isDark: this.isDark })
           ListenerPortCard({ isDark: this.isDark })
           this.additionalSettings()
           // 本地诊断日志: collapsed by default, on-demand sanitized events.

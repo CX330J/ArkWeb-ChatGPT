@@ -763,7 +763,8 @@ export class SessionIsolator implements ISessionIsolator {
     profileId: string,
     activeUrl: string,
     runJs: (script: string) => Promise<string>,
-    hasCompletedGptLoad: boolean = false
+    hasCompletedGptLoad: boolean = false,
+    requireDurable: boolean = false
   ): Promise<ProfileVaultPayload> {
     // 1. Full cookie dump (API 23+): includes HttpOnly/Secure/SameSite.
     let cookies: Array<CookieRecord> = [];
@@ -773,6 +774,7 @@ export class SessionIsolator implements ISessionIsolator {
       cookies = SessionIsolator.mapWebCookies(rawCookies);
     } catch (err) {
       this.logger.error(TAG, 'fetchAllCookies failed: ' + JSON.stringify(err));
+      if (requireDurable) { throw new Error('无法完整保存所选账号的会话'); }
     }
     // 2. Storage snapshot via injected JS (graceful on blank/error pages).
     let snapshot: StorageSnapshot = {
@@ -786,6 +788,10 @@ export class SessionIsolator implements ISessionIsolator {
       snapshot = parseStorageCaptureJson(raw);
     } catch (err) {
       this.logger.warn(TAG, 'storage capture failed: ' + JSON.stringify(err));
+      if (requireDurable) { throw new Error('无法完整保存所选账号的会话'); }
+    }
+    if (requireDurable && hasCompletedGptLoad && !isAllowedChatGptHost(snapshot.origin)) {
+      throw new Error('当前网页会话尚未可靠保存');
     }
     // Iter 44B P0 vault-overwrite shield: never replace a healthy stored
     // session with an empty/aborted capture. The stored payload is loaded
@@ -822,6 +828,7 @@ export class SessionIsolator implements ISessionIsolator {
       await this.repo.saveVault(profileId, payload);
     } catch (err) {
       this.logger.error(TAG, 'saveVault failed during capture: ' + JSON.stringify(err));
+      if (requireDurable) { throw new Error('无法完整保存所选账号的会话'); }
     }
     this.logger.info(TAG, 'captured profile ' + profileId
       + ' cookies=' + cookies.length.toString()

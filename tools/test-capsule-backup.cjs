@@ -15,27 +15,37 @@ const encoding = {
     return { decodeToString: (bytes) => decoder.decode(bytes) };
   } },
   Base64Helper: class {
+    encodeToStringSync(bytes) { return Buffer.from(bytes).toString('base64'); }
+    async encodeToString(bytes) { return this.encodeToStringSync(bytes); }
+    async decode(value) { return this.decodeSync(value); }
     decodeSync(value) { return new Uint8Array(Buffer.from(value, 'base64')); }
   }
 };
 
 const cryptoFramework = {
+  createRandom: () => ({ generateRandom: async (length) => ({ data: new Uint8Array(crypto.randomBytes(length)) }) }),
   createKdf: () => ({
     generateSecret: async ({ password, salt, iterations, keySize }) =>
       ({ data: crypto.pbkdf2Sync(password, salt, iterations, keySize, 'sha256') })
   }),
-  createSymKeyGenerator: () => ({ convertKey: async ({ data }) => Buffer.from(data) }),
-  CryptoMode: { DECRYPT_MODE: 1 },
+  createSymKeyGenerator: () => ({ convertKey: async ({ data }) => ({
+    bytes: Buffer.from(data), clearMem() { this.bytes.fill(0); }
+  }) }),
+  CryptoMode: { DECRYPT_MODE: 1, ENCRYPT_MODE: 2 },
   createCipher: () => {
-    let cipher;
+    let cipher, encrypt;
     return {
       init: async (mode, key, spec) => {
-        assert.equal(mode, cryptoFramework.CryptoMode.DECRYPT_MODE);
-        cipher = crypto.createDecipheriv('aes-256-gcm', key, spec.iv.data);
+        encrypt = mode === cryptoFramework.CryptoMode.ENCRYPT_MODE;
+        cipher = (encrypt ? crypto.createCipheriv : crypto.createDecipheriv)('aes-256-gcm', key.bytes, spec.iv.data);
         cipher.setAAD(spec.aad.data);
-        cipher.setAuthTag(spec.authTag.data);
+        if (!encrypt) cipher.setAuthTag(spec.authTag.data);
       },
-      doFinal: async ({ data }) => ({ data: new Uint8Array(Buffer.concat([cipher.update(data), cipher.final()])) })
+      doFinal: async ({ data }) => {
+        const output = [cipher.update(data), cipher.final()];
+        if (encrypt) output.push(cipher.getAuthTag());
+        return { data: new Uint8Array(Buffer.concat(output)) };
+      }
     };
   }
 };
@@ -131,13 +141,22 @@ function createApp(name, documents) {
   const context = { filesDir: '/' + name, getApplicationContext: () => ({
     restartApp: () => { throw new Error('fixture defers restart'); }
   }) };
+  const bundleNames = { ChatGPT: 'com.bowen.chatgpt', Muse: 'com.muse.arkweb', Gemini: 'com.arkweb.gemini',
+    Omni: 'com.arkweb.omni' };
+  const backup = (module, deps = {}) => compile(path.join(source, 'core/backup', module + '.ets'), deps);
+  const policy = backup('CapsuleAppPolicy');
+  const portable = backup('PortableCapsule', { './CapsuleAppPolicy': policy, './CapsuleBackupCodec': codec,
+    '@kit.ArkTS': { util: encoding }, '@kit.CryptoArchitectureKit': { cryptoFramework } });
+  const accounts = backup('PortableAccounts', { './CapsuleAppPolicy': policy });
+  const planner = backup('CapsuleMergePolicy', { './CapsuleBackupCodec': codec });
+  const io = nativeFiles(documents);
   const service = compile(path.join(source, 'core/backup/CapsuleBackupService.ets'), {
     '@kit.AbilityKit': { bundleManager: { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 },
-      getBundleInfoForSelfSync: () => ({ name }) } },
+      getBundleInfoForSelfSync: () => ({ name: bundleNames[name] }) } },
     '@kit.ArkData': { preferences: { getPreferencesSync: () => store } },
     '@kit.ArkTS': { util: encoding },
     '@kit.CryptoArchitectureKit': { cryptoFramework },
-    '@kit.CoreFileKit': { fileIo: nativeFiles(documents),
+    '@kit.CoreFileKit': { fileIo: io,
       picker: { DocumentSaveOptions: class {}, DocumentSelectOptions: class {}, DocumentViewPicker: class {
         save() { return Promise.resolve(['/share/test.arkwebbackup']); }
         select() { return Promise.resolve(['/share/test.arkwebbackup']); }
@@ -147,9 +166,11 @@ function createApp(name, documents) {
     '../storage/PreferencesStore': { PREFS_FILE_NAME: 'fixture' },
     '../../proxy/subscription/Subscriptions': { ...sub, redactUrlSecrets: () => '<redacted>' },
     '../../proxy/core/ProxySettings': proxy,
-    './CapsuleBackupCodec': codec
+    './CapsuleBackupCodec': codec,
+    './CapsuleMergePolicy': planner, './PortableCapsule': portable, './PortableAccounts': accounts,
+    './CapsuleAppPolicy': policy
   });
-  return { name, prefs, context, service, dock, proxy, sub, vault };
+  return { name, prefs, context, service, dock, proxy, sub, vault, accounts, io };
 }
 
 const archivePath = '/share/test.arkwebbackup';
@@ -170,7 +191,7 @@ async function seedProxy(source, files) {
   source.prefs.set(source.proxy.KEY_AUTO_SWITCH_ENABLED, true);
   source.prefs.set(source.proxy.KEY_AUTO_SCHEDULE, JSON.stringify(liveSchedule));
   source.prefs.set(source.proxy.KEY_MIXED_PORT, 10301);
-  source.prefs.set(source.proxy.KEY_GROUP_SELECTIONS, JSON.stringify({ Proxy: '节点 ' + source.name }));
+  source.prefs.set(source.proxy.KEY_GROUP_SELECTIONS, JSON.stringify([{ group: 'Proxy', node: '节点 ' + source.name }]));
   source.prefs.set(source.proxy.KEY_CHAIN_ADVANCED, JSON.stringify({ enabled: true, landing: {
     server: 'example.test', port: 8080, passwordEncrypted: await source.vault.encryptString('fixture: secret'),
     uuidOrSecretEncrypted: ''
@@ -194,18 +215,36 @@ function seedAppSettings(app, files) {
   };
 }
 
-async function verifyRestore(source, target, snapshot, expected, files) {
+function proxyOnly(snapshot) { return { snapshot, accountCount: 0, skippedAccounts: false }; }
+const current = () => true;
+const noAccounts = async () => { throw Error('Unexpected account import'); };
+async function verifyRestore(source, target, snapshot, expected, files, contents = proxyOnly(snapshot)) {
   const verifyLocal = seedAppSettings(target, files);
   target.prefs.set(target.proxy.KEY_AUTO_SELECT_ON_START, false);
-  assert.equal(await target.service.scheduleCapsuleRestore(target.context, snapshot), false);
+  target.prefs.set(target.proxy.KEY_MIXED_PORT, 13222);
+  const preview = await target.service.previewCapsuleRestore(target.context, contents);
+  const journal = target.context.filesDir + '/arkweb-capsule-restore-v1.json';
+  const before = JSON.stringify(contents);
+  const result = await target.service.scheduleCapsuleRestore(target.context, preview, true, async (from, data) => {
+    assert.equal(from, source.name.toLowerCase());
+    assert.equal(data, contents.accountsJson);
+    assert.ok(files.has(journal + '.tmp') && !files.has(journal));
+    return 1;
+  }, current);
+  assert.equal(result.accountsAdded, contents.accountCount);
+  assert.equal(result.proxy, 'pending');
+  assert.equal(JSON.stringify(contents), before);
+  assert.doesNotMatch(files.get(journal).toString(), /only-in-selected-account|synthetic-session-value|accountsJson|passphrase/);
+  await assert.rejects(target.service.previewCapsuleRestore(target.context, contents), /重启/);
+  await assert.rejects(target.service.scheduleCapsuleRestore(target.context, preview, true, noAccounts, current), /重启/);
   await target.service.applyPendingCapsuleRestore(target.context);
   await target.service.applyPendingCapsuleRestore(target.context);
   verifyLocal();
   assert.equal(target.prefs.get(target.proxy.KEY_PROXY_ENABLED), false);
   assert.deepEqual(target.proxy.readAutoSchedule(target.prefs.get(target.proxy.KEY_AUTO_SCHEDULE)), liveSchedule);
-  assert.equal(target.prefs.get(target.proxy.KEY_MIXED_PORT), 10301);
+  assert.equal(target.prefs.get(target.proxy.KEY_MIXED_PORT), 13222);
   assert.equal(target.prefs.get(target.proxy.KEY_GROUP_SELECTIONS), source.prefs.get(source.proxy.KEY_GROUP_SELECTIONS));
-  assert.ok(!target.prefs.has(target.proxy.KEY_AUTO_SELECT_ON_START));
+  assert.equal(target.prefs.get(target.proxy.KEY_AUTO_SELECT_ON_START), false);
   const persisted = JSON.parse(target.prefs.get(target.sub.KEY_REGISTRY))[0];
   assert.equal(persisted.enabled, false);
   assert.equal(await target.vault.decryptString(persisted.urlEncrypted), expected.url);
@@ -239,7 +278,12 @@ async function verifyOlderVersions(source, expected, envelope, files) {
   assert.equal(encryptedArchive, legacyArchive);
   const unlocked = await target.service.decryptCapsuleSnapshot(encryptedArchive, password);
   assert.deepEqual(unlocked, envelope.snapshot);
-  await verifyRestore(source, target, unlocked, expected, files);
+  await verifyRestore(source, createApp('Gemini', files), unlocked, expected, files);
+  files.set(archivePath, Buffer.from(JSON.stringify(envelope)));
+  const v3 = await target.service.openCapsule(target.context);
+  assert.equal(v3.version, 3);
+  assert.deepEqual(v3.snapshot, envelope.snapshot);
+  await verifyRestore(source, createApp('Gemini', files), v3.snapshot, expected, files);
   await assert.rejects(() => target.service.decryptCapsuleSnapshot(encryptedArchive, 'wrong-password'));
   const tampered = { ...legacy };
   tampered.contents = (tampered.contents[0] === 'A' ? 'B' : 'A') + tampered.contents.slice(1);
@@ -252,35 +296,117 @@ async function verifyOlderVersions(source, expected, envelope, files) {
   invalid.snapshot.subscriptions[0].record.id = '../foreign';
   files.set(archivePath, Buffer.from(JSON.stringify(invalid)));
   await assert.rejects(() => target.service.openCapsule(target.context));
-  await assert.rejects(() => target.service.scheduleCapsuleRestore(target.context, invalid.snapshot));
+  await assert.rejects(() => target.service.previewCapsuleRestore(target.context, proxyOnly(invalid.snapshot)));
+}
+
+function selectedAccount(source) {
+  const app = source.name.toLowerCase();
+  const service = app === 'omni' ? 'muse' : app;
+  const domain = { muse: 'muse.ai', chatgpt: 'chatgpt.com', gemini: 'gemini.google.com' }[service];
+  return source.accounts.encodePortableAccounts(app, [{ service, id: 'fixture', name: 'only-in-selected-account',
+    accentColor: '#2456AB', isIncognito: false, session: { profileId: 'fixture', savedAt: 400,
+      cookies: [{ name: 'fixture', value: 'synthetic-session-value', domain, path: '/', expiresDate: '',
+        isSessionCookie: true, isHttpOnly: true, isSecure: true, samesitePolicy: 1 }],
+      storage: { origin: 'https://' + domain, localStorage: [], sessionStorage: [], capturedAt: 400 } } }]);
+}
+
+async function exerciseFailures(source, opened) {
+  const files = new Map();
+  const app = createApp(source.name, files);
+  const { context, service, proxy, prefs, io } = app;
+  const journal = context.filesDir + '/arkweb-capsule-restore-v1.json';
+  const preview = await service.previewCapsuleRestore(context, opened);
+  const commit = hook => service.scheduleCapsuleRestore(context, preview, true, hook, current);
+  const clean = () => { assert.ok(!files.has(journal) && !files.has(journal + '.tmp')); };
+  await assert.rejects(service.scheduleCapsuleRestore(context, preview, true, noAccounts, () => false), /取消/);
+  clean();
+  prefs.set(proxy.KEY_PROXY_ENABLED, true);
+  await assert.rejects(commit(noAccounts), /变更/);
+  clean();
+  prefs.delete(proxy.KEY_PROXY_ENABLED);
+  await assert.rejects(commit(async () => { throw Error('fixture account failure'); }));
+  clean();
+  const rename = io.rename;
+  io.rename = async () => { throw Error('fixture rename failure'); };
+  assert.deepEqual(await commit(async () => 1), { accountsAdded: 1, proxy: 'failed' });
+  clean();
+  io.rename = rename;
+  let resolve;
+  const gate = new Promise(r => { resolve = r; });
+  const first = commit(async () => { await gate; return 0; });
+  await assert.rejects(commit(noAccounts));
+  resolve();
+  assert.equal((await first).proxy, 'pending');
+  await service.applyPendingCapsuleRestore(context);
+  clean();
+  const same = await service.previewCapsuleRestore(context, opened);
+  assert.equal(same.changed, false);
+  assert.equal(same.conflicts, 0);
+  assert.deepEqual(await service.scheduleCapsuleRestore(context, same, false, async () => 0, current),
+    { accountsAdded: 0, proxy: 'unchanged' });
+  clean();
+  const other = structuredClone(opened);
+  other.snapshot.settings.find(field => field.id === 'enabled').value = true;
+  const extra = structuredClone(other.snapshot.subscriptions[0]);
+  extra.record.id = 'second'; extra.record.url = 'https://other.invalid/config'; extra.record.active = false;
+  other.snapshot.subscriptions.push(extra);
+  const conflict = await service.previewCapsuleRestore(context, other);
+  assert.equal(conflict.conflicts, 1);
+  assert.equal(conflict.added, 1);
+  assert.equal((await service.scheduleCapsuleRestore(context, conflict, false, async () => 0, current)).proxy, 'pending');
+  await service.applyPendingCapsuleRestore(context);
+  assert.equal(prefs.get(proxy.KEY_PROXY_ENABLED), false);
+  assert.equal(JSON.parse(prefs.get(app.sub.KEY_REGISTRY)).length, 2);
+  clean();
 }
 
 (async () => {
+  const password = 'fixture passphrase only';
   for (const name of apps) {
     const files = new Map();
     const source = createApp(name, files);
     seedAppSettings(source, files);
     const expected = await seedProxy(source, files);
-    assert.equal(await source.service.exportCapsule(source.context), true);
+    const selected = selectedAccount(source);
+    await assert.rejects(source.service.exportCapsule(source.context, ''));
+    assert.equal(await source.service.exportCapsule(source.context, password, undefined, () => false), false);
+    assert.ok(!files.has(archivePath));
+    assert.equal(await source.service.exportCapsule(source.context, password), true);
+    assert.equal(JSON.parse(files.get(archivePath).toString()).accounts, undefined);
+    assert.equal(await source.service.exportCapsule(source.context, password, selected), true);
     const archive = files.get(archivePath).toString();
     const envelope = JSON.parse(archive);
     assert.equal(envelope.format, 'arkweb-capsule');
-    assert.equal(envelope.version, 3);
-    assert.equal(envelope.snapshot.minGainMs, liveSchedule.minGainMs);
-    assert.equal(envelope.snapshot.subscriptions[0].record.url, expected.url);
-    assert.equal(envelope.snapshot.subscriptions[0].record.urlEncrypted, '');
-    assert.doesNotMatch(archive, /dockSide|dockPosition|"language"|fingerprint|local-account|huks1:/);
-    for (const targetName of apps.filter((other) => other !== name)) {
-      const target = createApp(targetName, files);
-      const { snapshot, encryptedArchive } = await target.service.openCapsule(target.context);
-      assert.equal(encryptedArchive, '');
-      assert.deepEqual(snapshot, envelope.snapshot);
-      await verifyRestore(source, target, snapshot, expected, files);
-      console.log(`${name} -> ${targetName}: proxy restored, local settings preserved`);
+    assert.equal(envelope.version, 4);
+    assert.equal(envelope.snapshot, undefined);
+    assert.ok(envelope.accounts.length && envelope.proxy.length);
+    assert.doesNotMatch(archive, /only-in-selected-account|synthetic-session-value|passphrase|example\.test|fixture|dockSide|dockPosition|fingerprint|local-account|huks1:/);
+    const own = await source.service.unlockPortableBackup(archive, password);
+    assert.equal(own.snapshot.minGainMs, liveSchedule.minGainMs);
+    assert.equal(own.snapshot.subscriptions[0].record.url, expected.url);
+    assert.equal(own.snapshot.subscriptions[0].record.urlEncrypted, '');
+    assert.equal(own.accountsJson, selected);
+    await assert.rejects(source.service.unlockPortableBackup(archive, 'wrong password'));
+    for (const targetName of apps) {
+      const targetFiles = new Map([[archivePath, Buffer.from(archive)]]);
+      const target = createApp(targetName, targetFiles);
+      const file = await target.service.openCapsule(target.context);
+      assert.equal(file.snapshot, null);
+      assert.equal(file.version, 4);
+      const opened = await target.service.unlockPortableBackup(file.encryptedArchive, password);
+      const allowed = targetName === name || targetName === 'Omni';
+      assert.equal(opened.accountCount, allowed ? 1 : 0);
+      assert.equal(opened.accountsJson, allowed ? selected : undefined);
+      assert.equal(opened.skippedAccounts, !allowed);
+      assert.deepEqual(opened.snapshot, own.snapshot);
+      await verifyRestore(source, target, opened.snapshot, expected, targetFiles, opened);
+      console.log(`${name} -> ${targetName}: proxy + ${allowed ? 'selected accounts' : 'settings only'}`);
     }
-    if (name === 'ChatGPT') await verifyOlderVersions(source, expected, envelope, files);
+    await exerciseFailures(source, own);
+    if (name === 'ChatGPT') await verifyOlderVersions(source, expected,
+      { format: envelope.format, version: 3, snapshot: own.snapshot }, files);
   }
-  console.log('Capsule backup passed all twelve cross-app paths, live patrol schedules, vault re-encryption, and legacy V1/V2 imports.');
+  console.log('PASS encrypted transfers, all 16 ownership paths, V1/V2/V3, concurrency, stale previews and interruption.');
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

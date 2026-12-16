@@ -4,6 +4,13 @@ import { CapsuleApp, canImportAccounts } from './CapsuleAppPolicy';
 
 export type AccountService = 'chatgpt' | 'muse' | 'gemini';
 
+/** Display metadata only. No session is opened while choosing accounts. */
+export interface BackupAccountOption {
+  id: string;
+  name: string;
+  service: AccountService;
+}
+
 export interface PortableSession extends ProfileVaultPayload {
   additionalStorage?: Array<StorageSnapshot>;
 }

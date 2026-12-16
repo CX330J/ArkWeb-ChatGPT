@@ -14,6 +14,8 @@
 
 import { PILL_FADE_KEY } from '../core/storage/PillFadeSettings';
 import { applyPendingCapsuleRestore } from '../core/backup/CapsuleBackupService';
+import { CapsuleApp } from '../core/backup/CapsuleAppPolicy';
+import { BackupAccountOption } from '../core/backup/PortableAccounts';
 import { AbilityConstant, bundleManager, common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { emitter } from '@kit.BasicServicesKit';
@@ -1097,6 +1099,7 @@ export class AppCoordinator {
    */
   private hubVisible: boolean = false;
   private switching: boolean = false;
+  private profileTransferBusy: boolean = false;
   private currentUrl: string = '';
   private pendingUrl: string = '';
   /** Route URL waiting for the post-switch web-host remount. */
@@ -3312,7 +3315,64 @@ export class AppCoordinator {
       });
   }
 
+  listBackupAccounts(): Array<BackupAccountOption> {
+    const repo: ProfileRepository | null = this.repo;
+    if (!repo || !this.initialized || this.disposed || this.switching || this.profileTransferBusy) { return []; }
+    const result: Array<BackupAccountOption> = [];
+    for (const profile of repo.listProfiles()) {
+      if (profile.isIncognito) { continue; }
+      result.push({ id: profile.id, name: profile.name, service: 'chatgpt' });
+    }
+    return result;
+  }
+
+  async exportBackupAccounts(ids: Array<string>, isCurrent: () => boolean): Promise<string> {
+    const repo: ProfileRepository | null = this.repo;
+    const isolator: SessionIsolator | null = this.isolator;
+    const selected: Set<string> = new Set<string>(ids);
+    const available: Array<BackupAccountOption> = this.listBackupAccounts();
+    if (!repo || !isolator || !isCurrent() || !ids.length || selected.size !== ids.length ||
+      available.filter((item: BackupAccountOption): boolean => selected.has(item.id)).length !== ids.length) {
+      throw new Error('账号已变更，请重新选择');
+    }
+    this.profileTransferBusy = true;
+    try {
+      const active: MuseAccountProfile = this.activeProfile;
+      if (!active.isIncognito && selected.has(active.id)) {
+        if (repo.getActiveProfile().id !== active.id || !this.cookieJarRestoreHealthy) {
+          throw new Error('当前账号正在恢复');
+        }
+        if (this.controller !== null && this.museLoadCompleted) {
+          const url: string = this.currentUrl || active.lastUrl;
+          await isolator.captureActiveProfile(active.id, url,
+            (script: string): Promise<string> => this.runJs(script), true, true);
+        } else if (await repo.loadVaultStrict(active.id) === null) {
+          throw new Error('请等待所选账号的页面加载完成');
+        }
+      }
+      if (this.disposed || !isCurrent() || this.repo !== repo || this.switching) { throw new Error('导出已取消'); }
+      return await repo.exportPortableProfiles(ids);
+    } finally { this.profileTransferBusy = false; }
+  }
+
+  async importBackupAccounts(source: CapsuleApp, raw: string): Promise<number> {
+    const repo: ProfileRepository | null = this.repo;
+    if (!repo || this.disposed || !this.initialized || this.switching || this.profileTransferBusy) {
+      throw new Error('账号服务暂不可用');
+    }
+    this.profileTransferBusy = true;
+    try {
+      const added: number = await repo.importPortableProfiles(source, raw);
+      if (added > 0 && !this.disposed && this.repo === repo) {
+        this.refreshProfiles();
+        this.publish();
+      }
+      return added;
+    } finally { this.profileTransferBusy = false; }
+  }
+
   async switchProfile(targetId: string): Promise<void> {
+    if (this.profileTransferBusy) { this.toast('正在处理账号备份，请稍后重试'); return; }
     const repo: ProfileRepository | null = this.repo;
     const isolator: SessionIsolator | null = this.isolator;
     if (repo === null || isolator === null || this.switching) {
@@ -3434,6 +3494,7 @@ export class AppCoordinator {
   }
 
   async createProfile(): Promise<void> {
+    if (this.profileTransferBusy) { this.toast('正在处理账号备份，请稍后重试'); return; }
     const repo: ProfileRepository | null = this.repo;
     if (repo === null) {
       return;
@@ -3449,6 +3510,7 @@ export class AppCoordinator {
   }
 
   async openIncognitoSession(): Promise<void> {
+    if (this.profileTransferBusy) { this.toast('正在处理账号备份，请稍后重试'); return; }
     const repo: ProfileRepository | null = this.repo;
     const isolator: SessionIsolator | null = this.isolator;
     if (repo === null || isolator === null || this.switching) {
@@ -3592,6 +3654,7 @@ export class AppCoordinator {
   }
 
   async renameProfile(profileId: string, name: string): Promise<void> {
+    if (this.profileTransferBusy) { this.toast('正在处理账号备份，请稍后重试'); return; }
     const repo: ProfileRepository | null = this.repo;
     if (repo === null || name.trim().length === 0) {
       return;
@@ -3602,6 +3665,7 @@ export class AppCoordinator {
   }
 
   async clearProfileSession(profileId: string): Promise<void> {
+    if (this.profileTransferBusy) { this.toast('正在处理账号备份，请稍后重试'); return; }
     const repo: ProfileRepository | null = this.repo;
     if (repo === null) {
       return;
@@ -3650,6 +3714,7 @@ export class AppCoordinator {
   }
 
   async deleteProfile(profileId: string): Promise<void> {
+    if (this.profileTransferBusy) { this.toast('正在处理账号备份，请稍后重试'); return; }
     const repo: ProfileRepository | null = this.repo;
     if (repo === null) {
       return;

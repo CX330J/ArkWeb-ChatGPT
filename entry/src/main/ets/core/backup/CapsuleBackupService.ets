@@ -18,6 +18,12 @@ import {
   isCapsuleSubscriptionId, invalidCapsule, readCapsuleSnapshot, capsuleTextByteLength
 } from './CapsuleBackupCodec';
 
+import { CapsuleApp, capsuleApp } from './CapsuleAppPolicy';
+import { PORTABLE_VERSION, PortableContents, openPortableCapsule, sealPortableCapsule,
+  validCapsulePassword } from './PortableCapsule';
+import { decodePortableAccounts } from './PortableAccounts';
+import { CapsuleMergePlan, planCapsuleMerge } from './CapsuleMergePolicy';
+
 const PENDING_RESTORE: string = '/arkweb-capsule-restore-v1.json';
 const KDF_ROUNDS: number = 600000;
 const TAG_BYTES: number = 16;
@@ -27,6 +33,44 @@ const FILE_CHUNK_BYTES: number = 256 * 1024;
 export interface CapsuleImportFile {
   snapshot: CapsuleSnapshot | null;
   encryptedArchive: string;
+  version: number;
+}
+
+export interface CapsuleContents {
+  snapshot: CapsuleSnapshot;
+  source?: CapsuleApp;
+  accountsJson?: string;
+  accountCount: number;
+  skippedAccounts: boolean;
+}
+
+export interface CapsulePreview {
+  baseline: CapsuleSnapshot;
+  incoming: CapsuleContents;
+  added: number;
+  conflicts: number;
+  changed: boolean;
+}
+
+export interface CapsuleRestoreResult {
+  accountsAdded: number;
+  proxy: 'unchanged' | 'restarting' | 'pending' | 'failed';
+}
+
+let restoring: boolean = false;
+
+function thisApp(): CapsuleApp {
+  try {
+    const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+    return capsuleApp(info.name);
+  } catch (_) { throw new Error('无法确认当前应用'); }
+}
+
+async function ensureNoPending(context: common.Context): Promise<void> {
+  let pending: boolean = false;
+  try { pending = await fileIo.access(context.filesDir + PENDING_RESTORE); }
+  catch (_) { throw new Error('无法检查待恢复数据'); }
+  if (pending) { throw new Error('请先重启应用，完成上次导入'); }
 }
 
 function encode(value: string): Uint8Array {
@@ -256,11 +300,12 @@ async function writeText(path: string, value: string, sync: boolean): Promise<vo
   }
 }
 
-async function writeAtomic(path: string, value: string): Promise<void> {
+async function writeAtomic(path: string, value: string, beforeCommit?: () => Promise<void>): Promise<void> {
   const temporary: string = path + '.tmp';
   let committed: boolean = false;
   try {
     await writeText(temporary, value, true);
+    if (beforeCommit !== undefined) { await beforeCommit(); }
     await renameFile(temporary, path);
     committed = true;
   } finally {
@@ -446,16 +491,24 @@ async function capture(context: common.Context): Promise<CapsuleSnapshot> {
     minGainMs: schedule?.minGainMs ?? DEFAULT_AUTO_GAIN_MS };
 }
 
-export async function exportCapsule(context: common.Context): Promise<boolean> {
+export async function exportCapsule(context: common.Context, password: string, accountsJson?: string,
+  isCurrent: () => boolean = (): boolean => true): Promise<boolean> {
+  if (!validCapsulePassword(password)) { throw new Error('请使用 8–256 位备份密码'); }
+  if (!isCurrent()) { return false; }
+  const source: CapsuleApp = thisApp();
+  if (accountsJson !== undefined) { decodePortableAccounts(source, source, accountsJson); }
   const snapshot: CapsuleSnapshot = readCapsuleSnapshot(await capture(context), false);
-  const exportFile: CapsuleEnvelope = { format: CAPSULE_FORMAT, version: CAPSULE_VERSION, snapshot: snapshot };
+  if (!isCurrent()) { return false; }
+  const sealed: string = await sealPortableCapsule(source, password, JSON.stringify(snapshot), accountsJson);
+  if (!isCurrent()) { return false; }
   const options: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
-  options.newFileNames = ['ArkWeb-代理-' + new Date().toISOString().slice(0, 10) + CAPSULE_EXTENSION];
+  options.newFileNames = ['ArkWeb-' + source + '-' + new Date().toISOString().slice(0, 10) + CAPSULE_EXTENSION];
   const files: Array<string> = await saveDocument(context, options);
   if (files.length === 0) {
     return false;
   }
-  await writeText(files[0], JSON.stringify(exportFile), false);
+  if (!isCurrent()) { return false; }
+  await writeText(files[0], sealed, false);
   return true;
 }
 
@@ -472,21 +525,57 @@ export async function openCapsule(context: common.Context): Promise<CapsuleImpor
   if (!envelope || envelope.format !== CAPSULE_FORMAT) {
     throw invalidCapsule();
   }
+  if (envelope.version === PORTABLE_VERSION) {
+    return { snapshot: null, encryptedArchive: archive, version: PORTABLE_VERSION };
+  }
   if (envelope.version === ENCRYPTED_CAPSULE_VERSION && typeof envelope.salt === 'string' &&
     typeof envelope.iv === 'string' && typeof envelope.contents === 'string') {
-    return { snapshot: null, encryptedArchive: archive };
+    return { snapshot: null, encryptedArchive: archive, version: ENCRYPTED_CAPSULE_VERSION };
   }
   if (envelope.version !== CAPSULE_VERSION && envelope.version !== LEGACY_PLAINTEXT_CAPSULE_VERSION) {
     throw invalidCapsule();
   }
   const snapshot: CapsuleSnapshot =
     readCapsuleSnapshot(envelope.snapshot, envelope.version === LEGACY_PLAINTEXT_CAPSULE_VERSION);
-  return { snapshot: snapshot, encryptedArchive: '' };
+  return { snapshot: snapshot, encryptedArchive: '', version: envelope.version };
 }
 
-export async function scheduleCapsuleRestore(context: common.Context, snapshot: CapsuleSnapshot): Promise<boolean> {
-  // Convert all transferable secrets to the receiving app's vault before committing.
-  const prepared: CapsuleSnapshot = JSON.parse(JSON.stringify(readCapsuleSnapshot(snapshot, false)));
+export async function unlockPortableBackup(raw: string, password: string): Promise<CapsuleContents> {
+  const destination: CapsuleApp = thisApp();
+  const opened: PortableContents = await openPortableCapsule(raw, password, destination);
+  const snapshot: CapsuleSnapshot = readCapsuleSnapshot(JSON.parse(opened.proxyJson), false);
+  const count: number = opened.accountsJson === undefined ? 0 :
+    decodePortableAccounts(opened.source, destination, opened.accountsJson).length;
+  return { source: opened.source, accountsJson: opened.accountsJson, accountCount: count,
+    snapshot: snapshot, skippedAccounts: opened.skippedAccounts };
+}
+
+export async function previewCapsuleRestore(context: common.Context, incoming: CapsuleContents): Promise<CapsulePreview> {
+  if (restoring) { throw new Error('正在导入，请稍后重试'); }
+  await ensureNoPending(context);
+  const baseline: CapsuleSnapshot = await capture(context);
+  const plan: CapsuleMergePlan = planCapsuleMerge(baseline, incoming.snapshot, false);
+  return { baseline: baseline, incoming: incoming, added: plan.added, changed: plan.changed,
+    conflicts: plan.settingsInConflict + plan.subscriptionsInConflict };
+}
+
+// Compare immutable YAML directly. Serializing both entire archives would briefly
+// duplicate potentially tens of MiB on the UI thread while the dialog closes.
+function unchanged(a: CapsuleSnapshot, b: CapsuleSnapshot): boolean {
+  if (a.activeSubscription !== b.activeSubscription || a.minGainMs !== b.minGainMs ||
+    a.subscriptions.length !== b.subscriptions.length || JSON.stringify(a.settings) !== JSON.stringify(b.settings)) {
+    return false;
+  }
+  for (let i = 0; i < a.subscriptions.length; i++) {
+    const prior: CapsuleSubscriptionCopy = a.subscriptions[i];
+    const live: CapsuleSubscriptionCopy = b.subscriptions[i];
+    if (prior.yaml !== live.yaml || JSON.stringify(prior.record) !== JSON.stringify(live.record)) { return false; }
+  }
+  return true;
+}
+
+async function prepareJournal(prepared: CapsuleSnapshot): Promise<string> {
+  // planCapsuleMerge owns detached records. Only the proxy section may enter this journal.
   const chain: CapsuleSetting | undefined =
     prepared.settings.find((item: CapsuleSetting): boolean => item.id === CHAIN_SETTING);
   if (chain) {
@@ -499,16 +588,54 @@ export async function scheduleCapsuleRestore(context: common.Context, snapshot: 
       record.url = redactUrlSecrets(record.url);
     }
   }
-  await writeAtomic(context.filesDir + PENDING_RESTORE, JSON.stringify(prepared));
+  return JSON.stringify(prepared);
+}
+
+export async function scheduleCapsuleRestore(context: common.Context, preview: CapsulePreview,
+  replace: boolean, importAccounts: (source: CapsuleApp, data: string) => Promise<number>,
+  isCurrent: () => boolean): Promise<CapsuleRestoreResult> {
+  if (restoring || !isCurrent()) { throw new Error('导入已取消'); }
+  restoring = true;
+  const result: CapsuleRestoreResult = { accountsAdded: 0, proxy: 'unchanged' };
   try {
-    const bundle = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
-    const want: Want = { bundleName: bundle.name, abilityName: 'EntryAbility' };
-    context.getApplicationContext().restartApp(want);
-    return true;
+    await ensureNoPending(context);
+    const incoming: CapsuleContents = preview.incoming;
+    const plan: CapsuleMergePlan = planCapsuleMerge(preview.baseline, incoming.snapshot, replace);
+    const verify: () => Promise<void> = async (): Promise<void> => {
+      if (!unchanged(preview.baseline, await capture(context)) || !isCurrent()) {
+        throw new Error('本机数据已变更，请重新导入');
+      }
+    };
+    const commit: () => Promise<void> = async (): Promise<void> => {
+      await ensureNoPending(context);
+      await verify();
+      if (incoming.accountsJson !== undefined) {
+        if (!incoming.source || !incoming.accountCount) { throw invalidCapsule(); }
+        result.accountsAdded = await importAccounts(incoming.source, incoming.accountsJson);
+        if (plan.changed) { await verify(); }
+      }
+    };
+    if (!plan.changed) {
+      if (incoming.accountsJson !== undefined) { await commit(); }
+      return result;
+    }
+    // Stage and fsync first. Account addition is independently atomic and idempotent.
+    // If the final rename fails, report that partial outcome so retry is safe.
+    await writeAtomic(context.filesDir + PENDING_RESTORE, await prepareJournal(plan.snapshot), commit);
+    try {
+      const bundle = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      const want: Want = { bundleName: bundle.name, abilityName: 'EntryAbility' };
+      context.getApplicationContext().restartApp(want);
+      result.proxy = 'restarting';
+    } catch (_) {
+      result.proxy = 'pending';
+      CoreServices.logger.warn('CapsuleBackup', 'restart deferred until next launch');
+    }
+    return result;
   } catch (err) {
-    CoreServices.logger.warn('CapsuleBackup', 'restart deferred until next launch');
-    return false;
-  }
+    if (result.accountsAdded > 0) { result.proxy = 'failed'; return result; }
+    throw err as Error;
+  } finally { restoring = false; }
 }
 
 export async function applyPendingCapsuleRestore(context: common.Context): Promise<void> {
