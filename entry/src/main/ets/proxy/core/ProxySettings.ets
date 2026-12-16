@@ -591,6 +591,9 @@ export class ProxySettingsStore {
    * a clone) shows exactly what was persisted.
    */
   async saveChainAdvanced(cfg: ChainAdvancedConfig): Promise<void> {
+    if (cfg.enabled && cfg.transitMode === TransitSelectionMode.SINGLE_NODE && !cfg.pinnedTransitNode.trim()) {
+      throw new Error('请选择固定中转节点');
+    }
     const prefs: IPreferencesStore | null = this.prefs;
     if (prefs === null || prefs.putStringDurable === undefined) {
       throw new Error('链式配置存储尚未就绪，请重试');

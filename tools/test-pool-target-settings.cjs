@@ -413,6 +413,87 @@ async function test(name, body) {
       assert.equal(f.stops, 0);
     }
   });
+  await test('a fixed transit rejects an unrelated click or test before touching the active kernel', async () => {
+    for (const running of [true,false]) {
+      const f = makeStandby(), {m,chain} = f;
+      chain.transitMode = 'single_node';
+      chain.pinnedTransitNode = f.raw[0].name;
+      m.preferredChainNode = f.raw[1].name;
+      if (running) {
+        m.mode = ProxyMode.CHAINED;
+        m.state = ProxyRuntimeState.RUNNING;
+        m.standbyProbeActive = false;
+      }
+      assert.equal(m.getPreferredChainNode(), '');
+      assert.equal(m.resolveSilentScreenTarget(30), 1);
+      assert.equal(m.acceptsTransitNode(f.raw[0].name), true);
+      const { formatLandingChainName } = require(path.join(root, 'proxy/chain/ChainModel.ets'));
+      assert.equal(m.acceptsTransitNode(formatLandingChainName('fixture', f.raw[0].name)), true);
+      assert.equal(m.acceptsTransitNode(formatLandingChainName('another', f.raw[0].name)), false);
+      assert.equal(await m.selectNode('', f.raw[1].name), false);
+      assert.match(m.snapshot.lastError, /固定中转/);
+      assert.ok(await m.pingNode(f.raw[1].name) < 0);
+      assert.equal(await m.admitOutOfPoolChainForProbe(f.raw[1].name), '');
+      assert.equal(m.manualSelectionRevision, 0);
+      assert.deepEqual([f.probes.length, f.boots, f.stops], [0,0,0]);
+      assert.equal(chain.pinnedTransitNode, f.raw[0].name);
+      chain.enabled = false;
+      assert.equal(m.acceptsTransitNode(f.raw[1].name), true);
+      assert.equal(m.resolveSilentScreenTarget(30), 30);
+    }
+  });
+  await test('a saved topology invalidates only standby and clears its old measurements', async () => {
+    const f = makeStandby(), {m} = f;
+    m.restoreValidatedPool(f.raw, ProxyMode.CHAINED);
+    await m.runDirectPrewarmBatch(3);
+    assert.equal(m.getLiveAliveNodeCount(), 2);
+    f.chain.landing.server='changed.example.test';
+    m.invalidateStandbyChain();
+    assert.equal(f.stops, 1);
+    assert.equal(m.getLiveAliveNodeCount(), 0);
+    m.state = ProxyRuntimeState.RUNNING;
+    m.invalidateStandbyChain();
+    assert.equal(f.stops, 1);
+  });
+  await test('tests of fixed transit aliases probe only the unique full landing chain', async () => {
+    const f = makeStandby(), {m,chain} = f;
+    const pin = '前置 | one | Tokyo A';
+    const full = '出口 | one | Tokyo A #2';
+    f.raw[0].name = pin;
+    chain.transitMode = 'single_node';
+    chain.pinnedTransitNode = pin;
+    m.liveChainMembers = [full];
+    assert.equal(m.acceptsTransitNode(full), true);
+    assert.equal(await m.pingNode(pin), 100);
+    assert.deepEqual(f.probes, [full]);
+    m.liveChainMembers = ['出口 | other | Tokyo A #2'];
+    assert.ok(await m.pingNode(pin) < 0);
+    assert.deepEqual(f.probes, [full]);
+    m.liveChainMembers = [full, '出口 | other | Tokyo A #2'];
+    assert.ok(await m.pingNode(pin) < 0);
+    assert.deepEqual(f.probes, [full]);
+  });
+  await test('an interrupted standby build cannot mutate the saved mode or publish obsolete chain data', async () => {
+    const f = makeStandby(), {m} = f;
+    m.standbyProbeActive = false;
+    let builds = 0, writes = 0;
+    m.settings.loadAll = async () => m.settings.getCached();
+    m.settings.saveMode = async () => { writes++; };
+    m.subs = {
+      getEnabledSubscriptionIds: () => ['fixture'],
+      getEnabledPooledData: async () => {
+        m.standbyProbeGeneration++;
+        return { proxies: f.raw, groups: [], rules: [] };
+      }
+    };
+    m.chainInjectionBuilder = async () => { builds++; return null; };
+    const result = await m.buildActiveConfig(false, false, m.standbyProbeGeneration);
+    assert.equal(result.ok, false);
+    assert.match(result.error, /canceled/);
+    assert.equal(m.mode, ProxyMode.DIRECT);
+    assert.equal(m.settings.getCached().mode, ProxyMode.DIRECT);
+    assert.deepEqual([builds, writes], [0, 0]);
+  });
   console.log('RESULT passed=' + passed);
 })().catch(error => {
   console.error(error.stack);

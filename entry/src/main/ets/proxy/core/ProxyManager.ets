@@ -2518,12 +2518,15 @@ export class ProxyManagerImpl implements IProxyManager {
    * Wire dependencies (Phase 2). Kept separate from init() so this branch's
    * compile stays contract-only while remaining runtime-complete.
    */
-  wireDependencies(prefs: IPreferencesStore, vault: ISecureVault, logger: ILogger | null): void {
+  wireDependencies(prefs: IPreferencesStore, vault: ISecureVault, logger: ILogger | null,
+    sharedSettings?: ProxySettingsStore): void {
     if (this.shutDown) {
       return;
     }
     this.logger = logger;
-    this.settings = new ProxySettingsStore(prefs, logger);
+    // Idle probes and pin checks must see a successful coordinator save
+    // before they choose a mode, even before the next loadAll() call.
+    this.settings = sharedSettings ?? new ProxySettingsStore(prefs, logger);
     this.listenerPrefs = prefs;
     // Overlap the loopback-only check with provider load. The first config
     // awaits the same result, including the direct standby probe kernel.
@@ -3244,14 +3247,13 @@ export class ProxyManagerImpl implements IProxyManager {
     if (settings === null || this.subs === null) {
       return false;
     }
-    if (this.busy || this.state !== ProxyRuntimeState.IDLE) {
+    if (this.busy || this.state !== ProxyRuntimeState.IDLE || !this.appForeground) {
       return false;
     }
     const generation: number = ++this.standbyProbeGeneration;
     const prevMode: ProxyMode = this.mode;
     const prevMixedPort: number = this.snapshot.mixedPort;
     const prevControllerPort: number = this.snapshot.controllerPort;
-    let modeDirty: boolean = false;
     try {
       const load: CoreLoadResult | null = await this.ensureCoreLoadedAsync();
       if (this.standbyStartStale(generation)) {
@@ -3261,26 +3263,12 @@ export class ProxyManagerImpl implements IProxyManager {
         this.logWarn('standby probe kernel: core load failed');
         return false;
       }
-      // Build the SAME config a real boot would (STANDARD / CHAINED from the
-      // user's saved policy). `this.mode` is pointed at the target mode only
-      // for the build and restored immediately, so the runtime still reports
-      // DIRECT / IDLE to the UI.
+      // Build a probe-only configuration without publishing a temporary
+      // running mode or changing the saved mode during a direct session.
       const snap: ProxySettingsSnapshot = settings.getCached();
       const targetMode: ProxyMode = resolveEffectiveProxyMode(snap.mode,
         snap.chainAdvanced.enabled, false, prevMode);
-      let cfg: ActiveConfigResult | null = null;
-      this.mode = targetMode;
-      modeDirty = true;
-      try {
-        cfg = await this.buildActiveConfig(false);
-      } finally {
-        // Only restore OUR temporary mode. A lifecycle op that preempted this
-        // boot owns the runtime mode now — never clobber it back to DIRECT.
-        if (generation === this.standbyProbeGeneration) {
-          this.mode = prevMode;
-        }
-        modeDirty = false;
-      }
+      const cfg: ActiveConfigResult = await this.buildActiveConfig(false, false, generation);
       if (this.standbyStartStale(generation)) {
         // A lifecycle op / teardown now owns the kernel and snapshot: it also
         // owns stopping whatever it started. Never stop it from here.
@@ -3403,9 +3391,6 @@ export class ProxyManagerImpl implements IProxyManager {
       // it, that op owns the kernel, the ports and the runtime mode now.
       if (generation === this.standbyProbeGeneration &&
         this.state === ProxyRuntimeState.IDLE && !this.busy) {
-        if (modeDirty) {
-          this.mode = prevMode;
-        }
         await MihomoCore.stopAsync();
         if (this.standbyStartStale(generation)) {
           return false;
@@ -3419,7 +3404,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** True once a teardown / lifecycle op invalidated this standby boot. */
   private standbyStartStale(generation: number): boolean {
-    return this.shutDown || generation !== this.standbyProbeGeneration ||
+    return this.shutDown || !this.appForeground || generation !== this.standbyProbeGeneration ||
       this.state !== ProxyRuntimeState.IDLE || this.busy;
   }
 
@@ -3593,10 +3578,35 @@ export class ProxyManagerImpl implements IProxyManager {
     }
   }
 
+  /** Refuse both a plain tap and a rendered chain from another provider
+   * while the user has locked the transit. Never mutate the stored pin. */
+  acceptsTransitNode(node: string): boolean {
+    const chain: ChainAdvancedConfig | undefined = this.settings?.getCached().chainAdvanced;
+    if (!chain || !chain.enabled || chain.transitMode !== TransitSelectionMode.SINGLE_NODE) { return true; }
+    const pinned: string = chain.pinnedTransitNode.trim();
+    if (!pinned || !node) { return false; }
+    if (node === pinned) { return true; }
+    if (!isStrictLandingChainName(node)) { return false; }
+    const loaded: Array<ProxyNode> = this.getLoadedNodes();
+    if (!resolveLoadedNodeName(pinned, loaded) && parseStructuredName(pinned).role === 'plain') { return false; }
+    if (resolveChainedSelectionTarget(pinned, [node], loaded, this.chainLandingName()) === node) { return true; }
+    // A collision with a provider's original name gives both minted hops
+    // a numeric suffix. Only accept that exact provider's sole live chain.
+    const base: string = node.replace(/ #[0-9]+$/, '');
+    return base !== node && this.liveChainMembers.length === 1 && this.liveChainMembers[0] === node &&
+      resolveChainedSelectionTarget(pinned, [base], loaded, this.chainLandingName()) === base;
+  }
+
+  private fixedTransitEnabled(): boolean {
+    const chain: ChainAdvancedConfig | undefined = this.settings?.getCached().chainAdvanced;
+    return !!chain?.enabled && chain.transitMode === TransitSelectionMode.SINGLE_NODE;
+  }
+
   async selectNode(group: string, node: string): Promise<boolean> {
     // P0-APP-5: a builtin outbound name (DIRECT / REJECT / GLOBAL / …) is
     // never a real proxy. Refuse before touching the controller so a
     // malicious subscription can never switch the live route to DIRECT.
+    if (!this.acceptsTransitNode(node)) { return this.rejectSelection('请先在高级代理中更改固定中转'); }
     if (isBuiltinProxyName(node) || isBuiltinProxyName(group)) {
       this.logWarn('selectNode rejected builtin name: ' + node);
       return false;
@@ -3617,6 +3627,7 @@ export class ProxyManagerImpl implements IProxyManager {
       return this.rejectSelection(this.snapshot.networkTransitionPending
         ? '网络切换中，完成后可重试节点切换' : '代理服务已停止');
     }
+    if (!this.acceptsTransitNode(node)) { return this.rejectSelection('请先在高级代理中更改固定中转'); }
     this.busy = true;
     this.selectionRevision++;
     this.clearBusyError();
@@ -3661,6 +3672,7 @@ export class ProxyManagerImpl implements IProxyManager {
           let exitGroup: string = group.length > 0 ? group : this.snapshot.activeGroup;
           chainedTarget = await this.resolveChainedSelection(exitGroup, node);
           if (chainedTarget === null) {
+            if (this.fixedTransitEnabled()) { return this.rejectSelection('固定中转暂不可用，请检查链式配置'); }
             if (this.lastResolveWasTransientError) {
               // P1-5: the live chain pool could not be READ (transient
               // controller 500/timeout). Never treat that as "outside the
@@ -4029,8 +4041,11 @@ export class ProxyManagerImpl implements IProxyManager {
     // Keep the exact live 60-chain pool snapshot for the UI helpers.
     this.liveChainMembers = filterLandingChainCandidates(fallbackMembers);
     const landingName: string = this.chainLandingName();
-    const chainName: string = resolveChainedSelectionTarget(node, fallbackMembers,
-      this.getLoadedNodes(), landingName);
+    const fixed: boolean = this.fixedTransitEnabled();
+    const chainName: string = fixed
+      ? (this.liveChainMembers.length === 1 && this.acceptsTransitNode(node) &&
+        this.acceptsTransitNode(this.liveChainMembers[0]) ? this.liveChainMembers[0] : '')
+      : resolveChainedSelectionTarget(node, fallbackMembers, this.getLoadedNodes(), landingName);
     if (chainName.length === 0) {
       this.lastError = '该节点不在当前链式候选池中，无法切换: ' + node;
       this.snapshot.lastError = this.lastError;
@@ -4269,6 +4284,7 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   async pingNode(name: string): Promise<number> {
+    if (!this.acceptsTransitNode(name)) { return STICKY_PROBE_OFFLINE; }
     // Public contract: `> 0` delay, `<= 0` on failure. `-1` is a genuine node
     // verdict (timeout / dead); `-2` (STICKY_PROBE_OFFLINE) is the
     // controller-offline sentinel and is NOT a node verdict. It is propagated
@@ -4298,6 +4314,15 @@ export class ProxyManagerImpl implements IProxyManager {
     // through its REAL 2-hop `落地出口 | ...` chain, never through the plain
     // 1-hop proxy (which is not the route the device actually uses). Probing
     // the plain name first would report a meaningless airport latency.
+    if (this.effectiveProbeMode() === ProxyMode.CHAINED && this.fixedTransitEnabled()) {
+      const read: GroupMembersFetchResult = await this.fetchGroupMembersDetailed(GROUP_FALLBACK);
+      if (!read.ok || this.poolTasksStopped || context !== this.poolProbeContext()) { return STICKY_PROBE_OFFLINE; }
+      this.liveChainMembers = filterLandingChainCandidates(read.members);
+      if (this.liveChainMembers.length !== 1 || !this.acceptsTransitNode(this.liveChainMembers[0])) {
+        return STICKY_PROBE_OFFLINE;
+      }
+      name = this.liveChainMembers[0];
+    }
     let delay: number = -1;
     let measuredName: string = name;
     let probed: boolean = false;
@@ -4408,7 +4433,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * reporting an unprobed failure.
    */
   private async admitOutOfPoolChainForProbe(canonical: string): Promise<string> {
-    if (canonical.length === 0 || this.state !== ProxyRuntimeState.RUNNING ||
+    if (this.fixedTransitEnabled() || canonical.length === 0 || this.state !== ProxyRuntimeState.RUNNING ||
       this.mode !== ProxyMode.CHAINED) {
       return '';
     }
@@ -4654,6 +4679,16 @@ export class ProxyManagerImpl implements IProxyManager {
     return await this.maybeRunSilentPoolScreen('direct-prewarm', false, targetAlive, current);
   }
 
+  /** Drop only a probe kernel compiled for the previous saved chain. */
+  invalidateStandbyChain(): void {
+    if (this.state !== ProxyRuntimeState.IDLE) { return; }
+    this.silentPolicyRevision++;
+    this.stopStandbyProbeKernel();
+    this.resetSilentScreenCycle();
+    this.standbyRotationAt = 0;
+    this.restoreValidatedPool(this.getLoadedNodes(), this.poolViewMode());
+  }
+
   /** Rotate only an exhausted probe-only pool. The live proxy and its
    * verified route are never stopped for a standby refill. */
   private async rotateStandbyCandidates(target: number): Promise<boolean> {
@@ -4707,6 +4742,8 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Clamp an explicit screen target; malformed values use the live floor. */
   private resolveSilentScreenTarget(targetAlive?: number): number {
+    const chain: ChainAdvancedConfig | undefined = this.settings?.getCached().chainAdvanced;
+    if (chain?.enabled && chain.transitMode === TransitSelectionMode.SINGLE_NODE) { return 1; }
     if (targetAlive !== undefined && Number.isFinite(targetAlive) &&
       targetAlive > 0) {
       return Math.floor(targetAlive);
@@ -6026,7 +6063,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * keeps that node as a real 2-hop landing chain.
    */
   getPreferredChainNode(): string {
-    return this.preferredChainNode;
+    return this.acceptsTransitNode(this.preferredChainNode) ? this.preferredChainNode : '';
   }
 
   /** Current pool view, resolving idle DIRECT from the saved chain config. */
@@ -6167,10 +6204,13 @@ export class ProxyManagerImpl implements IProxyManager {
    * (`failClosedChained`): a user who requested chained routing must never be
    * silently downgraded to an unchained airport IP.
    */
-  private async buildActiveConfig(applyModeFromSettings: boolean, candidate: boolean = false): Promise<ActiveConfigResult> {
+  private async buildActiveConfig(applyModeFromSettings: boolean, candidate: boolean = false,
+    standbyGeneration?: number): Promise<ActiveConfigResult> {
     const candidateRevision: number = this.selectionRevision;
     const buildGeneration: number = this.lifecycleGeneration;
-    const generation: number = this.lifecycleGeneration;
+    const stale = (): boolean => this.shutDown || this.poolTasksStopped || buildGeneration !== this.lifecycleGeneration ||
+      (standbyGeneration !== undefined && (this.standbyStartStale(standbyGeneration) ||
+        !this.appForeground || this.snapshot.networkTransitionPending === true));
     // Numeric-only sub-phase timing (iter38b): the boot log splits `config`
     // into inputs / chain / yaml / write so the remaining duplicate reads and
     // the real ConfigBuilder cost are visible without any PII.
@@ -6208,26 +6248,24 @@ export class ProxyManagerImpl implements IProxyManager {
     } else {
       snap = await settings.loadAll();
     }
-    if (this.shutDown || generation !== this.lifecycleGeneration) {
-      return fail('config build canceled');
-    }
+    if (stale()) { return fail('config build canceled'); }
     // P1-UI-20: the user's chain policy (fail threshold / switch cooldown)
     // must actually reach the sticky controller on every config build.
     const effectiveMode: ProxyMode = resolveEffectiveProxyMode(snap.mode, snap.chainAdvanced.enabled,
       applyModeFromSettings, this.mode);
     if (candidate && effectiveMode !== this.mode) { return fail('mode change requires restart'); }
-    if (!candidate) {
+    if (!candidate && standbyGeneration === undefined) {
       this.applyChainPolicy(snap.chainAdvanced);
       this.applyAutoScheduleValues(snap.autoProbeIntervalSec, snap.autoSwitchCooldownSec,
         snap.autoSwitchEnabled, snap.autoSwitchGainMs);
       this.mode = effectiveMode;
       if (snap.chainAdvanced.enabled && snap.mode !== ProxyMode.CHAINED) {
         await settings.saveMode(ProxyMode.CHAINED);
-        if (this.poolTasksStopped || buildGeneration !== this.lifecycleGeneration) { return fail('config build canceled'); }
+        if (stale()) { return fail('config build canceled'); }
       }
     }
     let data: ParsedSubscriptionData | null = null;
-    if (this.mode === ProxyMode.CHAINED) {
+    if (effectiveMode === ProxyMode.CHAINED) {
       data = await subs.getEnabledPooledData();
       timing.inputsMs = Date.now() - inputsStartedAt;
       const emptyError: string = chainedPoolStartError(subs.getEnabledSubscriptionIds().length);
@@ -6246,11 +6284,8 @@ export class ProxyManagerImpl implements IProxyManager {
         return fail('no local nodes; refresh a subscription first');
       }
     }
-    if (this.shutDown || generation !== this.lifecycleGeneration) {
-      return fail('config build canceled');
-    }
-    if (this.poolTasksStopped || buildGeneration !== this.lifecycleGeneration) { return fail('config build canceled'); }
-    if (!candidate) { this.restoreValidatedPool(data.proxies, this.mode); }
+    if (stale()) { return fail('config build canceled'); }
+    if (!candidate) { this.restoreValidatedPool(data.proxies, effectiveMode); }
     // Phase 1D chain injection (optional): resolve transit/landing YAML.
     //
     // Iter 44C audit of the `cfgChain` sub-phase (176-337 ms in v16): the cost
@@ -6264,7 +6299,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // intact: decrypt once, use it for this YAML, then let it go.
     const chainStartedAt: number = Date.now();
     let chain: ChainConfigInjection | null = null;
-    if (this.chainInjectionBuilder !== null && this.mode === ProxyMode.CHAINED) {
+    if (this.chainInjectionBuilder !== null && effectiveMode === ProxyMode.CHAINED) {
       try {
         chain = await this.chainInjectionBuilder();
       } catch (err) {
@@ -6273,10 +6308,8 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     }
     timing.chainMs = Date.now() - chainStartedAt;
-    if (this.shutDown || generation !== this.lifecycleGeneration) {
-      return fail('config build canceled');
-    }
-    if (this.mode === ProxyMode.CHAINED && !isUsableChainInjection(chain)) {
+    if (stale()) { return fail('config build canceled'); }
+    if (effectiveMode === ProxyMode.CHAINED && !isUsableChainInjection(chain)) {
       // FAIL CLOSED: never downgrade an enabled chained exit to plain 1-hop
       // airport nodes (that would expose the airport IP instead of the US
       // static residential landing exit).
@@ -6291,7 +6324,7 @@ export class ProxyManagerImpl implements IProxyManager {
     let ports: ListenerPair = { mixedPort: snap.mixedPort, controllerPort: snap.controllerPort };
     if (this.listenerPrefs !== null) {
       const selected: ListenerPair | null = await proxyListeners.forConfig(this.listenerPrefs, candidate);
-      if (this.poolTasksStopped || buildGeneration !== this.lifecycleGeneration) { return fail('config build canceled'); }
+      if (stale()) { return fail('config build canceled'); }
       if (selected === null) { return fail('本地端口检查失败，代理未启动'); }
       ports = selected;
     }
@@ -6302,14 +6335,14 @@ export class ProxyManagerImpl implements IProxyManager {
       filesDir: this.filesDir,
       parsed: data,
       groupSelections: selections,
-      mode: this.mode,
+      mode: effectiveMode,
       chainInjection: chain !== undefined && chain !== null ? chain : undefined,
       preferUsOrder: false
     };
     const yamlStartedAt: number = Date.now();
     const yaml: string = ConfigBuilder.buildMihomoConfig(input);
     timing.yamlMs = Date.now() - yamlStartedAt;
-    if (this.poolTasksStopped || buildGeneration !== this.lifecycleGeneration) { return fail('config build canceled'); }
+    if (stale()) { return fail('config build canceled'); }
     const configPath: string = this.filesDir + ACTIVE_CONFIG_FILENAME;
     // Atomic replace: write the sibling .tmp file, close it, then rename over
     // the live config. A crash/freeze mid-write can therefore never leave a
@@ -6343,7 +6376,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // STANDARD mode or on any non-chain member, so `startCore()` then keeps
     // the live controller walk.
     const preseededFallbackChains: Array<string> = chain !== null &&
-      this.mode === ProxyMode.CHAINED
+      effectiveMode === ProxyMode.CHAINED
       ? extractPreseededFallbackChains(chain.extraGroupsYaml, chain.primaryExitGroupName)
       : [];
     const signature: string = computePoolSignature(data.proxies);
@@ -6354,8 +6387,8 @@ export class ProxyManagerImpl implements IProxyManager {
       mixedPort: ports.mixedPort,
       controllerPort: ports.controllerPort,
       signature: signature,
-      digest: computeEffectiveConfigDigest(this.mode, signature, data),
-      standardYamlDigest: this.mode === ProxyMode.STANDARD ? poolFingerprint(yaml) : '',
+      digest: computeEffectiveConfigDigest(effectiveMode, signature, data),
+      standardYamlDigest: effectiveMode === ProxyMode.STANDARD ? poolFingerprint(yaml) : '',
       preseededFallbackChains: preseededFallbackChains,
       timing: timing
     };
@@ -6832,12 +6865,13 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.clearPostBootSilentWarmup();
     this.postBootWarmupPass = 0;
+    const target: number = this.resolveSilentScreenTarget();
     const alive: number = this.getLiveAliveNodeCount();
-    if (!isSilentScreenBelowThreshold(alive, this.autoSilentScreenMinAlive)) {
+    if (!isSilentScreenBelowThreshold(alive, target)) {
       return;
     }
     this.postBootWarmupPassLimit = Math.max(POST_BOOT_SILENT_WARMUP_MAX_PASSES,
-      Math.min(DEFAULT_CANDIDATE_POOL_SIZE, (this.autoSilentScreenMinAlive - alive) * 2));
+      Math.min(DEFAULT_CANDIDATE_POOL_SIZE, (target - alive) * 2));
     this.armPostBootSilentWarmup(generation, POST_BOOT_SILENT_WARMUP_DELAY_MS);
   }
 
@@ -6864,7 +6898,7 @@ export class ProxyManagerImpl implements IProxyManager {
           return;
         }
         if (!isSilentScreenBelowThreshold(this.getLiveAliveNodeCount(),
-          this.autoSilentScreenMinAlive)) {
+          this.resolveSilentScreenTarget())) {
           return;
         }
         this.armPostBootSilentWarmup(generation, POST_BOOT_SILENT_WARMUP_INTERVAL_MS);
@@ -7533,7 +7567,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * failing closed for a vanished node.
    */
   private preferredBootChainName(plan: AutoSelectPlan): string {
-    if (this.mode !== ProxyMode.CHAINED || this.preferredChainNode.length === 0) {
+    if (this.mode !== ProxyMode.CHAINED || this.getPreferredChainNode().length === 0) {
       return '';
     }
     return resolvePreferredBootChain(this.preferredChainNode, plan.candidates,

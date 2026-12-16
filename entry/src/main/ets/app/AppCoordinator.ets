@@ -181,6 +181,7 @@ import {
 import { SubscriptionUpdater, UpdateOutcome } from '../proxy/subscription/SubscriptionUpdater';
 import { ChainConfigInjection } from '../proxy/config/ConfigBuilder';
 import { buildChainedPool } from '../proxy/chain/ChainBuilder';
+import { passesProtocolGate } from '../proxy/chain/ChainValidator';
 import {
   ChainBuildOutput,
   ChainValidationIssue,
@@ -1812,7 +1813,7 @@ export class AppCoordinator {
     if (this.disposed) {
       return;
     }
-    this.proxyManager.wireDependencies(prefs, vault, logger);
+    this.proxyManager.wireDependencies(prefs, vault, logger, settings);
     this.proxyManager.setChainInjectionBuilder((): Promise<ChainConfigInjection | null> =>
       this.buildChainInjection());
     const coreStartMs: number = Date.now();
@@ -2967,7 +2968,8 @@ export class AppCoordinator {
     // A user tap on a node outside the normal 60-slot pool sets a temporary
     // preferred transit. The static filter may have dropped that row, so add
     // it back explicitly; ChainBuilder then guarantees its 2-hop chain.
-    const preferredNodeName: string = this.proxyManager.getPreferredChainNode();
+    const preferredNodeName: string = chain.transitMode === TransitSelectionMode.SINGLE_NODE
+      ? chain.pinnedTransitNode : this.proxyManager.getPreferredChainNode();
     if (preferredNodeName.length > 0) {
       const preferredDecoded: string = decodeYamlUnicodeEscapes(preferredNodeName);
       let preferred: ProxyNode | null = null;
@@ -3943,6 +3945,10 @@ export class AppCoordinator {
   }
 
   async pingSingleNode(nodeName: string): Promise<void> {
+    if (!this.proxyManager.acceptsTransitNode(nodeName)) {
+      this.toast('固定中转只检测所选节点');
+      return;
+    }
     if (!await this.ensureProbeAdmission('请先开启代理再测速')) {
       return;
     }
@@ -4024,12 +4030,14 @@ export class AppCoordinator {
    * confirmed alive.
    */
   private shouldStartDirectPrewarm(): boolean {
+    const chain: ChainAdvancedConfig | undefined = this.settings?.getCached().chainAdvanced;
+    const fixed: boolean = !!chain?.enabled && chain.transitMode === TransitSelectionMode.SINGLE_NODE;
     return shouldAutoPrewarmDirectStandby(
       this.filterConfig.autoSilentScreen !== false,
       this.proxySnapshot.state,
       this.proxyManager.getLoadedNodes().length,
       this.proxyManager.getLiveAliveNodeCount(),
-      this.clampMinAliveThreshold(this.filterConfig.minAliveThreshold));
+      fixed ? 1 : this.clampMinAliveThreshold(this.filterConfig.minAliveThreshold));
   }
 
   /**
@@ -4992,6 +5000,8 @@ export class AppCoordinator {
   /** Draft-only update (Save persists); keeps the UI editor responsive. */
   updateChainConfigDraft(config: ChainAdvancedConfig): void {
     this.chainConfig = this.cloneChainConfig(config);
+    if (this.settings !== null) { this.chainConfig.enabled = this.settings.getCached().chainAdvanced.enabled; }
+    this.chainError = '';
     this.publish();
   }
 
@@ -5127,7 +5137,9 @@ export class AppCoordinator {
   }
 
   async setChainEnabled(enabled: boolean): Promise<void> {
-    const next: ChainAdvancedConfig = this.cloneChainConfig(this.chainConfig);
+    // A toggle must never persist unsubmitted credentials or abandon a
+    // previously saved route just because another edit is incomplete.
+    const next: ChainAdvancedConfig = this.cloneChainConfig(this.settings?.getCached().chainAdvanced ?? this.chainConfig);
     next.enabled = enabled;
     await this.saveChainConfig(next, '');
   }
@@ -5138,6 +5150,22 @@ export class AppCoordinator {
    * payloads are never logged. Applies the mode switch and restarts/recover
    * the kernel through the serialized lifecycle queue.
    */
+  private fixedTransitIssue(next: ChainAdvancedConfig): string {
+    if (!next.enabled || next.transitMode !== TransitSelectionMode.SINGLE_NODE) { return ''; }
+    const pin: string = next.pinnedTransitNode.trim();
+    if (!pin) { return '请选择固定中转节点'; }
+    const nodes: Array<ProxyNode> = this.subs !== null
+      ? this.subs.getEnabledLoadedNodes() : this.proxyManager.getLoadedNodes();
+    const chosen: ProxyNode | undefined = nodes.find((node: ProxyNode): boolean => node.name === pin);
+    if (!chosen) { return '固定中转不在已启用的订阅中，请重新选择'; }
+    if (next.strictProtocolGate && !passesProtocolGate(chosen.lines)) { return '当前节点不符合严格协议要求，请更换中转'; }
+    if (this.filterConfig.nativeOnly && applyStaticFilters([copyProxyNode(chosen)], this.filterConfig).kept.length === 0) {
+      return '固定中转与筛选偏好冲突，请调整选择';
+    }
+    next.pinnedTransitNode = pin;
+    return '';
+  }
+
   async saveChainConfig(config: ChainAdvancedConfig, newPlainSecret: string): Promise<void> {
     if (this.disposed) { return; }
     if (this.settings === null) {
@@ -5156,17 +5184,22 @@ export class AppCoordinator {
     // never boot; reject the save instead of persisting a config that the
     // fail-closed injection gate will refuse later.
     if (!chainLandingComplete(next)) {
-      this.chainError = '落地配置不完整，请填写落地服务器与端口后再保存';
+      this.chainError = '请填写有效的落地服务器和端口';
       this.toast(this.chainError);
+      this.publish();
       return;
     }
-    // Optimistic projection: the toggle/save reflects the user's action in
-    // the same frame; the queue serializes persistence + kernel apply behind
-    // any in-flight transition and coalesces rapid repeated saves latest-wins.
-    // Iter 54: a chain/mode switch invalidates the DIRECT pre-warm at once —
-    // its standby kernel was built for the OLD topology.
+    const transitIssue: string = this.fixedTransitIssue(next);
+    if (transitIssue.length > 0) {
+      this.chainError = transitIssue;
+      this.toast(this.chainError);
+      this.publish();
+      return;
+    }
+    // Only project a pending state until the encrypted configuration
+    // reaches storage. Never start a standby probe for an unsaved draft.
     this.cancelDirectPrewarm();
-    this.chainConfig = next;
+    const beforeEdit: ChainAdvancedConfig = this.chainConfig;
     const requestSeq: number = ++this.chainSaveRequestSeq;
     this.chainSaving = true;
     this.chainError = '';
@@ -5176,7 +5209,7 @@ export class AppCoordinator {
       PROXY_LANE_CHAIN, 'chain-config',
       async (seq: number): Promise<ProxyTransitionResult> => {
         const outcome: ChainConfigTransitionOutcome =
-          await this.runChainConfigTransition(next, newPlainSecret, seq);
+          await this.runChainConfigTransition(next, newPlainSecret, seq, beforeEdit);
         notice = outcome.notice;
         return outcome.result;
       });
@@ -5190,12 +5223,15 @@ export class AppCoordinator {
     } else if (completion.result.outcome !== ProxyTransitionOutcome.SUPERSEDED && notice.length > 0) {
       this.toast(notice);
     }
+    if (this.initialized && this.pageVisible && this.proxySnapshot.state === ProxyRuntimeState.IDLE) {
+      this.scheduleDirectPrewarm(DIRECT_PREWARM_TRANSITION_DELAY_MS);
+    }
     this.publish();
   }
 
   /** One serialized chain-config persist + mode-switch + kernel-apply pass. */
   private async runChainConfigTransition(draft: ChainAdvancedConfig,
-    newPlainSecret: string, seq: number): Promise<ChainConfigTransitionOutcome> {
+    newPlainSecret: string, seq: number, beforeEdit: ChainAdvancedConfig): Promise<ChainConfigTransitionOutcome> {
     const settings: ProxySettingsStore | null = this.settings;
     if (this.disposed) {
       return this.chainTransitionOutcome(proxyTransitionDone(), '');
@@ -5211,6 +5247,7 @@ export class AppCoordinator {
     // that reaches RUNNING during the disk write must not retroactively make
     // this save look like a no-op (that would leave the old config live).
     const appliedSignatureBefore: string = this.appliedChainConfigSignature;
+    const savedBefore: string = JSON.stringify(settings.getCached().chainAdvanced);
     try {
       // Shared save plan (pure): an explicitly entered secret is ALWAYS
       // re-encrypted into the protocol-appropriate field; an untouched edit
@@ -5238,6 +5275,9 @@ export class AppCoordinator {
           next.landing.uuidOrSecretEncrypted = '';
         }
       }
+      const issue: string = this.fixedTransitIssue(next);
+      if (this.chainSaveObsolete(seq)) { return this.chainTransitionOutcome(proxyTransitionDone(), ''); }
+      if (issue.length > 0) { return this.chainTransitionOutcome(proxyTransitionFailed(issue), issue); }
       await settings.saveChainAdvanced(next);
     } catch (err) {
       const message: string = '保存失败：' + this.chainFailureReason(err instanceof Error ? err.message : '', '请重试');
@@ -5246,8 +5286,15 @@ export class AppCoordinator {
     if (this.chainSaveObsolete(seq)) {
       return this.chainTransitionOutcome(proxyTransitionDone(), '');
     }
-    if (this.chainConfig === draft) {
+    if (savedBefore !== JSON.stringify(next)) {
+      this.proxyManager.invalidateStandbyChain();
+    }
+    if (this.chainConfig === beforeEdit) {
       this.chainConfig = this.cloneChainConfig(next);
+    } else {
+      const newer: ChainAdvancedConfig = this.cloneChainConfig(this.chainConfig);
+      newer.enabled = next.enabled;
+      this.chainConfig = newer;
     }
     // Editing the next launch's topology must not turn an intentional DIRECT
     // session into a remembered proxy-on choice, even on the next cold start.

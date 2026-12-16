@@ -48,7 +48,7 @@ const Coordinator = compile(`
   ${app.match(/^const (?:CHAIN_APPLY_\w+|PROXY_ENABLE_RECOVERY_RETRY_MS): number = \d+;/gm).join('\n')}
   ${blocks(app, 'buildKernelReloadOutcome', 'buildEnableOutcome')}
   class Harness {
-    ${blocks(app, 'saveChainConfig', 'runChainConfigTransition', 'chainSaveObsolete', 'chainApplyDeferred',
+    ${blocks(app, 'saveChainConfig', 'fixedTransitIssue', 'runChainConfigTransition', 'chainSaveObsolete', 'chainApplyDeferred',
       'hasChainInputNodes', 'applySavedChain', 'chainFailureReason', 'chainApplyFailure', 'chainTransitionOutcome',
       'applyKernelConfigChange', 'enableKernelWithRecovery')}
   }`, { ...queue, ...contracts, ...coordinator, ...policy, ...load('app/LastExitMemory', deps),
@@ -62,7 +62,7 @@ function fixture() {
   const snap = { state: state.RUNNING, mode: mode.STANDARD, lastError: '' };
   const calls = [], notices = [], writes = [], remembered = [];
   const manager = {
-    getSnapshot: () => ({ ...snap }), getLoadedNodes: () => [{ name: 'fixture' }], isBusy: () => false,
+    invalidateStandbyChain() {}, getSnapshot: () => ({ ...snap }), getLoadedNodes: () => [{ name: 'fixture' }], isBusy: () => false,
     async setMode(next) { calls.push('mode'); snap.mode = next; },
     async restartIfRunning() { calls.push('restart'); return true; },
     async enableForStartup() { calls.push('recover'); snap.state = state.RUNNING; return true; }
@@ -71,7 +71,7 @@ function fixture() {
     disposed: false, proxyRequired: true, manualDirectIntent: false, chainSaveRequestSeq: 0,
     appliedChainConfigSignature: '', subscriptions: [], subs: null, proxyManager: manager,
     lifecycleQueue: new queue.ProxyLifecycleQueue(() => manager.isBusy()),
-    settings: { async saveChainAdvanced(value) { writes.push(structuredClone(value)); } },
+    settings: { getCached: () => ({ chainAdvanced: {} }), async saveChainAdvanced(value) { writes.push(structuredClone(value)); } },
     cloneChainConfig: structuredClone, cancelDirectPrewarm() {}, async persistLastProxyMode(value) { remembered.push(value); },
     publish() {}, refreshProxyData() {}, refreshGateView() {}, toast(message) { notices.push(message); },
     async pauseProxyTransition(ms) { now += ms; assert.ok(now < 4000, 'unbounded wait'); }
@@ -144,7 +144,7 @@ async function checkSaves() {
   {
     const { c, calls, notices, writes } = fixture();
     await c.saveChainConfig({ ...draft, landing: { ...draft.landing, port: 0 } }, '');
-    assert.match(notices[0], /落地配置不完整/);
+    assert.match(notices[0], /请填写有效的落地服务器和端口/);
     assert.deepEqual(writes, []);
     c.settings.saveChainAdvanced = async () => { throw new Error('disk unavailable'); };
     await c.saveChainConfig(draft, '');
