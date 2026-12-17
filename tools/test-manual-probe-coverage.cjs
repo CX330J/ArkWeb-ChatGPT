@@ -27,7 +27,7 @@ const coordFile = ['GeminiCoordinator','AppCoordinator'].map(name=>path.join(roo
 const source = fs.readFileSync(coordFile,'utf8');
 const ast = ts.createSourceFile(coordFile, source, ts.ScriptTarget.Latest, true);
 const members=ast.statements.filter(ts.isClassDeclaration).flatMap(d=>[...d.members]);
-const methods = ['batchPingVisibleNodes','flushPingBatch','ensureProbeAdmission'].map(name=>{
+const methods = ['batchPingVisibleNodes','flushPingBatch','ensureProbeAdmission','clearScreeningPublishTimer','clearScreeningReport','cancelScreeningProbes','cancelSmartScreening','selectNode'].map(name=>{
   const method=members.find(m=>m.name?.getText(ast)===name);
   assert.ok(method,name);
   return method.getText(ast);
@@ -35,7 +35,7 @@ const methods = ['batchPingVisibleNodes','flushPingBatch','ensureProbeAdmission'
 const transpiled=ts.transpileModule('class BatchUI {\n'+methods.join('\n')+'\n}', {
   compilerOptions:{target:ts.ScriptTarget.ES2021,module:ts.ModuleKind.CommonJS}
 }).outputText;
-const UI=Function('env','const {ProxyRuntimeState,DIRECT_PREWARM_BATCH_GAP_MS,BATCH_PING_CONCURRENCY, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE,ProxyRuntimeState:{IDLE:'idle',RUNNING:'running',ERROR:'error'}});
+const UI=Function('env','const {ProxyRuntimeState,DIRECT_PREWARM_BATCH_GAP_MS,BATCH_PING_CONCURRENCY, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE, buildIdleScreeningProgress}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE,buildIdleScreeningProgress:()=>({phase:'idle',completed:0,total:0,qualifiedCount:0,message:''}),ProxyRuntimeState:{IDLE:'idle',RUNNING:'running',ERROR:'error'}});
 const node=(name,i)=>({name,airport:'fixture',type:'ss',port:8000+i,server:'stub-'+i+'.reserved.test',
   regionCode:name.slice(0,2),regionLabel:'',lines:[],alive:false,delayMs:-1});
 const list=Array.from({length:220},(_,i)=>node((i<100?'US':i<140?'JP':i<180?'SG':'HK')+' '+String(i).padStart(3,'0'),i));
@@ -94,6 +94,18 @@ const fixture=async(chained=false)=>{
   assert.equal(events.preempted,1);
   assert.ok(events.updates<20,'rapid replies must not publish per node');
   assert.equal(events.notices.at(-1),helpers.formatBatchPingSummary(220,220));
+  // A manual tap preempts every page-owned background pass synchronously and
+  // enters the manager selection path without waiting for old scan promises.
+  const priority=await fixture();
+  const order=[];
+  priority.ui.cancelBatchScan=()=>order.push('batch');
+  priority.ui.screeningToken={cancel:()=>order.push('screen-token')};
+  priority.ui.screeningProbeCancels=new Set([()=>order.push('screen-probe')]);
+  priority.ui.cancelDirectPrewarm=()=>order.push('prewarm');
+  priority.m.selectNode=async()=>{order.push('select');return true;};
+  await priority.ui.selectNode('group','node');
+  assert.deepEqual(order,['batch','screen-token','screen-probe','prewarm','select']);
+  console.log('PASS manual tap cancels owned scans before zero-wait route selection');
   console.log('PASS full manual scan: 220/220, nearby first, peak='+peak+', index builds='+events.indexes.size+
     ', publishes='+events.updates+', fastest=12ms (synthetic)');
   for(const invalidation of ['network','manual','subscription','stop','background','dispose','kernel','route']){

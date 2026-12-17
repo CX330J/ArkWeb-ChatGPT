@@ -24,7 +24,7 @@ let nextTimerId = 0;
 const file = ts.createSourceFile('coordinator.ts', coordinatorSource, ts.ScriptTarget.Latest, true);
 const coordinator = file.statements.find(n => ts.isClassDeclaration(n) && n.name.text === 'AppCoordinator');
 const methods = ['clearScreeningPublishTimer', 'updateScreeningProgress', 'setScreeningError',
-  'startSmartScreening', 'clearScreeningReport', 'cancelSmartScreening', 'dispose'].map(name =>
+  'startSmartScreening', 'clearScreeningReport', 'cancelScreeningProbes', 'cancelSmartScreening', 'dispose'].map(name =>
   coordinator.members.find(m => m.name?.text === name).getText(file));
 const interval = coordinatorSource.match(/const SCREENING_PUBLISH_INTERVAL_MS: number = (\d+);/);
 let runPipeline;
@@ -59,10 +59,10 @@ async function checkScreeningThrottle() {
   const idle = dependencies.buildIdleScreeningProgress();
   const page = new Harness();
   Object.assign(page, {
-    disposed: false, screeningActive: false, screeningPublishTimerId: -1,
+    disposed: false, pageVisible: true, screeningActive: false, screeningProbeCancels: new Set(), screeningPublishTimerId: -1,
     screeningProgress: idle, filterError: '', snapshot: { screeningProgress: idle },
     ensureProbeAdmission: async () => true, cloneFilterConfig: () => ({}), clampMinAliveThreshold: () => 1,
-    proxySnapshot: { mode: ProxyMode.STANDARD }, proxyManager: { getLoadedNodes: () => [{ name: 'sample' }], shutdown: noop,
+    proxySnapshot: { mode: ProxyMode.STANDARD }, proxyManager: { getLoadedNodes: () => [{ name: 'sample' }], isAutoSelecting: () => false, shutdown: noop,
       screeningRunKey: () => 'current', screeningSourceKey: () => 'source', screeningMode: () => ProxyMode.STANDARD,
       commitScreeningMeasurements: () => true }, refreshProxyData: noop, scheduleDirectPrewarm: noop,
     collectPreviouslyVettedNodes: () => [], errText: e => e.message, publishScreeningNotification: noop,

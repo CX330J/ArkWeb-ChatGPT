@@ -1255,6 +1255,8 @@ export class AppCoordinator {
   private screeningActive: boolean = false;
   private screeningTopNodes: Array<ScreenedNodeBrief> = [];
   private screeningToken: CancellationToken | null = null;
+  /** HTTP controller probes owned by the current screening pass. */
+  private screeningProbeCancels: Set<() => void> = new Set<() => void>();
   private screeningReport: ScreeningReport | null = null;
   private screeningResultSource: string = '';
   private applyingScreeningResult: boolean = false;
@@ -1957,6 +1959,7 @@ export class AppCoordinator {
     this.proxySnapshot = this.withActiveSubscription(snap);
     if (snap.networkTransitionPending || previousSub !== this.proxySnapshot.activeSubscriptionId) {
       this.screeningToken?.cancel();
+      this.cancelScreeningProbes();
       if (this.screeningReport) { this.clearScreeningReport(); }
     }
     if (snap.state === ProxyRuntimeState.RUNNING &&
@@ -3951,6 +3954,8 @@ export class AppCoordinator {
   }
 
   async runSmartAutoSelect(): Promise<void> {
+    if (this.disposed || this.pageVisible === false || this.screeningActive || this.batchTesting ||
+      this.proxyManager.isAutoSelecting()) { return; }
     if (this.proxySnapshot.state !== ProxyRuntimeState.RUNNING) {
       this.toast('请先开启代理再选优');
       return;
@@ -4266,7 +4271,8 @@ export class AppCoordinator {
       this.publish();
       return;
     }
-    if (this.autoSelecting) { return; }
+    if (this.autoSelecting || this.screeningActive || this.pageVisible === false ||
+      this.proxyManager.isAutoSelecting()) { return; }
     if (this.subs !== null && this.subs.list().length === 0) {
       this.toast('请先添加订阅');
       return;
@@ -4455,6 +4461,10 @@ export class AppCoordinator {
   }
 
   async selectNode(group: string, node: string): Promise<void> {
+    // Manual intent preempts scans synchronously; it never waits for them.
+    this.cancelBatchScan?.();
+    this.cancelSmartScreening();
+    this.cancelDirectPrewarm();
     const ok: boolean = await this.proxyManager.selectNode(group, node);
     this.refreshProxyData();
     this.publish();
@@ -5085,6 +5095,7 @@ export class AppCoordinator {
     this.filterDraft = this.cloneFilterConfig(config);
     if (this.screeningReport || this.screeningActive) {
       this.screeningToken?.cancel();
+      this.cancelScreeningProbes();
       this.clearScreeningReport();
     }
     this.publish();
@@ -5109,6 +5120,7 @@ export class AppCoordinator {
     }
     this.filterDraft = next;
     this.screeningToken?.cancel();
+    this.cancelScreeningProbes();
     if (this.screeningReport) { this.clearScreeningReport(); }
     this.publish();
   }
@@ -5610,7 +5622,8 @@ export class AppCoordinator {
   }
 
   async startSmartScreening(overrideConfig?: NodeFilterConfig): Promise<void> {
-    if (this.disposed || this.screeningActive || this.filterSaving || this.applyingScreeningResult) { return; }
+    if (this.disposed || this.pageVisible === false || this.screeningActive || this.autoSelecting || this.batchTesting ||
+      this.proxyManager.isAutoSelecting() || this.filterSaving || this.applyingScreeningResult) { return; }
     const effectiveConfig: NodeFilterConfig = this.cloneFilterConfig(overrideConfig ?? this.filterDraft);
     effectiveConfig.autoSilentScreen = effectiveConfig.autoSilentScreen !== false;
     effectiveConfig.minAliveThreshold = this.clampMinAliveThreshold(effectiveConfig.minAliveThreshold);
@@ -5618,15 +5631,18 @@ export class AppCoordinator {
     effectiveConfig.enableScoring = effectiveConfig.enableScoring === true;
     effectiveConfig.enableAdvancedRules = effectiveConfig.enableAdvancedRules === true;
     const token: CancellationToken = new CancellationToken();
+    const pendingProbes: Set<() => void> = new Set<() => void>();
     this.cancelDirectPrewarm();
     this.screeningToken = token;
+    this.screeningProbeCancels = pendingProbes;
     this.screeningActive = true;
     this.clearScreeningReport();
     this.filterError = '';
     this.screeningProgress = { phase: ScreeningPhase.SCREEN, completed: 0, total: 0, qualifiedCount: 0,
       message: '正在准备测速…' };
     this.publish();
-    const owns = (): boolean => !this.disposed && this.screeningToken === token && !token.isCancelled();
+    const owns = (): boolean => !this.disposed && this.pageVisible !== false && this.screeningToken === token &&
+      !token.isCancelled();
     try {
       if (!await this.ensureProbeAdmission('代理正在切换，请稍后重试') || !owns()) {
         if (owns()) { this.screeningProgress = buildIdleScreeningProgress(); }
@@ -5662,7 +5678,7 @@ export class AppCoordinator {
       const pipeline: ScreeningPipeline = new ScreeningPipeline(effectiveConfig,
         async (name: string, url: string, timeoutMs: number): Promise<number> => {
           if (!current()) { return PROBE_OFFLINE; }
-          const delay: number = await this.proxyManager.probeDelay(name, url, timeoutMs, false);
+          const delay: number = await this.proxyManager.probeDelay(name, url, timeoutMs, false, pendingProbes);
           if (!current()) { return PROBE_OFFLINE; }
           if (delay !== PROBE_OFFLINE && (delay > 0 || !measured.has(name))) { measured.set(name, delay); }
           return delay;
@@ -5757,8 +5773,13 @@ export class AppCoordinator {
         this.clearScreeningPublishTimer();
         this.screeningActive = false;
         this.screeningToken = null;
+        if (this.screeningProbeCancels === pendingProbes) {
+          this.screeningProbeCancels = new Set<() => void>();
+        }
         this.publish();
-        this.scheduleDirectPrewarm(DIRECT_PREWARM_TRANSITION_DELAY_MS);
+        if (!token.isCancelled() && this.pageVisible) {
+          this.scheduleDirectPrewarm(DIRECT_PREWARM_TRANSITION_DELAY_MS);
+        }
       }
     }
   }
@@ -5789,12 +5810,15 @@ export class AppCoordinator {
   cancelSmartScreening(): void {
     if (!this.screeningToken || this.disposed) { return; }
     this.screeningToken.cancel();
+    this.cancelScreeningProbes();
     this.clearScreeningPublishTimer();
-    this.screeningToken = null;
-    this.screeningActive = false;
     this.clearScreeningReport();
     this.publish();
-    this.scheduleDirectPrewarm(DIRECT_PREWARM_TRANSITION_DELAY_MS);
+  }
+
+  /** Cancel only controller requests owned by screening, never route proofs. */
+  private cancelScreeningProbes(): void {
+    this.screeningProbeCancels.forEach((cancel: () => void): void => { cancel(); });
   }
 
   async applyScreeningResult(requested: string = ''): Promise<void> {
@@ -6919,6 +6943,7 @@ export class AppCoordinator {
     }
     this.pageVisible = false;
     this.cancelBatchScan?.();
+    this.cancelSmartScreening();
     this.clearUpdateCheckTimer();
     this.clearBfCacheRelax();
     this.clearIdlePrefetch();
@@ -7041,7 +7066,7 @@ export class AppCoordinator {
     this.disposed = true;
     this.cancelBatchScan?.();
     this.screeningToken?.cancel();
-    this.screeningToken = null;
+    this.cancelScreeningProbes();
     if (this.screeningPublishTimerId >= 0) {
       this.clearScreeningPublishTimer();
     }

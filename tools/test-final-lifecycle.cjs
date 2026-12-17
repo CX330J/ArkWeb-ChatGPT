@@ -80,7 +80,9 @@ const Coordinator = build('AppCoordinator', [
   method(coordinatorFile, 'initRuntimeBranch', 'private async '), method(coordinatorFile, 'dispose', ''),
   method(coordinatorFile, 'onPageHide', ''), method(coordinatorFile, 'enableKernelWithRecovery', 'private async '),
   method(coordinatorFile, 'runInit', 'private async '), method(coordinatorFile, 'startProxyEarlyIfReady', 'private async '),
-  method(coordinatorFile, 'refreshGateView')
+  method(coordinatorFile, 'refreshGateView'), method(coordinatorFile, 'cancelSmartScreening', ''),
+  method(coordinatorFile, 'cancelScreeningProbes', 'private '),
+  method(coordinatorFile, 'clearScreeningPublishTimer', 'private '), method(coordinatorFile, 'clearScreeningReport', 'private ')
 ], {
   BackgroundKeeper: keeper, ProxyRuntimeState: state,
   buildEnableOutcome: (ok, busy) => ({ ok, busy }), shouldRetryEnableAfterFailure: () => true,
@@ -94,7 +96,7 @@ function coordinatorFixture() {
   events.length = 0;
   const page = new Coordinator();
   Object.assign(page, {
-    disposed: false, context: {}, proxySnapshot: { state: state.RUNNING }, proxyUnsubscribe: null,
+    disposed: false, screeningProbeCancels: new Set(), context: {}, proxySnapshot: { state: state.RUNNING }, proxyUnsubscribe: null,
     lifecycleQueue: { dispose: noop }, listeners: [], ownMemoryLevelSink: null,
     downloadProgressListener: null, downloadStateListener: null, downloadNameListener: null,
     downloadCoordinator: null, clearUpdateCheckTimer: noop, cancelDirectPrewarm: noop,

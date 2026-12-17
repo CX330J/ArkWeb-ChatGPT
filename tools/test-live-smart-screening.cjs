@@ -21,8 +21,8 @@ const read = f => fs.readFileSync(path.join(root, f + '.ets'), 'utf8');
 const source = ts.createSourceFile('coordinator.ts', read('app/AppCoordinator'), ts.ScriptTarget.Latest, true);
 const helpers = ts.createSourceFile('helpers.ts', read('app/CoordinatorHelpers'), ts.ScriptTarget.Latest, true);
 const cls = source.statements.find(s => s.name?.text === 'AppCoordinator');
-const methods = ['clearScreeningPublishTimer', 'updateScreeningProgress', 'setScreeningError', 'startSmartScreening', 'clearScreeningReport', 'collectPreviouslyVettedNodes', 'buildChainedScreeningInputs',
-  'applyScreeningResult', 'cancelSmartScreening', 'updateFilterConfigDraft', 'updateFilterToggle', 'saveFilterConfig'];
+const methods = ['clearScreeningPublishTimer', 'updateScreeningProgress', 'setScreeningError', 'startSmartScreening', 'clearScreeningReport', 'cancelScreeningProbes', 'collectPreviouslyVettedNodes', 'buildChainedScreeningInputs',
+  'applyScreeningResult', 'cancelSmartScreening', 'onPageHide', 'updateFilterConfigDraft', 'updateFilterToggle', 'saveFilterConfig'];
 const body = methods.map(n => cls.members.find(s => s.name?.text === n).getText(source)).join('\n');
 const pure = ['copyProxyNode', 'mapPurityNamesToPlain'].map(n =>
   helpers.statements.find(s => s.name?.text === n).getText(helpers).replace('export ', '')).join('\n');
@@ -41,6 +41,7 @@ const pause = () => { let resolve; const promise = new Promise(r => { resolve = 
 function fixture(chained = true) {
   const c = new Coordinator();
   const m = new ProxyManagerImpl(log);
+  m.isAutoSelecting = () => false;
   const raw = ['Japan Tokyo', 'United States California'].map(node);
   const probes = [], writes = [], notices = [], messages = [];
   m.getLoadedNodes = () => raw;
@@ -59,7 +60,8 @@ function fixture(chained = true) {
   };
   m.selectNode = async (group, name) => { writes.push(name); return true; };
   Object.assign(c, { screeningPublishTimerId:-1, snapshot:{}, proxyManager: m, proxySnapshot: m.snapshot, disposed: false, filterSaving: false,
-    screeningActive: false, nodes: raw, filterDraft: defaultFilterConfig(), applyingScreeningResult: false,
+    screeningActive: false, screeningProbeCancels: new Set(), pageVisible: true, autoSelecting: false, batchTesting: false,
+    nodes: raw, filterDraft: defaultFilterConfig(), applyingScreeningResult: false,
     cloneFilterConfig: structuredClone, clampMinAliveThreshold: x => x ?? 10, cancelDirectPrewarm() {},
     scheduleDirectPrewarm() {}, publish() {}, refreshProxyData() {}, ensureProbeAdmission: async () => true,
     publishScreeningNotification(n) { notices.push(n); }, toast(s) { messages.push(s); }
@@ -67,6 +69,20 @@ function fixture(chained = true) {
   return { c, m, raw, probes, writes, notices, messages };
 }
 (async () => {
+  // Background scan entry points are pairwise exclusive, including a scan
+  // cancelled while its in-flight Promise batch is still settling.
+  for (const blocked of ['autoSelecting', 'batchTesting', 'screeningActive']) {
+    const f = fixture();
+    f.c[blocked] = true;
+    await f.c.startSmartScreening();
+    assert.equal(f.probes.length, 0, blocked + ' must block screening admission');
+  }
+  {
+    const f = fixture();
+    f.m.isAutoSelecting = () => true;
+    await f.c.startSmartScreening();
+    assert.equal(f.probes.length, 0, 'ProxyManager auto-select must block screening admission');
+  }
   for (const chained of [true, false]) {
     const f = fixture(chained);
     const { c, m, raw, probes, notices, writes } = f;
@@ -100,7 +116,14 @@ function fixture(chained = true) {
   for (const interrupt of ['network', 'subscription', 'manual', 'stop', 'dispose']) {
     const { m, c, notices } = fixture();
     const gate = pause();
-    m.probeDelay = async () => gate.promise;
+    let ownedPending = null;
+    let ownedCancels = 0;
+    m.probeDelay = async (name, url, timeoutMs, cache, pending) => {
+      ownedPending = pending;
+      const cancel = () => { ownedCancels++; gate.resolve(40); };
+      if (pending) { pending.add(cancel); }
+      return gate.promise.finally(() => { if (pending) { pending.delete(cancel); } });
+    };
     const run = c.startSmartScreening();
     await ticks();
     assert.equal(c.screeningActive, true);
@@ -114,6 +137,10 @@ function fixture(chained = true) {
     assert.deepEqual(notices, [], interrupt);
     assert.equal(m.measuredDelays.size, 0, interrupt);
     assert.equal(c.screeningTopNodes.length, 0, interrupt);
+    if (interrupt === 'stop') {
+      assert.equal(ownedCancels, 2, 'cancel invokes each screening-owned in-flight probe callback');
+      assert.equal(ownedPending.size, 0, 'probe ownership is released after settlement');
+    }
   }
   const empty = fixture(false);
   empty.c.nodes = [{ ...empty.raw[0], delayMs: 50, alive: true }];
@@ -129,10 +156,70 @@ function fixture(chained = true) {
   const pending = boot.c.startSmartScreening();
   assert.equal(boot.c.screeningActive, true);
   boot.c.cancelSmartScreening();
-  assert.equal(boot.c.screeningActive, false);
+  assert.equal(boot.c.screeningActive, true, 'cancel keeps ownership until admission settles');
   admission.resolve(true);
   await pending;
+  assert.equal(boot.c.screeningActive, false);
   assert.equal(boot.probes.length, 0);
+
+  const settling = fixture();
+  const inFlight = pause();
+  let cancelCalled = false;
+  settling.m.probeDelay = async (name, url, timeoutMs, cache, pending) => {
+    const cancel = () => { cancelCalled = true; };
+    pending.add(cancel);
+    return inFlight.promise.finally(() => { pending.delete(cancel); });
+  };
+  const firstScreen = settling.c.startSmartScreening();
+  await ticks();
+  const ownedSet = settling.c.screeningProbeCancels;
+  const ownedCount = ownedSet.size;
+  assert.ok(ownedCount > 0);
+  settling.c.cancelSmartScreening();
+  assert.equal(cancelCalled, true);
+  assert.equal(settling.c.screeningActive, true, 'cancel retains scan ownership until in-flight work settles');
+  assert.equal(ownedSet.size, ownedCount, 'cancel retains probe ownership until Promise finally');
+  await settling.c.startSmartScreening();
+  assert.equal(ownedSet, settling.c.screeningProbeCancels, 'a second scan cannot replace in-flight ownership');
+  assert.equal(settling.probes.length, 0);
+  assert.equal(timers.size, 0, 'cancelled screening does not schedule direct prewarm');
+  inFlight.resolve(120);
+  await firstScreen;
+  assert.equal(settling.c.screeningActive, false);
+  assert.equal(ownedSet.size, 0);
+  assert.equal(timers.size, 0, 'settling cancelled screening does not schedule direct prewarm');
+
+  const hidden = fixture();
+  hidden.c.pageVisible = false;
+  await hidden.c.startSmartScreening();
+  assert.equal(hidden.probes.length, 0, 'hidden page cannot start screening probes');
+
+  const pageHide = fixture();
+  const hiddenBatch = pause();
+  let pageHideCancel = false;
+  pageHide.m.probeDelay = async (name, url, timeoutMs, cache, pending) => {
+    const cancel = () => { pageHideCancel = true; };
+    pending.add(cancel);
+    return hiddenBatch.promise.finally(() => { pending.delete(cancel); });
+  };
+  Object.assign(pageHide.c, { context: null, clearUpdateCheckTimer() {}, clearBfCacheRelax() {}, clearIdlePrefetch() {},
+    cancelDirectPrewarm() {}, stopTrafficRefresh() {} });
+  pageHide.m.setAppForeground = () => {};
+  const hiddenScreen = pageHide.c.startSmartScreening();
+  await ticks();
+  pageHide.c.onPageHide();
+  assert.equal(pageHide.c.pageVisible, false);
+  assert.equal(pageHideCancel, true, 'onPageHide cancels in-flight screening-owned probes');
+  assert.equal(pageHide.c.screeningActive, true, 'hidden page retains scan ownership until Promise settlement');
+  hiddenBatch.resolve(140);
+  await hiddenScreen;
+  assert.equal(pageHide.c.screeningReport, null, 'hidden page cannot commit a screening report');
+  assert.equal(timers.size, 0, 'hidden page cannot schedule direct prewarm on settlement');
+
+  const coordinatorSource = read('app/AppCoordinator');
+  assert.match(coordinatorSource, /async runSmartAutoSelect\(\): Promise<void> \{\s*if \(this\.disposed \|\| this\.pageVisible === false \|\| this\.screeningActive \|\| this\.batchTesting/);
+  assert.match(coordinatorSource, /async batchPingVisibleNodes\(\): Promise<void> \{[\s\S]*?if \(this\.autoSelecting \|\| this\.screeningActive/);
+  assert.match(coordinatorSource, /async startSmartScreening\(overrideConfig\?: NodeFilterConfig\): Promise<void> \{\s*if \(this\.disposed \|\| this\.pageVisible === false \|\| this\.screeningActive \|\| this\.autoSelecting \|\| this\.batchTesting/);
   const live = fixture();
   live.m.snapshot.mode = ProxyMode.CHAINED;
   live.m.snapshot.state = ProxyRuntimeState.RUNNING;
@@ -146,5 +233,6 @@ function fixture(chained = true) {
   await far.c.startSmartScreening();
   assert.match(far.c.screeningTopNodes[0].name, /Japan/);
   assert.equal(timers.size, 0);
-  console.log('PASS scoped screening, effective standby routing, preferences, no-match retention and cancellation');
+  assert.match(coordinatorSource, /const owns = \(\): boolean => !this\.disposed && this\.pageVisible !== false/);
+  console.log('PASS scan mutual exclusion, scoped probes, in-flight cancellation convergence, hidden guard, effective standby routing and screening results');
 })().catch(error => { console.error(error); process.exitCode = 1; });
