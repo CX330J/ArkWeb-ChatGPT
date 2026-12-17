@@ -51,6 +51,10 @@ export const EDGE_PILL_Y_RATIO: string = 'chatgpt.ui.edge_pill.y_ratio';
 /** Whether the system/app is in dark mode. */
 export const IS_DARK_MODE: string = 'chatgpt.core.isDarkMode';
 
+/** Effective main-document appearance beneath the transparent status bar. */
+export const WEB_DARK_MODE: string = 'chatgpt.web.isDark';
+export const WEB_THEME_EVENT: string = 'chatgpt.web.themeChanged';
+
 /** Validated ChatGPT deep-link URL pending navigation (empty = none). */
 export const DEEP_LINK_URL: string = 'chatgpt.core.deepLinkUrl';
 

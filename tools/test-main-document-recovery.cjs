@@ -84,7 +84,7 @@ function fixture(target = chat, verb = 'GET') {
     schedulePostPaintPrewarm: noop, prefetchNextPage: noop, resumeWebNetworkIfSuspended: noop,
     publishWebNetwork: noop, clearPostGatePrewarmTimer: noop, invalidateBlankless: noop, warmConnections: noop,
     clearWarmConnectionsTimer: noop, setWebActive: noop, reloadDeferredRenderExit: noop, hideMenu: noop,
-    filePickerActiveCount: 0, jsBridge: {}, coordinatorUnsub: null, coordinator: { onPageShow: noop, onPageHide: noop },
+    filePickerActiveCount: 0, jsBridge: { onNavigation: noop }, coordinatorUnsub: null, coordinator: { onPageShow: noop, onPageHide: noop },
     showToast(message) { toasts.push(message); }, refreshWebLoadState(loading, error) { states.push([loading, error]); },
     controller: { getUrl: () => live, stop: noop, refresh() { throw Error('unexpected Web refresh'); },
       loadUrl(url) { assert.ok(open && h.ui.proxyGateReady && h.pageVisible && !h.pageDisposed); loads.push(url); live = url; } }

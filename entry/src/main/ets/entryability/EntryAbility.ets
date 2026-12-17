@@ -7,7 +7,7 @@ import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 // ProfileRepository and the proxy runtime overlap window chrome setup.
 // onDestroy() disposes it (which also shuts the mihomo kernel + keeper down).
 import { AppCoordinator } from '../app/AppCoordinator';
-import { STAGE_STARTED_AT_MS } from '../core/constants/StorageKeys';
+import { STAGE_STARTED_AT_MS, WEB_DARK_MODE, WEB_THEME_EVENT } from '../core/constants/StorageKeys';
 import { APP_FOREGROUND_KEY } from '../core/notifications/NotificationModels';
 // 内存压力：策略是纯函数模块（无 Kit 调用），桥接层只在 onMemoryLevel 里用。
 // 这两条是"coordinator 尚不存在"时的兜底路径（例如 preload 同步失败）。
@@ -25,6 +25,15 @@ const FALLBACK_STATUS_BAR_PX: number = 126;
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
+  private contentReady: boolean = false;
+  private webTheme: string = 'system';
+  private readonly onWebTheme = (mode: string): void => {
+    if (this.mainWindow === null || this.webTheme === mode) {
+      return;
+    }
+    this.webTheme = mode;
+    this.syncWindowTheme(false);
+  };
   // 内存压力策略：3s 去抖 + 30s 前台 RAM flush 冷却（见 MemoryPressurePolicy）。
   // 只做决策，不直接操作控制器；实际下发经 WebMemoryTrimSink 转到当前页面。
   private readonly memoryPolicy: MemoryPressurePolicy = new MemoryPressurePolicy();
@@ -50,6 +59,7 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onCreate');
 
     // Web 引擎预热与 BFCache 已前移到 MyAbilityStage.onCreate（更早，且不占 UIAbility 关键路径）
+    this.context.eventHub.on(WEB_THEME_EVENT, this.onWebTheme);
     AppStorage.setOrCreate('abilityWant', want);
     // 首次收到键盘高度前，EdgeControlPill 按键盘收起处理。
     this.publishedImeHeightPx = 0;
@@ -103,7 +113,10 @@ export default class EntryAbility extends UIAbility {
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onDestroy');
     // onWindowStageDestroy 不一定先于 onDestroy 到达，这里兜底注销，确保监听器不随 UIAbility 回收残留
+    this.context.eventHub.off(WEB_THEME_EVENT, this.onWebTheme);
     this.detachWindowListeners();
+    this.mainWindow = null;
+    this.contentReady = false;
     // 真正的 Ability 退出：销毁进程共享 coordinator（代理管理器监听、流量定时器、
     // emitter 处理器、后台保活任务），并清空单例，使重建的 Ability 重新预载。
     // Index.aboutToDisappear() 只解绑本页的 UI 监听，不会销毁共享引导。
@@ -129,11 +142,14 @@ export default class EntryAbility extends UIAbility {
     }
 
     if (windowClass !== null) {
+      this.contentReady = false;
+      this.webTheme = 'system';
       this.mainWindow = windowClass;
       // 纯读取、不产生同步 IPC 的部分（尺寸 / 深浅色 / 安全区）在 loadContent 之前完成；
       // 写系统栏样式等会同步 IPC 的部分延后到 loadContent 回调里，避免拉长首帧关键路径。
       this.publishWindowSize(windowClass);
       this.publishDarkMode();
+      this.syncWindowTheme(false);
       this.publishAvoidAreaInsets(windowClass);
       this.subscribeWindowListeners(windowClass);
       this.applyImmersiveLayout(windowClass);
@@ -149,9 +165,10 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       hilog.info(DOMAIN, TAG, 'Succeeded in loading the content.');
-      if (windowClass === null) {
+      if (windowClass === null || windowClass !== this.mainWindow) {
         return;
       }
+      this.contentReady = true;
       // 页面已加载：系统栏样式这类较重的同步 IPC 放在这里，不占首帧关键路径
       this.applyChromeAfterContent(windowClass);
     });
@@ -159,22 +176,31 @@ export default class EntryAbility extends UIAbility {
 
   onConfigurationUpdate(newConfig: Configuration): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onConfigurationUpdate');
-    let isDark: boolean = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
-    let previousIsDark: boolean | undefined = AppStorage.get<boolean>('sys.isDark');
-    // 先写状态：窗口即便还没创建，页面重建时也能读到正确主题（不丢状态）
-    if (previousIsDark !== isDark) {
+    const mode = newConfig.colorMode;
+    if (mode !== ConfigurationConstant.ColorMode.COLOR_MODE_DARK &&
+      mode !== ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT) {
+      return;
+    }
+    const isDark: boolean = mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    if (AppStorage.get<boolean>('sys.isDark') !== isDark) {
       AppStorage.setOrCreate('sys.isDark', isDark);
+      // 系统可能重置图标。网页手选时也要重新应用当前有效主题。
+      this.syncWindowTheme(true);
     }
-    // 只有深浅色真的变化时才做窗口侧同步 IPC
-    if (previousIsDark === isDark) {
-      return;
+  }
+
+  private syncWindowTheme(force: boolean): void {
+    const dark: boolean = this.webTheme === 'dark' ||
+      (this.webTheme === 'system' && AppStorage.get<boolean>('sys.isDark') === true);
+    const changed: boolean = AppStorage.get<boolean>(WEB_DARK_MODE) !== dark;
+    if (changed) {
+      AppStorage.setOrCreate(WEB_DARK_MODE, dark);
     }
-    let win: window.Window | null = this.mainWindow;
-    if (win === null) {
-      return;
+    const win: window.Window | null = this.mainWindow;
+    if (win !== null && this.contentReady && (changed || force)) {
+      this.applyWindowBackground(win, dark);
+      this.applySystemBarStyle(win, dark);
     }
-    this.applyWindowBackground(win, isDark);
-    this.applySystemBarStyle(win, isDark);
   }
 
   onWindowStageDestroy(): void {
@@ -182,6 +208,7 @@ export default class EntryAbility extends UIAbility {
     // 注销全部窗口监听，避免重复进入时监听器累积
     this.detachWindowListeners();
     this.mainWindow = null;
+    this.contentReady = false;
   }
 
   onForeground(): void {
@@ -189,6 +216,10 @@ export default class EntryAbility extends UIAbility {
     // 长时任务的申请/释放由 AppCoordinator 统一管理（onPageShow/onPageHide +
     // disposeShared），Ability 层不再直接持有 BackgroundKeeper：
     // 页面若在后台被销毁/重建，coordinator 的 onPageShow 仍会无条件释放。
+    if (this.contentReady && AppStorage.get<boolean>(APP_FOREGROUND_KEY) === false) {
+      this.publishDarkMode();
+      this.syncWindowTheme(true);
+    }
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, true);
   }
 
@@ -551,9 +582,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   private applyChromeAfterContent(windowClass: window.Window): void {
-    let isDark: boolean = this.resolveIsDarkMode();
-    this.applyWindowBackground(windowClass, isDark);
-    this.applySystemBarStyle(windowClass, isDark);
+    this.syncWindowTheme(true);
 
     // 保持根布局尺寸和顶部位置，避免 ArkUI 随键盘缩放 Web Surface。
     // 网页由 ArkWeb 避让，bindSheet 沿用各自的键盘策略。
@@ -564,7 +593,7 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
-  // 窗口背景按系统深浅色设置，防止启动白闪
+  // 窗口背景与状态栏下方的 Web 容器保持一致。
   private applyWindowBackground(windowClass: window.Window, isDark: boolean): void {
     try {
       windowClass.setWindowBackgroundColor(isDark ? '#000000' : '#FFFFFF');

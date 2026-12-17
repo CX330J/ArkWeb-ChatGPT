@@ -7,7 +7,7 @@ import { ProxyMode, ScreeningPhase, ProxyRuntimeState as CapsuleProxyState } fro
 import { CAPSULE_SETTINGS_OPEN_KEY } from '../ui/hub/CapsuleBackupPanel';
 import { webview } from '@kit.ArkWeb';
 import { BusinessError, pasteboard, deviceInfo, emitter } from '@kit.BasicServicesKit';
-import { window } from '@kit.ArkUI';
+import { WEB_DARK_MODE, WEB_THEME_EVENT } from '../core/constants/StorageKeys';
 import { common, Want } from '@kit.AbilityKit';
 import { resourceManager } from '@kit.LocalizationKit';
 import { DownloadConfirmDialog } from '../component/DownloadConfirmDialog'
@@ -128,30 +128,44 @@ const BENCH_PAGE_URL: string = 'resource://rawfile/chatgpt_fluency_bench.html';
 // benchMode 下只会加载本地 rawfile 页面，这条规则不会命中任何线上站点。
 const BENCH_SCRIPT_RULES: Array<string> = ['resource://'];
 
-// 主题上报脚本：documentStart 时上报初始深浅色，并监听系统深浅色变化。
-// 三个要点：
-// 1) documentStart 早于 javaScriptProxy 的注入，首次调用 window.ohosBridge 大概率还不存在 -> 失败，
-//    所以首次上报必须"失败即重试"：最多 3 次、间隔 200ms，成功立刻停。重试是有限次 setTimeout，
-//    不产生常驻定时器；也只在首帧后最多 600ms 内活动，不影响滚动/长会话帧率。
-// 2) 拿到桥后立刻补报一次，这是"深色模式下首帧白闪 / 状态栏颜色不对"的兜底来源：
-//    宿主侧 aboutToAppear 若还没拿到 sys.isDark，这里会把网页侧真实深浅色回灌给原生窗口。
-// 3) 幂等守卫（同 VIEWPORT_FIX_JS / SCROLL_PERF_JS 的做法）：正常一次导航只会注入一次，
-//    但如果宿主将来在"同一文档"上重复下发（例如复用 Web 组件重新 attach），
-//    matchMedia 监听器会越挂越多，每次深浅色变化就多发 N 次跨线程上报。
-//    加一个标记位让重复注入直接返回，代价是一次属性判断。
-const THEME_JS: string = '(function(){try{'
-  + 'if(window.__ohosTh){return;}window.__ohosTh=1;'
-  + 'var mq=null;try{mq=window.matchMedia(\'(prefers-color-scheme: dark)\');}catch(e0){};'
-  + 'var tries=0,reported=false;'
-  // 上报一次；返回 true 表示桥可用、已上报成功（此后不再重试）
-  + 'function push(){try{var b=window.ohosBridge;if(!b||!b.onWebTheme){return false;}b.onWebTheme(mq&&mq.matches===true);return true;}catch(e){return false;}};'
-  // 兼容 SPA 重建：onWebTheme 一旦成功，之后每次变化都走 push，不再消耗重试次数
-  + 'function attempt(){tries++;try{if(push()){reported=true;}}catch(e){}'
-  + 'if(!reported&&tries<3){setTimeout(attempt,200);}};'
-  + 'if(!push()){setTimeout(attempt,200);}else{reported=true;}'
-  + 'if(mq){try{if(mq.addEventListener){mq.addEventListener(\'change\',function(){push();});}'
-  + 'else if(mq.addListener){mq.addListener(function(){push();});}}catch(e1){}}'
-  + '}catch(e2){}})();';
+// 仅上报主文档的显式主题。未指定主题时由 Ability 跟随系统，避免把一次媒体查询结果锁成手选颜色。
+// 只观察根元素，聊天区的流式更新不经过桥。桥晚于 documentStart 注入时最多补试三次。
+const THEME_JS: string = `(function(){
+  if (window.top !== window || window.__ohosTh) return;
+  window.__ohosTh = 1;
+  var last = '', timer = 0, tries = 0;
+  function report() {
+    var root = document.documentElement;
+    var mode = root && root.getAttribute('data-theme');
+    if (mode !== 'dark' && mode !== 'light') mode = 'system';
+    if (mode === last) return;
+    try {
+      if (window.ohosBridge && window.ohosBridge.onWebTheme(mode)) {
+        last = mode;
+        tries = 0;
+        if (timer) clearTimeout(timer);
+        timer = 0;
+        return;
+      }
+    } catch (_) {}
+    if (!timer && tries < 3) {
+      tries++;
+      timer = setTimeout(function(){ timer = 0; report(); }, 200);
+    }
+  }
+  function start() {
+    var root = document.documentElement;
+    if (root && typeof MutationObserver === 'function') {
+      new MutationObserver(report).observe(root, {attributes:true, attributeFilter:['data-theme']});
+    }
+    report();
+  }
+  if (document.documentElement) start();
+  else document.addEventListener('DOMContentLoaded', start, {once:true});
+  window.addEventListener('pageshow', function(e) {
+    if (e.persisted || !last) { last = ''; tries = 0; report(); }
+  });
+})();`;
 
 // 视口补丁：保证 viewport-fit=cover（沉浸式：网页内容可延伸到系统栏下，状态栏避让由宿主控制）
 // 关键点：**不改动网页已有的 viewport content**。移动端浏览器（含 ArkWeb）对 viewport 的 HTML 属性改
@@ -410,10 +424,9 @@ function resolveColdStartDark(): boolean {
 
 // 原生桥接对象：供网页 JS 调用（window.ohosBridge.xxx）
 class OhosBridge {
-  private appContext: common.UIAbilityContext | undefined = undefined;
+  private appContext: common.UIAbilityContext;
   private webController: webview.WebviewController;
-  private lastIsDark: boolean = false;
-  private applied: boolean = false;
+  active: boolean = false;
   /**
    * 下拉刷新的回调，由页面在构造后注入。
    *
@@ -423,11 +436,6 @@ class OhosBridge {
    */
   onPullRefreshRequest: () => void = () => {};
   onWebOverlayChanged: (open: boolean) => void = (_open: boolean): void => {};
-  // 主窗口实例缓存：页面生命周期内窗口对象不会变，拿到一次就够。
-  // 原实现每次深浅色切换都重新 window.getLastWindow(ctx)，而窗口属性重设本身还要 2 次 IPC，
-  // 等于每次切换多付一次"查找窗口"的异步往返。缓存后只在首次真正去取。
-  private cachedWindow: window.Window | null = null;
-
   constructor(context: common.UIAbilityContext, controller: webview.WebviewController) {
     this.appContext = context;
     this.webController = controller;
@@ -442,37 +450,22 @@ class OhosBridge {
     }
   }
 
-  // 网页主题上报：同步系统栏前景色与窗口背景色。
-  // 同一深浅色重复上报会被吞掉——窗口属性重设是主线程上的重操作，网页多次上报会造成无谓抖动。
-  onWebTheme(isDark: boolean): void {
+  // 窗口与底色由同一个 Ability 更新，桥不缓存窗口或上一次写入的颜色。
+  onWebTheme(mode: string): boolean {
     if (!this.isTrustedPage()) {
-      return;
+      return false;
     }
-    if (this.applied && this.lastIsDark === isDark) {
-      return;
+    if (!this.active || (mode !== 'dark' && mode !== 'light' && mode !== 'system')) {
+      return false;
     }
-    this.applied = true;
-    this.lastIsDark = isDark;
-    AppStorage.setOrCreate('web.isDark', isDark);
-    const ctx = this.appContext;
-    if (!ctx) {
-      return;
-    }
-    // 已缓存窗口就直接同步设置，省掉一次 getLastWindow 的异步往返
-    const cached: window.Window | null = this.cachedWindow;
-    if (cached !== null) {
-      this.applyThemeToWindow(cached, isDark);
-      return;
-    }
-    try {
-      window.getLastWindow(ctx).then((win) => {
-        this.cachedWindow = win;
-        this.applyThemeToWindow(win, isDark);
-      }).catch((err: BusinessError) => {
-        console.error('获取窗口失败: ' + err.code + ', ' + err.message);
-      });
-    } catch (error) {
-      console.error('onWebTheme异常:', JSON.stringify(error));
+    this.appContext.eventHub.emit(WEB_THEME_EVENT, mode);
+    return true;
+  }
+
+  // 可信新文档在 documentStart 自行上报，保留过渡底色，避免同站刷新闪白。
+  onNavigation(url: string): void {
+    if (this.active && !isTrustedChatGptOrigin(url)) {
+      this.appContext.eventHub.emit(WEB_THEME_EVENT, 'system');
     }
   }
 
@@ -500,24 +493,6 @@ class OhosBridge {
     this.onWebOverlayChanged(open);
   }
 
-  // 真正下发窗口配色。单独抽出来，便于缓存命中与未命中两条路径复用同一段逻辑。
-  private applyThemeToWindow(win: window.Window, isDark: boolean): void {
-    try {
-      const barProps: window.SystemBarProperties = { statusBarContentColor: isDark ? '#FFFFFF' : '#000000' };
-      win.setWindowSystemBarProperties(barProps).catch((err: BusinessError) => {
-        if (this.cachedWindow === win && this.lastIsDark === isDark) {
-          this.cachedWindow = null;
-          this.applied = false;
-        }
-        console.error('系统栏颜色设置失败: ' + err.code + ', ' + err.message);
-      });
-      win.setWindowBackgroundColor(isDark ? '#000000' : '#FFFFFF');
-    } catch (e) {
-      // 窗口可能已被销毁（页面退出途中）：清掉缓存，下次重新获取
-      this.cachedWindow = null;
-      console.error('同步窗口颜色异常:', JSON.stringify(e));
-    }
-  }
 }
 
 // 图片/视频扩展名集合（ChatGPT 的 accept 用的是扩展名而非 MIME 类型）
@@ -734,6 +709,9 @@ struct WebComponent {
   /** 系统深浅色变化：同步代理 UI 调色板（与 ArkWeb-Muse 参考实现一致）。 */
   private onSysDarkChanged(): void {
     setProxyUiDark(this.sysIsDark);
+  }
+
+  private onWebDarkChanged(): void {
     // Blankless 边界：key 里带主题位，但旧主题像素仍需全局清空；coordinator
     // 同时 bump 该账号的 epoch，确保任何迟到的 commit 都失效。
     this.coordinator.noteBlanklessThemeChanged();
@@ -1170,7 +1148,7 @@ struct WebComponent {
         profileId: profile.id,
         sessionEpoch: this.ui.blanklessSessionEpoch,
         targetUrl: target,
-        isDark: this.sysIsDark,
+        isDark: this.webIsDark,
         visualRevision: profile.fingerprint.fingerprintHash
       };
       prepared = this.blanklessSession.prepareBeforeLoad(input,
@@ -1507,7 +1485,7 @@ struct WebComponent {
     controller: this.controller,
     permission: buildChatGptBridgePermission()
   };
-  private webBg: string = '#FFFFFF';
+  @StorageProp(WEB_DARK_MODE) @Watch('onWebDarkChanged') private webIsDark: boolean = resolveColdStartDark();
 
   // 性能埋点：hilog 自带毫秒时间戳，PERF 序列即可还原冷启动时间线
   private perfMark(stage: string, detail?: string): void {
@@ -2283,6 +2261,7 @@ struct WebComponent {
     setProxyUiDark(this.sysIsDark);
     // 网页长距离下拉 -> 刷新当前页。桥对象在构建期就存在，这里只注入回调，
     // 不在回调里捕获 this 之外的东西，避免页面销毁后仍被引用。
+    this.jsBridge.active = true;
     this.jsBridge.onPullRefreshRequest = () => { this.onPullRefresh(); };
     this.jsBridge.onWebOverlayChanged = (open: boolean): void => {
       if (!this.pageDisposed && this.webAttached) {
@@ -2313,11 +2292,7 @@ struct WebComponent {
       });
     }
     this.perfMark('aboutToAppear');
-    // Web 底色与窗口背景色对齐：不透明底色可省去一层混合，视觉与原先的 Transparent 一致。
-    // 兜底：EntryAbility 若因异常没写 'sys.isDark'，深色模式下会先画一帧白底（启动白闪）。
-    const isDark: boolean = resolveColdStartDark();
-    this.webBg = isDark ? '#000000' : '#FFFFFF';
-    this.perfMark('webBg', this.webBg);
+    this.perfMark('webBg', this.webIsDark ? '#000000' : '#FFFFFF');
     EmitterUtil.on<number>('affffa', this.onDownloadEvent);
     // 冷启动深链：记录目标 URL，实际加载在 onControllerAttached 里设完 UA 后发起
     if (this.coldStartUrl && this.coldStartUrl.length > 0) {
@@ -2611,6 +2586,7 @@ struct WebComponent {
     this.failedTarget = '';
     this.pendingScriptNavigation = null;
     this.webOverlayOpen = false;
+    this.jsBridge.active = false;
     this.jsBridge.onWebOverlayChanged = (_open: boolean): void => {};
     // 冷启动加速：销毁后绝不能再打开预连接 socket；迟到的 Blankless commit
     // 也必须在 generation 上失效（不需要清全局缓存——销毁不是隐私边界）。
@@ -2865,6 +2841,7 @@ struct WebComponent {
               this.webOverlayOpen = false;
               // about:blank（账号切换时由 coordinator 下发）不是会话文档：直接忽略。
               if (event.url === 'about:blank') {
+                this.jsBridge.onNavigation(event.url);
                 return;
               }
               // 纯埋点放在门禁判断之前，保留切换期间的导航时间线。
@@ -2883,6 +2860,7 @@ struct WebComponent {
                 this.noteHandoffNavigation(event.url);
               }
               if (!this.benchMode && !this.handoffNav.begin(event.url, WebEgressGate.generation())) { return; }
+              this.jsBridge.onNavigation(event.url);
               if (isHttpOrHttpsUrl(event.url)) { this.currentUrl = event.url; }
               this.refreshWebLoadState(true, false);
             })
@@ -2956,7 +2934,7 @@ struct WebComponent {
                 this.coordinator.handlePermissionRequest(event);
               }
             })
-            .backgroundColor(this.webBg)
+            .backgroundColor(this.webIsDark ? '#000000' : '#FFFFFF')
             .darkMode(WebDarkMode.Auto)
             // ==================== 渲染/滚动平滑（按本工程 SDK 核对） ====================
             // 工程 targetSdkVersion / compatibleSdkVersion 均为 26.0.0
@@ -2973,7 +2951,7 @@ struct WebComponent {
             // 根布局使用 KeyboardAvoidMode.NONE，仅由 ArkWeb 调整布局视口和可视视口。
             .keyboardAvoidMode(WebKeyboardAvoidMode.RESIZE_CONTENT)
             // ---- API 26：输入法皮肤跟随深浅色，切换主题不再闪出反色键盘 ----
-            .keyboardAppearance(this.sysIsDark
+            .keyboardAppearance(this.webIsDark
               ? WebKeyboardAppearanceMode.DARK_IMMERSIVE
               : WebKeyboardAppearanceMode.LIGHT_IMMERSIVE)
             // ---- API 26：媒体（HLS）走 ArkWeb 网络栈，代理覆盖同样生效 ----
@@ -3342,7 +3320,7 @@ struct WebComponent {
       .padding({ top: this.statusBarTopVp() })
       .width('100%')
       .height('100%')
-      .backgroundColor(this.webBg)
+      .backgroundColor(this.webIsDark ? '#000000' : '#FFFFFF')
       // 上下文菜单挂在外层容器上（不再挂在 Web 上）。
       // 位置用 @State 承载（menuOffsetX/Y），只有它变化时才重建这里，Web 子树完全不受影响。
       .bindPopup(this.showMenu,
