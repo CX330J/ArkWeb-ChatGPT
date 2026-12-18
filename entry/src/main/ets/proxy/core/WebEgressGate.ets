@@ -18,6 +18,7 @@ export class WebEgressGate {
   private static epoch: number = 0;
   private static routeKey: string = '';
   private static pausedKey: string = '';
+  private static pausedProxyPort: number = -1;
 
   static generation(): number {
     return WebEgressGate.epoch;
@@ -116,6 +117,7 @@ export class WebEgressGate {
     }
     WebEgressGate.routeKey = '';
     WebEgressGate.pausedKey = '';
+    WebEgressGate.pausedProxyPort = -1;
     WebEgressGate.cutDirect = false;
     WebEgressGate.waiting = false;
     mihomoNative.webEgressBlock();
@@ -131,6 +133,8 @@ export class WebEgressGate {
     WebEgressGate.epoch++;
     WebEgressGate.pausedKey = WebEgressGate.routeKey;
     WebEgressGate.cutDirect = WebEgressGate.lastOpenedPort === 0;
+    WebEgressGate.pausedProxyPort = WebEgressGate.lastOpenedPort > 0
+      ? WebEgressGate.lastOpenedPort : -1;
     WebEgressGate.waiting = WebEgressGate.ingressApplied;
     WebEgressGate.lastOpenedPort = -1;
     if (WebEgressGate.port > 0) {
@@ -156,15 +160,21 @@ export class WebEgressGate {
       WebEgressGate.block();
       return false;
     }
+    if (proxyRequired && key.length === 0) {
+      WebEgressGate.block();
+      return false;
+    }
     // A DIRECT cut already shut down every old socket. Only new, unsent
     // requests are waiting. A paused proxy, in contrast, can retain live
     // tunnels and may resume them only for the identical verified route.
     const canResume: boolean = proxyRequired && key.length > 0 &&
-      (WebEgressGate.cutDirect || key === WebEgressGate.pausedKey);
+      (WebEgressGate.cutDirect ||
+        (port === WebEgressGate.pausedProxyPort && key === WebEgressGate.pausedKey));
     if (WebEgressGate.waiting && !canResume) {
       mihomoNative.webEgressBlock();
     }
     WebEgressGate.pausedKey = '';
+    WebEgressGate.pausedProxyPort = -1;
     WebEgressGate.cutDirect = false;
     WebEgressGate.routeKey = proxyRequired ? key : '';
     const opened: boolean = mihomoNative.webEgressRoute(port, directNetworkId);

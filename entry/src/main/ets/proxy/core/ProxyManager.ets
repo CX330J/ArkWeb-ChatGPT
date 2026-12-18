@@ -2639,9 +2639,11 @@ export class ProxyManagerImpl implements IProxyManager {
   protectedRouteKey(): string {
     if (this.state !== ProxyRuntimeState.RUNNING || !this.snapshot.verifiedExitReady ||
       this.snapshot.activeNode.length === 0) { return ''; }
-    // Only a proven route change should invalidate a paused stream on reload.
+    // The ingress identity is stable across leaf changes; a verified selector
+    // update changes only where new upstream connections are routed.
     return JSON.stringify([this.mode.toString(), this.snapshot.mixedPort.toString(),
-      this.approvedNetworkKey, this.snapshot.activeGroup, this.snapshot.activeNode]);
+      this.networkHandoffEpoch.toString(), this.approvedNetworkKey, this.snapshot.activeGroup,
+      'proxy-required', 'verified']);
   }
 
   getSnapshot(): ProxySnapshot {
@@ -8584,18 +8586,15 @@ export class ProxyManagerImpl implements IProxyManager {
     return true;
   }
 
-  /**
-   * Close ONLY the connections whose chain includes the dead proxy. Falls back
-   * to a full `/connections` flush when the connection list cannot be read.
-   */
+  /** Close only connections proven to traverse the dead proxy. */
   private async closeConnectionsForDeadProxy(deadName: string): Promise<void> {
     if (deadName.length === 0) {
-      await this.control('/connections', http.RequestMethod.DELETE);
+      this.logWarn('dead-route cleanup skipped: missing proxy identity');
       return;
     }
     const result: ControlResult = await this.control('/connections', http.RequestMethod.GET);
     if (!result.ok || result.body.length === 0) {
-      await this.control('/connections', http.RequestMethod.DELETE);
+      this.logWarn('dead-route cleanup skipped: connection inventory unavailable');
       return;
     }
     const ids: Array<string> = ProxyManagerImpl.deadProxyConnectionIds(result.body, deadName);
@@ -8635,7 +8634,7 @@ export class ProxyManagerImpl implements IProxyManager {
         }
       }
     } catch (err) {
-      // Non-JSON body: caller falls back to a full flush.
+      // A malformed inventory is not evidence that every connection is dead.
     }
     return ids;
   }

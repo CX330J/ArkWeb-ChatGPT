@@ -969,6 +969,30 @@ int main()
     Require(muse::OpenWebEgressGate(proxy->port, 0) && Read(waiting) == "hold-through-repeated-pause" &&
         proxy->accepted == oldProxyCount + 1,
         "idempotent second pause resumes the original tunnel without redial");
+    int sse = Tunnel(gate, authority);
+    int websocket = Tunnel(gate, authority);
+    const std::string initialEvent = "data: before-switch\n\n";
+    const std::string initialFrame("\x81\x05hello", 7);
+    Require(sse >= 0 && websocket >= 0 && Send(sse, initialEvent) && Read(sse) == initialEvent &&
+        Send(websocket, initialFrame) && Read(websocket) == initialFrame,
+        "establish live SSE and WebSocket-like proxy streams");
+    const int proxyAcceptsBeforeLeafSwitch = proxy->accepted;
+    muse::BlockWebEgressGate(true);
+    const std::string queuedEvent = "data: after-switch\n\n";
+    const std::string queuedFrame("\x81\x05world", 7);
+    Require(Send(sse, queuedEvent) && Send(websocket, queuedFrame),
+        "queue existing SSE and WebSocket traffic during selector proof");
+    Require(muse::OpenWebEgressGate(proxy->port, 0), "commit verified leaf on the stable proxy ingress");
+    char eventBytes[sizeof("data: after-switch\n\n") - 1];
+    char frameBytes[7];
+    Require(ReceiveExact(sse, eventBytes, sizeof(eventBytes)) &&
+        std::string(eventBytes, sizeof(eventBytes)) == queuedEvent &&
+        ReceiveExact(websocket, frameBytes, sizeof(frameBytes)) &&
+        std::string(frameBytes, sizeof(frameBytes)) == queuedFrame &&
+        proxy->accepted == proxyAcceptsBeforeLeafSwitch,
+        "leaf switch preserves SSE and WebSocket streams without redial");
+    close(sse);
+    close(websocket);
     muse::BlockWebEgressGate(true);
     Require(muse::OpenWebEgressGate(0, 1) && Read(waiting).empty(), "a direct route cannot inherit a proxy stream");
     close(waiting);
