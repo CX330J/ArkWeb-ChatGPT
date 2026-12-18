@@ -1231,6 +1231,6 @@ static napi_module g_mihomoModule = {
     .reserved = {0},
 };
 
-extern "C" __attribute__((constructor)) void RegisterMihomoModule(void) {
+extern "C" __attribute__((constructor)) __attribute__((visibility("default"))) void RegisterMihomoModule(void) {
     napi_module_register(&g_mihomoModule);
 }

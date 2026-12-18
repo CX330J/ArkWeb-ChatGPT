@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.5.0)
+cmake_minimum_required(VERSION 3.13)
 project(arkweb_chatgpt)
 
 set(NATIVERENDER_ROOT_PATH ${CMAKE_CURRENT_SOURCE_DIR})
@@ -9,6 +9,8 @@ include_directories(${NATIVERENDER_ROOT_PATH}
 # ArkTS imports this bridge as libmihomo.so.
 add_library(mihomo SHARED napi_init.cpp web_egress_gate.cpp)
 target_compile_definitions(mihomo PRIVATE MUSE_OHOS_NETWORK_BINDING=1)
+target_compile_options(mihomo PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden)
+target_link_options(mihomo PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL)
 
 # Link against the OHOS runtime libraries.
 target_link_libraries(mihomo PUBLIC
