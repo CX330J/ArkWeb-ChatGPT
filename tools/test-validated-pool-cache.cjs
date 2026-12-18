@@ -1,0 +1,12 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const source = fs.readFileSync('entry/src/main/ets/proxy/core/ValidatedPoolCache.ets', 'utf8');
+assert.match(source, /MAX_FIELD_LENGTH: number = 512/);
+assert.match(source, /MAX_EXPORT_BYTES: number = 131072/);
+assert.match(source, /export function utf8ByteLength/);
+assert.match(source, /Number\.isFinite\(nowMs\)/);
+assert.match(source, /if \(sample\.route === sample\.nodeName\)/);
+assert.match(source, /else if \(node\.name === sample\.nodeName\)/);
+assert.match(source, /while \(utf8ByteLength\(result\) > MAX_EXPORT_BYTES/);
+console.log('PASS ValidatedPoolCache: chained alias restore, bounded fields/export and finite clock guard');

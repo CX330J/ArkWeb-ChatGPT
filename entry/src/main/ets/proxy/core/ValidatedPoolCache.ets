@@ -2,10 +2,28 @@ import { ProxyNode } from '../../contracts/ProxyContracts';
 
 export const VALIDATED_POOL_TTL_MS: number = 24 * 60 * 60 * 1000;
 const MAX_SAMPLES: number = 256;
+export const MAX_FIELD_LENGTH: number = 512;
+export const MAX_EXPORT_BYTES: number = 131072;
 /** In-memory latency-sample retention after a memory-pressure trim. */
 export const VALIDATED_POOL_MEMORY_SAMPLE_CAP: number = 64;
 /** Reject pathological cache payloads before JSON.parse allocates them. */
 export const VALIDATED_POOL_MAX_JSON_CHARS: number = 256 * 1024;
+
+export function utf8ByteLength(value: string): number {
+  let bytes: number = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code: number = value.charCodeAt(i);
+    if (code < 0x80) { bytes++; }
+    else if (code < 0x800) { bytes += 2; }
+    else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < value.length && value.charCodeAt(i + 1) >= 0xDC00 && value.charCodeAt(i + 1) <= 0xDFFF) { bytes += 4; i++; }
+    else { bytes += 3; }
+  }
+  return bytes;
+}
+
+function bounded(value: string): string {
+  return value.length > MAX_FIELD_LENGTH ? value.substring(0, MAX_FIELD_LENGTH) : value;
+}
 
 interface PoolSample {
   identity: string;
@@ -59,18 +77,35 @@ export class ValidatedPoolCache {
         typeof sample.identity === 'string' && typeof sample.route === 'string' &&
         typeof sample.nodeName === 'string' && typeof sample.network === 'string' &&
         typeof sample.mode === 'string' && typeof sample.topology === 'string' &&
+        sample.identity.length <= MAX_FIELD_LENGTH && sample.route.length <= MAX_FIELD_LENGTH &&
+        sample.nodeName.length <= MAX_FIELD_LENGTH && sample.network.length <= MAX_FIELD_LENGTH &&
+        sample.mode.length <= MAX_FIELD_LENGTH && sample.topology.length <= MAX_FIELD_LENGTH &&
         Number.isFinite(sample.testedAt) && Number.isFinite(sample.delayMs) && sample.delayMs > 0).slice(-MAX_SAMPLES);
       this.members = Array.isArray(envelope.members)
-        ? envelope.members.filter((name: string): boolean => typeof name === 'string').slice(0, 60) : [];
+        ? envelope.members.filter((name: string): boolean => typeof name === 'string')
+          .map((name: string): string => bounded(name)).slice(0, 60) : [];
     } catch (err) { this.samples = []; this.members = []; }
   }
 
   exportJson(): string {
-    const envelope: PoolEnvelope = { version: 1, members: this.members, samples: this.samples };
-    return JSON.stringify(envelope);
+    let samples: Array<PoolSample> = this.samples.slice();
+    let members: Array<string> = this.members.slice();
+    let result: string = JSON.stringify({ version: 1, members: members, samples: samples });
+    while (utf8ByteLength(result) > MAX_EXPORT_BYTES && samples.length > 0) {
+      samples = samples.slice(Math.ceil(samples.length / 2));
+      result = JSON.stringify({ version: 1, members: members, samples: samples });
+    }
+    while (utf8ByteLength(result) > MAX_EXPORT_BYTES && members.length > 0) {
+      members = members.slice(Math.ceil(members.length / 2));
+      result = JSON.stringify({ version: 1, members: members, samples: samples });
+    }
+    return result;
   }
 
-  setMembers(members: Array<string>): void { this.members = members.slice(0, 60); }
+  setMembers(members: Array<string>): void {
+    this.members = members.filter((name: string): boolean => typeof name === 'string')
+      .map((name: string): string => bounded(name)).slice(0, 60);
+  }
 
   /** Drops every cached latency sample and pool membership (reset/teardown). */
   clear(): void {
@@ -94,13 +129,13 @@ export class ValidatedPoolCache {
 
   record(node: ProxyNode, route: string, delayMs: number, network: string,
     mode: string, topology: string, nowMs: number): void {
-    if (!Number.isFinite(delayMs) || delayMs <= 0) { return; }
+    if (!Number.isFinite(delayMs) || delayMs <= 0 || !Number.isFinite(nowMs)) { return; }
     const identity: string = poolNodeIdentity(node);
     this.samples = this.samples.filter((sample: PoolSample): boolean =>
       !(sample.identity === identity && sample.route === route && sample.mode === mode &&
         sample.network === network && sample.topology === topology));
-    const sample: PoolSample = { identity: identity, nodeName: node.name, route: route,
-      delayMs: delayMs, testedAt: nowMs, network: network, mode: mode, topology: topology };
+    const sample: PoolSample = { identity: bounded(identity), nodeName: bounded(node.name), route: bounded(route),
+      delayMs: delayMs, testedAt: nowMs, network: bounded(network), mode: bounded(mode), topology: bounded(topology) };
     this.samples.push(sample);
     this.samples = this.samples.slice(-MAX_SAMPLES);
   }
@@ -114,6 +149,7 @@ export class ValidatedPoolCache {
    * Do not project plain aliases or change the live pool during this read. */
   orderingSamples(nodes: Array<ProxyNode>, mode: string, topology: string,
     nowMs: number): Map<string, number> {
+    if (!Number.isFinite(nowMs)) { return new Map<string, number>(); }
     const delays: Map<string, number> = new Map<string, number>();
     if (this.samples.length === 0 || nodes.length === 0) { return delays; }
     const byName: Map<string, ProxyNode> = new Map<string, ProxyNode>();
@@ -134,6 +170,7 @@ export class ValidatedPoolCache {
 
   restore(nodes: Array<ProxyNode>, network: string, mode: string, topology: string,
     nowMs: number): Map<string, number> {
+    if (!Number.isFinite(nowMs)) { return new Map<string, number>(); }
     const identities: Map<string, ProxyNode> = new Map<string, ProxyNode>();
     for (const node of nodes) { identities.set(poolNodeIdentity(node), node); }
     // Removed, disabled and changed nodes cannot survive in the saved pool.
@@ -149,9 +186,11 @@ export class ValidatedPoolCache {
       if (mode === 'chained' && sample.route === sample.nodeName) { continue; }
       // A renamed front may change the structured route label too. Keep its
       // ranking score, but never revive the old structured route by substring.
-      if (sample.route === sample.nodeName) { delays.set(node.name, sample.delayMs); }
-      else if (node.name === sample.nodeName) { delays.set(sample.route, sample.delayMs); }
-      delays.set(node.name, sample.delayMs);
+      if (sample.route === sample.nodeName) {
+        delays.set(node.name, sample.delayMs);
+      } else if (node.name === sample.nodeName) {
+        delays.set(sample.route, sample.delayMs);
+      }
     }
     this.members = this.members.filter((name: string): boolean => delays.has(name));
     return delays;
