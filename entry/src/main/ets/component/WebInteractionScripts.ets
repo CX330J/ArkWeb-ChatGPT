@@ -147,7 +147,7 @@ export const PULL_REFRESH_JS: string = '(function(){'
   // transition 只写在创建时，后续每帧不再重复写 opacity 的过渡声明。
   + 'bar.style.cssText="position:fixed;left:50%;top:0;width:44px;height:44px;margin-left:-22px;'
   + 'z-index:2147483647;pointer-events:none;opacity:0;'
-  + 'transform:translateY(-44px);will-change:transform,opacity;'
+  + 'transform:translateY(-44px);'
   + 'transition:opacity .1s linear;";'
   + 'bar.innerHTML='
   + '"<svg viewBox=\\\"0 0 44 44\\\" width=\\\"44\\\" height=\\\"44\\\" style=\\\"display:block;overflow:visible\\\">"'
@@ -166,7 +166,7 @@ export const PULL_REFRESH_JS: string = '(function(){'
   + 'function applyPaint(p){'
   + 'if(!bar&&p<=0)return;'
   + 'var b=ensureBar(),visible=p>0;'
-  + 'var ratio=Math.min(1,p);'
+  + 'var ratio=Math.min(1,p);b.style.willChange=visible?"transform,opacity":"auto";'
   + 'if(visible!==shown){b.style.opacity=visible?"1":"0";shown=visible;}'
   + 'if(!visible)return;'
   // 透明背景 + 浅色卡片：无论网页是深色还是浅色都能看清，不需要读网页主题。
@@ -215,7 +215,7 @@ export const PULL_REFRESH_JS: string = '(function(){'
   + 'function isInteractive(tgt){return !!(tgt&&tgt.closest&&tgt.closest(SKIP));}'
   // 按下只记录坐标：滚动容器延迟到"确实在下拉"时再解析，
   // 普通点击/轻触无需查询滚动高度或 getComputedStyle。
-  + 'function beginAt(e,p){'
+  + 'function beginAt(e,p){cancelPaint();'
   + 'if(isInteractive(e.target)){tracking=false;return;}'
   + 'tracking=true;armed=false;dy=0;startY=p.y;startX=p.x;}'
   + 'function moveTo(e,p){'
@@ -227,9 +227,16 @@ export const PULL_REFRESH_JS: string = '(function(){'
   // 横向为主 -> 用户在左右滑（例如消息横向滚动/侧栏手势），退出本次判定。
   + 'if(dx>=12&&dx>d*1.5){cancel();return;}'
   // 第一次下移就判定顶部，不能等到圆环显示时才检查，否则短距离滚到顶也会触发。
-  + 'if(!armed&&d>0){if(!atTop(scroller(e.target))){cancel();return;}armed=true;}'
+  + 'if(!armed&&d>0){dy=Math.min(d,MAX_DY);queueArm(e.target);return;}'
   + 'if(d<12){if(dy!==0){dy=0;paintNow(0);}return;}'
   + 'dy=Math.min(d,MAX_DY);paint(Math.max(0.02,dy/THRESHOLD));}'
+  // Resolve geometry once in the read phase, before creating/writing the ring.
+  + 'function queueArm(target){if(rafId)return;'
+  + 'function sample(){rafId=0;if(!tracking)return;'
+  + 'if(!atTop(scroller(target))){cancel();return;}armed=true;'
+  + 'applyPaint(dy>=12?Math.max(0.02,dy/THRESHOLD):0);}'
+  + 'if(window.requestAnimationFrame){rafIsTimeout=false;rafId=window.requestAnimationFrame(sample);}'
+  + 'else{rafIsTimeout=true;rafId=setTimeout(sample,16);}}'
   + 'function finish(){'
   + 'if(!tracking){paintNow(0);return;}'
   + 'tracking=false;'
@@ -240,6 +247,7 @@ export const PULL_REFRESH_JS: string = '(function(){'
   + 'try{var b=window.ohosBridge;'
   + 'if(b&&b.onPullRefresh){b.onPullRefresh();}}catch(e){}}'
   + 'function cancel(){tracking=false;armed=false;dy=0;paintNow(0);}'
+  + 'if(window.addEventListener)window.addEventListener("pagehide",cancel);'
   // 【必须用 touch，不能用 pointer】
   // 真机实测：页面一开始向下滚动，浏览器就把它当作滚动手势接管，
   // pointer 事件立刻收到 pointercancel，此后 pointermove 全部消失 ——

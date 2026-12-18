@@ -94,3 +94,89 @@ assert.match(pill, /Text\(this\.currentModeSubtitle\(\)\)/);
 assert.equal((pill.match(/pillModeSubtitle\(this\.proxyMode\)/g) || []).length, 1,
   'render, sizing and accessibility share the operation-aware subtitle');
 console.log('PASS pill operation feedback, fallback, visible text and accessibility parity');
+
+const vm = require('node:vm');
+function loadScript(file) {
+  const exports = {};
+  vm.runInNewContext(ts.transpileModule(read(file), {
+    compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021}
+  }).outputText, {exports});
+  return exports;
+}
+const perf = loadScript('component/WebPerformanceScripts');
+const interaction = loadScript('component/WebInteractionScripts');
+for (const script of [...Object.values(perf), ...Object.values(interaction)].filter(x => typeof x === 'string')) {
+  assert.doesNotMatch(script, /\bsetInterval\s*\(|\.offset(?:Height|Width)\b/);
+}
+assert.doesNotMatch(perf.MEASURED_RENDER_JS, /\.scrollHeight\b/);
+assert.doesNotMatch(perf.HAS_INVALIDATION_GUARD_JS, /documentElement,\{childList:true,subtree:true\}/);
+assert.match(perf.HAS_INVALIDATION_GUARD_JS, /document.head,\{childList:true,subtree:true\}/);
+assert.doesNotMatch(perf.OFFSCREEN_MEDIA_JS, /attributes:true|characterData:true|getBoundingClientRect|getComputedStyle/);
+assert.ok(perf.SCROLL_PERF_JS.includes(perf.OFFSCREEN_MEDIA_JS), 'media script is injected through existing export');
+const events = {}, frames = new Map(), observers = [], watched = new Set();
+let frameId = 0;
+function media(options = {}) {
+  return Object.assign({ nodeType: 1, tagName: 'VIDEO', isConnected: true, muted: true, autoplay: true, loop: true,
+    controls: false, paused: false, ended: false, turns: false, decorative: true, pauses: 0, plays: 0,
+    closest(selector) { return selector.startsWith('article,') ? this.turns ? this : null : this; },
+    matches(selector) { return selector.startsWith('article,') ? this.turns : this.decorative; },
+    pause() { this.pauses++; this.paused = true; },
+    play() { this.plays++; this.paused = false; return Promise.resolve(); },
+    getAnimations() { return this.animations || []; }
+  }, options);
+}
+const looping = { playState: 'running', effect: {getTiming: () => ({iterations: Infinity})},
+  pause() { this.playState = 'paused'; }, play() { this.playState = 'running'; } };
+const finite = {...looping, effect: {getTiming: () => ({iterations: 1})}};
+const video = media(), paused = media({paused: true}), controlled = media({controls: true});
+const turn = media({turns: true}), animation = media({tagName: 'IMG', animations: [looping, finite]});
+const overflow = Array.from({length: 160}, () => media());
+const all = [video, paused, controlled, turn, animation, ...overflow];
+const documentRoot = media({tagName: 'HTML', decorative: false});
+const document = {documentElement: documentRoot, hidden: false,
+  addEventListener(name, fn) { events[name] = fn; },
+  createTreeWalker(root, type, filter) {
+    let i = 0;
+    return { root, nextNode() { while (i < all.length) { const node = all[i++];
+      if (filter.acceptNode(node) === 1) return node; } return null; } };
+  }
+};
+class IO {
+  constructor(fn) { this.fn = fn; observers.push(this); }
+  observe(el) { watched.add(el); } unobserve(el) { watched.delete(el); } disconnect() { watched.clear(); }
+}
+class MO {
+  constructor(fn) { this.fn = fn; observers.push(this); }
+  observe(root, options) { assert.equal(options.attributes, undefined); this.active = true; }
+  disconnect() { this.active = false; }
+}
+const window = {IntersectionObserver: IO, MutationObserver: MO, performance: {now: () => 0},
+  requestAnimationFrame(fn) { frames.set(++frameId, fn); return frameId; },
+  cancelAnimationFrame(id) { frames.delete(id); }, addEventListener(name, fn) { events[name] = fn; }
+};
+const context = vm.createContext({window, document, IntersectionObserver: IO, MutationObserver: MO});
+vm.runInContext(perf.OFFSCREEN_MEDIA_JS, context);
+const drain = () => { let limit = 10; while (frames.size && --limit) {
+  const pending = [...frames.values()]; frames.clear(); pending.forEach(fn => fn());
+} assert.ok(limit > 0, 'no endless scan'); };
+drain();
+assert.equal(watched.size, 96, 'bounded intersection observers');
+assert.ok(!watched.has(turn)); assert.ok(!watched.has(controlled));
+const io = observers[0], mo = observers[1];
+io.fn([video, paused, turn, controlled, animation].map(target => ({target, isIntersecting: false})));
+assert.equal(video.pauses, 1); assert.equal(turn.pauses, 0); assert.equal(controlled.pauses, 0);
+assert.equal(looping.playState, 'paused'); assert.equal(finite.playState, 'running');
+io.fn([video, paused, animation].map(target => ({target, isIntersecting: true})));
+assert.equal(video.plays, 1); assert.equal(paused.plays, 0); assert.equal(looping.playState, 'running');
+io.fn([{target: video, isIntersecting: false}]);
+events.pointerdown({target: video}); drain();
+assert.ok(!watched.has(video)); const pauseCount = video.pauses;
+io.fn([{target: video, isIntersecting: false}]); assert.equal(video.pauses, pauseCount);
+mo.fn(Array.from({length: 2000}, () => ({target: turn, removedNodes: [media()], addedNodes: [media()]})));
+assert.equal(frames.size, 0, 'streaming turn churn queues no scans');
+vm.runInContext(perf.OFFSCREEN_MEDIA_JS, context); assert.equal(observers.length, 2, 'idempotent injection');
+events.visibilitychange(); events.pagehide();
+assert.equal(watched.size, 0); assert.equal(frames.size, 0); assert.equal(mo.active, false);
+events.pageshow({persisted: true}); drain(); assert.equal(watched.size, 96);
+events.pagehide();
+console.log('PASS media observer bounds, offscreen pause/resume, manual playback, streaming isolation, animations and BFCache cleanup');
