@@ -185,11 +185,84 @@ async function checkSubscriptions() {
   console.log('PASS parallel reads, TaskPool dispatch, Node fallback, cache validation and delete during write');
 }
 
+function checkExplorer() {
+  const ui = source('ets/ui/proxy/NodeExplorerView.ets').replaceAll('\r\n', '\n');
+  assert.match(ui, /NODE_LIST_MAX_COUNT: number = 5000/);
+  assert.equal((ui.match(/List\(\{ scroller: this\.\w+Scroller, space: 6 \}\) \{\s+LazyForEach\(/g) || []).length, 2);
+  assert.equal((ui.match(/\.cachedCount\(10\)/g) || []).length, 2);
+  assert.match(ui, /@Observed\s+class NodeExplorerRowModel/);
+  assert.match(ui, /@ObjectLink model: NodeExplorerRowModel/);
+  assert.match(ui, /this\.selectNode\(model\.sourceName\)/);
+  assert.match(ui, /this\.onPingNode\(model\.sourceName\)/);
+  const model = ui.slice(ui.indexOf('class NodeExplorerRowModel'), ui.indexOf('\n@Component'));
+  const dataSource = ui.slice(ui.indexOf('export class NodeExplorerDataSource'), ui.indexOf('export function nodePoolSummary'));
+  const method = name => ui.match(new RegExp('^  private ' + name + '\\([\\s\\S]*?^  }', 'm'))[0];
+  const harness = new Module('wave4-explorer');
+  compile(harness, 'explorer.ts', model + '\n' + dataSource + `
+    const ScrollAlign = { CENTER: 'center' };
+    const activeNodeMatchKeys = name => [name];
+    const nodeMatchesActiveKeys = (name, keys) => keys.includes(name);
+    const isNodeMatchingActive = (a, b) => a === b;
+    export class Explorer { ${method('updateRowModels')}\n${method('revealActiveRow')} }
+  `);
+  const { Explorer, NodeExplorerDataSource } = harness.exports;
+  const view = new Explorer();
+  const rows = Array.from({length: 5000}, (_, i) => ({ name: i < 3 ? 'alias' : 'n' + i,
+    type: 'ss', server: 'fixture.test', port: i === 1 ? 80 : 443, airport: 'A', delayMs: i + 1 }));
+  const calls = [], events = [];
+  let frame;
+  Object.assign(view, {
+    rowModels: new Map(), duplicateNames: new Set(['alias']), primaryRowsAll: rows,
+    visibleCount: 40, timedOutVisibleCount: 40, timedOutRows: [{ ...rows[0], name: 'late' }],
+    primarySource: new NodeExplorerDataSource(), timeoutSource: new NodeExplorerDataSource(),
+    primaryScroller: { scrollToIndex: (...args) => calls.push(['primary', ...args]) },
+    timeoutScroller: { scrollToIndex: (...args) => calls.push(['timeout', ...args]) },
+    expanded: true, lifecycleEpoch: 2, activeNodeName: 'n4999', getUIContext: () => ({ postFrameCallback(f) { frame = f; } }),
+    rowVisualFor: n => ({ badge: {}, displayName: n.name, delayText: String(n.delayMs) }),
+    publishVisibleWindows() {
+      this.primarySource.replaceAll(this.updateRowModels(this.primaryRowsAll.slice(0, this.visibleCount)));
+      this.timeoutSource.replaceAll(this.updateRowModels(this.timedOutRows, true));
+    }
+  });
+  const listener = { onDataReloaded: () => events.push('reload'), onDataAdd: i => events.push('+' + i),
+    onDataDelete: i => events.push('-' + i) };
+  const ds = view.primarySource;
+  ds.registerDataChangeListener(listener);
+  ds.registerDataChangeListener(listener);
+  view.revealActiveRow();
+  frame.onIdle();
+  assert.equal(ds.totalCount(), 5000);
+  assert.equal(new Set(ds.snapshot().map(m => m.nodeName)).size, 5000);
+  assert.equal(ds.getData(1).sourceName, 'alias');
+  const saved = ds.getData(1);
+  rows[1].delayMs = 19;
+  view.publishVisibleWindows();
+  assert.equal(ds.getData(1), saved);
+  assert.equal(saved.delayMs, 19);
+  assert.deepEqual(events, ['reload']);
+  const copy = ds.snapshot().slice();
+  ds.replaceAll(copy.slice(0, -1));
+  ds.replaceAll(copy);
+  ds.replaceAll([copy[1], copy[0], ...copy.slice(2)]);
+  assert.deepEqual(events, ['reload', '-4999', '+4999', 'reload']);
+  ds.unregisterDataChangeListener(listener);
+  view.activeNodeName = 'late';
+  view.revealActiveRow();
+  frame.onIdle();
+  assert.ok(view.showTimedOut);
+  assert.equal(events.length, 4);
+  view.lifecycleEpoch++;
+  frame.onIdle();
+  assert.deepEqual(calls, [['primary', 4999, true, 'center'], ['timeout', 0, true, 'center']]);
+  console.log('PASS 5000 unique keys, duplicate identity, listener diffs and active-row scroll indices');
+}
+
 async function main() {
   checkNative();
   await checkProfiles();
   await checkDiagnostics();
   await checkSubscriptions();
+  checkExplorer();
 }
 let finished = false;
 process.on('beforeExit', () => { if (!finished && !process.exitCode) throw Error('Unsettled Wave 4 checks'); });

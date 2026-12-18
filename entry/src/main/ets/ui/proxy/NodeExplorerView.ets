@@ -14,15 +14,8 @@
  *     (100ms debounced search included), never inside a scroll frame.
  *   - `filterAndSortNodes` pre-builds one O(1) purity Map instead of a linear
  *     scan inside every comparator (was O(N² log N)).
- *   - The rows are a paginated `ForEach` over a plain `Column` (initial window
- *     `NODE_PAGE_INITIAL`, growable by `NODE_PAGE_STEP`) — deliberately NOT a
- *     scrollable `List`. Tab 2 already owns exactly one vertical scroll
- *     container (ProxyTabView's `List`), and a second vertical `List` nested
- *     inside it fights the outer scroll in the gesture arena, adding 200–500ms
- *     of disambiguation delay to every row / chip / button tap.
- *   - The window is `@State visibleRows` (a FRESH array on every rebuild), not
- *     a plain field: a country pill / search / 仅看可用 change that leaves the
- *     row COUNT unchanged still repaints, because the array identity changes.
+ *   - Bounded, nested Lists virtualize the primary and timed-out windows.
+ *     Structural changes notify LazyForEach; probes patch observed rows.
  *   - Region pills are keyed by selection state so a tap repaints the two
  *     affected chips instantly; the sort SegmentedBar keeps its own
  *     optimistic highlight.
@@ -43,8 +36,7 @@
 import { curves } from '@kit.ArkUI';
 import { DropdownLabel, DropdownChevron } from './ProxyUiWidgets';
 import {
-  ProxyNode,
-  RegionTier
+  ProxyNode
 } from '../../contracts/ProxyContracts';
 import {
   PROXY_UI_DARK_KEY,
@@ -93,7 +85,18 @@ import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
 /** A stable observable row survives speed-test and selection publications. */
 @Observed
 class NodeExplorerRowModel {
+  // nodeName is the unique list key. Only sourceName goes to the controller.
   nodeName: string = '';
+  sourceName: string = '';
+
+  static identity(node: ProxyNode, duplicates: Set<string> | undefined, timedOut: boolean): string {
+    if (!duplicates?.has(node.name)) {
+      return node.name.startsWith('$') ? '$' + node.name : node.name;
+    }
+    return '$' + JSON.stringify([node.name, node.airport, node.type, node.server, node.port.toString(),
+      timedOut ? 'timeout' : 'primary']);
+  }
+
   delayMs: number = -1;
   pinging: boolean = false;
   flagPrefix: string = '';
@@ -251,7 +254,7 @@ struct NodeExplorerRow {
       // same tap frame via the @State active-node rebuild.
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => this.onSelect())
-      .accessibilityText('节点 ' + this.model.nodeName + '，延迟 ' + this.model.delayText
+      .accessibilityText('节点 ' + this.model.sourceName + '，延迟 ' + this.model.delayText
         + (this.model.active ? '，当前出口，点按查看' : '，点按选择'))
 
       // Right-most: dedicated speed-test button. Always visible — including on
@@ -272,7 +275,7 @@ struct NodeExplorerRow {
         .enabled(!this.model.pinging)
         .stateEffect(true)
         .onClick(() => this.onPing())
-        .accessibilityText('测速节点 ' + this.model.nodeName
+        .accessibilityText('测速节点 ' + this.model.sourceName
           + (this.model.pinging ? '，测速中' : ''))
     }
     .width('100%')
@@ -337,17 +340,9 @@ export function toNodeSortMode(value: string): NodeSortMode {
   return NodeSortMode.SCORE;
 }
 
-/**
- * Row cap for the filtered result set. 250 covers the 228-node / 3-airport
- * pool with no artificial truncation while still bounding pathological
- * subscriptions.
- */
-export const NODE_LIST_MAX_COUNT: number = 250;
+/** Match the subscription parser cap, including nodes beyond the first page. */
+export const NODE_LIST_MAX_COUNT: number = 5000;
 
-/**
- * Initially rendered row window. 40 lightweight rows build in <3ms inside the
- * parent scroll container; the user grows the window with "展开更多节点".
- */
 export const NODE_PAGE_INITIAL: number = 40;
 
 /** Rows appended per "展开更多节点" tap. */
@@ -390,6 +385,10 @@ function nodeDelayAliveFingerprint(nodes: Array<ProxyNode>): number {
   for (let i = 0; i < nodes.length; i++) {
     const node: ProxyNode = nodes[i];
     hash = mixHashString(hash, node.name);
+    hash = mixHashString(hash, node.airport);
+    hash = mixHashString(hash, node.server);
+    hash = mixHashString(hash, node.type);
+    hash = mixHash32(hash, node.port);
     hash = mixHash32(hash, node.delayMs);
     hash = mixHash32(hash, node.alive ? 1 : 0);
   }
@@ -531,7 +530,7 @@ function applyNodeSort(rows: Array<ProxyNode>, sortMode: NodeSortMode,
  * Pure, unit-testable filter + sort used by the view and the data source.
  * Builds the purity Map ONCE before sorting (O(N + P + N log N)), applies the
  * WinUI filter predicate (country AND availability AND search containment),
- * then caps the result at `maxCount` (default 250).
+ * then caps the result at `maxCount` (default 5000).
  *
  * Callers that already own a purity lookup (the view rebuilds one per
  * snapshot for its row chips) pass it as `prebuiltPurityByName` so the map is
@@ -568,14 +567,7 @@ export function filterAndSortNodes(
   return result;
 }
 
-/**
- * Paginated row window used by the reactive `@State` row arrays.
- *
- * The component keeps the FULL filtered snapshot (`primaryRowsAll`) plus the
- * current window length (`visibleCount`); this pure helper produces the fresh
- * array it assigns to `@State visibleRows`. Extracted so the "filter changed
- * but the row count did not" regression is unit-testable without ArkUI.
- */
+/** Limit the published window independently of the number of mounted ListItems. */
 export function sliceVisibleWindow(all: Array<ProxyNode>, count: number): Array<ProxyNode> {
   if (count <= 0 || all.length === 0) {
     return [];
@@ -583,59 +575,17 @@ export function sliceVisibleWindow(all: Array<ProxyNode>, count: number): Array<
   return all.slice(0, count);
 }
 
-/** Typed placeholder returned by getData for an empty data source. */
-function emptyProxyNode(): ProxyNode {
-  const node: ProxyNode = {
-    name: '',
-    type: '',
-    server: '',
-    port: 0,
-    lines: [],
-    airport: '',
-    regionCode: '',
-    regionLabel: '',
-    regionTier: RegionTier.UNKNOWN,
-    isNativeTag: false,
-    delayMs: -1,
-    alive: false
-  };
-  return node;
-}
-
-/**
- * Paginated node-window helper.
- *
- * NOTE: the live component no longer renders from this class — it iterates
- * `@State visibleRows` / `@State visibleTimedOutRows` so a filter change with
- * an UNCHANGED row count is still observable to ArkUI. The class is kept
- * (and unit-tested) as the reference snapshot/slice implementation; do not
- * wire it back into `ForEach` without also making the window reactive.
- *
- * `replaceAll` snapshots the array and notifies every registered listener
- * with `onDataReloaded()`; registration is idempotent per listener.
- */
+/** Stable model references let @ObjectLink handle value-only updates. */
 export class NodeExplorerDataSource implements IDataSource {
-  private data: Array<ProxyNode> = [];
+  private data: Array<NodeExplorerRowModel> = [];
   private listeners: Array<DataChangeListener> = [];
 
   totalCount(): number {
     return this.data.length;
   }
 
-  getData(index: number): ProxyNode {
-    if (this.data.length === 0) {
-      return emptyProxyNode();
-    }
-    // LazyForEach only asks for in-range indices; clamp defensively so a
-    // stray negative / fractional / NaN index can never yield undefined.
-    let safeIndex: number = Math.floor(index);
-    if (!isFinite(safeIndex) || safeIndex < 0) {
-      safeIndex = 0;
-    }
-    if (safeIndex >= this.data.length) {
-      safeIndex = this.data.length - 1;
-    }
-    return this.data[safeIndex];
+  getData(index: number): NodeExplorerRowModel {
+    return this.data[index] ?? new NodeExplorerRowModel();
   }
 
   registerDataChangeListener(listener: DataChangeListener): void {
@@ -651,16 +601,26 @@ export class NodeExplorerDataSource implements IDataSource {
     }
   }
 
-  replaceAll(next: Array<ProxyNode>): void {
-    this.data = next.slice();
-    for (let i = 0; i < this.listeners.length; i++) {
-      this.listeners[i].onDataReloaded();
-    }
+  snapshot(): Array<NodeExplorerRowModel> {
+    return this.data;
   }
 
-  /** Snapshot of `[start, end)` rows for the paginated ForEach window. */
-  slice(start: number, end: number): Array<ProxyNode> {
-    return this.data.slice(start, end);
+  replaceAll(next: Array<NodeExplorerRowModel>): void {
+    const before: number = this.data.length;
+    const shared: number = Math.min(next.length, before);
+    let prefix: number = 0;
+    while (prefix < shared && this.data[prefix] === next[prefix]) { prefix++; }
+    if (prefix === shared && next.length === before) { return; }
+    this.data = next.slice();
+    for (const listener of this.listeners.slice()) {
+      if (prefix === shared && next.length === before + 1) {
+        listener.onDataAdd(before);
+      } else if (prefix === shared && next.length === before - 1) {
+        listener.onDataDelete(shared);
+      } else {
+        listener.onDataReloaded();
+      }
+    }
   }
 }
 
@@ -730,22 +690,31 @@ export struct NodeExplorerView {
   @State resultCount: number = 0;
   /** Number of primary rows currently rendered (grows by NODE_PAGE_STEP). */
   @State visibleCount: number = NODE_PAGE_INITIAL;
-  /**
-   * REACTIVE row window — the single source the main ForEach iterates.
-   *
-   * `visibleCount` alone is NOT enough: when a country pill / search / 仅看可用
-   * changes but the row COUNT stays the same, `visibleCount` keeps its value,
-   * so ArkUI's dependency tracker sees no change and never re-evaluates
-   * `ForEach` over a plain data source. Assigning a FRESH array on every
-   * rebuild makes the filter change observable regardless of count.
-   */
-  @State visibleRows: Array<NodeExplorerRowModel> = [];
-  /** Full filtered primary row snapshot (paginated into `visibleRows`). */
+  private primarySource: NodeExplorerDataSource = new NodeExplorerDataSource();
+  private timeoutSource: NodeExplorerDataSource = new NodeExplorerDataSource();
+  private primaryScroller: Scroller = new Scroller();
+  private timeoutScroller: Scroller = new Scroller();
+  private duplicateNames: Set<string> = new Set<string>();
+  private locatePending: boolean = false;
   private primaryRowsAll: Array<ProxyNode> = [];
-  /** Timed-out rows (`delayMs === 0`) kept out of the primary list. */
   @State timedOutRows: Array<ProxyNode> = [];
-  /** REACTIVE timed-out window (same rationale as `visibleRows`). */
-  @State visibleTimedOutRows: Array<NodeExplorerRowModel> = [];
+
+  private set visibleRows(rows: Array<NodeExplorerRowModel>) {
+    this.primarySource.replaceAll(rows);
+  }
+
+  private get visibleRows(): Array<NodeExplorerRowModel> {
+    return this.primarySource.snapshot();
+  }
+
+  private set visibleTimedOutRows(rows: Array<NodeExplorerRowModel>) {
+    this.timeoutSource.replaceAll(rows);
+  }
+
+  private get visibleTimedOutRows(): Array<NodeExplorerRowModel> {
+    return this.timeoutSource.snapshot();
+  }
+
   /** Timed-out drawer expanded? Collapsed by default = calm, short list. */
   @State showTimedOut: boolean = false;
   /** Rendered timed-out window while expanded (bounded for 50+ timeouts). */
@@ -824,6 +793,9 @@ export struct NodeExplorerView {
   /** Deterministically drops every cache/map owned by the view. */
   private releaseCaches(): void {
     this.rowModels.clear();
+    this.duplicateNames = new Set<string>();
+    this.locatePending = false;
+    this.timedOutRows = [];
     this.visibleRows = [];
     this.visibleTimedOutRows = [];
     this.pendingActiveName = '';
@@ -942,6 +914,14 @@ export struct NodeExplorerView {
       || this.cachedNodesFingerprint !== nodesFingerprint;
     const filterChanged: boolean = this.cachedFilterKey !== filterKey;
     if (nodesChanged || filterChanged) {
+      if (nodesChanged) {
+        const seen: Set<string> = new Set<string>();
+        this.duplicateNames.clear();
+        for (const node of this.nodes) {
+          if (seen.has(node.name)) { this.duplicateNames.add(node.name); }
+          seen.add(node.name);
+        }
+      }
       this.cachedNodesSource = this.nodes;
       this.cachedNodesLength = this.nodes.length;
       this.cachedNodesFingerprint = nodesFingerprint;
@@ -989,6 +969,7 @@ export struct NodeExplorerView {
       }
     }
     this.publishVisibleWindows();
+    if (this.locatePending) { this.revealActiveRow(); }
   }
 
   private rebuildFilterKey(): string {
@@ -1005,23 +986,21 @@ export struct NodeExplorerView {
       const left: ProxyNode = a[i];
       const right: ProxyNode = b[i];
       if (left.name !== right.name || left.delayMs !== right.delayMs
-        || left.alive !== right.alive) {
+        || left.alive !== right.alive || left.airport !== right.airport || left.type !== right.type
+        || left.server !== right.server || left.port !== right.port) {
         return false;
       }
     }
     return true;
   }
 
-  /**
-   * Element-wise visible-window equality guard: re-slices both paginated
-   * windows and assigns the @State arrays only when the rendered row keys
-   * actually changed. A no-op refresh therefore never tears down / repaints
-   * the ForEach, while filter/active/purity/pool changes still repaint.
-   */
+  /** Update only changed windows. A latency change can also move a row between lists. */
   private publishVisibleWindows(): void {
     const nextPrimary: Array<ProxyNode> = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
     const nextPrimaryKeys: Array<string> = this.windowRowKeys(nextPrimary, '');
+    let changed: boolean = false;
     if (!this.windowKeysEqual(this.visibleRowsKeys, nextPrimaryKeys)) {
+      changed = true;
       this.visibleRowsKeys = nextPrimaryKeys;
       this.visibleRows = this.updateRowModels(nextPrimary);
     }
@@ -1029,28 +1008,36 @@ export struct NodeExplorerView {
       this.timedOutVisibleCount);
     const nextTimedOutKeys: Array<string> = this.windowRowKeys(nextTimedOut, 't_');
     if (!this.windowKeysEqual(this.visibleTimedOutRowsKeys, nextTimedOutKeys)) {
+      changed = true;
       this.visibleTimedOutRowsKeys = nextTimedOutKeys;
-      this.visibleTimedOutRows = this.updateRowModels(nextTimedOut);
+      this.visibleTimedOutRows = this.updateRowModels(nextTimedOut, true);
     }
+    if (!changed) { return; }
     const retained: Set<string> = new Set<string>();
-    for (let i = 0; i < nextPrimary.length; i++) { retained.add(nextPrimary[i].name); }
-    for (let i = 0; i < nextTimedOut.length; i++) { retained.add(nextTimedOut[i].name); }
+    for (const row of this.visibleRows) { retained.add(row.nodeName); }
+    for (const row of this.visibleTimedOutRows) { retained.add(row.nodeName); }
     this.rowModels.forEach((_model: NodeExplorerRowModel, name: string): void => {
       if (!retained.has(name)) { this.rowModels.delete(name); }
     });
   }
 
-  private updateRowModels(rows: Array<ProxyNode>): Array<NodeExplorerRowModel> {
+  private updateRowModels(rows: Array<ProxyNode>, timedOut: boolean = false): Array<NodeExplorerRowModel> {
+    const occurrences: Map<string, number> = new Map<string, number>();
     const out: Array<NodeExplorerRowModel> = [];
     for (let i = 0; i < rows.length; i++) {
       const node: ProxyNode = rows[i];
-      let model: NodeExplorerRowModel | undefined = this.rowModels.get(node.name);
+      const base: string = NodeExplorerRowModel.identity(node, this.duplicateNames, timedOut);
+      const ordinal: number = occurrences.get(base) ?? 0;
+      occurrences.set(base, ordinal + 1);
+      const key: string = ordinal === 0 ? base : '$#' + ordinal.toString() + ':' + base;
+      let model: NodeExplorerRowModel | undefined = this.rowModels.get(key);
       if (model === undefined) {
         model = new NodeExplorerRowModel();
-        this.rowModels.set(node.name, model);
+        this.rowModels.set(key, model);
       }
       const visual: NodeRowVisual = this.rowVisualFor(node);
-      model.nodeName = node.name;
+      model.nodeName = key;
+      model.sourceName = node.name;
       model.delayMs = node.delayMs;
       model.pinging = this.pingingNodeName === node.name;
       model.flagPrefix = visual.flagPrefix;
@@ -1072,7 +1059,8 @@ export struct NodeExplorerView {
     const keys: Array<string> = [];
     for (let i = 0; i < rows.length; i++) {
       const node: ProxyNode = rows[i];
-      keys.push(prefix + buildNodeRowSnapshotKey(node.name, node.delayMs, node.alive,
+      const identity: string = NodeExplorerRowModel.identity(node, this.duplicateNames, prefix.length > 0);
+      keys.push(prefix + buildNodeRowSnapshotKey(identity, node.delayMs, node.alive,
         this.isRowActive(node.name), this.pingingNodeName === node.name,
         this.purityFor(node.name), this.poolMarkFor(node.name)));
     }
@@ -1142,6 +1130,43 @@ export struct NodeExplorerView {
       }
     }
     return true;
+  }
+
+  private locateActive(): void {
+    this.locatePending = true;
+    this.showAllNodes();
+    this.scheduleRebuild(true);
+  }
+
+  private revealActiveRow(): void {
+    this.locatePending = false;
+    const active: string = this.activeNodeName;
+    const keys: Array<string> = activeNodeMatchKeys(active);
+    let index: number = this.primaryRowsAll.findIndex((node: ProxyNode) => nodeMatchesActiveKeys(node.name, keys));
+    const timedOut: boolean = index < 0;
+    if (timedOut) {
+      index = this.timedOutRows.findIndex((node: ProxyNode) => nodeMatchesActiveKeys(node.name, keys));
+      if (index < 0) { return; }
+      this.showTimedOut = true;
+      this.timedOutVisibleCount = Math.max(this.timedOutVisibleCount, index + 1);
+    } else {
+      this.visibleCount = Math.max(this.visibleCount, index + 1);
+    }
+    this.publishVisibleWindows();
+    const epoch: number = this.lifecycleEpoch;
+    // Let the drawer mount and the new LazyForEach count reach the List first.
+    this.getUIContext().postFrameCallback({
+      onFrame: (): void => {},
+      onIdle: (): void => {
+        if (this.disposed || epoch !== this.lifecycleEpoch || active !== this.activeNodeName || !this.expanded) { return; }
+        const rows: Array<ProxyNode> = timedOut ? this.timedOutRows : this.primaryRowsAll;
+        if (!rows[index] || !isNodeMatchingActive(rows[index].name, active) || (timedOut && !this.showTimedOut)) { return; }
+        const source: NodeExplorerDataSource = timedOut ? this.timeoutSource : this.primarySource;
+        if (index >= source.totalCount()) { return; }
+        const scroller: Scroller = timedOut ? this.timeoutScroller : this.primaryScroller;
+        scroller.scrollToIndex(index, true, ScrollAlign.CENTER);
+      }
+    });
   }
 
   /** Grows the rendered window by NODE_PAGE_STEP rows (capped at resultCount). */
@@ -1538,7 +1563,7 @@ export struct NodeExplorerView {
   nodeRow(model: NodeExplorerRowModel) {
     NodeExplorerRow({
       model: model, darkMode: this.darkMode,
-      onSelect: () => this.selectNode(model.nodeName), onPing: () => this.onPingNode(model.nodeName)
+      onSelect: () => this.selectNode(model.sourceName), onPing: () => this.onPingNode(model.sourceName)
     })
   }
 
@@ -1676,6 +1701,19 @@ export struct NodeExplorerView {
             this.searchText = value;
             this.scheduleSearchDebounce(value);
           })
+        if (this.activeNodeName.length > 0 && this.searchText.length === 0) {
+          Button('定位当前节点', { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_COMPACT)
+            .fontWeight(WEIGHT_MEDIUM)
+            .fontColor(ProxyUiColors.primary(this.darkMode))
+            .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+            .borderRadius(BUTTON_COMPACT_RADIUS)
+            .height(BUTTON_COMPACT_HEIGHT)
+            .padding(COMPACT_INSETS)
+            .onClick(() => this.locateActive())
+            .accessibilityText('定位当前节点')
+        }
         if (this.searchText.length > 0) {
           Button('✕', { type: ButtonType.Normal })
             .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
@@ -1728,8 +1766,7 @@ export struct NodeExplorerView {
       .width('100%')
 
       // Alive rows are latency-first; timed-out rows live in the drawer below.
-      // A plain paginated Column — NOT a second scroll container, because
-      // ProxyTabView already owns the tab's single vertical scroll.
+      // Bound both viewports even inside ProxyTabView's unbounded vertical Scroll.
       if (this.resultCount === 0 && this.timedOutRows.length === 0) {
         // Dead-end captions are gone: the user always gets a way out.
         this.emptyRecovery()
@@ -1741,9 +1778,19 @@ export struct NodeExplorerView {
             this.emptyRecovery()
           }
 
-          ForEach(this.visibleRows, (model: NodeExplorerRowModel) => {
-            this.nodeRow(model)
-          }, (model: NodeExplorerRowModel) => model.nodeName)
+          if (this.resultCount > 0) {
+            List({ scroller: this.primaryScroller, space: 6 }) {
+              LazyForEach(this.primarySource, (model: NodeExplorerRowModel) => {
+                ListItem() {
+                  this.nodeRow(model)
+                }
+              }, (model: NodeExplorerRowModel) => model.nodeName)
+            }
+            .width('100%')
+            .height(Math.min(420, this.resultCount * 60))
+            .cachedCount(10)
+            .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+          }
 
           if (this.visibleCount < this.resultCount) {
             Button('展开更多节点 (' + this.visibleCount.toString() + ' / '
@@ -1796,10 +1843,17 @@ export struct NodeExplorerView {
 
             if (this.showTimedOut) {
               Column({ space: 6 }) {
-                ForEach(this.visibleTimedOutRows,
-                  (model: NodeExplorerRowModel) => {
-                    this.nodeRow(model)
+                List({ scroller: this.timeoutScroller, space: 6 }) {
+                  LazyForEach(this.timeoutSource, (model: NodeExplorerRowModel) => {
+                    ListItem() {
+                      this.nodeRow(model)
+                    }
                   }, (model: NodeExplorerRowModel) => 't_' + model.nodeName)
+                }
+                .width('100%')
+                .height(Math.min(360, this.timedOutRows.length * 60))
+                .cachedCount(10)
+                .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
 
                 if (this.timedOutVisibleCount < this.timedOutRows.length) {
                   Button('展开更多超时节点 (' + this.timedOutVisibleCount.toString() + ' / '
