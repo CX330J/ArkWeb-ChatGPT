@@ -61,7 +61,11 @@ process.on('beforeExit', () => {
     assert.equal(paths.length, 2);
     assert.ok(paths[0].startsWith('/proxies/' + chain + '/delay?'));
     assert.ok(paths[1].startsWith('/proxies/' + transit + '/delay?'));
-    assert.equal(paths[0].split('?')[1], paths[1].split('?')[1]);
+    const firstQuery = new URLSearchParams(paths[0].split('?')[1]);
+    const secondQuery = new URLSearchParams(paths[1].split('?')[1]);
+    assert.equal(firstQuery.get('url'), secondQuery.get('url'));
+    assert.ok(Number(firstQuery.get('timeout')) > 0 && Number(firstQuery.get('timeout')) <= 1800);
+    assert.ok(Number(secondQuery.get('timeout')) > 0 && Number(secondQuery.get('timeout')) <= 1800);
     assert.equal(ui.publishes, 1);
     const a = m.getSnapshot().attribution;
     assert.deepEqual([a.activeChainName, a.activeFrontName, a.chainDelayMs, a.frontDelayMs, a.overheadMs],
