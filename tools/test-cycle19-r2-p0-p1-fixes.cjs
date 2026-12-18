@@ -430,8 +430,7 @@ async function main() {
   assert.equal(probeCount, 4, 'network probe plus every verification sample executes');
   console.log('PASS screening accepts 0ms and contains probe and sampler rejections');
 
-  // Save-picker cancel and a failed copy retain the completed temp for retry;
-  // only successful copy deletes it and clears the same session.
+  // Save-picker cancel and a failed copy clean their completed temp session.
   const downloadSource = fs.readFileSync(path.join(root, 'app/WebDownloadService.ets'), 'utf8');
   const downloadFile = ts.createSourceFile('download.ts', downloadSource, ts.ScriptTarget.Latest, true);
   const coordinator = downloadFile.statements.find(statement => ts.isClassDeclaration(statement) &&
@@ -450,16 +449,16 @@ async function main() {
     harness.clearSession = () => { harness.currentTempPath = ''; };
     return harness;
   }
-  const cancelled = downloadHarness([], async () => {}, () => {});
-  let prematureDeletes = 0;
-  const cancelRetry = downloadHarness([], async () => {}, () => { prematureDeletes++; });
-  await cancelRetry.saveCompletedFile({});
-  assert.equal(prematureDeletes, 0);
+  let cancelDeletes = 0;
+  const cancelled = downloadHarness([], async () => {}, () => { cancelDeletes++; });
   await cancelled.saveCompletedFile({});
-  assert.equal(cancelled.currentTempPath, '/cache/finished.bin');
-  const failed = downloadHarness(['/document/file'], async () => { throw Error('copy error'); }, () => {});
+  assert.equal(cancelDeletes, 1);
+  assert.equal(cancelled.currentTempPath, '');
+  let failureDeletes = 0;
+  const failed = downloadHarness(['/document/file'], async () => { throw Error('copy error'); }, () => { failureDeletes++; });
   await failed.saveCompletedFile({});
-  assert.equal(failed.currentTempPath, '/cache/finished.bin');
+  assert.equal(failureDeletes, 1);
+  assert.equal(failed.currentTempPath, '');
   let deleted = 0;
   const succeeded = downloadHarness(['/document/file'], async () => {}, () => { deleted++; });
   await succeeded.saveCompletedFile({});
@@ -470,8 +469,8 @@ async function main() {
   }, () => {});
   await replacement.saveCompletedFile({});
   assert.equal(replacement.currentTempPath, '/cache/replacement.bin', 'late save does not clear a replacement download');
-  assert.match(methodOutput, /deleteQuietly\(tempPath\)/, 'successful-copy branch retains cleanup');
-  console.log('PASS completed downloads survive picker cancel and copy errors for retry');
+  assert.match(methodOutput, /finally[\s\S]*deleteQuietly\(tempPath\)/, 'all picker outcomes clean the temp');
+  console.log('PASS completed downloads clean temp files after picker cancel and copy errors');
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; })

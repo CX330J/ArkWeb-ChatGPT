@@ -136,15 +136,19 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
     // written with an explicit `length` instead of slicing a fresh ArrayBuffer
     // per read, so large downloads create zero per-chunk garbage.
     const buffer: ArrayBuffer = new ArrayBuffer(COPY_CHUNK_SIZE);
-    let finished: boolean = false;
-    while (!finished) {
+    while (true) {
       const readLen: number = await fileIo.read(srcFd, buffer);
-      if (readLen <= 0) {
+      if (readLen === 0) {
         break;
       }
-      await fileIo.write(dstFd, buffer, { length: readLen });
-      if (readLen < COPY_CHUNK_SIZE) {
-        finished = true;
+      let written: number = 0;
+      while (written < readLen) {
+        const writeLen: number = await fileIo.write(dstFd, buffer,
+          { offset: written, length: readLen - written });
+        if (writeLen <= 0) {
+          throw new Error('fileIo.write made no progress');
+        }
+        written += writeLen;
       }
     }
   } catch (err) {
@@ -514,7 +518,7 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadUpdated((item: webview.WebDownloadItem) => {
       // P2-19: stale-item events from a superseded/cancelled transfer must
       // never advance the CURRENT session's progress bar.
-      if (this.currentItem !== null && item !== this.currentItem) {
+      if (this.currentItem === null || item !== this.currentItem) {
         return;
       }
       try {
@@ -530,7 +534,7 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadFailed((item: webview.WebDownloadItem) => {
       // P2-19: a stale failure (e.g. the item replaced above was cancelled)
       // must not tear down the live session or flash 下载失败 for it.
-      if (this.currentItem !== null && item !== this.currentItem) {
+      if (this.currentItem === null || item !== this.currentItem) {
         return;
       }
       try {
@@ -543,7 +547,7 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadFinish((item: webview.WebDownloadItem) => {
       // P2-19: a stale finish (previous session) must not mark the current
       // transfer as completed.
-      if (this.currentItem !== null && item !== this.currentItem) {
+      if (this.currentItem === null || item !== this.currentItem) {
         return;
       }
       this.postState(DOWNLOAD_STATE_SUCCESS);
@@ -586,17 +590,14 @@ export class WebDownloadCoordinator {
       saveOptions.newFileNames = [rawName];
       const picker2 = new picker.DocumentViewPicker(context);
       const uris: Array<string> = await picker2.save(saveOptions);
-      if (uris.length === 0 || uris[0].length === 0) {
-        return; // user cancelled the save picker — normal, not an error
-      }
+      if (uris.length === 0 || uris[0].length === 0) { return; }
       await streamCopyFile(tempPath, uris[0]);
-      deleteQuietly(tempPath);
-      // A picker/copy may finish after a replacement download has started.
-      if (this.currentTempPath === tempPath) {
-        this.clearSession();
-      }
     } catch (err) {
       CoreServices.logger.error(TAG, 'saveCompletedFile failed: ' + describeCatchError(err));
+    } finally {
+      deleteQuietly(tempPath);
+      // Do not clear a newer download that replaced this file during picker/copy.
+      if (this.currentTempPath === tempPath) { this.clearSession(); }
     }
   }
 

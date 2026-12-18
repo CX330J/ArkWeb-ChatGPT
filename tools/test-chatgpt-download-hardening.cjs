@@ -1,0 +1,55 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const ts = require(process.env.TYPESCRIPT_MODULE ||
+  'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+
+const service = fs.readFileSync(path.join(__dirname,
+  '../entry/src/main/ets/app/WebDownloadService.ets'), 'utf8');
+const callbackStart = service.indexOf('private bindDelegateCallbacks(): void');
+const callbackEnd = service.indexOf('private clearSession(): void', callbackStart);
+const callbacks = service.substring(callbackStart, callbackEnd);
+assert.equal((callbacks.match(/if \(this\.currentItem === null \|\| item !== this\.currentItem\)/g) || []).length,
+  3, 'all item callbacks reject null and stale sessions');
+
+const saveStart = service.indexOf('async saveCompletedFile(');
+const saveEnd = service.indexOf('/** Cancel the in-flight download', saveStart);
+const save = service.substring(saveStart, saveEnd);
+assert.match(save, /finally\s*\{[\s\S]*?deleteQuietly\(tempPath\);[\s\S]*?if \(this\.currentTempPath === tempPath\) \{ this\.clearSession\(\); \}/,
+  'picker cancellation and copy failure clean only their own temp session');
+
+const copyStart = service.indexOf('export async function streamCopyFile(');
+const copyEnd = service.indexOf('/** Ensure `${cacheDir}', copyStart);
+const copy = service.substring(copyStart, copyEnd);
+assert.match(copy, /if \(readLen === 0\)/, 'only an empty read signals EOF');
+assert.match(copy, /while \(written < readLen\)/, 'short writes are retried until the read buffer is fully written');
+assert.match(copy, /offset: written, length: readLen - written/);
+assert.doesNotMatch(copy, /readLen < COPY_CHUNK_SIZE/);
+
+const ast = ts.createSourceFile('WebDownloadService.ets', service, ts.ScriptTarget.Latest, true);
+const copyDeclaration = ast.statements.find(statement => ts.isFunctionDeclaration(statement) &&
+  statement.name && statement.name.text === 'streamCopyFile');
+assert.ok(copyDeclaration, 'streamCopyFile function is available for I/O unit harness');
+const compiledCopy = ts.transpileModule(copyDeclaration.getText(ast).replace(/^export\s+/, ''), { compilerOptions: {
+  target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS
+} }).outputText;
+const readLengths = [3, 2, 0];
+const writes = [];
+const fileIo = {
+  OpenMode: { READ_ONLY: 1, READ_WRITE: 2, CREATE: 4, TRUNC: 8 },
+  async open() { return { fd: 1 }; },
+  async read(_fd, _buffer) { return readLengths.shift(); },
+  async write(_fd, _buffer, options) {
+    writes.push({ offset: options.offset, length: options.length });
+    return Math.min(1, options.length);
+  },
+  async close() {}
+};
+const streamCopyFile = new Function('fileIo', 'CoreServices', 'describeCatchError', 'COPY_CHUNK_SIZE',
+  compiledCopy + '\nreturn streamCopyFile;')(fileIo, { logger: { warn() {} } }, String, 65536);
+streamCopyFile('/src', '/dst').then(() => {
+  assert.deepEqual(writes.map(write => [write.offset, write.length]),
+    [[0, 3], [1, 2], [2, 1], [0, 2], [1, 1]], 'short reads continue and partial writes resume at the byte offset');
+  console.log('PASS download stale-callback, temp-cleanup, and short-I/O guards');
+}).catch(error => { console.error(error); process.exitCode = 1; });
