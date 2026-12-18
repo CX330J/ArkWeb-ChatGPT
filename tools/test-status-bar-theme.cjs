@@ -26,6 +26,7 @@ vm.runInNewContext(ts.transpileModule(read('web/WindowChromePolicy'), {
 Object.assign(ctx, { resolveChromeDark: chromeExports.resolveChromeDark,
   STATUS_BAR_OVERLAY_COVERS_KEY: 'cover', STATUS_BAR_OVERLAY_DARK_KEY: 'coverDark' });
 const methods = ['onWebTheme', 'onConfigurationUpdate', 'syncWindowTheme',
+  'queueWindowChromeReapply', 'reapplyWindowChrome',
   'applySystemBarStyle', 'applyWindowBackground'];
 const ast = ts.createSourceFile('ability.ts', ability, ts.ScriptTarget.Latest, true);
 const members = ast.statements.find(ts.isClassDeclaration).members
@@ -38,6 +39,7 @@ vm.runInNewContext(ts.transpileModule(bridge + '\nclass Ability {\n' + members.j
 }).outputText, ctx);
 const a = Object.assign(new ctx.Ability(), {
   systemBarWriter: new chromeExports.SystemBarStyleQueue(),
+  chromeEpoch: 0,
   webTheme: 'system', contentReady: true, mainWindow: {
     setWindowBackgroundColor(value) { bg.push(value); },
     setWindowSystemBarProperties(p) { ink.push(p.statusBarContentColor); return Promise.resolve(); }
@@ -79,6 +81,12 @@ for (let i = 0; i < 1000; i++) observed();
 assert.equal(reports, 1);
 assert.equal(ink.length, 2);
 a.onConfigurationUpdate({ colorMode: 0 });
+a.onConfigurationUpdate({ colorMode: 0 }); await expect(true);
+assert.ok(ink.length >= 2, 'unchanged system mode still rewrites status bar content color');
+a.chromeEpoch = 2;
+const writesBeforeStale = ink.length;
+a.reapplyWindowChrome(1);
+assert.equal(ink.length, writesBeforeStale, 'stale chrome epoch is dropped');
 a.onConfigurationUpdate({ colorMode: 1 }); await expect(true);
 mode = 'light'; observed(); await expect(false);
 a.onConfigurationUpdate({ colorMode: 0 }); await expect(false);

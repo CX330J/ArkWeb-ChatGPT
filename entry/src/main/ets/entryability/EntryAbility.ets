@@ -35,14 +35,15 @@ export default class EntryAbility extends UIAbility {
   private readonly systemBarWriter: SystemBarStyleQueue = new SystemBarStyleQueue();
   private readonly transientTail: TransientTailTask = new TransientTailTask();
   private backgroundDark: boolean | undefined = undefined;
-  private readonly onNativeCover = (): void => { this.syncWindowTheme(false); };
+  private chromeEpoch: number = 0;
+  private readonly onNativeCover = (): void => { this.queueWindowChromeReapply(); };
   private readonly onTailCompleted = (): void => { this.transientTail.cancel(); };
   private readonly onWebTheme = (mode: string): void => {
-    if (this.mainWindow === null || this.webTheme === mode) {
+    if (this.mainWindow === null) {
       return;
     }
     this.webTheme = mode;
-    this.syncWindowTheme(false);
+    this.queueWindowChromeReapply();
   };
   // 内存压力策略：3s 去抖 + 30s 前台 RAM flush 冷却（见 MemoryPressurePolicy）。
   // 只做决策，不直接操作控制器；实际下发经 WebMemoryTrimSink 转到当前页面。
@@ -176,7 +177,7 @@ export default class EntryAbility extends UIAbility {
       // 写系统栏样式等会同步 IPC 的部分延后到 loadContent 回调里，避免拉长首帧关键路径。
       this.publishWindowSize(windowClass);
       this.publishDarkMode();
-      this.syncWindowTheme(false);
+      this.queueWindowChromeReapply();
       this.publishAvoidAreaInsets(windowClass);
       this.subscribeWindowListeners(windowClass);
       this.applyImmersiveLayout(windowClass);
@@ -198,6 +199,7 @@ export default class EntryAbility extends UIAbility {
       this.contentReady = true;
       // 页面已加载：系统栏样式这类较重的同步 IPC 放在这里，不占首帧关键路径
       this.applyChromeAfterContent(windowClass);
+      this.queueWindowChromeReapply();
     });
   }
 
@@ -211,9 +213,21 @@ export default class EntryAbility extends UIAbility {
     const isDark: boolean = mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     if (AppStorage.get<boolean>('sys.isDark') !== isDark) {
       AppStorage.setOrCreate('sys.isDark', isDark);
-      // 系统可能重置图标。网页手选时也要重新应用当前有效主题。
-      this.syncWindowTheme(true);
     }
+    // 系统栏可能被系统重置，即使布尔值没有变化也必须重写。
+    this.queueWindowChromeReapply();
+  }
+
+  private queueWindowChromeReapply(): void {
+    this.chromeEpoch++;
+    this.reapplyWindowChrome(this.chromeEpoch);
+  }
+
+  private reapplyWindowChrome(epoch: number): void {
+    if (epoch !== this.chromeEpoch) {
+      return;
+    }
+    this.syncWindowTheme(true);
   }
 
   private syncWindowTheme(force: boolean): void {
@@ -251,9 +265,9 @@ export default class EntryAbility extends UIAbility {
     // 长时任务的申请/释放由 AppCoordinator 统一管理（onPageShow/onPageHide +
     // disposeShared），Ability 层不再直接持有 BackgroundKeeper：
     // 页面若在后台被销毁/重建，coordinator 的 onPageShow 仍会无条件释放。
-    if (this.contentReady && AppStorage.get<boolean>(APP_FOREGROUND_KEY) === false) {
+    if (this.contentReady) {
       this.publishDarkMode();
-      this.syncWindowTheme(false);
+      this.queueWindowChromeReapply();
     }
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, true);
   }
@@ -640,7 +654,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   private applyChromeAfterContent(windowClass: window.Window): void {
-    this.syncWindowTheme(true);
+    this.queueWindowChromeReapply();
 
     // 保持根布局尺寸和顶部位置，避免 ArkUI 随键盘缩放 Web Surface。
     // 网页由 ArkWeb 避让，bindSheet 沿用各自的键盘策略。
