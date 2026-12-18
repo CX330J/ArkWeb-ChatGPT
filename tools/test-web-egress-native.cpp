@@ -26,8 +26,11 @@ bool WaitForTest(int fd, int timeoutMs);
 bool ConnectForTest(const std::string &host, int port);
 }
 
+// Link with --wrap=getaddrinfo. Only this fixture name maps to loopback;
+// production authority validation stays enabled for every integration request.
+extern "C" int __real_getaddrinfo(const char *, const char *, const addrinfo *, addrinfo **);
 #ifdef MUSE_WEB_EGRESS_TEST_DNS
-// Link with -Wl,--wrap=getaddrinfo,--wrap=freeaddrinfo,--wrap=socket. Keep all lookups local.
+// Also link with --wrap=freeaddrinfo,--wrap=socket for DNS fault injection.
 std::atomic<int> lookups{0};
 std::atomic<int> freedResults{0};
 thread_local int socketsCreated = 0;
@@ -38,14 +41,20 @@ extern "C" int __wrap_socket(int family, int type, int protocol)
     return __real_socket(family, type, protocol);
 }
 
-extern "C" int __real_getaddrinfo(const char *, const char *, const addrinfo *, addrinfo **);
 namespace {
 int ResolveCandidates(const char *host, const char *service, const addrinfo *hints, addrinfo **addresses);
 }
+#endif
 extern "C" int __wrap_getaddrinfo(const char *host, const char *service, const addrinfo *hints, addrinfo **result)
 {
+#ifdef MUSE_WEB_EGRESS_TEST_DNS
     ++lookups;
+#endif
     const std::string name(host);
+    if (name == "gate-echo.test") {
+        return __real_getaddrinfo("127.0.0.1", service, hints, result);
+    }
+#ifdef MUSE_WEB_EGRESS_TEST_DNS
     if (name != "echo.test" && name != "stale.test" && name != "move.test") {
         return ResolveCandidates(host, service, hints, result);
     }
@@ -57,8 +66,12 @@ extern "C" int __wrap_getaddrinfo(const char *host, const char *service, const a
         muse::BlockWebEgressGate();
     }
     return status;
+#else
+    return __real_getaddrinfo(host, service, hints, result);
+#endif
 }
 
+#ifdef MUSE_WEB_EGRESS_TEST_DNS
 extern "C" void __real_freeaddrinfo(addrinfo *);
 extern "C" void __wrap_freeaddrinfo(addrinfo *result)
 {
@@ -218,6 +231,7 @@ struct FixtureServer {
     std::atomic<bool> resetIssued{false};
     std::atomic<bool> holdResponses{false};
     std::atomic<bool> releaseResponses{true};
+    std::atomic<bool> invalidHttpPersistence{false};
     // Lives until test process exits, like the production gate owner.
     explicit FixtureServer(bool proxy, bool resetAfterHandshake = false, bool responseAfterEof = false)
     {
@@ -248,6 +262,10 @@ struct FixtureServer {
                                 return;
                             }
                             header += part;
+                        }
+                        if (header.compare(0, 8, "CONNECT ") != 0 &&
+                            header.find("\r\nConnection: close\r\n") == std::string::npos) {
+                            invalidHttpPersistence = true;
                         }
                         if (!Send(client, "HTTP/1.1 200 Connection Established\r\n\r\n")) {
                             close(client);
@@ -580,6 +598,32 @@ void TestWaitDeadline()
     close(pair[1]);
 }
 
+const std::vector<std::string> BLOCKED_TARGETS = {
+    "localhost", "LOCALHOST.", "foo.localhost", "Foo.LoCaLhOsT.",
+    "0.0.0.0", "0.255.255.255", "10.0.0.1", "10.255.255.255",
+    "100.64.0.1", "100.127.255.255", "127.0.0.1", "127.255.255.255",
+    "169.254.169.254", "169.254.255.255", "172.16.0.1", "172.31.255.255",
+    "192.0.0.1", "192.0.0.255", "192.168.1.1", "192.168.255.255",
+    "198.18.0.1", "198.19.255.255", "224.0.0.1", "239.255.255.255",
+    "240.0.0.1", "255.255.255.255", "127.0.0.1.",
+    "2130706433", "0x7f000001", "0X7F000001", "127.1", "127.0.1",
+    "0177.0.0.1", "127.000.0.1", "0x7f.0.0.1", "127.0x0.0.1", "127.0.0.0x1",
+    "127.0.0.0x", "010.010.010.010", "8.8.8", "134744072", "0x08080808",
+    "[::]", "[::1]", "[fc00::1]", "[fdff::1]", "[fe80::1]", "[febf::1]", "[ff02::1]",
+    "[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "[::FFFF:c0a8:101]", "[::ffff:a9fe:a9fe]",
+    "[::ffff:0.0.0.0]", "[::ffff:10.0.0.1]", "[::ffff:100.64.0.1]", "[::ffff:172.16.0.1]",
+    "[::ffff:192.0.0.1]", "[::ffff:198.18.0.1]", "[::ffff:224.0.0.1]", "[::ffff:240.0.0.1]"
+};
+
+const std::vector<std::string> PUBLIC_TARGETS = {
+    "chatgpt.com", "auth.openai.com", "example.com", "CHATGPT.COM.", "foo-localhost.com",
+    "0xface.example.com", "8.8.8.8", "9.255.255.255", "11.0.0.0", "100.63.255.255",
+    "100.128.0.0", "126.255.255.255", "128.0.0.0", "169.253.255.255", "169.255.0.0",
+    "172.15.255.255", "172.32.0.0", "192.0.1.1", "192.167.255.255", "192.169.0.0",
+    "198.17.255.255", "198.20.0.0", "223.255.255.255", "[2001:4860:4860::8888]",
+    "[2001:4860::1]", "[::ffff:8.8.8.8]", "[::ffff:808:808]"
+};
+
 void TestDirectRequestPolicy()
 {
     std::string host;
@@ -648,23 +692,71 @@ void TestDirectRequestPolicy()
         "Bad Header: value\r\n\r\n", host, port, tunnel, forward),
         "direct CONNECT also rejects malformed header names");
 
-    const char *blockedAuthorities[] = {
-        "127.0.0.1", "localhost", "foo.localhost", "[::1]", "[::ffff:127.0.0.1]",
-        "192.168.1.1", "10.0.0.1", "169.254.169.254", "100.64.0.1", "2130706433",
-        "0x7f000001", "127.1", "0.0.0.0"
-    };
-    for (const char *authority : blockedAuthorities) {
+    for (const std::string &authority : BLOCKED_TARGETS) {
         const std::string request = std::string("CONNECT ") + authority +
             " HTTP/1.1\r\nHost: " + authority + "\r\n\r\n";
         Require(!muse::testing::DirectRequestForTest(request, host, port, tunnel, forward),
             "direct request rejects non-public or obfuscated destination");
     }
-    for (const char *authority : {"chatgpt.com", "8.8.8.8", "[2001:4860:4860::8888]"}) {
+    for (const std::string &authority : PUBLIC_TARGETS) {
         const std::string request = std::string("CONNECT ") + authority +
             " HTTP/1.1\r\nHost: " + authority + "\r\n\r\n";
         Require(muse::testing::DirectRequestForTest(request, host, port, tunnel, forward),
             "direct request allows public destination");
     }
+}
+
+void TestDestinationPolicy(int gate, FixtureServer &echo, FixtureServer &proxy)
+{
+    for (int proxyPort : {0, proxy.port}) {
+        muse::BlockWebEgressGate();
+        Require(muse::OpenWebEgressGate(proxyPort, 1), "open destination-policy test route");
+        const int originBefore = echo.accepted;
+        const int proxyBefore = proxy.accepted;
+        for (const std::string &authority : BLOCKED_TARGETS) {
+            const std::vector<std::string> requests = {
+                "CONNECT " + authority + ":443 HTTP/1.1\r\n\r\n",
+                "GET http://" + authority + "/ HTTP/1.1\r\n\r\n",
+                "OPTIONS * HTTP/1.1\r\nHost: " + authority + "\r\n\r\n",
+                "GET http://example.com/ HTTP/1.1\r\nHost: " + authority + "\r\n\r\n"
+            };
+            for (const std::string &request : requests) {
+                const int client = Dial(gate);
+                Require(client >= 0 && Send(client, request) &&
+                    ReadUntil(client, "\r\n\r\n") == "HTTP/1.1 403 Forbidden\r\n"
+                        "Connection: close\r\nContent-Length: 0\r\n\r\n",
+                    "non-public target returns 403 before direct or proxy dial");
+                close(client);
+            }
+        }
+        for (const char *authority : {"[::1", "[8.8.8.8]", "[chatgpt.com]", "example.com:",
+            "example.com:0", "example.com:65536", "[fe80::1%eth0]", "[fe80::1%25eth0]",
+            "foo..example.com", "example.com..", "-bad.example", "user@example.com", "::1", "[gg::1]"}) {
+            const int client = Dial(gate);
+            Require(client >= 0 && Send(client, std::string("CONNECT ") + authority +
+                " HTTP/1.1\r\n\r\n") && Read(client).find("200") == std::string::npos,
+                "malformed or zone-id authority fails closed");
+            close(client);
+        }
+        Require(echo.accepted == originBefore && proxy.accepted == proxyBefore,
+            "rejected targets never reach origin or Mihomo upstream");
+        if (proxyPort > 0) {
+            for (const std::string &authority : PUBLIC_TARGETS) {
+                const int client = Tunnel(gate, authority + ":443");
+                Require(client >= 0, "public target still reaches verified proxy");
+                close(client);
+                const int httpClient = Dial(gate);
+                Require(httpClient >= 0 && Send(httpClient, "GET http://" + authority +
+                    "/ HTTP/1.1\r\nHost: " + authority + "\r\nConnection: keep-alive\r\n\r\n") &&
+                    ReadUntil(httpClient, "\r\n\r\n").find("200") != std::string::npos &&
+                    !proxy.invalidHttpPersistence,
+                    "public HTTP proxy request closes before any unchecked keep-alive target");
+                close(httpClient);
+            }
+        }
+    }
+    muse::BlockWebEgressGate();
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct after destination-policy tests");
 }
 
 void TestDirectNetworkCheckThrottle()
@@ -729,8 +821,7 @@ void TestNumericAddresses(int gate, int echoPort, int proxyPort)
         muse::testing::ConnectForTest("::1", port) && muse::testing::ConnectForTest("[::1]", port),
         "numeric IPv4, bare IPv6 and bracketed IPv6 connect directly");
     const int direct = Tunnel(gate, "[::1]:" + std::to_string(port));
-    Require(direct >= 0, "IPv6 CONNECT reaches the loopback listener");
-    close(direct);
+    Require(direct < 0, "IPv6 loopback client target is rejected");
     close(listener);
 
     Require(muse::OpenWebEgressGate(proxyPort, 0), "open loopback proxy for numeric upstream");
@@ -797,10 +888,11 @@ int main()
     FixtureServer *proxy = new FixtureServer(true);
     const int gate = muse::EnsureWebEgressGate();
     Require(gate > 0, "gate starts on loopback");
-    const std::string authority = "127.0.0.1:" + std::to_string(echo->port);
+    const std::string authority = "gate-echo.test:" + std::to_string(echo->port);
     Require(Tunnel(gate, authority) < 0 && echo->accepted == 0, "starts blocked");
     Require(!muse::OpenWebEgressGate(0, 0), "unknown direct network fails closed");
     Require(muse::OpenWebEgressGate(0, 1), "open intentional direct");
+    TestNumericAddresses(gate, echo->port, proxy->port);
     // Simulate an OS route change before delivery of any ArkTS callback.
     const int direct = Tunnel(gate, authority);
     Require(direct >= 0 && Send(direct, "before") && Read(direct) == "before",
@@ -854,7 +946,7 @@ int main()
         "relay, accept and watchdog threads use at least 512 KiB stacks");
     TestWaitDeadline();
     TestDirectRequestPolicy();
-    TestNumericAddresses(gate, echo->port, proxy->port);
+    TestDestinationPolicy(gate, *echo, *proxy);
 #ifdef MUSE_WEB_EGRESS_TEST_DNS
     CheckDialRace(gate, *echo);
 #endif
@@ -868,8 +960,8 @@ int main()
     close(recoveredClient);
 #endif
     int client = Dial(gate);
-    const std::string websocketRequest = "GET http://127.0.0.1:" + std::to_string(echo->port) +
-        "/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive,\tUpGrAdE \r\n"
+    const std::string websocketRequest = "GET http://gate-echo.test:" + std::to_string(echo->port) +
+        "/ws HTTP/1.1\r\nHost: gate-echo.test\r\nConnection: keep-alive,\tUpGrAdE \r\n"
         "Upgrade: WebSocket\r\nSec-WebSocket-Version: 13\r\nProxy-Authorization: discarded\r\n\r\n";
     Require(client >= 0 && Send(client, websocketRequest), "send direct-mode WebSocket upgrade request");
     const std::string websocketForwarded = ReadUntil(client, "\r\n\r\n");
@@ -889,7 +981,7 @@ int main()
     close(client);
 
     FixtureServer *halfClose = new FixtureServer(false, false, true);
-    client = Tunnel(gate, "127.0.0.1:" + std::to_string(halfClose->port));
+    client = Tunnel(gate, "gate-echo.test:" + std::to_string(halfClose->port));
     const std::string halfCloseBody = "request-body-before-half-close";
     Require(client >= 0 && SendAll(client, halfCloseBody.data(), halfCloseBody.size()) &&
         shutdown(client, SHUT_WR) == 0, "client half-closes request after sending its body");
