@@ -19,6 +19,7 @@ export class WebEgressGate {
   private static routeKey: string = '';
   private static pausedKey: string = '';
   private static pausedProxyPort: number = -1;
+  private static advancedSecurityReady: boolean = false;
 
   static generation(): number {
     return WebEgressGate.epoch;
@@ -34,6 +35,14 @@ export class WebEgressGate {
 
   static isProtected(): boolean {
     return WebEgressGate.ingressApplied;
+  }
+
+  /** Proxy-required ingress is unavailable until ArkWeb hardening succeeds. */
+  static setAdvancedSecurityReady(ready: boolean): void {
+    WebEgressGate.advancedSecurityReady = ready;
+    if (!ready && WebEgressGate.lastOpenedPort > 0) {
+      WebEgressGate.block();
+    }
   }
 
   static initialize(): Promise<void> {
@@ -149,6 +158,11 @@ export class WebEgressGate {
    */
   static open(proxyRequired: boolean, mixedPort: number, directNetworkId: number, key: string = ''): boolean {
     if (!WebEgressGate.ingressApplied) {
+      return false;
+    }
+    if (proxyRequired && !WebEgressGate.advancedSecurityReady) {
+      WebEgressGate.block();
+      appLogger.error('WebEgressGate', 'proxy route denied: ArkWeb security hardening unavailable');
       return false;
     }
     const port: number = proxyRequired ? mixedPort : 0;

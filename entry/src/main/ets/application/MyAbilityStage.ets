@@ -25,6 +25,7 @@ import { WEB_CONNECTION_TIMEOUT_S, WEB_SOCKET_IDLE_TIMEOUT_S } from '../core/con
 import { CoreServices } from '../core/CoreServices';
 import { appLogger } from '../core/logging/SafeLogger';
 import { MihomoCore } from '../proxy/core/MihomoCore';
+import { WebEgressGate } from '../proxy/core/WebEgressGate';
 import { CoreLoadResult } from 'libmihomo.so';
 import appRecovery from '@ohos.app.ability.appRecovery';
 import { Wave3Telemetry, monotonicNowMs } from '../core/performance/Wave3Telemetry';
@@ -243,13 +244,16 @@ export default class MyAbilityStage extends AbilityStage {
     // Advanced security mode (API 26): force WebRTC through the proxy tunnel
     // (no direct UDP — prevents real-IP leakage). Service Workers stay
     // ENABLED: ChatGPT's PWA/asset caching depends on them, and the proxy
-    // gate already routes every request through the verified tunnel.
+    // gate already routes every request through the verified tunnel. A failed
+    // hardening call leaves proxy-required ingress closed.
+    WebEgressGate.setAdvancedSecurityReady(false);
     try {
       const securityParams: webview.SecurityParams = {
         disableNonProxyUDP: true,
         disableServiceWorker: false
       };
       webview.WebviewController.enableAdvancedSecurityMode(securityParams);
+      WebEgressGate.setAdvancedSecurityReady(true);
       appLogger.info(TAG, 'advanced security mode enabled (disableNonProxyUDP=1, disableServiceWorker=0)');
     } catch (err) {
       appLogger.errorObject(TAG, 'enableAdvancedSecurityMode exception', err as Object);

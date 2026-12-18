@@ -73,6 +73,7 @@ Module._load = function (name, parent, main) {
 };
 const root = path.resolve(__dirname, '../entry/src/main/ets');
 const { WebEgressGate } = require(path.join(root, 'proxy/core/WebEgressGate.ets'));
+WebEgressGate.setAdvancedSecurityReady(true);
 const { NetworkWatcher } = require(path.join(root, 'proxy/core/NetworkWatcher.ets'));
 const { ProxyManagerImpl, shouldWaitForSelectionIdle, shouldCommitAutoSelection } = require(path.join(root, 'proxy/core/ProxyManager.ets'));
 const { ProxyRuntimeState, ProxyMode } = require(path.join(root, 'contracts/ProxyContracts.ets'));

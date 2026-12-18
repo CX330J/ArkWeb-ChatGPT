@@ -31,6 +31,14 @@ async function check(name, body) {
 (async () => {
   await WebEgressGate.initialize();
 
+  await check('proxy-required ingress stays blocked when ArkWeb hardening fails', async () => {
+    WebEgressGate.setAdvancedSecurityReady(false);
+    assert.equal(WebEgressGate.open(true, 17892, 0, 'stable-ingress'), false);
+    assert.equal(WebEgressGate.isOpen(), false);
+    assert.equal(stats().lastNativeRoute, -1);
+    WebEgressGate.setAdvancedSecurityReady(true);
+  });
+
   await check('verified leaf changes keep one stable proxy ingress identity', async () => {
     const manager = await managerFixture();
     manager.snapshot.activeGroup = 'selector';
@@ -121,6 +129,12 @@ async function check(name, body) {
     assert.doesNotMatch(managerSource,
       /control\(\s*['"]\/connections['"]\s*,\s*http\.RequestMethod\.DELETE/);
     assert.match(managerSource, /control\(['"]\/connections\/['"]\s*\+/);
+  });
+
+  await check('selector membership sanitation excludes DIRECT fallback', () => {
+    const configSource = fs.readFileSync(path.join(root, 'proxy/config/ConfigBuilder.ets'), 'utf8');
+    assert.match(configSource, /function isBuiltinTarget[\s\S]*?return upper === 'REJECT' \|\| upper === 'REJECT-DROP';/);
+    assert.match(configSource, /function rewriteChainGroupBlock[\s\S]*?m\.trim\(\)\.toUpperCase\(\) === 'DIRECT'/);
   });
 
   await check('native loopback test covers SSE and WebSocket continuity on leaf change', () => {
