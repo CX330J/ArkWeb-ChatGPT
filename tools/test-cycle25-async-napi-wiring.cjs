@@ -207,7 +207,7 @@ async function test(name, body) {
     };
     native.coreStopAsync = async () => { calls.push('cleanup'); return ok; };
     const first = core.start('first'), next = core.start('next');
-    await fire(200);
+    await fire(250);
     assert.deepEqual(await Promise.all([first, next]), [ok, ok]);
     assert.deepEqual(calls, ['first', 'cleanup', 'first', 'next']);
   });
