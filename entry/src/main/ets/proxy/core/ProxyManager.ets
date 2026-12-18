@@ -2665,6 +2665,10 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Capture the installed route, never an unsaved pin or a stale UI snapshot. */
   beginHopAttributionProbe(): HopProbeContext {
+    // A newer diagnostic owns the shared probe keys. Cancel an older
+    // attribution flight before it can be re-used by the scheduler's
+    // single-flight map; the old coordinator still fails its context check.
+    this.probeScheduler.invalidateFlights();
     const active: string = this.snapshot.activeNode;
     const parsed: StructuredNodeName | null = parseChainNameParts(active);
     const front: string = this.mode === ProxyMode.CHAINED && parsed !== null && parsed.role === 'landing'
