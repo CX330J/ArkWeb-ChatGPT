@@ -30,8 +30,8 @@ function method(name, source = indexSource) {
   return parsed.statements[0].members[0].getText(parsed);
 }
 
-function probe(names, mocks) {
-  const body = names.map(name => method(name)).join('\n');
+function probe(names, mocks, source = indexSource) {
+  const body = names.map(name => method(name, source)).join('\n');
   const compiled = ts.transpileModule(`class Probe {\n${body}\n}`, {
     compilerOptions: { target: ts.ScriptTarget.ES2021 }
   }).outputText;
@@ -133,20 +133,20 @@ test('only the script revision links coordinator changes to the Web modifier', (
 function webProbe() {
   const tasks = [], loads = [];
   const page = probe(['syncComposedStartScripts', 'startScriptsForWeb', 'onBenchModeFlagChanged',
-    'tryStartInitialNavigation', 'onUiChanged'], {
+    'tryStartInitialNavigation', 'onUiChanged', 'onDidBuild'], {
     DOC_START_SCRIPTS: ['host'], BENCH_START_SCRIPTS: ['bench'], BENCH_PAGE_URL: 'local',
     BenchConsoleModifier: class {}, WebEgressGate: { isOpen: () => true }, url: 'home',
     setTimeout: callback => tasks.push(callback)
   });
   Object.assign(page, {
-    webScriptsRevision: 0, renderedScriptsRevision: 0, pendingScriptNavigation: null,
+    webScriptsRevision: 0, renderedScriptsRevision: 0, pendingScriptNavigation: null, scriptNavigationTimerId: -1,
     webAttached: true, benchMode: false, initialNavigationStarted: false, lastWebMountKey: '',
     applyUaAndLoad() { loads.push(this.currentUrl); }, dispatchBlanklessLoad(target) { loads.push(target); },
     controller: { getUrl: () => 'about:blank', loadUrl: target => loads.push(target) },
     handoffNav: { clear() {} }, syncBlanklessBoundaries() {}, resumeWebNetworkIfSuspended() {},
     markHandoffLoadStarted() {}, perfMark() {}, hideMenu() {}
   });
-  const render = () => page.startScriptsForWeb(page.webScriptsRevision);
+  const render = () => { const scripts = page.startScriptsForWeb(page.webScriptsRevision); page.onDidBuild(); return scripts; };
   const publish = snap => { page.syncComposedStartScripts(snap); page.ui = snap; page.onUiChanged(); };
   return { page, publish, render, loads, flush: () => tasks.splice(0).forEach(task => task()) };
 }
@@ -293,29 +293,44 @@ test('short, cancelled and retracted pulls leave no outstanding frame or refresh
 // P2-4 / P2-5: handle transient window teardown and cap network image payloads.
 // ---------------------------------------------------------------------------
 
-test('theme update catches rejected system-bar promises during window teardown', async () => {
+test('theme sync catches rejected system-bar promises and retries after window teardown', async () => {
   const errors = [];
-  const bridge = probe(['applyThemeToWindow'], { console: { error: msg => errors.push(msg) } });
-  const win = {
+  const storage = new Map();
+  const ability = probe(['syncWindowTheme', 'applySystemBarStyle', 'applyWindowBackground'], {
+    AppStorage: {
+      get: key => storage.get(key),
+      setOrCreate: (key, value) => storage.set(key, value)
+    },
+    WEB_DARK_MODE: 'web.isDark',
+    deviceInfo: { deviceType: 'phone' }
+  }, abilitySource);
+  const backgrounds = [];
+  const makeWindow = () => ({
     setWindowSystemBarProperties: () => Promise.reject({ code: 17100001, message: 'window destroyed' }),
-    setWindowBackgroundColor: () => {}
-  };
-  Object.assign(bridge, { cachedWindow: win, lastIsDark: true, applied: true });
-  bridge.applyThemeToWindow(win, true);
+    setWindowBackgroundColor: value => backgrounds.push(value)
+  });
+  Object.assign(ability, {
+    webTheme: 'dark', contentReady: true, mainWindow: makeWindow(),
+    logError: message => errors.push(message)
+  });
+  ability.syncWindowTheme(true);
   await Promise.resolve();
-  assert.equal(bridge.cachedWindow, null);
-  assert.equal(bridge.applied, false, 'the same theme can be retried on the next window');
-  const replacement = {};
-  bridge.applyThemeToWindow(win, true);
-  bridge.cachedWindow = replacement;
+  assert.equal(storage.get('web.isDark'), true);
+  assert.deepEqual(backgrounds, ['#000000']);
+  assert.equal(errors.length, 1, 'the rejected system-bar IPC is caught');
+
+  const replacement = makeWindow();
+  ability.mainWindow = replacement;
+  ability.syncWindowTheme(true);
   await Promise.resolve();
-  assert.equal(bridge.cachedWindow, replacement, 'late rejection leaves the new window intact');
-  assert.equal(errors.length, 2);
+  assert.equal(ability.mainWindow, replacement, 'a late rejection leaves the replacement window intact');
+  assert.equal(backgrounds.length, 2, 'the next theme sync applies the replacement background');
+  assert.equal(errors.length, 2, 'the replacement window is retried independently');
 
   assert.match(abilitySource, /setWindowLayoutFullScreen\(true\)\.catch\(/);
   assert.match(abilitySource, /setSpecificSystemBarEnabled\('status', true, false\)\.catch\(/);
   assert.match(abilitySource, /setWindowSystemBarProperties\(barProperties\)\.catch\(/);
-  assert.match(indexSource, /window\.getLastWindow\(ctx\)\.then\([\s\S]*?\.catch\(/);
+  assert.match(indexSource, /eventHub\.emit\(WEB_THEME_EVENT, mode\)/);
 });
 
 test('network image request limits the buffer, preserves proxy routing and releases failed requests', async () => {

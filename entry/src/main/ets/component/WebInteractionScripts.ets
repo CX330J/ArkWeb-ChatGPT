@@ -295,3 +295,28 @@ export const HOVER_FIX_JS: string = '(function(){'
   + 'return mm.call(window,fixed);};'
   + 'Object.defineProperty(window,"matchMedia",{configurable:true,get:function(){return wrap;}});'
   + '})();';
+
+// Enable only after device click-to-paint and sheet-close focus acceptance.
+export const ENABLE_IDLE_FOCUS_PREWARM: boolean = false;
+
+/** Warm non-editable focus once after readiness, yielding to all user intent. */
+export const IDLE_FOCUS_PREWARM_JS: string = '(function(){'
+  + 'if(window.__ohosFocusPrewarm)return;window.__ohosFocusPrewarm=1;'
+  + 'var d=document,cancelled=false;'
+  + 'function cancel(){cancelled=true;cleanup();}'
+  + 'function cleanup(){["pointerdown","touchstart","keydown","focusin"].forEach(function(t){'
+  + 'd.removeEventListener(t,cancel,true);});}'
+  + '["pointerdown","touchstart","keydown","focusin"].forEach(function(t){'
+  + 'd.addEventListener(t,cancel,{capture:true,passive:true});});'
+  + 'function warm(){cleanup();if(cancelled||d.visibilityState!=="visible")return;'
+  + 'if(d.activeElement&&d.activeElement!==d.body&&d.activeElement!==d.documentElement)return;'
+  + 'var main=d.querySelector("main")||d.body;'
+  + 'if(!main||!main.isConnected||main.isContentEditable||'
+  + 'main.closest("input,textarea,select,[contenteditable]:not([contenteditable=false]),[hidden],[aria-hidden=true],[inert]"))return;'
+  + 'var selection=window.getSelection&&window.getSelection();if(selection&&!selection.isCollapsed)return;'
+  + 'if(main.hasAttribute("tabindex")&&main.getAttribute("tabindex")!=="-1")return;'
+  + 'if(!main.hasAttribute("tabindex"))main.setAttribute("tabindex","-1");'
+  + 'try{main.focus({preventScroll:true});}catch(e){}}'
+  + 'function ready(){if(window.requestIdleCallback)window.requestIdleCallback(warm);else setTimeout(warm,250);}'
+  + 'if(d.readyState==="loading")d.addEventListener("DOMContentLoaded",ready,{once:true});else ready();'
+  + '})();';

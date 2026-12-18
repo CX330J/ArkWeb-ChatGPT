@@ -64,12 +64,13 @@ page = pageFixture(); page.showMenu = true; page.webOverlayOpen = true;
 assert.equal(page.onBackPress(), true); assert.deepEqual(page.calls, ['native-menu']);
 page = pageFixture(); page.webOverlayOpen = true;
 page.controller.runJavaScript = (_, callback) => callback(null, 'false');
-assert.equal(page.onBackPress(), true); assert.equal(page.webOverlayOpen, false);
+assert.equal(page.onBackPress(), true); assert.equal(page.webOverlayOpen, true, 'failed hit retains bridge visibility for retry');
+assert.equal(page.onBackPress(), true); assert.deepEqual(page.calls, [], 'retry never falls through to history');
 page = pageFixture(); page.webOverlayOpen = true;
 page.controller.runJavaScript = () => { throw Error('detached'); };
 page.controller.accessStep = () => true;
-assert.equal(page.onBackPress(), true); assert.deepEqual(page.calls, ['backward']);
-assert.equal(page.webOverlayOpen, false);
+assert.equal(page.onBackPress(), true); assert.deepEqual(page.calls, [], 'IPC failure does not navigate below overlay');
+assert.equal(page.webOverlayOpen, true);
 page = pageFixture(); page.controller.accessStep = () => true;
 assert.equal(page.onBackPress(), true); assert.deepEqual(page.calls, ['backward']);
 page = pageFixture(); page.webOverlayOpen = true; page.pageDisposed = true;
@@ -221,12 +222,29 @@ const checks = async function () {
   const composerCover = document.createElement('div');
   composerCover.style.cssText = 'position:fixed;left:20px;bottom:20px;width:48px;height:48px;z-index:50;background:white';
   document.body.appendChild(composerCover); window.dispatchEvent(new Event('resize')); await tick();
-  check(window.reports.at(-1) === false && window.__ohosDismissWebOverlay() === false && composerClicks === 1,
-    'covered composer trigger is not treated as a dismissible overlay');
+  const coveredHistory = window.nativeHistorySteps, coveredReports = window.reports.length;
+  check(window.nativePage.onBackPress() === true && window.nativePage.webOverlayOpen === true && composerClicks === 1 &&
+    window.nativeHistorySteps === coveredHistory && window.reports.length === coveredReports,
+    'covered Back retains native/JS latch agreement without duplicate reports or history navigation');
   composerCover.remove(); window.dispatchEvent(new Event('resize')); await tick();
-  check(window.reports.at(-1) === true && window.__ohosDismissWebOverlay() === true && composerClicks === 2,
-    'exposed composer trigger wins over the hidden expanded duplicate');
+  check(window.reports.at(-1) === true && window.nativePage.onBackPress() === true && composerClicks === 2 &&
+    window.nativeHistorySteps === coveredHistory && window.nativePage.webOverlayOpen === false,
+    'removing cover lets the next native Back close composer and synchronizes both latches');
   await tick();
+  setComposer('true', 'open'); await tick();
+  document.body.setAttribute('aria-hidden', 'true'); await tick();
+  check(window.nativePage.webOverlayOpen === false, 'body-only attribute change schedules visibility reconciliation');
+  document.body.removeAttribute('aria-hidden'); await tick();
+  check(window.nativePage.webOverlayOpen === true, 'body-only recovery rearms Back');
+  document.documentElement.setAttribute('inert', ''); await tick();
+  check(window.nativePage.webOverlayOpen === false, 'html inert change reconciles visibility');
+  document.documentElement.removeAttribute('inert'); await tick();
+  check(window.nativePage.webOverlayOpen === true, 'html inert recovery rearms Back');
+  const originalRects = composer.getClientRects.bind(composer), visible = originalRects()[0];
+  composer.getClientRects = () => [{ width: 10, height: 10, left: -20, right: -10, top: 0, bottom: 10 }, visible];
+  window.dispatchEvent(new Event('resize')); await tick();
+  check(window.nativePage.webOverlayOpen === true, 'later visible rectangle is accepted when the first is offscreen');
+  composer.getClientRects = originalRects; setComposer('false', 'closed'); await tick();
   const sidebarBeforeComposer = window.sidebarClicks;
   backdrop.classList.add('open'); setComposer('true', 'open'); await tick();
   attachment.showPopover(); await tick();
@@ -305,6 +323,6 @@ const found = run.stdout.match(/<pre id="result">([^<]+)<\/pre>/);
 assert.ok(found, 'browser returned a result');
 const result = JSON.parse(found[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
 assert.ok(!result.error, JSON.stringify(result));
-assert.equal(result.passed.length, 46, 'all browser checks completed');
+assert.equal(result.passed.length, 51, 'all browser checks completed');
 console.log(JSON.stringify(result));
 console.log('PASS production overlay discovery, actual Popover API and incremental streaming filter');

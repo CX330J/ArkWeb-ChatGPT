@@ -126,8 +126,8 @@ runFixture('overlay navigation coalesces mutations, defers while typing, keeps E
         check(window.reports.at(-1) === true, 'resident composer opening reports active overlay');
         const scansBeforeEscape = rafScheduled;
         let reads = 0;
-        const rect = composer.getBoundingClientRect.bind(composer);
-        composer.getBoundingClientRect = () => { reads++; return rect(); };
+        const rect = composer.getClientRects.bind(composer);
+        composer.getClientRects = () => { reads++; return rect(); };
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         await sleep(60);
         check(rafScheduled === scansBeforeEscape && reads === 0, 'Escape avoids frame-time geometry scans');

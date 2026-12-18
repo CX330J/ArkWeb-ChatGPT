@@ -22,29 +22,17 @@ export const WEB_OVERLAY_NAVIGATION_JS: string = '(function(){'
   + 'var selector=closeSelector+","+composerSelector+","+' + JSON.stringify('button[aria-label="显示侧边栏"],button[aria-label="Show sidebar" i],button[aria-label="打开边栏"],button[aria-label="Open sidebar" i]') + ';'
   + 'var EDITABLE_SEL=' + JSON.stringify('input,textarea,[contenteditable]:not([contenteditable=false])') + ';'
   + 'var SKIP_SEL=' + JSON.stringify('article,[data-message-id],[data-chatgpt-search-unit-key]') + ';'
-  + 'var ATTR_OPTS={attributes:true,attributeFilter:["class","style","hidden","aria-hidden","aria-label","aria-expanded","data-state"]};'
+  + 'var ATTR_OPTS={attributes:true,attributeFilter:["class","style","hidden","aria-hidden","aria-label","aria-expanded","data-state","inert","data-scroll-locked"]};'
   + 'var MAX_BUTTONS=128,MAX_PENDING=256,ACTIVE_MS=120,SCAN_BUDGET=4,REPORT_DELAY=160;'
   + 'var pending=[],fullRescan=false,prunePending=false,scanQueued=false,deferTimer=0,busyUntil=0,observed=[];'
   + 'function nowMs(){return (window.performance&&performance.now)?performance.now():Date.now();}'
   + 'function markBusy(){busyUntil=nowMs()+ACTIVE_MS;if(reportTimer)schedule();}'
-  // Visibility is established by the hit test itself: display:none yields an empty
-  // rect, while visibility:hidden / pointer-events:none cannot win elementFromPoint.
-  // Avoiding getComputedStyle removes a synchronous style flush from every sidebar
-  // report. Most controls hit at the center and now need one hit test; the four edge
-  // probes remain only for a backdrop whose center is covered by the drawer.
-  + 'function available(n){return n&&n.isConnected&&!n.closest("[hidden],[aria-hidden=true]");}'
-  + 'function exposed(n){if(!available(n))return false;'
-  + 'var r=n.getBoundingClientRect();'
-  + 'if(r.width<=0||r.height<=0||r.right<=0||r.bottom<=0||r.left>=innerWidth||r.top>=innerHeight)return false;'
-  + 'var l=Math.max(0,r.left),t=Math.max(0,r.top),'
-  + 'w=Math.min(innerWidth,r.right)-l,h=Math.min(innerHeight,r.bottom)-t;'
-  + 'var points=[[l+w/2,t+h/2]];'
-  + 'for(var i=0;i<points.length;i++){var hit=d.elementFromPoint(points[i][0],points[i][1]);'
-  + 'if(hit&&(hit===n||n.contains(hit)))return true;}'
-  + 'var dx=Math.min(1,w/2),dy=Math.min(1,h/2),edges=[[l+dx,t+dy],'
-  + '[l+w-dx,t+dy],[l+dx,t+h-dy],[l+w-dx,t+h-dy]];'
-  + 'for(var j=0;j<edges.length;j++){var edge=d.elementFromPoint(edges[j][0],edges[j][1]);'
-  + 'if(edge&&(edge===n||n.contains(edge)))return true;}return false;}'
+  // Reports avoid native HitTest; only explicit Back resolves occlusion.
+  + 'function available(n){return n&&n.isConnected&&!n.closest("[hidden],[aria-hidden=true],[inert]");}'
+  + 'function visibleRect(n){if(!available(n))return null;'
+  + 'if(n.checkVisibility&&!n.checkVisibility({checkVisibilityCSS:true}))return null;'
+  + 'var rs=n.getClientRects();for(var i=0;i<rs.length;i++){var r=rs[i];'
+  + 'if(r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight)return r;}return null;}function exposed(n){return !!visibleRect(n);}'
   // 只检查已知的 [popover] 元素（boot 时收集一次，之后由 toggle 事件补登记），
   // 不再每次 report 都对整棵文档跑 :popover-open 的 querySelectorAll。
   + 'function popover(){for(var i=popovers.length-1;i>=0;i--){var n=popovers[i];'
@@ -64,7 +52,7 @@ export const WEB_OVERLAY_NAVIGATION_JS: string = '(function(){'
   + 'window.ohosBridge.onWebOverlayState(open);last=open;}}catch(e){}}'
   + 'function report(){if(reportTimer){clearTimeout(reportTimer);reportTimer=0;}'
   + 'publish(popover()||composer()||sidebar());}'
-  // Geometry/hit tests wait for quiet time; actual Back dismissal stays synchronous.
+  // Visibility reads wait for quiet time; actual Back dismissal stays synchronous.
   + 'function runReport(){reportTimer=0;var wait=Math.max(busyUntil,reportAfter)-nowMs();'
   + 'if(wait>0){reportTimer=setTimeout(runReport,Math.ceil(wait));return;}report();}'
   + 'function schedule(){reportAfter=nowMs()+REPORT_DELAY;'
@@ -152,8 +140,8 @@ export const WEB_OVERLAY_NAVIGATION_JS: string = '(function(){'
   // toggle 不冒泡，使用 capture 接收 HTML Popover API 的显隐事件。
   + 'd.addEventListener("toggle",onToggle,true);'
   + 'd.addEventListener("keydown",function(e){if(e.key==="Escape")schedule();},{capture:true,passive:true});'
-  + 'd.addEventListener("transitionend",function(e){for(var i=0;i<buttons.length;i++)'
-  + 'if(e.target===buttons[i]||e.target.contains(buttons[i])){schedule();break;}},{capture:true,passive:true});'
+  + 'd.addEventListener("transitionend",function(e){var t=e.target;'
+  + 'if(!t||observed.indexOf(t)<0)return;schedule();},{capture:true,passive:true});'
   // Tracked attributes/children and Popover toggle events cover state changes;
   // a document-wide click listener would force geometry reads after unrelated taps.
   + 'window.addEventListener("pageshow",schedule,{passive:true});window.addEventListener("resize",schedule,{passive:true});'
@@ -161,7 +149,15 @@ export const WEB_OVERLAY_NAVIGATION_JS: string = '(function(){'
   + 'if(p&&typeof p.hidePopover==="function"){p.hidePopover();report();return true;}'
   // A newly mounted drawer can already cover the header while its scan is deferred.
   + 'if(fullRescan)scanAll();else for(var i=0;i<pending.length;i++)add(pending[i]);'
-  + 'var b=composer()||sidebar();if(b){b.click();report();schedule();return true;}report();return false;};'
+  + 'function hitExposed(n){var r=visibleRect(n);if(!r)return false;'
+  + 'var l=Math.max(0,r.left),t=Math.max(0,r.top),w=Math.min(innerWidth,r.right)-l,h=Math.min(innerHeight,r.bottom)-t;'
+  + 'var dx=Math.min(1,w/2),dy=Math.min(1,h/2),pts=[[l+w/2,t+h/2],[l+dx,t+dy],'
+  + '[l+w-dx,t+dy],[l+dx,t+h-dy],[l+w-dx,t+h-dy]];'
+  + 'for(var j=0;j<pts.length;j++){var hit=d.elementFromPoint(pts[j][0],pts[j][1]);'
+  + 'if(hit&&(hit===n||n.contains(hit)))return true;}return false;}'
+  + 'for(var kind=0;kind<2;kind++)for(var k=0;k<buttons.length;k++){var b=buttons[k];'
+  + 'if((kind===0?composerOpen(b):sidebarOpen(b))&&hitExposed(b)){'
+  + 'b.click();report();schedule();return true;}}report();return false;};'
   + 'if(d.readyState==="loading")d.addEventListener("DOMContentLoaded",boot,{once:true});else boot();'
   + '})();';
 

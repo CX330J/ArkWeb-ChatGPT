@@ -72,6 +72,18 @@ export default class MyAbilityStage extends AbilityStage {
       // Non-UI harnesses have no AppStorage; the coordinator falls back.
     }
     this.initializeCoreServices();
+    // Auto-preconnect MUST stay disabled. When enabled, ArkWeb opens direct
+    // TCP/TLS connections to chatgpt.com at process startup — BEFORE the
+    // proxy gate is confirmed — which leaks the user's real IP to the
+    // origin. Preconnecting is instead triggered deliberately by Index.ets
+    // only after the proxy gate is verified ready.
+    try {
+      webview.WebviewController.setAutoPreconnect(false);
+      appLogger.info(TAG, 'setAutoPreconnect(false) (proxy-gate safety)');
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setAutoPreconnect exception', err as Object);
+    }
+
     this.warmUpWebEngine();
     this.applyWebEngineOptimizations();
   }
@@ -220,18 +232,6 @@ export default class MyAbilityStage extends AbilityStage {
       appLogger.info(TAG, 'user-agent client hints enabled');
     } catch (err) {
       appLogger.errorObject(TAG, 'setUserAgentClientHintsEnabled exception', err as Object);
-    }
-
-    // Auto-preconnect MUST stay disabled. When enabled, ArkWeb opens direct
-    // TCP/TLS connections to chatgpt.com at process startup — BEFORE the
-    // proxy gate is confirmed — which leaks the user's real IP to the
-    // origin. Preconnecting is instead triggered deliberately by Index.ets
-    // only after the proxy gate is verified ready.
-    try {
-      webview.WebviewController.setAutoPreconnect(false);
-      appLogger.info(TAG, 'setAutoPreconnect(false) (proxy-gate safety)');
-    } catch (err) {
-      appLogger.errorObject(TAG, 'setAutoPreconnect exception', err as Object);
     }
 
     // Socket connection timeout (seconds). The proxy chain's first packet

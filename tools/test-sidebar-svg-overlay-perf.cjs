@@ -199,8 +199,8 @@ const checks = async function () {
   let sidebarClicks = 0, composerClicks = 0, geometry = 0, hitTests = 0;
   sidebar.onclick = () => { sidebarClicks++; sidebar.setAttribute('aria-expanded', 'false'); };
   composer.onclick = () => { composerClicks++; composer.setAttribute('aria-expanded', 'false'); };
-  const rect = Element.prototype.getBoundingClientRect;
-  Element.prototype.getBoundingClientRect = function () { geometry++; return rect.call(this); };
+  const rect = Element.prototype.getClientRects;
+  Element.prototype.getClientRects = function () { geometry++; return rect.call(this); };
   const hit = document.elementFromPoint.bind(document);
   document.elementFromPoint = function (...args) { hitTests++; return hit(...args); };
   window.reports = [];
@@ -213,8 +213,8 @@ const checks = async function () {
   check(geometry === 0 && hitTests === 0 && window.reports.at(-1) === true,
     'native Back is armed without geometry reads or hit tests on frame one or during the first 159ms');
   await advance(1);
-  check(window.reports.at(-1) === true && geometry === 1 && hitTests === 1,
-    'quiet-time report runs at 160ms with the original exposed-control hit test');
+  check(window.reports.at(-1) === true && geometry === 1 && hitTests === 0,
+    'quiet-time report runs at 160ms without native HitTest');
   sidebar.setAttribute('aria-expanded', 'false'); await settle(); await advance(160);
   geometry = 0; hitTests = 0;
   sidebar.setAttribute('aria-expanded', 'true'); await settle(); await advance(80);
@@ -241,6 +241,16 @@ const checks = async function () {
   check(window.__ohosDismissWebOverlay() === true && sidebarClicks === 2 &&
     window.__ohosDismissWebOverlay() === false && window.reports.at(-1) === false,
     'next Back closes the remaining sidebar immediately and restores normal Back behavior');
+  composer.setAttribute('aria-expanded', 'true'); await settle(); await advance(160);
+  const cover = document.createElement('div');
+  cover.style.cssText = 'position:fixed;inset:0;z-index:9999;background:white'; document.body.appendChild(cover);
+  await settle(); await advance(160);
+  const beforeCoveredReport = window.reports.length;
+  check(window.__ohosDismissWebOverlay() === false && window.reports.at(-1) === true &&
+    window.reports.length === beforeCoveredReport, 'covered control keeps visible latch stable without bridge chatter');
+  cover.remove(); await settle(); await advance(160);
+  check(window.__ohosDismissWebOverlay() === true && composerClicks === 2 && window.reports.at(-1) === false,
+    'uncovered control dismisses on next attempt and publishes closed exactly once');
   await settle(); await advance(200);
   const reportCount = window.reports.length;
   window.eval(window.overlayScript); await settle(); await advance(200);

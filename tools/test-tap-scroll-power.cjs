@@ -116,8 +116,8 @@ window.addEventListener('load', async () => {
     await tick();
     let geometryReads = 0;
     let styleReads = 0;
-    const rect = Element.prototype.getBoundingClientRect;
-    Element.prototype.getBoundingClientRect = function() { geometryReads++; return rect.call(this); };
+    const rect = Element.prototype.getClientRects;
+    Element.prototype.getClientRects = function() { geometryReads++; return rect.call(this); };
     const computed = window.getComputedStyle.bind(window);
     window.getComputedStyle = function() { styleReads++; return computed.apply(window, arguments); };
     const beforeReports = window.reports.length;
@@ -148,8 +148,8 @@ window.addEventListener('load', async () => {
     sidebar.setAttribute('aria-expanded', 'true');
     await tick();
     check(window.reports.at(-1) === true, 'sidebar state remains visible to native Back');
-    check(geometryReads === 1 && styleReads === 0 && hitTests === 1,
-      'visible sidebar candidate uses one geometry read and one center hit test without a style flush');
+    check(geometryReads === 1 && styleReads === 0 && hitTests === 0,
+      'visible sidebar candidate uses one geometry read and zero HitTests without a style flush');
 
     const readyWrites = [];
     const styleWrites = [];

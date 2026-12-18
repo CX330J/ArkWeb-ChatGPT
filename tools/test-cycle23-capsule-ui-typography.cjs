@@ -170,7 +170,12 @@ assert.match(sources.get('hub/CapsuleBackupPanel'), /Text\('本地诊断日志'\
 assert.match(sources.get('accounts/AccountTabView'), /if \(this\.generalSettingsOpen\) \{\s*CapsuleBackupPanel\(/);
 assert.match(sources.get('shell/EdgeControlPill'), /this\.disposed \|\| epoch !== this\.lifecycleEpoch/);
 assert.match(sources.get(proxy), /ProxyHeroCard\(\{\s*model: this\.heroCardModel\(\)/);
-assert.match(sources.get('proxy/NodeExplorerView'), /this\.nodeRow\(node, this\.rowVisualFor\(node\)\)/);
+const explorer = sources.get('proxy/NodeExplorerView');
+assert.match(explorer, /this\.nodeRow\(model\)/);
+assert.match(explorer, /@ObjectLink model: NodeExplorerRowModel/);
+assert.match(explorer, /model: model, darkMode: this\.darkMode/);
+assert.match(explorer, /\}, \(model: NodeExplorerRowModel\) => model\.nodeName\)/);
+assert.match(explorer, /\}, \(model: NodeExplorerRowModel\) => 't_' \+ model\.nodeName\)/);
 
 // Conservative full-width CJK advances at 1.2x. These are layout budgets,
 // not screenshots or a substitute for a device font-shaping test.

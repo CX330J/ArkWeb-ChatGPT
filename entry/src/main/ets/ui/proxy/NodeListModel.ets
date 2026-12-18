@@ -285,17 +285,8 @@ export function compareNodeNames(a: string, b: string): number {
   return 0;
 }
 
-/**
- * Stable `ForEach` row key.
- *
- * Deliberately EXCLUDES the active country pill and 仅看可用 filter: those are
- * global render inputs, not row identity, so folding them in tore down and
- * rebuilt every surviving row on each filter tap. Everything that changes a
- * row's VISUALS is included — name, delay, alive, active, pinging, purity
- * score and the chained-pool mark (`-` hidden, `e` 链式池, `o` 池外) — so a
- * pool rebuild still repaints badges accurately.
- */
-export function buildNodeRowKey(nodeName: string, delayMs: number, alive: boolean,
+/** Publication fingerprint only; never use as a ForEach identity. */
+export function buildNodeRowSnapshotKey(nodeName: string, delayMs: number, alive: boolean,
   isActive: boolean, isPinging: boolean, purityScore: number, poolMark: string): string {
   return nodeName + '_' + delayMs.toString()
     + '_' + (alive ? '1' : '0')

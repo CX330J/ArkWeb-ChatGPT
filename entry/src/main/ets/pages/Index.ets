@@ -29,7 +29,7 @@ import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
 import { fingerprintSheetTitle } from '../ui/accounts/FingerprintDetailSheet';
 import { setProxyUiDark } from '../ui/proxy/ProxyUiModels';
 import { Palette, getPalette } from '../ui/theme/DesignTokens';
-import { CHAT_INPUT_FOCUS_JS, HOVER_FIX_JS, PULL_REFRESH_JS } from '../component/WebInteractionScripts';
+import { CHAT_INPUT_FOCUS_JS, ENABLE_IDLE_FOCUS_PREWARM, IDLE_FOCUS_PREWARM_JS, HOVER_FIX_JS, PULL_REFRESH_JS } from '../component/WebInteractionScripts';
 import { PASSIVE_ROOT_LISTENERS_JS, MEASURED_RENDER_JS, SCROLL_PERF_JS, SIDEBAR_SCROLL_CSS, HAS_INVALIDATION_GUARD_JS } from '../component/WebPerformanceScripts';
 import { SVG_EVENODD_FIX_JS } from '../component/WebRenderingFixes';
 import { WEB_OVERLAY_NAVIGATION_JS, DISMISS_WEB_OVERLAY_JS } from '../component/WebOverlayNavigation';
@@ -284,7 +284,7 @@ const DOC_START_SCRIPTS: Array<ScriptItem> = [
   //    才能改掉它对 hover/指针能力的判断；TOUCH_RESPONSE_CSS 也在这里写进 <head>，
   //    页面一出现（onPageEnd 之前）的第一次点击就已是零双击缩放等待。
   { script: HOVER_FIX_JS, scriptRules: SCRIPT_RULES },
-  // 2) 主题深浅色上报（仅 matchMedia + 有限次重试，不碰 DOM）
+  // 2) 主题上报：观察 data-theme，并同步校验受信页面及主题优先级。
   { script: THEME_JS, scriptRules: SCRIPT_RULES }
 ];
 
@@ -340,7 +340,12 @@ function withScriptRules(items: Array<ScriptItem>, rules: Array<string>): Array<
 }
 
 const BENCH_START_SCRIPTS: Array<ScriptItem> = withScriptRules(DOC_START_SCRIPTS, BENCH_SCRIPT_RULES);
+// Bench excludes focus prewarming even when the experiment is enabled.
 const BENCH_END_SCRIPTS: Array<ScriptItem> = withScriptRules(DOC_END_SCRIPTS, BENCH_SCRIPT_RULES);
+if (ENABLE_IDLE_FOCUS_PREWARM) {
+  const focusPrewarm: ScriptItem = { script: IDLE_FOCUS_PREWARM_JS, scriptRules: CHATGPT_PERF_RULES };
+  DOC_END_SCRIPTS.push(focusPrewarm);
+}
 
 // BFCache（前进/后退缓存）配置：
 // size = 可缓存的页面实例数。默认 1、最大 50 —— 取 3 覆盖"最常返回的那一两跳"，
@@ -637,6 +642,7 @@ struct WebComponent {
   // Web 只订阅脚本版本。数组保持为普通字段，避免订阅整份 ui 快照。
   @State private webScriptsRevision: number = 0;
   private renderedScriptsRevision: number = 0;
+  private scriptNavigationTimerId: number = -1;
   private pendingScriptNavigation: (() => void) | null = null;
   private composedStartScriptsCache: Array<ScriptItem> = DOC_START_SCRIPTS;
   private composedStartScriptsSource: Array<ScriptItem> | null = null;
@@ -1386,6 +1392,24 @@ struct WebComponent {
     }
   }
 
+  /** History-only publication after navigation; retain loading/error progress. */
+  private refreshWebHistoryState(): void {
+    const previous: WebLoadState = this.webLoadState;
+    const canGoBack: boolean = this.controller.accessStep(-1);
+    const canGoForward: boolean = this.controller.accessStep(1);
+    if (previous.currentUrl === this.currentUrl && previous.canGoBack === canGoBack &&
+      previous.canGoForward === canGoForward) {
+      return;
+    }
+    const state: WebLoadState = {
+      currentUrl: this.currentUrl, title: previous.title, progress: previous.progress,
+      isLoading: previous.isLoading, canGoBack: canGoBack, canGoForward: canGoForward,
+      hasError: previous.hasError, errorDescription: previous.errorDescription
+    };
+    this.webLoadState = state;
+    this.coordinator.noteWebLoadState(state);
+  }
+
   /** Hub 头部的前进/后退/刷新/主页/指纹自检命令。 */
   private handleNavCommand(command: WebNavCommand): void {
     if (!this.webAttached) {
@@ -1424,11 +1448,11 @@ struct WebComponent {
         this.markHandoffLoadStarted(fpUrl);
         this.controller.loadUrl(fpUrl);
       }
+      this.refreshWebHistoryState();
       this.perfMark('navCommand', command);
     } catch (err) {
       console.error('导航命令失败 ' + command + ':', JSON.stringify(err));
     }
-    this.refreshWebLoadState(false, false);
   }
 
   /** True only while the local fingerprint self-test page is on screen. */
@@ -1464,14 +1488,23 @@ struct WebComponent {
   }
 
   private startScriptsForWeb(revision: number): Array<ScriptItem> {
-    this.renderedScriptsRevision = revision;
-    const navigate = this.pendingScriptNavigation;
-    if (navigate !== null) {
-      this.pendingScriptNavigation = null;
-      // 退出当前 Web 修饰器调用栈后再导航，不依赖固定的帧耗时。
-      setTimeout(navigate, 0);
-    }
     return this.benchMode ? BENCH_START_SCRIPTS : this.composedStartScriptsCache;
+  }
+
+  onDidBuild(): void {
+    // Web modifiers have now installed this revision. Navigate after this
+    // lifecycle callback, never while evaluating the declarative build tree.
+    this.renderedScriptsRevision = this.webScriptsRevision;
+    if (this.pendingScriptNavigation === null || this.scriptNavigationTimerId >= 0 || this.pageDisposed) {
+      return;
+    }
+    this.scriptNavigationTimerId = setTimeout((): void => {
+      this.scriptNavigationTimerId = -1;
+      if (this.pageDisposed || this.renderedScriptsRevision < this.webScriptsRevision) { return; }
+      const navigate = this.pendingScriptNavigation;
+      this.pendingScriptNavigation = null;
+      if (navigate !== null) { navigate(); }
+    }, 0);
   }
 
   private composedEndScripts(): Array<ScriptItem> {
@@ -2137,14 +2170,19 @@ struct WebComponent {
     }
     try {
       this.controller.runJavaScript(DISMISS_WEB_OVERLAY_JS, (err: BusinessError, result: string): void => {
-        if (err || result === 'false') {
-          this.webOverlayOpen = false;
+        if (this.pageDisposed || !this.webAttached) {
+          return;
+        }
+        // The page bridge owns visibility; false only means no control was hit.
+        if (err) {
+          console.warn('dismissWebOverlay IPC failed: ' + String(err.code));
         }
       });
       return true;
     } catch (err) {
-      this.webOverlayOpen = false;
-      return false;
+      // Keep Back armed for retry instead of navigating beneath an open overlay.
+      console.warn('dismissWebOverlay unavailable');
+      return true;
     }
   }
 
@@ -2585,6 +2623,10 @@ struct WebComponent {
     this.handoffNav.clear();
     this.failedTarget = '';
     this.pendingScriptNavigation = null;
+    if (this.scriptNavigationTimerId >= 0) {
+      clearTimeout(this.scriptNavigationTimerId);
+      this.scriptNavigationTimerId = -1;
+    }
     this.webOverlayOpen = false;
     this.jsBridge.active = false;
     this.jsBridge.onWebOverlayChanged = (_open: boolean): void => {};
@@ -2963,6 +3005,8 @@ struct WebComponent {
             // ---- API 26：ArkUI 内置拖拽不再和网页自身 pan/滚动竞争 ----
             // 侧栏 dnd-kit 的手势让路仍由上面的 judge 兜底（仅左侧栏起手时 REJECT）。
             .enableDrag(false)
+            .defaultFocus(ENABLE_IDLE_FOCUS_PREWARM)
+            .gestureFocusMode(GestureFocusMode.GESTURE_TAP_AND_LONG_PRESS)
             // ---- API 26：显式声明嵌套滚动方向锁（文档默认值，仅表达意图）----
             // 不要改成 ALL：横向代码块滚动在 ALL 下可能被锁死。
             .enableScrollDirectionalLock(true, ScrollDirectionalLockType.NESTED_SCROLL)
