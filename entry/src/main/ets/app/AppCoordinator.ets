@@ -1960,13 +1960,20 @@ export class AppCoordinator {
 
   private handleProxySnapshot(snap: ProxySnapshot): void {
     const previousState: ProxyRuntimeState = this.proxySnapshot.state;
+    const previousActiveNode: string = this.proxySnapshot.activeNode;
     const wasChanging: boolean = this.proxySnapshot.networkTransitionPending === true;
     const previousSub: string = this.proxySnapshot.activeSubscriptionId;
     const previousTick: number = this.proxySnapshot.pipelinedSwitchTick ?? 0;
     this.proxySnapshot = this.withActiveSubscription(snap);
     const currentTick: number = this.proxySnapshot.pipelinedSwitchTick ?? 0;
-    if (this.refreshAfterSwitch && WebEgressGate.isOpen() && currentTick > previousTick &&
-      currentTick !== this.lastHandledPipelinedSwitchTick && !this.switching) {
+    const newRouteCommit: boolean = previousState === ProxyRuntimeState.RUNNING &&
+      previousActiveNode.length > 0 && this.proxySnapshot.activeNode.length > 0 &&
+      previousActiveNode !== this.proxySnapshot.activeNode;
+    if (currentTick > this.lastHandledPipelinedSwitchTick && !newRouteCommit) {
+      this.lastHandledPipelinedSwitchTick = currentTick;
+    }
+    if (this.refreshAfterSwitch && WebEgressGate.isOpen() && newRouteCommit &&
+      currentTick > previousTick && currentTick !== this.lastHandledPipelinedSwitchTick && !this.switching) {
       this.lastHandledPipelinedSwitchTick = currentTick;
       const controller: webview.WebviewController | null = this.controller;
       if (controller !== null && this.currentUrl.length > 0) {
