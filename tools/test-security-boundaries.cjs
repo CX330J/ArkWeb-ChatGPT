@@ -31,6 +31,7 @@ const { redactSensitiveText, SafeLogger } = load('core/logging/SafeLogger', {
   '../constants/AppConfig': { APP_LOG_DOMAIN: 1 }
 });
 const secrets = ['Cookie: a=short; b=second', 'Set-Cookie: ' + 'x'.repeat(2200) + '; tail=private',
+  'Bearer abc', '{"username":"private-person","full_name":"private-person"}',
   'cookie=a=short; b=second', '{"cookie":"a=short; b=second"}',
   'https://example.com/?prompt=private&x=short#access_token=fragment',
   'email=person@example.test phone=12345678', 'Bearer shortToken',
@@ -38,7 +39,7 @@ const secrets = ['Cookie: a=short; b=second', 'Set-Cookie: ' + 'x'.repeat(2200) 
 for (const input of secrets) {
   const result = redactSensitiveText(input);
   for (const value of ['second', 'private', 'shortSecret', 'sessionSecret', 'fragment', 'person@example.test',
-    '12345678', 'shortToken', 'eyJhbGciOiJIUzI1NiJ9', 'x'.repeat(40)]) {
+    '12345678', 'shortToken', 'abc', 'eyJhbGciOiJIUzI1NiJ9', 'x'.repeat(40)]) {
     assert.ok(!result.includes(value), 'redaction leak for fixture');
   }
   assert.equal(redactSensitiveText(result), result, 'redaction must be idempotent');

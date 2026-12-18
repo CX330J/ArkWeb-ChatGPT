@@ -25,7 +25,7 @@ const TOKEN_PATTERN: RegExp = /[?&][a-z_]+=(?:mgst_)?[A-Za-z0-9_-]{16,}/g;
 /**
  * Bearer authorization tokens: "Bearer <token>".
  */
-const BEARER_PATTERN: RegExp = /[Bb]earer\s+[A-Za-z0-9._~+/=-]{8,}/g;
+const BEARER_PATTERN: RegExp = /[Bb]earer\s+[A-Za-z0-9._~+/=-]+/g;
 
 /**
  * Marker for URL query values. Lowercase on purpose: this rule is scoped to
@@ -56,7 +56,7 @@ const COOKIE_PATTERN: RegExp = /((?:set-)?cookie["']?\s*[:=]\s*)[^\r\n]*/gi;
 
 const EMAIL_PATTERN: RegExp = /[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+(?:@|%40)[A-Z0-9-]+(?:\.[A-Z0-9-]+)+/gi;
 const PRIVATE_VALUE_PATTERN: RegExp =
-  /((?:["']?)(?:authorization|id_?token|token|session|phone|email|user_?id|account_?id)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi;
+  /((?:["']?)(?:authorization|id_?token|token|session|phone|email|user_?name|full_?name|user_?id|account_?id)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi;
 const QUERY_VALUE_PATTERN: RegExp = /([?&#][^\s?&#="'<>]+\s*=)(?:<REDACTED>|[^&#\s"'<>]+)/gi;
 const JWT_PATTERN: RegExp = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 
