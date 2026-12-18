@@ -423,7 +423,8 @@ export function q(s: string): string {
   let needsEscape: boolean = false;
   for (let i = 0; i < s.length; i++) {
     const code: number = s.charCodeAt(i);
-    if (code === 92 || code === 34 || code < 0x20 || code === 0x7F) {
+    if (code === 92 || code === 34 || code < 0x20 || code === 0x7F || code === 0x85 ||
+      code === 0x2028 || code === 0x2029) {
       needsEscape = true;
       break;
     }
@@ -446,12 +447,17 @@ export function q(s: string): string {
       out += '\\t';
     } else {
       const code: number = s.charCodeAt(i);
-      if (code < 0x20 || code === 0x7F) {
+      if (code < 0x20 || code === 0x7F || code === 0x85 || code === 0x2028 || code === 0x2029) {
         let hex: string = code.toString(16);
         while (hex.length < 2) {
           hex = '0' + hex;
         }
-        out += '\\x' + hex;
+        if (code === 0x85 || code === 0x2028 || code === 0x2029) {
+          while (hex.length < 4) { hex = '0' + hex; }
+          out += '\\u' + hex;
+        } else {
+          out += '\\x' + hex;
+        }
       } else {
         out += ch;
       }
@@ -1406,11 +1412,11 @@ export class ConfigBuilder {
     //    UDP kill switch so local/LAN UDP keeps working. They also sit ABOVE
     //    the airport bypass rules (defense in depth: a bogus bypass can never
     //    override loopback/LAN handling).
-    L.push('  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve');
-    L.push('  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve');
-    L.push('  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve');
-    L.push('  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve');
-    L.push('  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve');
+    L.push('  - IP-CIDR,127.0.0.0/8,REJECT,no-resolve');
+    L.push('  - IP-CIDR,192.168.0.0/16,REJECT,no-resolve');
+    L.push('  - IP-CIDR,10.0.0.0/8,REJECT,no-resolve');
+    L.push('  - IP-CIDR,172.16.0.0/12,REJECT,no-resolve');
+    L.push('  - IP-CIDR,169.254.0.0/16,REJECT,no-resolve');
     // 2. Explicit ChatGPT/OpenAI pinning BEFORE any airport/subscription
     //    rule: no stale airport rule (DIRECT, REJECT or a dead group) can
     //    hijack the target site, and the pin outranks the airport bypass
@@ -1436,12 +1442,10 @@ export class ConfigBuilder {
         }
         if (isIpLiteral(domain)) {
           if (isIpv6Literal(domain)) {
-            L.push('  - IP-CIDR6,' + domain + '/128,DIRECT,no-resolve');
+            L.push('  - IP-CIDR6,' + domain + '/128,REJECT,no-resolve');
           } else {
-            L.push('  - IP-CIDR,' + domain + '/32,DIRECT,no-resolve');
+            L.push('  - IP-CIDR,' + domain + '/32,REJECT,no-resolve');
           }
-        } else {
-          L.push('  - DOMAIN,' + domain + ',DIRECT');
         }
       }
     }

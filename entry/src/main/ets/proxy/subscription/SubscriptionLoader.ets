@@ -917,12 +917,21 @@ function buildSsProxy(uri: string): Array<string> {
     if (rawOptions.length > 0) {
       lines.push('  plugin-opts:');
       const options: Array<string> = rawOptions.split(';');
+      const seenKeys: Set<string> = new Set<string>();
       for (let i = 0; i < options.length; i++) {
         const pair: Array<string> = options[i].split('=');
         if (pair.length > 1 && pair[0].length > 0) {
           const key: string = pair[0] === 'obfs-host' ? 'host' : pair[0];
-          lines.push('    ' + key + ': ' + q(pair.slice(1).join('=')));
+          const value: string = pair.slice(1).join('=');
+          if (!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(key) || seenKeys.has(key) ||
+            /[\r\n\u0085\u2028\u2029]/.test(key) || /[\r\n\u0085\u2028\u2029]/.test(value)) {
+            return [];
+          }
+          seenKeys.add(key);
+          lines.push('    ' + key + ': ' + q(value));
         } else if (options[i].length > 0) {
+          if (seenKeys.has('mode') || /[\r\n\u0085\u2028\u2029]/.test(options[i])) { return []; }
+          seenKeys.add('mode');
           lines.push('    mode: ' + q(options[i]));
         }
       }

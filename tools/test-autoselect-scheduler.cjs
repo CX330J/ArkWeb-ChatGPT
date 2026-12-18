@@ -47,7 +47,7 @@ async function check(name, body) {
       execute, () => true);
     const duplicate = scheduler.probe('N1', 'https://probe.test', 7, 200, ProbePriority.USER,
       execute, () => true);
-    assert.equal(calls, 1);
+    assert.equal(calls, 2);
     gate.resolve(31);
     assert.deepEqual(await Promise.all([first, duplicate]), [31, 31]);
   });
@@ -78,7 +78,7 @@ async function check(name, body) {
     const userGate = deferred();
     const user = scheduler.probe('user', 'u', 1, 1000, ProbePriority.USER,
       () => userGate.promise, () => true);
-    assert.equal(await reserve, -2);
+    assert.equal(await reserve, -3);
     active[0].resolve(10);
     await tick();
     userGate.resolve(20);
@@ -127,9 +127,9 @@ async function check(name, body) {
         async () => 1, () => true));
     }
     assert.equal(await scheduler.probe('overflow', 'u', 2, 1000, ProbePriority.NORMAL,
-      async () => 1, () => true), -2);
+      async () => 1, () => true), -3);
     scheduler.configure(2, 3, false, true);
-    assert.ok((await Promise.all(queued)).every(value => value === -2));
+    assert.ok((await Promise.all(queued)).every(value => value === -3));
     for (const gate of gates) gate.resolve(11);
   });
 
@@ -167,7 +167,7 @@ async function check(name, body) {
     const active = scheduler.probe('active', 'u', 1, 500, ProbePriority.ACTIVE,
       () => activeGate.promise, () => true);
     assert.equal(scheduler.cancelBackgroundReserves(), 1);
-    assert.equal(await reserve, -2);
+    assert.equal(await reserve, -3);
     activeGate.resolve(18);
     assert.equal(await active, 18);
     reserveGate.resolve(19);

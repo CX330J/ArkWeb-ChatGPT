@@ -404,6 +404,19 @@ export function isValidBypassHost(host: string): boolean {
   if (normalized.length === 0) {
     return false;
   }
+  if (isIpv4Literal(normalized)) {
+    const parts: Array<string> = normalized.split('.');
+    const first: number = parseInt(parts[0], 10);
+    const second: number = parseInt(parts[1], 10);
+    return first !== 10 && first !== 127 && !(first === 169 && second === 254) &&
+      !(first === 172 && second >= 16 && second <= 31) && !(first === 192 && second === 168);
+  }
+  if (isIpv6Literal(normalized)) {
+    const compact: string = normalized.replace(/^\[|\]$/g, '');
+    const lowerCompact: string = compact.toLowerCase();
+    return lowerCompact !== '::1' && lowerCompact.indexOf('fe80:') !== 0 &&
+      lowerCompact.indexOf('fc') !== 0 && lowerCompact.indexOf('fd') !== 0;
+  }
   if (!isIpv4Literal(normalized) && !isIpv6Literal(normalized) &&
     !isValidHostname(normalized)) {
     return false;

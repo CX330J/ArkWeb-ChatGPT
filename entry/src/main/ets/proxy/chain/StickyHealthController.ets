@@ -190,6 +190,7 @@ const FAST_BOOT_MIN_REMAINING_MS = 400;
 export const FAST_BOOT_TOP_GOOD_MAX: number = 4;
 /** Hard ceiling for live node/host bookkeeping, independent of input size. */
 export const STICKY_MAX_TRACKED_NODES: number = 512;
+export const MAX_HISTORY_NODES: number = 512;
 export const STICKY_MAX_TRACKED_HOSTS: number = 512;
 /** History policy may be tuned, but never retain an unbounded per-node sample list. */
 export const STICKY_MAX_HISTORY_PER_NODE: number = 256;

@@ -2305,6 +2305,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private autoProbeIntervalSec: number = DEFAULT_AUTO_PROBE_INTERVAL_SEC;
   private autoSwitchCooldownSec: number = DEFAULT_AUTO_SWITCH_COOLDOWN_SEC;
   private autoSwitchEnabled: boolean = true;
+  private autoSelectOnStart: boolean = true;
   private autoSwitchGainMs: number = DEFAULT_AUTO_GAIN_MS;
   /** Last silent timed pool refresh (30 min cadence). */
   private lastTimedPoolRefreshAt: number = 0;
@@ -2611,6 +2612,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.lastError = '';
     this.lifecycleGeneration++;
     this.networkHandoffEpoch++;
+    this.stopStickyHeartbeat();
     this.pendingAutomationEval = false;
     this.pendingPoolChanged = false;
     this.pendingPoolVersion = 0;
@@ -6139,6 +6141,10 @@ export class ProxyManagerImpl implements IProxyManager {
       this.autoSwitchEnabled);
   }
 
+  setAutoSelectOnStart(enabled: boolean): void {
+    this.autoSelectOnStart = enabled;
+  }
+
   /** Current auto schedule as displayed by ProxyTabView. */
   getAutoSchedule(): AutoScheduleSnapshot {
     const schedule: AutoScheduleSnapshot = {
@@ -6698,12 +6704,17 @@ export class ProxyManagerImpl implements IProxyManager {
       return { ok: false, superseded: true };
     };
     if (!currentBoot()) { return yieldBoot(); }
-    const fastGate: boolean = await this.tryPipelinedRememberedBoot(generation);
+    const fastGate: boolean = this.autoSelectOnStart
+      ? await this.tryPipelinedRememberedBoot(generation) : false;
     if (!currentBoot()) { return yieldBoot(); }
     let verifyMs: number = Date.now() - verifyStartedAt;
     let verified: boolean = fastGate;
     if (!fastGate) {
+      if (!this.autoSelectOnStart) {
+        verified = await this.verifyRememberedBootOnly(generation);
+      } else {
       verified = await this.verifyAndSelectInitialExit(generation);
+      }
       if (!currentBoot()) { return yieldBoot(); }
       verifyMs = Date.now() - verifyStartedAt;
     }
@@ -6790,6 +6801,30 @@ export class ProxyManagerImpl implements IProxyManager {
     this.publish(ProxyRuntimeState.ERROR);
     this.logError(this.snapshot.gateReason);
     return { ok: false, error: this.snapshot.gateReason };
+  }
+
+  private async verifyRememberedBootOnly(generation: number): Promise<boolean> {
+    const plan: AutoSelectPlan = this.bootPlanCache !== null ? this.bootPlanCache : await this.buildAutoSelectPlan();
+    this.bootPlanCache = null;
+    if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING ||
+      plan.targetGroup.length === 0) { return false; }
+    const preferred: string = this.mode === ProxyMode.CHAINED
+      ? this.preferredBootChainName(plan) : this.preferredBootPlainNode(plan);
+    const selected: string = preferred.length > 0 ? preferred : this.resolveFixedBootNode(plan);
+    if (selected.length === 0) { return false; }
+    const epoch: number = this.networkHandoffEpoch;
+    const id: number = NetworkWatcher.currentNetId();
+    const delay: number = await this.probeDelay(selected, PRIMARY_PROBE_URL, STARTUP_PROBE_TIMEOUT_MS,
+      false, undefined, ProbePriority.ACTIVE);
+    if (!validLatency(delay) || !this.routeCurrent(generation, epoch, id)) { return false; }
+    const verified: number = await this.selectVerifiedRoute(plan.targetGroup, selected, generation, epoch, id);
+    if (verified <= 0 || !this.routeCurrent(generation, epoch, id)) { return false; }
+    this.stickyTargetGroup = plan.targetGroup;
+    this.updateActiveSnapshot(selected, verified);
+    this.stickyHealth.observeActive(selected, this.tierForName(selected));
+    this.recordMeasuredDelay(selected, verified);
+    this.persistStickyState(true);
+    return true;
   }
 
   /**
@@ -10006,6 +10041,9 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.pendingPoolChanged || this.pendingPoolVersion !== 0) { this.schedulePendingLifecycleDrain(); }
     this.logInfo('handoff approved epoch=' + epoch.toString()
       + ' verified=' + (this.snapshot.verifiedExitReady === true ? '1' : '0'));
+    if (this.state === ProxyRuntimeState.RUNNING && this.snapshot.verifiedExitReady === true) {
+      this.startStickyHeartbeat();
+    }
     this.publish(this.state);
     return decision;
   }
@@ -10260,6 +10298,7 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private fail(message: string): void {
+    this.stopStickyHeartbeat();
     this.lastError = message;
     this.snapshot.lastError = message;
     this.blockNetworkTransition();

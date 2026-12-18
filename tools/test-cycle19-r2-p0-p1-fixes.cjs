@@ -147,6 +147,7 @@ async function main() {
   ingressCallback(undefined);
   await retry;
   assert.equal(WebEgressGate.isProtected(), true);
+  WebEgressGate.setAdvancedSecurityReady(true);
   console.log('PASS proxy override callback errors fail closed and permit retry');
 
   // P0 SSRF and response bounds: reject authority confusion and local IPv6,
@@ -180,7 +181,7 @@ async function main() {
   assert.equal((await SubscriptionLoader.fetchAndParse('https://provider.example/feed')).ok, false,
     'closed gate rejects before creating an HTTP request');
   assert.equal(requestCalls, closedCalls);
-  assert.equal(WebEgressGate.open(true, 7890, 0), true);
+  assert.equal(WebEgressGate.open(true, 7890, 1, 'wifi:test'), true);
   const fetchResult = await SubscriptionLoader.fetchAndParse('https://provider.example/feed');
   assert.equal(fetchResult.ok, true);
   assert.equal(http.lastOptions.maxLimit, MAX_SUBSCRIPTION_BODY_BYTES);
@@ -191,7 +192,7 @@ async function main() {
   const waitingCalls = requestCalls;
   assert.equal((await SubscriptionLoader.fetchAndParse('https://provider.example/feed')).ok, false);
   assert.equal(requestCalls, waitingCalls);
-  assert.equal(WebEgressGate.open(true, 7890, 0), true);
+  assert.equal(WebEgressGate.open(true, 7890, 1, 'wifi:test'), true);
   nativePort = 0;
   const invalidPortCalls = requestCalls;
   assert.equal((await SubscriptionLoader.fetchAndParse('https://provider.example/feed')).ok, false);
@@ -201,7 +202,7 @@ async function main() {
   assert.equal((await SubscriptionLoader.fetchAndParse('https://provider.example/feed')).ok, false,
     'gate changes during request fail closed');
   assert.equal(requestCalls, invalidPortCalls + 1);
-  assert.equal(WebEgressGate.open(true, 7890, 0), true);
+  assert.equal(WebEgressGate.open(true, 7890, 1, 'wifi:test'), true);
   httpResponse = { responseCode: 200, header: {}, result: '界'.repeat(MAX_SUBSCRIPTION_BODY_BYTES / 2 + 1) };
   const oversized = await SubscriptionLoader.fetchAndParse('https://provider.example/feed');
   assert.equal(oversized.ok, false, 'cap is measured in UTF-8 bytes');

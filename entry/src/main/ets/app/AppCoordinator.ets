@@ -1271,6 +1271,7 @@ export class AppCoordinator {
   private autoSwitchEnabled: boolean = true;
   private refreshAfterSwitch: boolean = true;
   private autoSelectOnStart: boolean = true;
+  private lastHandledPipelinedSwitchTick: number = 0;
   private hasPendingScreeningResult: boolean = false;
   private chainSaving: boolean = false;
   private filterSaving: boolean = false;
@@ -1565,6 +1566,7 @@ export class AppCoordinator {
       this.settings = settings;
       this.refreshAfterSwitch = settings.getCached().refreshAfterSwitch;
       this.autoSelectOnStart = settings.getCached().autoSelectOnStart;
+      try { this.proxyManager.setAutoSelectOnStart(this.autoSelectOnStart); } catch (err) { /* Legacy test seam. */ }
       this.chainConfig = settings.getCached().chainAdvanced;
       this.filterConfig = this.loadFilterConfig();
       this.filterDraft = this.cloneFilterConfig(this.filterConfig);
@@ -1875,6 +1877,9 @@ export class AppCoordinator {
     }
     const snap: ProxySettingsSnapshot = settings.getCached();
     this.settings = settings;
+    this.refreshAfterSwitch = snap.refreshAfterSwitch;
+    this.autoSelectOnStart = snap.autoSelectOnStart;
+    try { this.proxyManager.setAutoSelectOnStart(this.autoSelectOnStart); } catch (err) { /* Legacy test seam. */ }
     this.chainConfig = snap.chainAdvanced;
     this.filterConfig = this.loadFilterConfig();
     this.filterDraft = this.cloneFilterConfig(this.filterConfig);
@@ -1957,7 +1962,16 @@ export class AppCoordinator {
     const previousState: ProxyRuntimeState = this.proxySnapshot.state;
     const wasChanging: boolean = this.proxySnapshot.networkTransitionPending === true;
     const previousSub: string = this.proxySnapshot.activeSubscriptionId;
+    const previousTick: number = this.proxySnapshot.pipelinedSwitchTick;
     this.proxySnapshot = this.withActiveSubscription(snap);
+    if (this.refreshAfterSwitch && WebEgressGate.isOpen() && this.proxySnapshot.pipelinedSwitchTick > previousTick &&
+      this.proxySnapshot.pipelinedSwitchTick !== this.lastHandledPipelinedSwitchTick && !this.switching) {
+      this.lastHandledPipelinedSwitchTick = this.proxySnapshot.pipelinedSwitchTick;
+      const controller: webview.WebviewController | null = this.controller;
+      if (controller !== null) {
+        try { controller.reload(); } catch (err) { /* Detached controller; next switch can retry. */ }
+      }
+    }
     if (wasChanging && !this.proxySnapshot.networkTransitionPending) { this.finishTransientTail(); }
     if (snap.networkTransitionPending || previousSub !== this.proxySnapshot.activeSubscriptionId) {
       this.screeningToken?.cancel();

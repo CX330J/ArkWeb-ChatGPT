@@ -1,5 +1,8 @@
 import { STICKY_PROBE_FAIL, STICKY_PROBE_OFFLINE } from '../chain/StickyHealthController';
 
+/** Caller was deferred or preempted; this is not controller-offline (-2). */
+export const PROBE_BUSY: number = -3;
+
 export enum ProbePriority {
   RESERVE = 0,
   BACKGROUND = 1,
@@ -96,7 +99,7 @@ export class ProxyProbeScheduler {
       if (flight.job.priority <= ProbePriority.RESERVE) { reserves.push(flight.job); }
     });
     for (const job of reserves) {
-      this.settle(job, STICKY_PROBE_OFFLINE);
+      this.settle(job, PROBE_BUSY);
       cancelled++;
     }
     this.queue = this.queue.filter((job: ScheduledProbe): boolean => !job.settled);
@@ -108,7 +111,7 @@ export class ProxyProbeScheduler {
     const queued: Array<ScheduledProbe> = this.queue;
     this.queue = [];
     for (const job of queued) {
-      this.settle(job, STICKY_PROBE_OFFLINE);
+      this.settle(job, PROBE_BUSY);
     }
     this.dispatch();
   }
@@ -131,7 +134,9 @@ export class ProxyProbeScheduler {
     if (!node || !url || networkEpoch !== this.networkEpoch || !isCurrent()) {
       return Promise.resolve(STICKY_PROBE_OFFLINE);
     }
-    const key: string = node + '\u0000' + url + '\u0000' + networkEpoch.toString();
+    const budgetClass: number = Math.max(1, Math.floor(timeoutMs / 250));
+    const key: string = node + '\u0000' + url + '\u0000' + networkEpoch.toString() +
+      '\u0000' + priority.toString() + '\u0000' + budgetClass.toString();
     const shared: ProbeFlight | undefined = this.inFlight.get(key);
     if (shared !== undefined && shared.generation === this.generation) {
       return shared.promise;
@@ -140,7 +145,7 @@ export class ProxyProbeScheduler {
       this.cancelBackgroundReserves();
     }
     if (this.queue.length >= 256) {
-      return Promise.resolve(STICKY_PROBE_OFFLINE);
+      return Promise.resolve(PROBE_BUSY);
     }
     const budget: number = Math.max(1, Math.floor(timeoutMs));
     let resolveResult: (value: number) => void = (_value: number): void => {};

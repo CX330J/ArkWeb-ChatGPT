@@ -343,7 +343,7 @@ async function test(name, body) {
     // The plain subscription node named "Transit A" collides with the
     // pre-rendered chain proxy and must not be emitted a second time.
     assert.equal(yaml.split('\n').filter((line) => line === '  - name: "Transit A"').length, 1);
-    assert.ok(yaml.includes('  - DOMAIN,transit.example.com,DIRECT'));
+    assert.ok(!yaml.includes('  - DOMAIN,transit.example.com,DIRECT'));
     assert.ok(yaml.includes('  - name: "ChatGPT · 自动选择"'));
     const auto = groupBlock(yaml, AUTO_GROUP);
     assert.ok(auto.some(line => line.trim() === 'type: select'));
