@@ -43,8 +43,12 @@ const io = {
   async unlink(p) { disk.delete(p); }
 };
 const original = Module._load;
-const ark = { util: { TextEncoder, TextDecoder } };
+const ark = { util: { TextEncoder: class extends TextEncoder {
+  encodeInto(text) { return this.encode(text); }
+}, TextDecoder } };
+let rejectWorkerImport = false;
 Module._load = function(id, parent, main) {
+  if (rejectWorkerImport && id === './ProxyParserTask') throw Error('fixture-private-content');
   if (id === '@kit.ArkTS') return ark;
   if (id === '@kit.NetworkKit') return { http: {} };
   if (id === '@kit.PerformanceAnalysisKit') return { hilog: log };
@@ -63,7 +67,8 @@ const load = file => {
   assert.doesNotMatch(source('ets/' + file + '.ets'), /fileIo\.\w+Sync\(/);
   return require(path.join(entry, 'src/main/ets', file + '.ets'));
 };
-const log = { info() {}, warn() {}, error() {}, debug() {} };
+const warnings = [];
+const log = { info() {}, warn(...args) { warnings.push(args.join(' ')); }, error() {}, debug() {} };
 
 async function checkProfiles() {
   const { ProfileRepository } = load('profiles/ProfileRepository');
@@ -204,6 +209,120 @@ async function checkSubscriptions() {
   console.log('PASS complete pool rebuild also publishes enabled nodes and groups with a disabled provider');
 }
 
+async function checkParserFailures() {
+  const dir = 'proxy/subscription/';
+  const loader = load(dir + 'SubscriptionLoader');
+  const { SubscriptionLoader, parseSubscriptionYamlAsync, parseSubscriptionTextFallback } = loader;
+  const { Subscriptions, mergeSubscriptionPools, serializeParsedSubscriptionCache } = load(dir + 'Subscriptions');
+  const workers = load(dir + 'ProxyParserTask');
+  const yaml = 'proxies:\n  - name: fixture\n    type: ss\n    server: fixture.test\n    port: 443\n';
+  const big = '#' + 'x'.repeat(48 * 1024) + '\n' + yaml;
+  const data = SubscriptionLoader.parseYaml(yaml);
+  const inputs = [{ subscriptionName: 'fixture', data }];
+  const json = serializeParsedSubscriptionCache(big, data);
+  const tasks = [], unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  const execute = ark.taskpool.execute;
+  const parseYaml = SubscriptionLoader.parseYaml;
+  const parsePasted = SubscriptionLoader.parsePasted;
+  const fetchAndParse = SubscriptionLoader.fetchAndParse;
+  const normalize = SubscriptionLoader.normalize;
+  const mergeLargePool = workers.mergeLargePool;
+  const parseLargeYaml = workers.parseLargeYaml;
+  const parseLargeFallback = workers.parseLargeFallback;
+  const reject = async () => { throw Error('fixture-private-content'); };
+  const failed = result => {
+    assert.equal(result.ok, false);
+    assert.equal(typeof result.error, 'string');
+    assert.ok(result.error.length > 0);
+    assert.ok(!result.error.includes('fixture-private-content'));
+  };
+  try {
+    ark.taskpool.execute = async ({ fn }) => { tasks.push(fn.name); return reject(); };
+    assert.deepEqual(await workers.parseLargeYaml(big), data);
+    assert.deepEqual(await workers.parseLargeFallback(big), parseSubscriptionTextFallback(big));
+    assert.deepEqual(await workers.mergeLargePool(inputs), mergeSubscriptionPools(inputs));
+    assert.deepEqual(await workers.deserializeCache(json, big), data);
+    assert.equal(await workers.serializeCache(big, data), json);
+    assert.deepEqual(tasks, ['parseYamlConcurrent', 'parseFallbackConcurrent', 'mergePoolsConcurrent',
+      'deserializeParsedCacheConcurrent', 'serializeParsedCacheConcurrent']);
+    tasks.length = 0;
+    const tiny = serializeParsedSubscriptionCache(yaml, data);
+    assert.equal(await workers.serializeCache(yaml, data), tiny);
+    assert.deepEqual(await workers.deserializeCache(tiny, yaml), data);
+    assert.deepEqual(tasks, [], 'tiny caches stay inline');
+    const multibyte = '#' + '\u4e2d'.repeat(20 * 1024) + '\n' + yaml;
+    assert.ok(multibyte.length < 48 * 1024 && Buffer.byteLength(multibyte) > 48 * 1024);
+    const unicodeJson = await workers.serializeCache(multibyte, data);
+    assert.deepEqual(await workers.deserializeCache(unicodeJson, multibyte), data);
+    assert.deepEqual(tasks, ['serializeParsedCacheConcurrent', 'deserializeParsedCacheConcurrent']);
+
+    rejectWorkerImport = true;
+    assert.deepEqual(await parseSubscriptionYamlAsync(big), data, 'YAML import failure parses inline');
+    SubscriptionLoader.normalize = reject;
+    failed(await SubscriptionLoader.normalizeAndParse(big));
+    rejectWorkerImport = false;
+    workers.parseLargeFallback = reject;
+    failed(await SubscriptionLoader.normalizeAndParse(big));
+    workers.parseLargeYaml = reject;
+    assert.deepEqual(await parseSubscriptionYamlAsync(big), data, 'YAML wrapper rejection parses inline');
+    SubscriptionLoader.normalize = async () => ({ ok: true, yaml: big, providers: [] });
+    SubscriptionLoader.parseYaml = () => { throw Error('fixture-private-content'); };
+    failed(await SubscriptionLoader.normalizeAndParse(big));
+    SubscriptionLoader.parseYaml = parseYaml;
+    workers.parseLargeYaml = parseLargeYaml;
+    workers.parseLargeFallback = parseLargeFallback;
+
+    SubscriptionLoader.parsePasted = reject;
+    SubscriptionLoader.fetchAndParse = reject;
+    const subs = new Subscriptions(null, '/failures', log, {
+      async encryptString() { return 'fixture-cipher'; },
+      async decryptString() { return 'https://fixture.test/sub'; }
+    });
+    failed(await subs.addSubscriptionFromText(big, 'fixture'));
+    failed(await subs.addSubscriptionFromUrl('https://fixture.test/sub', 'fixture'));
+    assert.equal(subs.records.length + subs.requestGenerations.size + subs.encryptedUrls.size, 0);
+    subs.records = [{ id: 'existing', name: 'existing', enabled: true, url: 'https://fixture.test/sub' }];
+    subs.encryptedUrls.set('existing', 'fixture-cipher');
+    failed(await subs.refreshSubscription('existing'));
+    assert.equal(subs.requestGenerations.size, 0);
+    assert.equal(subs.encryptedUrls.get('existing'), 'fixture-cipher', 'registered URL must remain refreshable');
+    failed(await subs.fetchInto(subs.records[0]));
+    assert.equal(subs.requestGenerations.size, 0);
+    assert.equal((await subs.refreshAllSubscriptions()).failed, 1);
+    assert.equal(subs.requestGenerations.size, 0);
+
+    const many = SubscriptionLoader.parseYaml('proxies:\n' + Array.from({ length: 128 }, (_, i) =>
+      `  - name: n${i}\n    type: ss\n    server: fixture.test\n    port: 443\n`).join(''));
+    subs.dataCache.set('existing', many);
+    workers.mergeLargePool = reject;
+    assert.equal((await subs.getPooledData()).proxies.length, 128);
+    rejectWorkerImport = true;
+    subs.invalidatePoolCache();
+    assert.equal((await subs.buildPooledData(false)).proxies.length, 128);
+    await subs.setActive('existing');
+    await subs.remove('existing');
+    assert.equal(subs.records.length, 0, 'persisted mutations complete even when the worker is unavailable');
+    await tick();
+    assert.deepEqual(unhandled, []);
+    assert.ok(warnings.length >= 10);
+    assert.ok(warnings.every(warning => !warning.includes('fixture-private-content')));
+  } finally {
+    rejectWorkerImport = false;
+    ark.taskpool.execute = execute;
+    SubscriptionLoader.parseYaml = parseYaml;
+    SubscriptionLoader.parsePasted = parsePasted;
+    SubscriptionLoader.fetchAndParse = fetchAndParse;
+    SubscriptionLoader.normalize = normalize;
+    workers.mergeLargePool = mergeLargePool;
+    workers.parseLargeYaml = parseLargeYaml;
+    workers.parseLargeFallback = parseLargeFallback;
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+  console.log('PASS all five rejected workers, byte thresholds, import/parser error contracts and request cleanup');
+}
+
 function checkExplorer() {
   const ui = source('ets/ui/proxy/NodeExplorerView.ets').replaceAll('\r\n', '\n');
   assert.match(ui, /NODE_LIST_MAX_COUNT: number = 5000/);
@@ -281,6 +400,7 @@ async function main() {
   await checkProfiles();
   await checkDiagnostics();
   await checkSubscriptions();
+  await checkParserFailures();
   checkExplorer();
 }
 let finished = false;

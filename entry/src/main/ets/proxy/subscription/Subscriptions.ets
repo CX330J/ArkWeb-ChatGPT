@@ -1110,8 +1110,16 @@ export class Subscriptions {
       }
       let merged: ParsedSubscriptionData | null = null;
       if (inputs.length > 0) {
-        merged = nodeCount < POOL_OFFLOAD_NODES ? mergeSubscriptionPools(inputs)
-          : await (await import('./ProxyParserTask')).mergeLargePool(inputs);
+        if (nodeCount < POOL_OFFLOAD_NODES) {
+          merged = mergeSubscriptionPools(inputs);
+        } else {
+          try {
+            merged = await (await import('./ProxyParserTask')).mergeLargePool(inputs);
+          } catch (_) {
+            this.logWarn('Pool worker unavailable; merging inline');
+            merged = mergeSubscriptionPools(inputs);
+          }
+        }
       }
       if (this.poolGeneration !== generation) {
         if (attempt >= 2) { return null; }
@@ -1268,7 +1276,13 @@ export class Subscriptions {
     if (text.trim().length === 0) {
       return { ok: false, error: 'pasted content is empty' };
     }
-    const parsed: SubscriptionParseResult = await SubscriptionLoader.parsePasted(text);
+    let parsed: SubscriptionParseResult;
+    try {
+      parsed = await SubscriptionLoader.parsePasted(text);
+    } catch (_) {
+      this.logWarn('Pasted subscription parser failed');
+      return { ok: false, error: 'pasted subscription parse failed' };
+    }
     if (!parsed.ok) {
       return { ok: false, error: parsed.error !== undefined ? parsed.error : 'parse failed' };
     }
@@ -1332,6 +1346,7 @@ export class Subscriptions {
     if (this.requestGenerations.get(id) !== generation) {
       return { ok: false, error: '订阅已删除或刷新请求已被替代' };
     }
+    if (!result.ok) { this.requestGenerations.delete(id); }
     return result;
   }
 
@@ -1418,6 +1433,9 @@ export class Subscriptions {
         // Last-resort isolation: fetchInto is defensive, but one provider
         // must never be able to reject the whole batch.
         result = { ok: false, error: 'refresh failed unexpectedly' };
+      }
+      if (!result.ok && this.requestGenerations.get(targets[index].id) === state.generations[index]) {
+        this.requestGenerations.delete(targets[index].id);
       }
       results[index] = result;
     }
@@ -1627,7 +1645,14 @@ export class Subscriptions {
       return { ok: false, error: 'subscription has no source url (pasted content)' };
     }
     if (timed !== undefined) { timed.started.add(record.id); }
-    const parsed: SubscriptionParseResult = await SubscriptionLoader.fetchAndParse(sourceUrl);
+    let parsed: SubscriptionParseResult;
+    try {
+      parsed = await SubscriptionLoader.fetchAndParse(sourceUrl);
+    } catch (_) {
+      this.logWarn('Subscription fetch or parser failed');
+      if (reserved === undefined && current()) { this.requestGenerations.delete(record.id); }
+      return { ok: false, error: 'subscription fetch or parse failed' };
+    }
     if (!current()) { return stale; }
     if (!parsed.ok) {
       if (this.records.indexOf(record) < 0) {

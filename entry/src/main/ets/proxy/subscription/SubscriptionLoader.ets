@@ -69,7 +69,12 @@ export function parseSubscriptionYaml(yaml: string): ParsedSubscriptionData {
 
 export async function parseSubscriptionYamlAsync(yaml: string): Promise<ParsedSubscriptionData> {
   if (yaml.length < YAML_OFFLOAD_THRESHOLD) { return parseSubscriptionYaml(yaml); }
-  return (await import('./ProxyParserTask')).parseLargeYaml(yaml);
+  try {
+    return await (await import('./ProxyParserTask')).parseLargeYaml(yaml);
+  } catch (_) {
+    appLogger.warn('SubscriptionLoader', 'YAML worker unavailable; parsing inline');
+    return parseSubscriptionYaml(yaml);
+  }
 }
 
 function utf8ByteLength(value: string): number {
@@ -1807,8 +1812,15 @@ export class SubscriptionLoader {
     input.providers = [];
     input.body = '';
     if (yamlText.length === 0) {
-      const fallback: SubscriptionParseResult = body.length < YAML_OFFLOAD_THRESHOLD
-        ? parseSubscriptionTextFallback(body) : await (await import('./ProxyParserTask')).parseLargeFallback(body);
+      let fallback: SubscriptionParseResult;
+      try {
+        fallback = body.length < YAML_OFFLOAD_THRESHOLD
+          ? parseSubscriptionTextFallback(body) : await (await import('./ProxyParserTask')).parseLargeFallback(body);
+      } catch (_) {
+        appLogger.warn('SubscriptionLoader', 'Subscription fallback parser failed');
+        failed.error = 'subscription fallback parse failed';
+        return failed;
+      }
       if (fallback.ok) {
         return fallback;
       }
@@ -1823,7 +1835,14 @@ export class SubscriptionLoader {
       return failed;
     }
     body = '';
-    const parsed: ParsedSubscriptionData = await parseSubscriptionYamlAsync(yamlText);
+    let parsed: ParsedSubscriptionData;
+    try {
+      parsed = await parseSubscriptionYamlAsync(yamlText);
+    } catch (_) {
+      appLogger.warn('SubscriptionLoader', 'Subscription YAML parser failed');
+      failed.error = 'subscription YAML parse failed';
+      return failed;
+    }
     if (parsed.proxies.length === 0) {
       failed.error = 'no nodes parsed from subscription';
       return failed;
