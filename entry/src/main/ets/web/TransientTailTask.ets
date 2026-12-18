@@ -19,9 +19,9 @@ export class TransientTailTask {
 
   async onBackground(hasWork: () => boolean): Promise<void> {
     this.cancel();
-    if (!hasWork()) { return; }
     const epoch: number = this.epoch;
     try {
+      if (!hasWork()) { return; }
       const quota: backgroundTaskManager.TransientTaskInfo = await backgroundTaskManager.getTransientTaskInfo();
       if (epoch !== this.epoch || !hasWork() || !Number.isFinite(quota.remainingQuota) || quota.remainingQuota <= 0 || quota.transientTasks.length > 0) { return; }
       const startedAt: number = monotonicNowMs();

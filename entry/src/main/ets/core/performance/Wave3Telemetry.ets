@@ -34,6 +34,11 @@ export class Wave3Telemetry {
     }
   }
 
+  static gateReadyOnResume(): void {
+    // A synchronous gate transition may already have consumed this resume.
+    if (Wave3Telemetry.resumeAt >= 0) { Wave3Telemetry.gateOpened(); }
+  }
+
   static renderExited(): void {
     Wave3Telemetry.renderExits++;
     Wave3Telemetry.phase(7, Wave3Telemetry.renderExits);

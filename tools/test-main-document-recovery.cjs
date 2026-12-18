@@ -40,7 +40,8 @@ const methods = [
   'isRetryableDocument', 'retryUnpaintedDocument', 'noteHandoffNavigation', 'markHandoffLoadStarted',
   'allowHandoffNavigation', 'handoffErrorIsCurrent', 'noteHandoffNavigationCut', 'dispatchBlanklessLoad',
   'handleDocumentFailure', 'handleNavCommand', 'onPageShow', 'onPageHide', 'aboutToDisappear',
-  'onUiChanged', 'currentUrlSafe', 'onPullRefresh', 'reloadAfterRenderExit', 'onBackPress'
+  'onUiChanged', 'currentUrlSafe', 'onPullRefresh', 'reloadAfterRenderExit', 'onBackPress',
+  'retireRenderRecoveryCover', 'clearRenderRecoveryTimer', 'showRenderRecoveryCover'
 ].map(method);
 const events = ['onErrorReceive', 'onHttpErrorReceive', 'onPageBegin', 'onPageEnd', 'onFirstContentfulPaint'].map(callback);
 const compiled = compile('class Host {\n' + methods.concat(events).join('\n') + '\n}globalThis.Host = Host;');
@@ -59,7 +60,10 @@ function fixture(target = chat, verb = 'GET') {
   const queue = new Map(), loads = [], states = [], toasts = [];
   let now = 0, id = 0, epoch = 3, open = true, live = target;
   const ctx = {
-    continuitySnapshot: { invalidate: noop }, APP_FOREGROUND_KEY: 'foreground', AppStorage: { setOrCreate: noop },
+    continuitySnapshot: { invalidate: noop, cancelCapture: noop, matching: noop },
+    Wave3Telemetry: { renderExited: noop }, monotonicNowMs: () => now,
+    RENDER_RECOVERY_COVER_TIMEOUT_MS: 15000,
+    APP_FOREGROUND_KEY: 'foreground', AppStorage: { setOrCreate: noop },
     ...nav, ...helpers, ...bridge, url: home,
     WebEgressGate: { generation: () => epoch, isOpen: () => open, isProtected: () => true,
       isWaitingForRoute: () => target === 'resource://rawfile/fp_selftest.html' ? false : true },
@@ -79,6 +83,7 @@ function fixture(target = chat, verb = 'GET') {
     pageDisposed: false, pageVisible: true, firstShowDone: false, benchMode: false, webAttached: true,
     initialNavigationStarted: true, failedTarget: '', retriedInitialGet: false, deferredDocumentRetry: false,
     documentRetryTimerId: -1, dispatchFailed: false, firstPaintSeen: false, showingPreview: false,
+    recoveryCoverVisible: false, recoveryCoverTimerId: -1, recoveryCoverEpoch: 0, recoveryFrameEpoch: 0,
     handoffNav: new nav.HandoffNavigation(), handoffReloadUrl: '', needsReloadOnGateOpen: false,
     currentUrl: target, retainedNetworkDocument: false, webNetworkSuspended: false, pendingHandoffHome: false,
     webLoadState: { currentUrl: target, title: '', progress: 100, isLoading: false,
@@ -387,6 +392,31 @@ test('an intercepted retry failing before pageBegin shows an error but an old re
   f.fail(fresh); f.end(); f.paint(); f.tick(500);
   assert.equal(f.visibleFailure, true);
   assert.deepEqual(f.loads, [chat]);
+});
+
+test('current recovery errors retire the cover and cancel its deadline while stale failures cannot', () => {
+  for (const target of [chat, 'https://auth.openai.com/log-in']) {
+    const f = fixture(target);
+    f.h.showRenderRecoveryCover(); assert.equal(f.queue.size, 1);
+    f.fail(req(next), -105); assert.equal(f.h.recoveryCoverVisible, true, 'unrelated error is ignored');
+    f.fail(f.current, -105);
+    assert.equal(f.h.recoveryCoverVisible, false); assert.equal(f.queue.size, 0);
+    assert.equal(f.h.dispatchFailed, true); assert.equal(f.visibleFailure, true);
+    f.end(); f.paint(); assert.equal(f.h.firstPaintSeen, false, 'error document cannot reopen the paint fence');
+  }
+  const disposed = fixture(); disposed.h.showRenderRecoveryCover();
+  const lateTimeout = [...disposed.queue.values()][0].fn;
+  disposed.h.aboutToDisappear(); assert.equal(disposed.queue.size, 0);
+  lateTimeout(); assert.equal(disposed.h.recoveryCoverVisible, false);
+});
+
+test('failed renderer recovery of a painted chat can return home once without replaying its prior route', () => {
+  const f = fixture(chat, 'POST'); f.paint();
+  assert.equal(f.h.handoffNav.hasContent, true);
+  f.h.showRenderRecoveryCover(); f.h.retireRenderRecoveryCover(true);
+  f.h.retryUnpaintedDocument(); assert.deepEqual(f.loads, [], 'no automatic replay after cover failure');
+  f.h.retryUnpaintedDocument(true); f.h.retryUnpaintedDocument(true);
+  assert.deepEqual(f.loads, [home], 'the explicit native retry returns home once');
 });
 
 test('a synchronous route publication while reporting the error wins over its timer', () => {

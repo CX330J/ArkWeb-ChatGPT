@@ -536,6 +536,7 @@ const ERR_CACHE_MISS: number = -400;
 
 /** Dock width of the tablet/2in1 Control Hub panel (vp). */
 const TABLET_HUB_WIDTH_VP: number = 380;
+const RENDER_RECOVERY_COVER_TIMEOUT_MS: number = 15000;
 
 
 @Entry
@@ -551,6 +552,8 @@ struct WebComponent {
   private recoveryLoadStarted: boolean = false;
   private recoveryMeaningfulPaint: boolean = false;
   private recoveryFrameEpoch: number = 0;
+  private recoveryCoverEpoch: number = 0;
+  private recoveryCoverTimerId: number = -1;
   private capturedRouteEpoch: number = -1;
   @State private recoveryCoverVisible: boolean = false;
   @State private recoveryPixels: image.PixelMap | undefined = undefined;
@@ -847,7 +850,7 @@ struct WebComponent {
 
   private captureContinuityFrame(): void {
     if (this.pageDisposed || !this.pageVisible || !this.webIsVisible || !this.webAttached ||
-      this.recoveryCoverVisible || this.ui.activeProfile.isIncognito ||
+      this.recoveryCoverVisible || !this.recoveryMeaningfulPaint || this.ui.activeProfile.isIncognito ||
       this.capturedRouteEpoch === this.continuityRouteEpoch ||
       !this.coordinator.canCaptureContinuitySnapshot(this.ui.activeProfile.id) ||
       !this.isRetryableDocument(this.currentUrlSafe())) { return; }
@@ -865,6 +868,7 @@ struct WebComponent {
   }
 
   private showRenderRecoveryCover(): void {
+    this.clearRenderRecoveryTimer();
     Wave3Telemetry.renderExited();
     continuitySnapshot.cancelCapture();
     this.recoveryFrameEpoch++;
@@ -875,6 +879,38 @@ struct WebComponent {
       this.continuityRouteEpoch, monotonicNowMs());
     this.recoveryCoverVisible = true;
     this.frameBooster?.stop();
+    const epoch: number = this.recoveryCoverEpoch;
+    this.recoveryCoverTimerId = setTimeout((): void => {
+      if (!this.pageDisposed && epoch === this.recoveryCoverEpoch) {
+        this.retireRenderRecoveryCover(true);
+      }
+    }, RENDER_RECOVERY_COVER_TIMEOUT_MS);
+  }
+
+  private clearRenderRecoveryTimer(): void {
+    this.recoveryCoverEpoch++;
+    if (this.recoveryCoverTimerId >= 0) {
+      clearTimeout(this.recoveryCoverTimerId);
+      this.recoveryCoverTimerId = -1;
+    }
+  }
+
+  private retireRenderRecoveryCover(failed: boolean = false): void {
+    this.clearRenderRecoveryTimer();
+    this.recoveryFrameEpoch++;
+    if (!this.recoveryCoverVisible) { return; }
+    this.recoveryCoverVisible = false;
+    this.recoveryPixels = undefined;
+    if (failed) {
+      // Reveal actionable native error UI even if the pre-crash page painted.
+      this.recoveryMeaningfulPaint = false;
+      this.firstPaintSeen = false;
+      this.showingPreview = false;
+      this.retainedNetworkDocument = false;
+      this.dispatchFailed = true;
+      this.needReloadWhenVisible = false;
+    }
+    this.syncStatusBarContrast();
   }
 
   private finishRenderRecoveryCover(): void {
@@ -883,14 +919,13 @@ struct WebComponent {
     const epoch: number = ++this.recoveryFrameEpoch;
     try {
       this.uiContext.postFrameCallback(new ContinuityFrame((): void => {
-        if (epoch !== this.recoveryFrameEpoch || this.pageDisposed || !this.pageVisible ||
+        if (epoch !== this.recoveryFrameEpoch || this.pageDisposed || !this.pageVisible || !this.webIsVisible ||
           !this.recoveryMeaningfulPaint || !this.ui.proxyGateReady || !WebEgressGate.isOpen()) { return; }
-        this.recoveryCoverVisible = false;
-        this.recoveryPixels = undefined;
+        this.retireRenderRecoveryCover();
         Wave3Telemetry.nativeFrame();
         this.captureContinuityFrame();
       }));
-    } catch (_) { /* A destroyed native context keeps the neutral cover. */ }
+    } catch (_) { /* The bounded cover timer handles an unavailable native context. */ }
   }
 
   private noteGatePresentation(): void {
@@ -958,6 +993,7 @@ struct WebComponent {
           (!this.firstPaintSeen && !this.retriedInitialGet && this.handoffNav.canReplay()))) {
         this.retryUnpaintedDocument();
       }
+      this.syncStatusBarContrast();
       return;
     }
     this.lastGateReady = gateReady;
@@ -977,6 +1013,7 @@ struct WebComponent {
       this.invalidateBlankless('gate_closed', false);
       this.onProxyGateClosed();
     }
+    this.syncStatusBarContrast();
   }
 
   /**
@@ -1117,7 +1154,8 @@ struct WebComponent {
   // Route recovery and the short transient-failure timer compete for the
   // same target. Consume it before loadUrl, including synchronous callbacks.
   private retryUnpaintedDocument(manual: boolean = false): void {
-    if (this.pageDisposed || !this.webAttached || this.benchMode || this.handoffNav.hasContent) { return; }
+    if (this.pageDisposed || !this.webAttached || this.benchMode ||
+      (this.handoffNav.hasContent && !(manual && this.dispatchFailed))) { return; }
     if (manual && !this.dispatchFailed && this.failedTarget.length === 0) { return; }
     const target: string = this.failedTarget || (manual && this.dispatchFailed ? url :
       (this.handoffNav.canReplay() ? this.handoffNav.requestedUrl() : ''));
@@ -1314,12 +1352,15 @@ struct WebComponent {
       }
       this.failedTarget = this.isRetryableDocument(target) ? target : '';
       this.refreshWebLoadState(false, true, '网页加载失败');
+      this.retireRenderRecoveryCover(true);
+      this.syncStatusBarContrast();
       console.error('loadUrl dispatch failed');
       return;
     }
     if (prepared !== null) {
       this.commitBlanklessLoad(prepared);
     }
+    this.syncStatusBarContrast();
   }
 
   /**
@@ -1349,6 +1390,7 @@ struct WebComponent {
       }
       this.perfMark('blanklessActivated', 'gen=' + prepared.generation.toString());
     }
+    this.syncStatusBarContrast();
   }
 
   /**
@@ -1820,7 +1862,10 @@ struct WebComponent {
 
   // 渲染进程退出后的重载：统一入口，保证"可见才加载 + 加载失败不抛到回调外"
   private reloadAfterRenderExit(): void {
-    if (this.dispatchFailed || this.handoffNav.hasFailed()) { return; }
+    if (this.dispatchFailed || this.handoffNav.hasFailed()) {
+      this.retireRenderRecoveryCover(true);
+      return;
+    }
     this.perfMark('renderReload');
     try {
       this.dispatchBlanklessLoad(this.currentUrl, true);
@@ -2405,6 +2450,7 @@ struct WebComponent {
     // Publishing state may synchronously deliver a replacement profile/route.
     if (this.pageDisposed || this.handoffNav.revision() !== revision ||
       epoch !== WebEgressGate.generation() || !this.handoffNav.hasFailed()) { return; }
+    this.retireRenderRecoveryCover(true);
     if (this.handoffNav.hasContent) {
       if (this.pageVisible) { this.showToast('新页面加载失败'); }
       return;
@@ -2783,7 +2829,7 @@ struct WebComponent {
   aboutToDisappear(): void {
     this.handoffToast.dispose();
     this.pageDisposed = true;
-    this.recoveryFrameEpoch++;
+    this.retireRenderRecoveryCover();
     continuitySnapshot.invalidate();
     this.recoveryPixels = undefined;
     this.syncStatusBarContrast();
@@ -3137,7 +3183,6 @@ struct WebComponent {
               console.info('ArkWeb paint fcp=' + event.firstContentfulPaintMs.toString() + 'ms');
               this.perfMark('FCP', 'fcp=' + event.firstContentfulPaintMs + 'ms navTick=' + event.navigationStartTick);
               this.markStartupPhase(StartupPhase.FCP);
-              this.captureContinuityFrame();
               // 首屏已绘制：主文档连接已建立，允许排程 post-gate 精简预连接。
               if (!this.firstPaintSeen) {
                 this.firstPaintSeen = true;
@@ -3151,7 +3196,7 @@ struct WebComponent {
             .onFirstMeaningfulPaint((event) => {
               if (this.pageDisposed || !this.pageVisible || !this.webIsVisible ||
                 (this.recoveryCoverVisible && !this.recoveryLoadStarted) ||
-                !this.isRetryableDocument(this.currentUrlSafe())) { return; }
+                this.dispatchFailed || this.handoffNav.hasFailed()) { return; }
               Wave3Telemetry.meaningfulPaint();
               this.recoveryMeaningfulPaint = true;
               this.firstPaintSeen = true;
@@ -3421,6 +3466,7 @@ struct WebComponent {
                 if (event.renderExitReason === RenderExitReason.ProcessCrashed) {
                   if (this.renderReloadCountForCrashed >= this.renderReloadMaxForCrashed) {
                     console.error('渲染进程崩溃重载次数已达上限: ' + this.renderReloadCountForCrashed);
+                    this.retireRenderRecoveryCover(true);
                     return;
                   }
                   this.renderReloadCountForCrashed++;
@@ -3430,6 +3476,7 @@ struct WebComponent {
                 } else {
                   if (this.renderReloadCountForOthers >= this.renderReloadMaxForOthers) {
                     console.error('渲染进程退出重载次数已达上限: ' + this.renderReloadCountForOthers);
+                    this.retireRenderRecoveryCover(true);
                     return;
                   }
                   this.renderReloadCountForOthers++;
@@ -3750,7 +3797,8 @@ struct WebComponent {
             .height(36).fontSize(13).fontColor(this.palette().textPrimary)
             .backgroundColor(this.palette().bgCard)
             .position({ x: 12, y: this.topInsetVp() + 8 })
-            .accessibilityText(this.ui.proxyGateError + '，点击重试')
+            .accessibilityText(this.ui.proxyGateError.length > 0 ?
+              this.ui.proxyGateError + '，点击重试' : '网络暂停，点击重试')
             .onClick((): void => { this.coordinator.retryProxyGate(); })
         } else if (!this.hubVisible && this.ui.proxyGateError.length > 0) {
           Column({ space: 12 }) {

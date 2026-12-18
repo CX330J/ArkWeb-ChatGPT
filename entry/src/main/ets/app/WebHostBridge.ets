@@ -18,53 +18,6 @@ import { MemoryTrimPlan } from '../core/performance/MemoryPressurePolicy';
 // Blankless loading (subset of web/BlanklessLoadingPolicy.ets)
 // ---------------------------------------------------------------------------
 
-/** Engine-global Blankless cache budget for this process (MB). */
-export const BLANKLESS_CACHE_CAPACITY_MB: number = 24;
-/** SDK upper bound for setBlanklessLoadingCacheCapacity. */
-const BLANKLESS_CACHE_CAPACITY_MAX_MB: number = 100;
-
-/** Pure capacity resolver: integer MB clamped to 0..100, -1 = do not call. */
-export function resolveBlanklessCacheCapacity(capacityMb: number): number {
-  if (!Number.isFinite(capacityMb)) {
-    return -1;
-  }
-  let capacity: number = Math.round(capacityMb);
-  if (!Number.isFinite(capacity)) {
-    return -1;
-  }
-  if (capacity <= 0) {
-    capacity = 0;
-  }
-  if (capacity > BLANKLESS_CACHE_CAPACITY_MAX_MB) {
-    capacity = BLANKLESS_CACHE_CAPACITY_MAX_MB;
-  }
-  return capacity;
-}
-
-/**
- * Guarded wrapper for static setBlanklessLoadingCacheCapacity.
- * Returns the effective MB value, or -1 when unsupported / throwing.
- */
-export function configureBlanklessCacheCapacitySafe(
-  capacityMb: number = BLANKLESS_CACHE_CAPACITY_MB): number {
-  const resolved: number = resolveBlanklessCacheCapacity(capacityMb);
-  if (resolved < 0) {
-    return -1;
-  }
-  try {
-    const effective: number = webview.WebviewController.setBlanklessLoadingCacheCapacity(resolved);
-    if (!Number.isFinite(effective) || !Number.isSafeInteger(effective)) {
-      return -1;
-    }
-    if (effective < 0 || effective > BLANKLESS_CACHE_CAPACITY_MAX_MB) {
-      return -1;
-    }
-    return effective;
-  } catch (err) {
-    return -1;
-  }
-}
-
 /** Guarded wrapper for the engine-global Blankless cache clear. */
 export function clearAllBlanklessCacheSafe(): boolean {
   try {

@@ -6855,7 +6855,7 @@ export class AppCoordinator {
     this.proxyManager.setAppForeground(true);
     this.refreshProxyData();
     this.refreshGateView();
-    if (this.proxyGateReady) { Wave3Telemetry.gateOpened(); }
+    if (this.proxyGateReady) { Wave3Telemetry.gateReadyOnResume(); }
     // Resume the 5 s live traffic poll only while the kernel is running.
     this.syncTrafficRefresh(this.proxySnapshot.state);
     // Re-evaluate real transfer eligibility on returning to foreground.
@@ -6967,10 +6967,12 @@ export class AppCoordinator {
    * remounted or killed, and the fail-closed proxy gate is never weakened.
    */
   handleMemoryLevel(level: AbilityConstant.MemoryLevel): void {
-    continuitySnapshot.memoryPressure(level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW ||
+    if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW ||
       level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL ||
       level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW ||
-      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL);
+      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL) {
+      continuitySnapshot.memoryPressure(true);
+    }
     if (this.disposed) {
       return;
     }

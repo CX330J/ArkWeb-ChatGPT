@@ -25,9 +25,18 @@ function method(source, name) {
   return ts.createSourceFile('host.ts', 'class Host {\n' + source.slice(start),
     ts.ScriptTarget.Latest, true).statements[0].members[0].getText();
 }
-function host(source, names, env = {}) {
+function callback(source, name) {
+  const marker = '.' + name + '((event) => {';
+  const start = source.indexOf(marker);
+  assert.ok(start >= 0, name);
+  const end = source.indexOf('\n            })', start);
+  assert.ok(end > start, name);
+  return name + '(event) {' + source.slice(start + marker.length, end) + '\n}';
+}
+function host(source, names, env = {}, events = []) {
   const ctx = { console, ...env };
-  vm.runInNewContext(compile('class Host {\n' + names.map(n => method(source, n)).join('\n') +
+  vm.runInNewContext(compile('class Host {\n' + names.map(n => method(source, n))
+    .concat(events.map(n => callback(source, n))).join('\n') +
     '\n}globalThis.Host=Host;'), ctx);
   return new ctx.Host();
 }
@@ -41,6 +50,37 @@ let passed = 0;
 async function test(name, fn) { await fn(); passed++; console.log('PASS', name); }
 const chrome = load('web/WindowChromePolicy');
 const keys = load('core/constants/StorageKeys');
+function recoveryFixture(target = 'https://chatgpt.com/c/test') {
+  const frames = [], timers = new Map(), captures = [], loads = [];
+  let timerId = 0, open = true;
+  const page = host(index, ['showRenderRecoveryCover', 'clearRenderRecoveryTimer',
+    'retireRenderRecoveryCover', 'finishRenderRecoveryCover', 'reloadAfterRenderExitChecked',
+    'reloadAfterRenderExit', 'captureContinuityFrame', 'isRetryableDocument', 'currentUrlSafe'], {
+    console: { error() {}, info() {}, warn() {} }, RENDER_RECOVERY_COVER_TIMEOUT_MS: 15000,
+    monotonicNowMs: () => 100, canonicalHandoffUrl: s => s,
+    isChatGptOrigin: load('app/WebHostBridge').isChatGptOrigin,
+    WebEgressGate: { isOpen: () => open },
+    Wave3Telemetry: { nativeFrame() {}, meaningfulPaint() {}, renderExited() {} },
+    continuitySnapshot: { cancelCapture() {}, matching() {}, capture(...args) { captures.push(args); } },
+    ContinuityFrame: class { constructor(fn) { this.onFrame = fn; } },
+    RenderExitReason: { ProcessCrashed: 1 },
+    setTimeout(fn, ms) { assert.equal(ms, 15000); timers.set(++timerId, fn); return timerId; },
+    clearTimeout: id => timers.delete(id)
+  }, ['onFirstMeaningfulPaint', 'onRenderExited']);
+  Object.assign(page, { pageDisposed: false, pageVisible: true, webIsVisible: true, webAttached: true,
+    recoveryCoverVisible: false, recoveryLoadStarted: false, recoveryMeaningfulPaint: false,
+    recoveryFrameEpoch: 0, recoveryCoverEpoch: 0, recoveryCoverTimerId: -1,
+    continuityRoute: target, continuityRouteEpoch: 1, capturedRouteEpoch: -1,
+    dispatchFailed: false, firstPaintSeen: true, showingPreview: false, retainedNetworkDocument: false,
+    currentUrl: target, filePickerActiveCount: 0, renderReloadCountForCrashed: 0,
+    renderReloadCountForOthers: 0, renderReloadMaxForCrashed: 5, renderReloadMaxForOthers: 10,
+    ui: { proxyGateReady: true, activeProfile: { id: 'a', isIncognito: false } },
+    uiContext: { postFrameCallback: f => frames.push(f) }, handoffNav: { hasFailed: () => false },
+    coordinator: { canCaptureContinuitySnapshot: () => true }, controller: { getUrl: () => target },
+    syncStatusBarContrast() {}, noteGatePresentation() {}, perfMark() {},
+    dispatchBlanklessLoad: (...args) => loads.push(args) });
+  return { page, frames, timers, captures, loads, gate(value) { open = value; } };
+}
 
 (async () => {
   await test('system-bar writes serialize latest intent, deduplicate and survive window replacement', async () => {
@@ -104,6 +144,52 @@ const keys = load('core/constants/StorageKeys');
     assert.doesNotMatch(method(ability, 'onForeground'), /applyImmersiveLayout|applyChromeAfterContent/);
   });
 
+  await test('Blankless commit, dispatch, failure and gate-boundary mutations publish chrome contrast immediately', () => {
+    const storage = new Map(); let failLoad = false;
+    const page = host(index, ['commitBlanklessLoad', 'dispatchBlanklessLoad', 'syncBlanklessBoundaries',
+      'nativeChromeCover', 'syncStatusBarContrast', 'retireRenderRecoveryCover', 'clearRenderRecoveryTimer'], {
+      ...keys, AppStorage: { get: k => storage.get(k), setOrCreate: (k, v) => storage.set(k, v) },
+      console: { error() {} }, shouldShowStartupLoading: load('web/HandoffNavigation').shouldShowStartupLoading,
+      isStableBlanklessLanding: () => false, StartupPhase: { LOAD_DISPATCH: 1 },
+      shouldDeferSpinnerForActivatedBlankless: activated => activated,
+      beginPostGatePrewarmEpoch: () => 2
+    });
+    Object.assign(page, { pageDisposed: false, webAttached: true, benchMode: false, sysIsDark: false,
+      ui: { proxyGateReady: true, proxyGateError: '', activeProfile: { isIncognito: false },
+        proxySnapshot: { pipelinedSwitchTick: 0 }, blanklessTransitionTick: 0 },
+      context: { eventHub: { emit() {} } }, recoveryCoverVisible: false,
+      recoveryCoverTimerId: -1, recoveryCoverEpoch: 0, recoveryFrameEpoch: 0,
+      firstPaintSeen: false, showingPreview: false, dispatchFailed: false, failedTarget: '',
+      blanklessSession: { commitAfterLoad: () => ({ activated: true, reason: 'hit', errorCode: 0 }) },
+      perfMark() {}, markStartupPhase() {}, refreshWebLoadState() {},
+      handoffNav: { hasContent: true, clear() {} },
+      markHandoffLoadStarted() { this.retainedNetworkDocument = false; },
+      controller: { loadUrl() { if (failLoad) throw Error('detached'); } },
+      isRetryableDocument: () => true,
+      lastBlanklessTransitionTick: 0, lastGateReady: true, lastRouteTick: 0,
+      clearPostGatePrewarmTimer() {}, schedulePostPaintPrewarm() {}, invalidateBlankless() {},
+      onProxyGateOpened() { this.retainedNetworkDocument = false; },
+      onProxyGateClosed() { this.retainedNetworkDocument = true; }
+    });
+    page.syncStatusBarContrast(); assert.equal(storage.get(keys.STATUS_BAR_OVERLAY_COVERS_KEY), true);
+    page.commitBlanklessLoad({ prepared: true, info: { similarity: 1 }, generation: 1 });
+    assert.equal(storage.get(keys.STATUS_BAR_OVERLAY_COVERS_KEY), false);
+    page.dispatchBlanklessLoad('https://chatgpt.com/');
+    assert.equal(storage.get(keys.STATUS_BAR_OVERLAY_COVERS_KEY), true);
+    page.recoveryCoverVisible = true; page.firstPaintSeen = true; failLoad = true;
+    page.dispatchBlanklessLoad('https://chatgpt.com/');
+    assert.equal(page.recoveryCoverVisible, false, 'synchronous load failure retires recovery immediately');
+    assert.equal(page.dispatchFailed, true); assert.equal(storage.get(keys.STATUS_BAR_OVERLAY_COVERS_KEY), true);
+    page.ui.proxyGateReady = false; page.syncBlanklessBoundaries();
+    assert.equal(storage.get(keys.STATUS_BAR_OVERLAY_COVERS_KEY), false);
+    page.ui.proxyGateReady = true; page.syncBlanklessBoundaries();
+    assert.equal(storage.get(keys.STATUS_BAR_OVERLAY_COVERS_KEY), true);
+    page.ui.blanklessTransitionTick++;
+    page.invalidateBlankless = () => { page.showingPreview = true; page.dispatchFailed = false; };
+    page.syncBlanklessBoundaries();
+    assert.equal(storage.get(keys.STATUS_BAR_OVERLAY_COVERS_KEY), false, 'same-gate early return also synchronizes');
+  });
+
   await test('resume publishes foreground, reconciles coordinator then activates only app-inactivated Web', () => {
     const order = [], storage = new Map();
     const page = host(index, ['onPageShow', 'setWebActive'], {
@@ -140,13 +226,14 @@ const keys = load('core/constants/StorageKeys');
       }
     assert.equal(policy(false, 0, false, false, false, false, false), true);
     assert.match(index, /retainedNetworkDocument \|\| this\.firstPaintSeen/);
+    assert.match(index, /proxyGateError\.length > 0 \?\s*this\.ui\.proxyGateError \+ '，点击重试' : '网络暂停，点击重试'/);
     assert.doesNotMatch(method(index, 'onPageShow'), /\.loadUrl\(|\.refresh\(/);
   });
 
   await test('single PixelMap is profile/route scoped, released on replace, expiry, pressure and late capture', async () => {
     const { ContinuitySnapshot } = load('web/ContinuitySnapshot');
     const cache = new ContinuitySnapshot();
-    const pixel = () => ({ releases: 0, release() { this.releases++; } });
+    const pixel = () => ({ releases: 0, release() { this.releases++; return Promise.resolve(); } });
     const first = pixel(), second = pixel();
     await cache.capture('a', 1, false, 100, async () => first, () => true);
     assert.equal(cache.matching('a', 1, 101), first);
@@ -156,20 +243,19 @@ const keys = load('core/constants/StorageKeys');
     for (const invalidate of [
       c => c.invalidate(), c => c.memoryPressure(true), c => c.cancelCapture()
     ]) {
-      cache.memoryPressure(false);
+      const cache = new ContinuitySnapshot();
       const late = deferred(), p = pixel();
       const capturing = cache.capture('a', 2, false, 200, () => late.promise, () => true);
       invalidate(cache); late.resolve(p); await capturing; assert.equal(p.releases, 1);
     }
-    cache.memoryPressure(false);
     let gets = 0;
     await cache.capture('a', 2, true, 200, async () => { gets++; return pixel(); }, () => true);
     cache.memoryPressure(true);
     await cache.capture('a', 2, false, 200, async () => { gets++; return pixel(); }, () => true);
     assert.equal(gets, 0);
-    cache.memoryPressure(false);
-    const expired = pixel(); await cache.capture('a', 3, false, 0, async () => expired, () => true);
-    assert.equal(cache.matching('a', 3, 120001), undefined); assert.equal(expired.releases, 1);
+    const fresh = new ContinuitySnapshot();
+    const expired = pixel(); await fresh.capture('a', 3, false, 0, async () => expired, () => true);
+    assert.equal(fresh.matching('a', 3, 120001), undefined); assert.equal(expired.releases, 1);
     assert.match(method(app, 'clearBlanklessOnTransition'), /continuitySnapshot\.invalidate/);
     assert.ok(method(app, 'beginCookieJarTransition').indexOf('continuitySnapshot.invalidate()') <
       method(app, 'beginCookieJarTransition').indexOf('await '), 'privacy pixels clear before any durable await');
@@ -187,16 +273,66 @@ const keys = load('core/constants/StorageKeys');
     assert.match(index, /getComponentSnapshot\(\)\.get\('chatgpt-primary-web'\)/);
   });
 
+  await test('throwing snapshot validators always release unowned pixels and release rejection is handled', async () => {
+    const { ContinuitySnapshot } = load('web/ContinuitySnapshot');
+    const cache = new ContinuitySnapshot(), unhandled = [];
+    const onUnhandled = error => unhandled.push(error);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      let validations = 0, releases = 0, gets = 0;
+      const pixels = { release() { releases++; return Promise.reject(Error('released')); } };
+      await cache.capture('a', 1, false, 0, async () => pixels, () => {
+        if (++validations === 2) throw Error('disposed during snapshot');
+        return true;
+      });
+      assert.equal(releases, 1); assert.equal(cache.matching('a', 1, 1), undefined);
+      await cache.capture('a', 1, false, 0, async () => { gets++; return pixels; },
+        () => { throw Error('disposed before snapshot'); });
+      assert.equal(gets, 0);
+      await cache.capture('a', 1, false, 0, async () => pixels, () => true);
+      cache.invalidate(); cache.invalidate(); assert.equal(releases, 2, 'stored pixels release exactly once');
+      const late = deferred();
+      const capture = cache.capture('a', 1, false, 0, () => late.promise, () => true);
+      cache.cancelCapture(); late.resolve(pixels); await capture;
+      assert.equal(releases, 3, 'stale capture handles a rejected release too');
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(unhandled, []);
+    } finally { process.off('unhandledRejection', onUnhandled); }
+  });
+
+  await test('LOW pressure stays blocked through UI_HIDDEN and MODERATE; no implicit normal-memory reset', async () => {
+    const { ContinuitySnapshot } = load('web/ContinuitySnapshot'), cache = new ContinuitySnapshot();
+    const MemoryLevel = { MEMORY_LEVEL_MODERATE: 0, MEMORY_LEVEL_LOW: 1, MEMORY_LEVEL_CRITICAL: 2,
+      MEMORY_LEVEL_UI_HIDDEN: 3, MEMORY_LEVEL_BACKGROUND_MODERATE: 4,
+      MEMORY_LEVEL_BACKGROUND_LOW: 5, MEMORY_LEVEL_BACKGROUND_CRITICAL: 6 };
+    const owner = host(app, ['handleMemoryLevel'], { continuitySnapshot: cache, AbilityConstant: { MemoryLevel } });
+    Object.assign(owner, { disposed: false, memoryPressurePolicy: { evaluate: () => null } });
+    let gets = 0, releases = 0;
+    const get = async () => { gets++; return { release() { releases++; return Promise.resolve(); } }; };
+    await cache.capture('a', 1, false, 0, get, () => true);
+    owner.handleMemoryLevel(MemoryLevel.MEMORY_LEVEL_LOW); assert.equal(releases, 1);
+    for (const level of [MemoryLevel.MEMORY_LEVEL_UI_HIDDEN, MemoryLevel.MEMORY_LEVEL_MODERATE,
+      MemoryLevel.MEMORY_LEVEL_BACKGROUND_MODERATE]) {
+      owner.handleMemoryLevel(level);
+      await cache.capture('a', 1, false, 1, get, () => true);
+    }
+    cache.memoryPressure(false);
+    await cache.capture('a', 1, false, 1, get, () => true);
+    assert.equal(gets, 1); assert.equal(cache.matching('a', 1, 2), undefined);
+  });
+
   await test('renderer cover waits for FMP, open gate and next native frame; stale callbacks cannot dismiss it', () => {
     let open = false; const frames = [];
-    const page = host(index, ['finishRenderRecoveryCover', 'reloadAfterRenderExitChecked'], {
+    const page = host(index, ['finishRenderRecoveryCover', 'retireRenderRecoveryCover',
+      'clearRenderRecoveryTimer', 'reloadAfterRenderExitChecked'], {
       WebEgressGate: { isOpen: () => open }, Wave3Telemetry: { nativeFrame() {} },
       ContinuityFrame: class { constructor(fn) { this.onFrame = fn; } }
     });
     Object.assign(page, { recoveryCoverVisible: true, recoveryMeaningfulPaint: false,
       recoveryFrameEpoch: 0, pageVisible: true, webIsVisible: true, webAttached: true,
       ui: { proxyGateReady: false }, uiContext: { postFrameCallback: f => frames.push(f) },
-      captureContinuityFrame() {} });
+      recoveryCoverEpoch: 0, recoveryCoverTimerId: -1,
+      syncStatusBarContrast() {}, captureContinuityFrame() {} });
     page.finishRenderRecoveryCover(); assert.equal(frames.length, 0);
     page.recoveryMeaningfulPaint = true;
     page.finishRenderRecoveryCover(); assert.equal(frames.length, 0);
@@ -210,6 +346,66 @@ const keys = load('core/constants/StorageKeys');
     open = true; page.reloadAfterRenderExitChecked(); assert.equal(reloads, 1);
     assert.match(index, /\.onFirstMeaningfulPaint\(/);
     assert.match(index, /hitTestBehavior\(HitTestMode\.Block\)/);
+  });
+
+  await test('FMP dismisses login/local recovery on next frame while stale, hidden and failed FMP stays ignored', () => {
+    for (const target of ['https://auth.openai.com/log-in', 'https://chatgpt.com/auth/callback',
+      'resource://rawfile/fp_selftest.html']) {
+      const { page, frames, timers, captures } = recoveryFixture(target);
+      page.showRenderRecoveryCover(); page.onFirstMeaningfulPaint({});
+      assert.equal(frames.length, 0, 'pre-recovery FMP cannot retire the cover');
+      page.recoveryLoadStarted = true;
+      for (const field of ['pageDisposed', 'pageVisible', 'webIsVisible']) {
+        const original = page[field]; page[field] = !original;
+        page.onFirstMeaningfulPaint({}); assert.equal(frames.length, 0); page[field] = original;
+      }
+      page.onFirstMeaningfulPaint({}); assert.equal(page.recoveryCoverVisible, true);
+      frames.shift().onFrame();
+      assert.equal(page.recoveryCoverVisible, false, target); assert.equal(timers.size, 0);
+      assert.equal(captures.length, 0, 'paint completion never permits auth/local pixel capture');
+      page.dispatchFailed = true; page.recoveryMeaningfulPaint = false;
+      page.onFirstMeaningfulPaint({}); assert.equal(page.recoveryMeaningfulPaint, false);
+    }
+  });
+
+  await test('snapshot latches after genuine meaningful paint, including cover retirement, never at FCP', () => {
+    assert.doesNotMatch(callback(index, 'onFirstContentfulPaint'), /captureContinuityFrame/);
+    const { page, frames, captures } = recoveryFixture();
+    page.recoveryMeaningfulPaint = false; page.captureContinuityFrame();
+    assert.equal(captures.length, 0);
+    page.onFirstMeaningfulPaint({}); assert.equal(captures.length, 1);
+    page.onFirstMeaningfulPaint({}); assert.equal(captures.length, 1, 'one capture per painted route');
+    page.showRenderRecoveryCover(); page.recoveryLoadStarted = true;
+    page.onFirstMeaningfulPaint({}); assert.equal(captures.length, 1, 'cover is never captured');
+    for (const frame of frames.splice(0)) frame.onFrame();
+    assert.equal(captures.length, 2, 'recovered meaningful content replaces the old route frame');
+  });
+
+  await test('exhausted/failed recovery and bounded timeout retire the cover without changing egress', () => {
+    const policy = load('web/HandoffNavigation').shouldShowStartupLoading;
+    for (const reason of [1, 2]) {
+      const { page, timers, loads } = recoveryFixture();
+      page.renderReloadCountForCrashed = page.renderReloadMaxForCrashed;
+      page.renderReloadCountForOthers = page.renderReloadMaxForOthers;
+      page.onRenderExited({ renderExitReason: reason });
+      assert.equal(page.recoveryCoverVisible, false); assert.equal(timers.size, 0); assert.equal(loads.length, 0);
+      assert.equal(page.dispatchFailed, true); assert.equal(page.firstPaintSeen, false);
+      assert.equal(policy(false, 0, false, true, page.firstPaintSeen, page.showingPreview, page.dispatchFailed), true,
+        'native retry UI replaces the non-interactive cover');
+    }
+    const { page, timers, gate, loads } = recoveryFixture();
+    page.showRenderRecoveryCover(); page.handoffNav.hasFailed = () => true;
+    page.reloadAfterRenderExit(); assert.equal(page.recoveryCoverVisible, false); assert.equal(timers.size, 0);
+    page.handoffNav.hasFailed = () => false; page.dispatchFailed = false;
+    page.showRenderRecoveryCover(); const staleTimeout = [...timers.values()][0];
+    page.showRenderRecoveryCover(); staleTimeout(); assert.equal(page.recoveryCoverVisible, true);
+    gate(false); [...timers.values()][0]();
+    assert.equal(page.recoveryCoverVisible, false); assert.equal(page.dispatchFailed, true);
+    assert.equal(timers.size, 0); assert.equal(loads.length, 0, 'timeout cannot open the gate or replay a URL');
+    page.showRenderRecoveryCover(); page.retireRenderRecoveryCover(); assert.equal(timers.size, 0);
+    assert.match(method(index, 'aboutToDisappear'), /pageDisposed = true;\s*this\.retireRenderRecoveryCover\(\)/);
+    assert.match(method(index, 'handleDocumentFailure'), /retireRenderRecoveryCover\(true\)/);
+    assert.match(method(index, 'dispatchBlanklessLoad'), /catch \(error\)[\s\S]*retireRenderRecoveryCover\(true\)/);
   });
 
   await test('retained resume records the next native frame only for its current gate epoch', () => {
@@ -247,6 +443,8 @@ const keys = load('core/constants/StorageKeys');
     });
     const task = new TransientTailTask();
     await task.onBackground(() => false); assert.deepEqual(calls, []);
+    await task.onBackground(() => { throw Error('work owner disposed'); });
+    assert.deepEqual(calls, [], 'throwing work predicate never leaks a rejected lifecycle Promise');
     quotaWait = deferred(); const pending = task.onBackground(() => work);
     assert.deepEqual(calls, ['quota']); task.cancel();
     quotaWait.resolve({ remainingQuota: 60000, transientTasks: [] }); await pending;
@@ -386,6 +584,24 @@ const keys = load('core/constants/StorageKeys');
     assert.ok(logs.includes('phase=1 value=10')); assert.ok(logs.includes('phase=5 value=7'));
     assert.ok(logs.includes('phase=6 value=5')); assert.ok(logs.includes('phase=7 value=1'));
     assert.ok(logs.every(line => /^phase=\d+ value=\d+$/.test(line)));
+  });
+
+  await test('resume gate telemetry stamps once for transitions and once for an already-open gate', () => {
+    let now = 10, stamps = 0; const logs = [];
+    const { Wave3Telemetry: telemetry } = load('core/performance/Wave3Telemetry', {
+      systemDateTime: { TimeType: { STARTUP: 0 }, getUptime: () => now },
+      appLogger: { info: (_tag, line) => logs.push(line) }
+    });
+    const gateOpened = telemetry.gateOpened;
+    telemetry.gateOpened = () => { stamps++; gateOpened(); };
+    telemetry.resume(); now = 15; telemetry.gateOpened(); now = 18; telemetry.gateReadyOnResume();
+    assert.equal(stamps, 1); telemetry.nativeFrame();
+    assert.ok(logs.includes('phase=6 value=3'), 'resume helper cannot overwrite the actual open timestamp');
+    now = 20; telemetry.resume(); now = 25; telemetry.gateReadyOnResume();
+    assert.equal(stamps, 2); telemetry.gateReadyOnResume(); assert.equal(stamps, 2);
+    assert.equal(logs.filter(line => line === 'phase=1 value=5').length, 2);
+    assert.match(method(app, 'onPageShow'), /if \(this\.proxyGateReady\) \{ Wave3Telemetry\.gateReadyOnResume\(\); \}/);
+    assert.doesNotMatch(method(app, 'onPageShow'), /Wave3Telemetry\.gateOpened\(/);
   });
   console.log('Wave 3: ' + passed + ' behavioral groups passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

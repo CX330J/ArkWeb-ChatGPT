@@ -22,13 +22,13 @@ export class ContinuitySnapshot {
     this.routeEpoch = -1;
     this.capturedAt = -1;
     if (old !== undefined) {
-      try { old.release(); } catch (_) { /* Already released by the engine. */ }
+      void old.release().catch(() => {});
     }
   }
 
   memoryPressure(low: boolean): void {
-    this.pressureBlocked = low;
-    if (low) { this.invalidate(); }
+    // SDK memory levels have no NORMAL event. Lesser pressure is not recovery.
+    if (low) { this.pressureBlocked = true; this.invalidate(); }
   }
 
   matching(profileId: string, routeEpoch: number, now: number): image.PixelMap | undefined {
@@ -42,13 +42,14 @@ export class ContinuitySnapshot {
 
   async capture(profileId: string, routeEpoch: number, incognito: boolean,
     now: number, get: () => Promise<image.PixelMap>, stillValid: () => boolean): Promise<void> {
-    if (incognito || this.pressureBlocked || this.capturing || !stillValid()) { return; }
+    if (incognito || this.pressureBlocked || this.capturing) { return; }
     this.capturing = true;
     const generation: number = this.generation;
+    let pixels: image.PixelMap | undefined = undefined;
     try {
-      const pixels: image.PixelMap = await get();
+      if (!stillValid()) { return; }
+      pixels = await get();
       if (generation !== this.generation || this.pressureBlocked || !stillValid()) {
-        pixels.release();
         return;
       }
       this.invalidate();
@@ -56,9 +57,11 @@ export class ContinuitySnapshot {
       this.profileId = profileId;
       this.routeEpoch = routeEpoch;
       this.capturedAt = now;
+      pixels = undefined;
     } catch (_) {
       // Web surfaces can be unsupported; the themed native skeleton is sufficient.
     } finally {
+      if (pixels !== undefined) { void pixels.release().catch(() => {}); }
       this.capturing = false;
     }
   }

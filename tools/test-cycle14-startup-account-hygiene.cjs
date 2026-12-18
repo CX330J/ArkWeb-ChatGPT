@@ -563,16 +563,10 @@ test('cookie marker parse/serialize/evaluate guard malformed, unsafe and null in
     .shouldSkipRestore, true);
 });
 
-test('web host bridge origin predicate rejects malformed hosts and blankless capacity stays bounded', () => {
-  assert.equal(bridge.resolveBlanklessCacheCapacity(-0.1), 0);
-  assert.equal(Object.is(bridge.resolveBlanklessCacheCapacity(-0.1), -0), false);
-  assert.equal(bridge.resolveBlanklessCacheCapacity(1e308), 100);
-  assert.equal(bridge.resolveBlanklessCacheCapacity(NaN), -1);
-  kitState.capacityResult = 24;
-  assert.equal(bridge.configureBlanklessCacheCapacitySafe(24), 24);
-  kitState.capacityResult = 1.5;
-  assert.equal(bridge.configureBlanklessCacheCapacitySafe(24), -1);
-  kitState.capacityResult = 24;
+test('web host bridge rejects malformed hosts and delegates capacity policy to the web layer', () => {
+  assert.equal(bridge.resolveBlanklessCacheCapacity, undefined);
+  assert.equal(bridge.configureBlanklessCacheCapacitySafe, undefined);
+  assert.equal(bridge.BLANKLESS_CACHE_CAPACITY_MB, undefined);
 
   for (const good of ['https://chatgpt.com/', 'https://chatgpt.com/c/1',
     'https://auth.openai.com/x', 'HTTPS://SUB.CHATGPT.COM:443/a']) {
