@@ -94,6 +94,7 @@ async function check(name, body) {
     const old = scheduler.probe('same', 'u', 1, 1000, ProbePriority.NORMAL,
       () => oldGate.promise, () => true);
     scheduler.configure(2, 1, false, true);
+    assert.equal(await old, -2, 'generation changes should promptly settle stale waiters');
     const newGate = deferred();
     let newStarted = false;
     const fresh = scheduler.probe('same', 'u', 1, 1000, ProbePriority.USER,
@@ -140,6 +141,36 @@ async function check(name, body) {
       () => new Promise(() => {}), () => true);
     assert.equal(result, -2);
     assert.ok(Date.now() - started < 250, 'probe deadline must bound the waiter');
+  });
+
+  await check('expired hung executors release scheduler capacity for the next probe wave', async () => {
+    const scheduler = new ProxyProbeScheduler();
+    scheduler.configure(1, 1, false, true);
+    for (let index = 0; index < 8; index++) {
+      scheduler.probe('stalled-' + index, 'u', 1, 35, ProbePriority.ACTIVE,
+        () => new Promise(() => {}), () => true);
+    }
+    let queuedStarted = false;
+    const queued = scheduler.probe('after-stall', 'u', 1, 300, ProbePriority.ACTIVE,
+      async () => { queuedStarted = true; return 21; }, () => true);
+    assert.equal(await queued, 21);
+    assert.equal(queuedStarted, true);
+  });
+
+  await check('hiding cancels active reserve waiters without canceling active-route work', async () => {
+    const scheduler = new ProxyProbeScheduler();
+    scheduler.configure(1, 1, false, true);
+    const reserveGate = deferred();
+    const reserve = scheduler.probe('reserve', 'u', 1, 500, ProbePriority.RESERVE,
+      () => reserveGate.promise, () => true);
+    const activeGate = deferred();
+    const active = scheduler.probe('active', 'u', 1, 500, ProbePriority.ACTIVE,
+      () => activeGate.promise, () => true);
+    assert.equal(scheduler.cancelBackgroundReserves(), 1);
+    assert.equal(await reserve, -2);
+    activeGate.resolve(18);
+    assert.equal(await active, 18);
+    reserveGate.resolve(19);
   });
 
   await check('warm shortlist keeps incumbent plus eleven challengers; cold shortlist uses eight', () => {
