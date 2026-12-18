@@ -14,6 +14,21 @@ function load(relative, mocks = {}) {
   return module.exports;
 }
 const policy = load('app/WebSecurityPolicy');
+const entryAbility = fs.readFileSync(path.join(__dirname,
+  '../entry/src/main/ets/entryability/EntryAbility.ets'), 'utf8');
+assert.match(entryAbility, /const host: string = strictHttpsHost\(uri\);/);
+assert.match(entryAbility, /host\.length > 0 && ALLOWED_DEEP_LINK_HOSTS\.includes\(host\)/);
+const deepLinkHosts = ['chatgpt.com', 'auth.openai.com', 'chat.openai.com', 'ab.chatgpt.com'];
+function acceptsDeepLink(url) {
+  const host = policy.strictHttpsHost(url);
+  return host.length > 0 && deepLinkHosts.includes(host);
+}
+assert.equal(acceptsDeepLink('https://chatgpt.com/path'), true);
+for (const url of ['https://evil.example?@chatgpt.com/', 'https://evil.example#@chatgpt.com/',
+  'https://evil.example\\@chatgpt.com/', 'https://evil.example\\\\@chatgpt.com/',
+  'https://evil.example%5c@chatgpt.com/']) {
+  assert.equal(acceptsDeepLink(url), false, 'deep-link parser must reject ' + JSON.stringify(url));
+}
 for (const url of ['https://chatgpt.com', 'HTTPS://AUTH.OPENAI.COM:443/login', 'https://a.chatgpt.com/path?q=1']) {
   assert.equal(policy.isTrustedChatGptOrigin(url), true, url);
 }

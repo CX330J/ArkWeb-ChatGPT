@@ -7,6 +7,7 @@ import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 // ProfileRepository and the proxy runtime overlap window chrome setup.
 // onDestroy() disposes it (which also shuts the mihomo kernel + keeper down).
 import { AppCoordinator } from '../app/AppCoordinator';
+import { strictHttpsHost } from '../app/WebSecurityPolicy';
 import { STAGE_STARTED_AT_MS, WEB_DARK_MODE, WEB_THEME_EVENT } from '../core/constants/StorageKeys';
 import { APP_FOREGROUND_KEY } from '../core/notifications/NotificationModels';
 // 内存压力：策略是纯函数模块（无 Kit 调用），桥接层只在 onMemoryLevel 里用。
@@ -373,24 +374,8 @@ export default class EntryAbility extends UIAbility {
   // 解析 want 中的深链 URL，仅接受允许域名列表内的 https 链接
   private extractUrlFromWant(want: Want): string {
     let uri: string = want.uri ?? '';
-    if (uri.length === 0 || !uri.startsWith('https://')) {
-      return '';
-    }
-    let rest: string = uri.substring('https://'.length);
-    let host: string = rest;
-    let slashIndex: number = rest.indexOf('/');
-    if (slashIndex >= 0) {
-      host = rest.substring(0, slashIndex);
-    }
-    let atIndex: number = host.lastIndexOf('@');
-    if (atIndex >= 0) {
-      host = host.substring(atIndex + 1);
-    }
-    let colonIndex: number = host.indexOf(':');
-    if (colonIndex >= 0) {
-      host = host.substring(0, colonIndex);
-    }
-    if (ALLOWED_DEEP_LINK_HOSTS.includes(host.toLowerCase())) {
+    const host: string = strictHttpsHost(uri);
+    if (host.length > 0 && ALLOWED_DEEP_LINK_HOSTS.includes(host)) {
       return uri;
     }
     return '';
