@@ -976,7 +976,7 @@ export struct EdgeControlPill {
           .height(PILL_SUBTITLE_DOT_VP)
           .fill(pillRingColor(this.proxyState, this.proxyMode,
             this.verifiedExitReady, this.networkTransitionPending))
-        Text(pillModeSubtitle(this.proxyMode))
+        Text(this.currentModeSubtitle())
           .fontSize(BADGE)
           .fontWeight(WEIGHT_MEDIUM)
           .lineHeight(14)
@@ -1075,10 +1075,10 @@ export struct EdgeControlPill {
     .accessibilityText(this.expanded
       ? '控制悬浮条已展开，当前 ' +
         formatPillLabel(this.activeProfileBadge, this.activeProfileName, this.isIncognito) +
-        '，' + pillModeSubtitle(this.proxyMode) + '，再次点击打开控制中枢'
+        '，' + this.currentModeSubtitle() + '，再次点击打开控制中枢'
       : '控制悬浮条，当前 ' +
         formatPillLabel(this.activeProfileBadge, this.activeProfileName, this.isIncognito) +
-        '，' + pillModeSubtitle(this.proxyMode) + '，点击展开')
+        '，' + this.currentModeSubtitle() + '，点击展开')
     .gesture(
       PanGesture({ direction: PanDirection.All, distance: PILL_PAN_DISTANCE_VP })
         .onActionStart((event: GestureEvent) => {

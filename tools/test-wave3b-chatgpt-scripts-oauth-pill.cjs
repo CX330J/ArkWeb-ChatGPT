@@ -81,3 +81,16 @@ assert.doesNotMatch(oauth, /console\./);
 assert.doesNotMatch(oauth, /#171717|#FFFFFF|MixedMode\.Compatible/);
 assert.equal((oauth.match(/backgroundColor\(this\.palette\(\)\.canvasBg\)/g) || []).length, 2);
 console.log('PASS OAuth fail-closed gate, isolated identity, popup policy, profile disposal and palette parity');
+
+const pill = read('ui/shell/EdgeControlPill');
+const subtitleJs = ts.transpileModule('class Pill {' + method(pill, 'currentModeSubtitle') +
+  '} return new Pill();', {compilerOptions: {target: ts.ScriptTarget.ES2021}}).outputText;
+const pillState = Function('pillModeSubtitle', subtitleJs)(() => 'mode fallback');
+for (const text of ['', 'connecting', 'verifying exit']) {
+  pillState.operationText = text;
+  assert.equal(pillState.currentModeSubtitle(), text || 'mode fallback');
+}
+assert.match(pill, /Text\(this\.currentModeSubtitle\(\)\)/);
+assert.equal((pill.match(/pillModeSubtitle\(this\.proxyMode\)/g) || []).length, 1,
+  'render, sizing and accessibility share the operation-aware subtitle');
+console.log('PASS pill operation feedback, fallback, visible text and accessibility parity');
