@@ -49,6 +49,7 @@ let complete = false;
 process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error('unsettled ingress'); });
 (async () => {
   await gate.initialize();
+  gate.setAdvancedSecurityReady(true);
   assert.equal(gate.open(false, 0, 71), true);
   events.length = 0;
   gate.beginHandoff();
@@ -63,14 +64,14 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
   assert.equal(gate.open(true, 17890, 0, 'verified-cellular'), true);
   assert.equal(forwarded, 4, 'a repeated open never duplicates requests');
   console.log('PASS direct cut followed by one verified proxy release, four queued requests delivered once');
-  for (const [proxy, key, expected] of [
-    [true, 'verified-cellular', ['pause', 'proxy']],
-    [true, 'changed-route', ['pause', 'block', 'proxy']],
-    [true, '', ['pause', 'block', 'proxy']],
-    [false, '', ['pause', 'block', 'direct']]
+  for (const [proxy, key, expectedOpen, expected] of [
+    [true, 'verified-cellular', true, ['pause', 'proxy']],
+    [true, 'changed-route', true, ['pause', 'block', 'proxy']],
+    [true, '', false, ['pause', 'block']],
+    [false, '', true, ['pause', 'block', 'direct']]
   ]) {
     events.length = 0; gate.beginHandoff(); enqueue();
-    assert.equal(gate.open(proxy, 17890, 74, key), true);
+    assert.equal(gate.open(proxy, 17890, 74, key), expectedOpen);
     assert.deepEqual(events, expected);
   }
   console.log('PASS retaining a verified proxy still requires the exact key, never transfer a stream to DIRECT');
@@ -79,7 +80,7 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
     const before = forwarded;
     events.length = 0; gate.beginHandoff(); enqueue();
     if (kind === 'invalid') assert.equal(gate.open(true, -1, 31, 'valid'), false);
-    if (kind === 'empty') assert.equal(gate.open(true, 17890, 0, ''), true);
+    if (kind === 'empty') assert.equal(gate.open(true, 17890, 0, ''), false);
     if (kind === 'denied') {
       deny = true; assert.equal(gate.open(true, 17890, 0, 'valid'), false); deny = false;
     }
@@ -87,7 +88,7 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
     if (kind === 'direct') assert.equal(gate.open(false, 0, 33), true);
     assert.equal(queued, 0); assert.equal(forwarded, before);
     assert.ok(events.includes('block'));
-    if (!['empty', 'direct'].includes(kind)) assert.equal(gate.isOpen(), false);
+    if (kind !== 'direct') assert.equal(gate.isOpen(), false);
     gate.block();
   }
   console.log('PASS invalid ports, missing identity, native rejection, hard stop and direct replacement discard the queue');

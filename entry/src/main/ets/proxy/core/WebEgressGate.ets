@@ -18,6 +18,8 @@ export class WebEgressGate {
   private static epoch: number = 0;
   private static routeKey: string = '';
   private static pausedKey: string = '';
+  private static pausedProxyPort: number = -1;
+  private static advancedSecurityReady: boolean = false;
 
   static generation(): number {
     return WebEgressGate.epoch;
@@ -33,6 +35,14 @@ export class WebEgressGate {
 
   static isProtected(): boolean {
     return WebEgressGate.ingressApplied;
+  }
+
+  /** Proxy-required ingress is unavailable until ArkWeb hardening succeeds. */
+  static setAdvancedSecurityReady(ready: boolean): void {
+    WebEgressGate.advancedSecurityReady = ready;
+    if (!ready && WebEgressGate.lastOpenedPort > 0) {
+      WebEgressGate.block();
+    }
   }
 
   static initialize(): Promise<void> {
@@ -116,6 +126,7 @@ export class WebEgressGate {
     }
     WebEgressGate.routeKey = '';
     WebEgressGate.pausedKey = '';
+    WebEgressGate.pausedProxyPort = -1;
     WebEgressGate.cutDirect = false;
     WebEgressGate.waiting = false;
     mihomoNative.webEgressBlock();
@@ -131,6 +142,8 @@ export class WebEgressGate {
     WebEgressGate.epoch++;
     WebEgressGate.pausedKey = WebEgressGate.routeKey;
     WebEgressGate.cutDirect = WebEgressGate.lastOpenedPort === 0;
+    WebEgressGate.pausedProxyPort = WebEgressGate.lastOpenedPort > 0
+      ? WebEgressGate.lastOpenedPort : -1;
     WebEgressGate.waiting = WebEgressGate.ingressApplied;
     WebEgressGate.lastOpenedPort = -1;
     if (WebEgressGate.port > 0) {
@@ -147,6 +160,11 @@ export class WebEgressGate {
     if (!WebEgressGate.ingressApplied) {
       return false;
     }
+    if (proxyRequired && !WebEgressGate.advancedSecurityReady) {
+      WebEgressGate.block();
+      appLogger.error('WebEgressGate', 'proxy route denied: ArkWeb security hardening unavailable');
+      return false;
+    }
     const port: number = proxyRequired ? mixedPort : 0;
     if (!proxyRequired && (!Number.isInteger(directNetworkId) || directNetworkId <= 0)) {
       WebEgressGate.block();
@@ -156,15 +174,21 @@ export class WebEgressGate {
       WebEgressGate.block();
       return false;
     }
+    if (proxyRequired && key.length === 0) {
+      WebEgressGate.block();
+      return false;
+    }
     // A DIRECT cut already shut down every old socket. Only new, unsent
     // requests are waiting. A paused proxy, in contrast, can retain live
     // tunnels and may resume them only for the identical verified route.
     const canResume: boolean = proxyRequired && key.length > 0 &&
-      (WebEgressGate.cutDirect || key === WebEgressGate.pausedKey);
+      (WebEgressGate.cutDirect ||
+        (port === WebEgressGate.pausedProxyPort && key === WebEgressGate.pausedKey));
     if (WebEgressGate.waiting && !canResume) {
       mihomoNative.webEgressBlock();
     }
     WebEgressGate.pausedKey = '';
+    WebEgressGate.pausedProxyPort = -1;
     WebEgressGate.cutDirect = false;
     WebEgressGate.routeKey = proxyRequired ? key : '';
     const opened: boolean = mihomoNative.webEgressRoute(port, directNetworkId);

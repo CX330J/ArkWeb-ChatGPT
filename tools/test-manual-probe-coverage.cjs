@@ -35,7 +35,7 @@ const methods = ['batchPingVisibleNodes','flushPingBatch','ensureProbeAdmission'
 const transpiled=ts.transpileModule('class BatchUI {\n'+methods.join('\n')+'\n}', {
   compilerOptions:{target:ts.ScriptTarget.ES2021,module:ts.ModuleKind.CommonJS}
 }).outputText;
-const UI=Function('env','const {ProxyRuntimeState,DIRECT_PREWARM_BATCH_GAP_MS,BATCH_PING_CONCURRENCY, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE, buildIdleScreeningProgress}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE,buildIdleScreeningProgress:()=>({phase:'idle',completed:0,total:0,qualifiedCount:0,message:''}),ProxyRuntimeState:{IDLE:'idle',RUNNING:'running',ERROR:'error'}});
+const UI=Function('env','const {ProxyRuntimeState,DIRECT_PREWARM_BATCH_GAP_MS, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE, buildIdleScreeningProgress}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE,buildIdleScreeningProgress:()=>({phase:'idle',completed:0,total:0,qualifiedCount:0,message:''}),ProxyRuntimeState:{IDLE:'idle',RUNNING:'running',ERROR:'error'}});
 const node=(name,i)=>({name,airport:'fixture',type:'ss',port:8000+i,server:'stub-'+i+'.reserved.test',
   regionCode:name.slice(0,2),regionLabel:'',lines:[],alive:false,delayMs:-1});
 const list=Array.from({length:220},(_,i)=>node((i<100?'US':i<140?'JP':i<180?'SG':'HK')+' '+String(i).padStart(3,'0'),i));
@@ -85,7 +85,7 @@ const fixture=async(chained=false)=>{
   };
   await ui.batchPingVisibleNodes();
   assert.deepEqual(events.calls,plan);
-  assert.equal(peak,4);assert.equal(active,0);
+  assert.equal(peak,8);assert.equal(active,0);
   assert.equal(events.writes.length,220);assert.equal(events.indexes.size,1);
   assert.equal(m.getMeasuredDelays().get(fast),12);
   assert.equal((await m.getProbeTargets())[0],fast,'a late measured route can participate in the next race');
@@ -113,8 +113,8 @@ const fixture=async(chained=false)=>{
     const waiting=new Promise(resolve=>{release=resolve;});
     f.m.probeDelay=async(name)=>{ f.events.calls.push(name);await waiting;return 30; };
     const work=f.ui.batchPingVisibleNodes();
-    for(let i=0;i<25&&f.events.calls.length<4;i++)await Promise.resolve();
-    assert.equal(f.events.calls.length,4,invalidation);
+    for(let i=0;i<25&&f.events.calls.length<8;i++)await Promise.resolve();
+    assert.equal(f.events.calls.length,8,invalidation);
     if(invalidation==='network')f.m.networkHandoffEpoch++;
     if(invalidation==='kernel')f.m.standbyProbeGeneration++;
     if(invalidation==='route')f.m.selectionRevision++;
@@ -124,7 +124,7 @@ const fixture=async(chained=false)=>{
     if(invalidation==='background')f.m.appForeground=false;
     if(invalidation==='dispose')f.ui.disposed=true;
     release();await work;
-    assert.equal(f.events.calls.length,4,invalidation);
+    assert.equal(f.events.calls.length,8,invalidation);
     assert.equal(f.events.writes.length,0,invalidation);
     assert.equal(f.events.settles,0,invalidation);
     assert.equal(f.ui.batchTesting,false);
@@ -195,7 +195,7 @@ const fixture=async(chained=false)=>{
       for(const req of requests.slice(1))req.ok({responseCode:504,result:''});
       await tick();
     }
-    const expected={delays:4,secondary:8,catalogue:1,standby:0,hidden:4,dispose:4}[reason];
+    const expected={delays:7,secondary:14,catalogue:1,standby:0,hidden:7,dispose:7}[reason];
     assert.equal(requests.length,expected+1,reason);
     if(reason==='catalogue')assert.equal(requests[1].delay,false);
     if(reason==='dispose')f.ui.disposed=true;
@@ -226,7 +226,7 @@ const fixture=async(chained=false)=>{
     assert.equal(f.events.resumed,needed?helpers.DIRECT_PREWARM_BATCH_GAP_MS:undefined);
     assert.equal(f.m.manualProbePasses,0);
   }
-  // Reproduce the long interrupted scan without touching real providers. Four
+  // Reproduce the long interrupted scan without touching real providers. Eight
   // requests are in flight at the cut. Only their *accepted* predecessors count.
   async function interruptedPass(f, goal, cut) {
     const arrivals=[];
@@ -237,7 +237,7 @@ const fixture=async(chained=false)=>{
     };
     const job=f.ui.batchPingVisibleNodes();
     await tick();
-    assert.equal(arrivals.length,4);
+    assert.equal(arrivals.length,8);
     if (cut==='network') f.m.beginNetworkChange(false);
     else if (cut==='stop') await f.ui.batchPingVisibleNodes();
     else if (cut==='hidden') { f.ui.cancelBatchScan(); f.m.setAppForeground(false); }
@@ -245,7 +245,7 @@ const fixture=async(chained=false)=>{
     arrivals.forEach(ok=>ok(23));await job;await tick();
     assert.equal(f.ui.batchTesting,false);assert.equal(f.m.manualProbePasses,0);
     assert.equal(f.events.writes.length,goal,'late packets cannot count as completed');
-    assert.equal(f.events.calls.length,goal+4,'no automatic restart');
+    assert.equal(f.events.calls.length,goal+8,'no automatic restart');
   }
   for (const cut of ['network','stop','hidden']) {
     const f=await fixture(), names=(await f.m.getProbeTargets(true)).slice(0,202);
@@ -298,7 +298,7 @@ const fixture=async(chained=false)=>{
   smaller.m.getProbeTargets=async()=>subset.slice(0,2);
   smaller.m.probeDelay=async n=>{smaller.events.calls.push(n);return 13;};
   await smaller.ui.batchPingVisibleNodes();
-  assert.equal(smaller.ui.batchTestStatusText,'累计已测 2/2');
+  assert.equal(smaller.ui.batchTestStatusText,'本轮新测 0/0 · 累计已测 2/2 · 本次可用 0/0');
   assert.deepEqual(smaller.events.calls,[]);assert.equal(smaller.m.manualProbeResumeText(),'');
   const changed=await fixture();changed.m.manualProgress.attach({getString:()=>saved,putStringDurable:async()=>{}});
   changed.m.getProbeTargets=async()=>subset;

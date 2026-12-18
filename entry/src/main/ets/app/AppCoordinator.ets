@@ -259,7 +259,6 @@ import {
 } from './ProxyAutomationMapper';
 import {
   applyDelaysToNodes,
-  BATCH_PING_CONCURRENCY,
   chainLandingComplete,
   chainLandingSecretRequired,
   chainSecretFieldFor,
@@ -4323,10 +4322,11 @@ export class AppCoordinator {
       const names: Array<string> = plan.targets;
       const previous: number = names.length - plan.remaining.length;
       let finished: number = previous;
+      let freshFinished: number = 0;
       let unavailable: number = 0;
       let alive: number = 0;
       let lastUpdate: number = 0;
-      const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
+      const collector: DelayBatchCollector = new DelayBatchCollector(plan.concurrency);
       try {
         if (!plan.current()) { this.batchTestStatusText = plan.stopReason(); return; }
         if (names.length === 0) {
@@ -4334,9 +4334,10 @@ export class AppCoordinator {
           this.toast(this.batchTestStatusText);
           return;
         }
-        this.batchTestStatusText = '正在测速 (' + previous.toString() + '/' + names.length.toString() + ')…';
+        this.batchTestStatusText = '正在测速 (本轮新测 0/' + plan.remaining.length.toString() +
+          ' · 已有记录 ' + previous.toString() + '/' + names.length.toString() + ')…';
         this.publish();
-        await runBoundedBatch<string>(plan.remaining, BATCH_PING_CONCURRENCY,
+        await runBoundedBatch<string>(plan.remaining, plan.concurrency,
           async (name: string, _index: number): Promise<void> => {
             if (!plan.current()) { return; }
             let delay: number = PROBE_OFFLINE;
@@ -4345,13 +4346,16 @@ export class AppCoordinator {
             if (delay === PROBE_OFFLINE) { unavailable++; }
             else {
               finished++;
+              freshFinished++;
               if (delay > 0) { alive++; }
               collector.record(name, delay);
             }
             const now: number = Date.now();
             if (finished < names.length && now - lastUpdate >= 120) {
               lastUpdate = now;
-              this.batchTestStatusText = '正在测速 (' + finished.toString() + '/' + names.length.toString() + ')…';
+              this.batchTestStatusText = '正在测速 (本轮新测 ' + freshFinished.toString() + '/' +
+                plan.remaining.length.toString() + ' · 已有记录 ' + previous.toString() + '/' +
+                names.length.toString() + ')…';
               if (collector.hasPending()) { this.flushPingBatch(collector); }
               else { this.publish(); }
             }
@@ -4365,12 +4369,14 @@ export class AppCoordinator {
         }
         if (collector.hasPending()) { this.flushPingBatch(collector); }
         if (unavailable > 0) {
-          this.batchTestStatusText = finished === 0 ? '控制接口暂不可用，请稍后重试' :
-            '已测 ' + finished.toString() + '/' + names.length.toString() + ' · 未完成 ' + unavailable.toString();
+          this.batchTestStatusText = freshFinished === 0 && previous === 0 ? '控制接口暂不可用，请稍后重试' :
+            '本轮新测 ' + freshFinished.toString() + '/' + plan.remaining.length.toString() +
+            ' · 已有记录 ' + previous.toString() + '/' + names.length.toString() +
+            ' · 未完成 ' + unavailable.toString();
         } else if (previous > 0) {
-          // Keep historical coverage separate from this network's fresh sample count.
-          this.batchTestStatusText = '累计已测 ' + finished.toString() + '/' + names.length.toString() +
-            (finished > previous ? ' · 本次可用 ' + alive.toString() + '/' + (finished - previous).toString() : '');
+          this.batchTestStatusText = '本轮新测 ' + freshFinished.toString() + '/' +
+            plan.remaining.length.toString() + ' · 累计已测 ' + finished.toString() + '/' +
+            names.length.toString() + ' · 本次可用 ' + alive.toString() + '/' + freshFinished.toString();
         } else {
           this.batchTestStatusText = formatBatchPingSummary(alive, finished);
         }
@@ -4379,7 +4385,7 @@ export class AppCoordinator {
       }
       if (stopped()) { return; }
       const replenished: boolean = previous === 0 && unavailable === 0 && alive > 0 &&
-        await this.replenishChainedPoolAfterBatchPass(names);
+        await this.replenishChainedPoolAfterBatchPass(names, plan.concurrency);
       if (!replenished && !stopped()) { this.toast(this.batchTestStatusText); }
     } catch (_) {
       if (!stopped()) {
@@ -4405,7 +4411,7 @@ export class AppCoordinator {
   }
 
   /** Update the active pool once using the measurements just collected. */
-  private async replenishChainedPoolAfterBatchPass(measured: Array<string>): Promise<boolean> {
+  private async replenishChainedPoolAfterBatchPass(measured: Array<string>, concurrency: number = 8): Promise<boolean> {
     const current = (): boolean => !this.disposed && this.pageVisible && !this.batchStopRequested &&
       this.proxySnapshot.state === ProxyRuntimeState.RUNNING && this.proxySnapshot.mode === ProxyMode.CHAINED;
     if (!current()) { return false; }
@@ -4421,7 +4427,7 @@ export class AppCoordinator {
       if (unseen.length > 0) {
         this.batchTestStatusText = '正在测速新补充节点…';
         this.publish();
-        await runBoundedBatch<string>(unseen, BATCH_PING_CONCURRENCY,
+        await runBoundedBatch<string>(unseen, concurrency,
           async (name: string, _index: number): Promise<void> => {
             if (current()) { await this.proxyManager.pingNode(name); }
           });

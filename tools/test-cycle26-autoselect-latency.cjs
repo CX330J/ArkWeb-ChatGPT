@@ -233,18 +233,61 @@ async function fixture(delays, active, chained = false) {
     ]) assert.equal(upgradeAllowed(current, candidate, elapsed, cooldown, false), allowed,
       `${current} -> ${candidate} at ${elapsed}s`);
   });
+  await test('manual auto-select applies the one 29/30/31ms threshold after same-URL confirmation', async () => {
+    for (const gain of [29, 30, 31]) {
+      const { m, writes, probes } = await fixture({ JP: 200, US: 200 - gain }, 'JP');
+      for (let round = 0; round < 3; round++) {
+        m.stickyHealth.recordChainProbe('JP', 200);
+        m.stickyHealth.recordChainProbe('US', 200 - gain);
+      }
+      assert.equal(await m.runAutoSelectInternal(false, m.lifecycleGeneration), true);
+      assert.deepEqual(writes, gain >= 30 ? ['US'] : [], `gain ${gain}ms`);
+      assert.equal(m.snapshot.activeNode, gain >= 30 ? 'US' : 'JP');
+      assert.equal(probes.some(([, url]) => url !== PRIMARY_PROBE_URL), false,
+        'shortlist and all confirmation rounds must use one URL');
+    }
+  });
+  await test('fast auto-select publishes fresh shortlist results before its selector commit', async () => {
+    const { m } = await fixture({ JP: 200, US: 160 }, 'JP');
+    const originalPublish = m.publish.bind(m);
+    const originalPut = m.putSelection.bind(m);
+    let freshProgressPublished = false;
+    m.publish = (state, changed) => {
+      if (m.getMeasuredDelays().has('US')) { freshProgressPublished = true; }
+      originalPublish(state, changed);
+    };
+    m.putSelection = async (...args) => {
+      assert.equal(freshProgressPublished, true,
+        'a fresh shortlist result should reach listeners before route proof/commit');
+      return originalPut(...args);
+    };
+    assert.equal(await m.runAutoSelectInternal(false, m.lifecycleGeneration), true);
+    assert.equal(m.snapshot.activeNode, 'US',
+      'progress snapshot listeners must not abort or supersede the owner selection');
+  });
+  await test('fast auto-select shares its wall deadline with route proof and keeps rollback reserve', async () => {
+    const { m } = await fixture({ JP: 200, US: 160 }, 'JP');
+    m.stickyHealth.changedAt = Date.now() - 120_000;
+    const start = now;
+    let routeArgs;
+    m.selectVerifiedRoute = async (...args) => { routeArgs = args; return 1800; };
+    assert.equal(await m.runAutoSelectInternal(false, m.lifecycleGeneration), true);
+    assert.ok(routeArgs[5] > 0 && routeArgs[5] <= 7500);
+    assert.equal(routeArgs[7], start + 7500 - 1000);
+    assert.equal(routeArgs[8], start + 7500);
+  });
   for (const boot of [true, false]) {
-    await test(`${boot ? 'boot' : 'manual'} grace is bounded by 10s and a late sample cannot mutate history`, async () => {
+    await test(`${boot ? 'boot' : 'manual'} grace is bounded by 7.5s and a late sample cannot mutate history`, async () => {
       const late = deferred();
       const { m, writes } = await fixture({ JP: 330, US: 80, KR: () => late.promise }, boot ? '' : 'JP');
       const selecting = m.runAutoSelectInternal(boot, m.lifecycleGeneration);
       await ticks();
-      const grace = boot ? 350 : 1200;
+      const settleBudget = boot ? 350 : 1200;
       const pending = [...timers.values()];
-      assert.deepEqual(pending.map(t => t.delay), [10000, grace]);
+      assert.deepEqual(pending.map(t => t.delay), boot ? [7500, settleBudget] : [settleBudget]);
       assert.deepEqual(writes, []);
-      now += grace;
-      pending[1].callback();
+      now += settleBudget;
+      pending[boot ? 1 : 0].callback();
       assert.equal(await selecting, true);
       late.resolve(1);
       await ticks();
@@ -357,7 +400,7 @@ async function fixture(delays, active, chained = false) {
     m.snapshot.verifiedExitReady = false;
     const selecting = m.runAutoSelectInternal(true, m.lifecycleGeneration);
     await ticks();
-    assert.deepEqual([...timers.values()].map(t => t.delay), [10000]);
+    assert.deepEqual([...timers.values()].map(t => t.delay), [7500]);
     active.resolve(68);
     assert.ok(await selecting);
     assert.deepEqual(writes, ['US']);
@@ -512,14 +555,16 @@ async function fixture(delays, active, chained = false) {
         US: url => url === PRIMARY_PROBE_URL ? 10 : 450
       }, 'JP', chained);
       assert.ok(await m.runAutoSelect());
-      assert.deepEqual(writes, [route('JP')]);
+      assert.deepEqual(writes, [], 'a fallback proof of the incumbent must not issue a redundant selector PUT');
+      assert.equal(m.snapshot.activeNode, route('JP'));
+      assert.equal(m.snapshot.verifiedExitReady, true);
       assert.equal(m.snapshot.activeDelayMs, 60);
       for (const name of ['JP', 'US']) {
         assert.ok(probes.some(([leaf, url]) => leaf === route(name) && url === FALLBACK_PROBE_URL));
       }
       if (chained) {
         assert.equal(await m.probeAndPromoteReplacementChains([chain('US')]), false);
-        assert.deepEqual(writes, [chain('JP')]);
+        assert.deepEqual(writes, [], 'proven incumbent is retained without a selector rewrite');
       }
     }
   });
@@ -594,7 +639,7 @@ async function fixture(delays, active, chained = false) {
     assert.equal(m.snapshot.attribution.frontDelayMs, 0);
     assert.equal(m.snapshot.verifiedExitReady, true);
   });
-  await test('missing old exit on hot reload compares six landings concurrently before web verification', async () => {
+  await test('missing old exit on hot reload compares eight landings concurrently before web verification', async () => {
     const io = kit['@kit.CoreFileKit'].fileIo;
     const saved = { ...io };
     const arrivals = new Map();
@@ -620,7 +665,7 @@ async function fixture(delays, active, chained = false) {
         candidateYaml: 'fixture', candidateRevision: m.selectionRevision, controllerPort: m.snapshot.controllerPort,
         mixedPort: m.snapshot.mixedPort, exitGroup: GROUP_FALLBACK, signature: 'updated' });
       await ticks();
-      assert.equal(arrivals.size, 6);
+      assert.equal(arrivals.size, 8);
       assert.ok(arrivals.has(chain('US 5')));
       assert.equal(m.snapshot.verifiedExitReady, false);
       assert.equal(renamed, false);

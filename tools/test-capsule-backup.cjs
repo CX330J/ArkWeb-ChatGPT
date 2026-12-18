@@ -118,10 +118,14 @@ function createApp(name, documents) {
   const from = (relative) => constants(path.join(source, relative));
   const sub = from('proxy/subscription/Subscriptions.ets');
   const dock = from('core/constants/StorageKeys.ets');
-  const proxy = compile(path.join(source, 'proxy/core/ProxySettings.ets'), {
+  const autoPolicyFile = path.join(source, 'proxy/core/AutoSwitchPolicy.ets');
+  const autoPolicy = fs.existsSync(autoPolicyFile) ? compile(autoPolicyFile, {}) : null;
+  const proxyImports = {
     '../../core/logging/SafeLogger': {appLogger:{}}, '../../contracts/ProxyContracts':{},
     '../../contracts/NetworkAutomationContracts':{}, './NetworkAutoRuleEngine':{}, './ProxyConstants':{}
-  });
+  };
+  if (autoPolicy !== null) { proxyImports['./AutoSwitchPolicy'] = autoPolicy; }
+  const proxy = compile(path.join(source, 'proxy/core/ProxySettings.ets'), proxyImports);
   const codec = compile(path.join(source, 'core/backup/CapsuleBackupCodec.ets'), {
     '../constants/StorageKeys': dock, '../../proxy/core/ProxySettings': proxy
   });

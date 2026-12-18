@@ -82,7 +82,7 @@ async function live() {
     assert.equal(m.snapshot.approvedDirectNetworkId, 2);
     m.stopNetworkWatcher();
   });
-  await test('real hot reload resumes an identical route and cuts a changed route', async () => {
+  await test('real hot reload preserves leaf streams and cuts changed ingress identity', async () => {
     const m = await live();
     const io = kit['@kit.CoreFileKit'].fileIo;
     Object.assign(io, { openSync: () => ({ fd: 1 }), closeSync() {}, writeSync() {}, renameSync() {} });
@@ -100,7 +100,7 @@ async function live() {
     assert.ok(gate.open(true, m.snapshot.mixedPort, 0, m.protectedRouteKey()));
     assert.equal(stats().nativeBlocks, before + 1, 'no hard block on same-route reopen');
     for (const [object, field, value] of [[m, 'mode', mode.STANDARD], [m.snapshot, 'mixedPort', 1234],
-      [m, 'approvedNetworkKey', 'cellular'], [m.snapshot, 'activeGroup', 'H'], [m.snapshot, 'activeNode', 'B']]) {
+      [m, 'approvedNetworkKey', 'cellular'], [m.snapshot, 'activeGroup', 'H']]) {
       const old = object[field];
       object[field] = value;
       assert.notEqual(m.protectedRouteKey(), key, field);
@@ -109,8 +109,9 @@ async function live() {
     gate.beginHandoff();
     m.snapshot.activeNode = 'B';
     assert.ok(gate.open(true, m.snapshot.mixedPort, 0, m.protectedRouteKey()));
-    assert.equal(stats().lastPauseFlag, false);
-    assert.equal(stats().nativeBlocks, before + 3);
+    assert.equal(m.protectedRouteKey(), key);
+    assert.equal(stats().lastPauseFlag, true);
+    assert.equal(stats().nativeBlocks, before + 2, 'leaf selection does not hard-block existing streams');
     m.stopNetworkWatcher();
   });
   await test('unreadable SSID settles after one retry even under a callback storm', async () => {

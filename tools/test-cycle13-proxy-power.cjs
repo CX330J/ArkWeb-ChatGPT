@@ -10,12 +10,12 @@ const hub = fs.readFileSync(path.join(root, 'entry/src/main/ets/ui/hub/ControlHu
 const proxyTab = fs.readFileSync(path.join(root, 'entry/src/main/ets/ui/proxy/ProxyTabView.ets'), 'utf8');
 
 assert.match(manager, /ensureStandbyProbeKernelReady\(\): Promise<boolean> \{\s*if \(this\.shutDown \|\| !this\.appForeground \|\| this\.poolTasksStopped\)/);
-assert.match(manager, /if \(!foreground\) \{\s*this\.stopStandbyProbeKernel\(\)/);
+assert.match(manager, /if \(!foreground\) \{[\s\S]{0,300}this\.stopStandbyProbeKernel\(\)/);
 assert.match(manager, /backgroundFloorMs: number = 15000/);
 assert.match(manager, /effectiveDelayMs: number = this\.appForeground \? delayMs : Math\.max\(backgroundFloorMs, delayMs\)/);
 assert.match(manager, /this\.shutDown \|\| this\.poolTasksStopped \|\| generation !== this\.lifecycleGeneration[\s\S]{0,100}this\.state !== ProxyRuntimeState\.RUNNING/);
 assert.match(manager, /schedulePostBootPoolReplenish\(this\.lifecycleGeneration\)/);
-assert.match(manager, /stickyTick\(\)\.then\(\(\): void => \{[\s\S]{0,200}this\.state !== ProxyRuntimeState\.RUNNING[\s\S]{0,100}this\.stopStickyHeartbeat\(\)/);
+assert.match(manager, /const flight: Promise<void> = this\.stickyTick\(\);[\s\S]{0,300}flight\.then\(\(\): void => \{[\s\S]{0,200}this\.state !== ProxyRuntimeState\.RUNNING[\s\S]{0,100}this\.stopStickyHeartbeat\(\)/);
 assert.match(manager, /if \(this\.shutDown \|\| this\.poolTasksStopped \|\| this\.state !== ProxyRuntimeState\.RUNNING\) \{\s*this\.stopStickyHeartbeat\(\)/);
 assert.match(manager, /if \(!this\.appForeground\) \{ this\.persistValidatedPool\(\); return; \}/);
 assert.match(manager, /this\.shutDown \|\| this\.poolTasksStopped \|\| !this\.appForeground \|\| generation !== this\.lifecycleGeneration/);
