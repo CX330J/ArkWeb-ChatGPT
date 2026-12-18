@@ -200,8 +200,8 @@ function controller(m, groups, calls) {
   }).outputText;
   const contracts = require(path.join(root, 'contracts/ProxyContracts.ets'));
   const helpers = require(path.join(root, 'app/CoordinatorHelpers.ets'));
-  const Post = new Function('ProxyMode','ProxyRuntimeState','runBoundedBatch','BATCH_PING_CONCURRENCY',
-    js+'\nreturn Coordinator;')(ProxyMode, contracts.ProxyRuntimeState,helpers.runBoundedBatch,4);
+  const Post = new Function('ProxyMode','ProxyRuntimeState','runBoundedBatch',
+    js+'\nreturn Coordinator;')(ProxyMode, contracts.ProxyRuntimeState,helpers.runBoundedBatch);
   const post = Object.assign(new Post(), { proxyManager: m, disposed: false, pageVisible: true,
     batchStopRequested:false, proxySnapshot:m.snapshot, chainedEligibleNames: m.getLiveChainedPlainNames(),
     refreshProxyData(){}, publish(){}, toast(){} });

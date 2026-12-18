@@ -234,14 +234,14 @@ async function fixture(delays, active, chained = false) {
       `${current} -> ${candidate} at ${elapsed}s`);
   });
   for (const boot of [true, false]) {
-    await test(`${boot ? 'boot' : 'manual'} grace is bounded by 10s and a late sample cannot mutate history`, async () => {
+    await test(`${boot ? 'boot' : 'manual'} grace is bounded by 7.5s and a late sample cannot mutate history`, async () => {
       const late = deferred();
       const { m, writes } = await fixture({ JP: 330, US: 80, KR: () => late.promise }, boot ? '' : 'JP');
       const selecting = m.runAutoSelectInternal(boot, m.lifecycleGeneration);
       await ticks();
-      const grace = boot ? 350 : 1200;
+      const grace = boot ? 350 : 250;
       const pending = [...timers.values()];
-      assert.deepEqual(pending.map(t => t.delay), [10000, grace]);
+      assert.deepEqual(pending.map(t => t.delay), [7500, grace]);
       assert.deepEqual(writes, []);
       now += grace;
       pending[1].callback();
@@ -357,7 +357,7 @@ async function fixture(delays, active, chained = false) {
     m.snapshot.verifiedExitReady = false;
     const selecting = m.runAutoSelectInternal(true, m.lifecycleGeneration);
     await ticks();
-    assert.deepEqual([...timers.values()].map(t => t.delay), [10000]);
+    assert.deepEqual([...timers.values()].map(t => t.delay), [7500]);
     active.resolve(68);
     assert.ok(await selecting);
     assert.deepEqual(writes, ['US']);
@@ -594,7 +594,7 @@ async function fixture(delays, active, chained = false) {
     assert.equal(m.snapshot.attribution.frontDelayMs, 0);
     assert.equal(m.snapshot.verifiedExitReady, true);
   });
-  await test('missing old exit on hot reload compares six landings concurrently before web verification', async () => {
+  await test('missing old exit on hot reload compares eight landings concurrently before web verification', async () => {
     const io = kit['@kit.CoreFileKit'].fileIo;
     const saved = { ...io };
     const arrivals = new Map();
@@ -620,7 +620,7 @@ async function fixture(delays, active, chained = false) {
         candidateYaml: 'fixture', candidateRevision: m.selectionRevision, controllerPort: m.snapshot.controllerPort,
         mixedPort: m.snapshot.mixedPort, exitGroup: GROUP_FALLBACK, signature: 'updated' });
       await ticks();
-      assert.equal(arrivals.size, 6);
+      assert.equal(arrivals.size, 8);
       assert.ok(arrivals.has(chain('US 5')));
       assert.equal(m.snapshot.verifiedExitReady, false);
       assert.equal(renamed, false);

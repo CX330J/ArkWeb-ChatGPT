@@ -30,15 +30,6 @@ import {
 } from '../contracts/ProxyContracts';
 import { MuseAccountProfile } from '../contracts/ProfileContracts';
 
-/**
- * Worker-pool width for batch ping.
- *
- * iter31 cold-start profiling proved 2-hop residential chains saturate at
- * 4 concurrent `/delay` probes: wider waves pile Meta-edge rate limiting onto
- * the same residential transit and turn healthy chains into false timeouts.
- */
-export const BATCH_PING_CONCURRENCY: number = 4;
-
 /** Shared cursor for the bounded worker pool (ArkTS-safe mutable state). */
 class BatchCursor {
   cursor: number = 0;

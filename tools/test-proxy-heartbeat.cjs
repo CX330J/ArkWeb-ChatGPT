@@ -45,7 +45,7 @@ try {
       'Switching apps must not restart the pending health-check countdown');
     assert.equal(timers.get(original).delay, 60000);
   });
-  test('foregrounding may bring a late background deadline forward', () => {
+  test('foreground resume brings a distant heartbeat forward to one second', () => {
     const m = fixture(false);
     const original = m.stickyTimerId;
     const originalDeadline = m.stickyHeartbeatDueAt;
@@ -53,18 +53,20 @@ try {
     m.setAppForeground(true);
     assert.notEqual(m.stickyTimerId, original);
     assert.equal(timers.has(original), false);
-    assert.equal(m.stickyHeartbeatDueAt, now + 60000);
+    assert.equal(timers.get(m.stickyTimerId).delay, 1000);
+    assert.equal(m.stickyHeartbeatDueAt, now + 1000);
     assert.ok(m.stickyHeartbeatDueAt < originalDeadline);
   });
-  test('repeated app switches never push the first deadline into the future', () => {
+  test('repeated app switches never push a resumed deadline farther out', () => {
     const m = fixture();
-    const original = m.stickyTimerId;
-    const deadline = m.stickyHeartbeatDueAt;
+    m.setAppForeground(false);
+    now += 4500;
+    m.setAppForeground(true);
+    const resumedDeadline = m.stickyHeartbeatDueAt;
     for (let i = 0; i < 10; i++) {
-      now += 4500;
-      m.setAppForeground(!m.appForeground);
-      assert.equal(m.stickyHeartbeatDueAt, deadline);
-      assert.equal(m.stickyTimerId, original);
+      m.setAppForeground(false);
+      m.setAppForeground(true);
+      assert.equal(m.stickyHeartbeatDueAt, resumedDeadline);
     }
   });
   test('near-due check is not repeatedly delayed by the minimum timer clamp', () => {
@@ -92,16 +94,19 @@ try {
     m.setAppForeground(true);
     assert.equal(timers.size, 0);
     assert.equal(m.stickyTimerId, -1);
+    assert.equal(m.stickyResumeProbePending, true);
   });
-  test('failure burst deadline is preserved when returning to the foreground', () => {
+  test('foreground resume accelerates the failed-active burst probe', () => {
     const m = fixture(false, 1);
     m.rescheduleStickyHeartbeat();
     const original = m.stickyTimerId;
     const deadline = m.stickyHeartbeatDueAt;
     now += 2000;
     m.setAppForeground(true);
-    assert.equal(m.stickyTimerId, original);
-    assert.equal(m.stickyHeartbeatDueAt, deadline);
+    assert.notEqual(m.stickyTimerId, original);
+    assert.equal(timers.get(m.stickyTimerId).delay, 1000);
+    assert.equal(m.stickyHeartbeatDueAt, now + 1000);
+    assert.ok(m.stickyHeartbeatDueAt < deadline);
   });
   test('stopping heartbeat clears both its timer and its deadline', () => {
     const m = fixture();

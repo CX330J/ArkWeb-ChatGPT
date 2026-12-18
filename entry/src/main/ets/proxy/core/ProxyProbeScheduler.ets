@@ -21,6 +21,8 @@ class ScheduledProbe {
   readonly execute: ProbeExecutor;
   readonly current: () => boolean;
   readonly resolve: (value: number) => void;
+  timerId: number = -1;
+  settled: boolean = false;
 
   constructor(key: string, node: string, url: string, networkEpoch: number,
     generation: number, deadlineAt: number, priority: ProbePriority,
@@ -96,9 +98,24 @@ export class ProxyProbeScheduler {
     return cancelled;
   }
 
+  cancelQueued(): void {
+    const queued: Array<ScheduledProbe> = this.queue;
+    this.queue = [];
+    for (const job of queued) {
+      this.settle(job, STICKY_PROBE_OFFLINE);
+    }
+  }
+
+  invalidateFlights(): void {
+    this.cancelQueued();
+    this.inFlight.clear();
+  }
+
   probe(node: string, url: string, networkEpoch: number, timeoutMs: number,
-    priority: ProbePriority, execute: ProbeExecutor, current: () => boolean): Promise<number> {
-    if (!node || !url || networkEpoch !== this.networkEpoch || !current()) {
+    priority: ProbePriority, execute: ProbeExecutor, current: () => boolean,
+    ownerCurrent?: () => boolean): Promise<number> {
+    const isCurrent = (): boolean => current() && (ownerCurrent === undefined || ownerCurrent());
+    if (!node || !url || networkEpoch !== this.networkEpoch || !isCurrent()) {
       return Promise.resolve(STICKY_PROBE_OFFLINE);
     }
     const key: string = node + '\u0000' + url + '\u0000' + networkEpoch.toString();
@@ -118,7 +135,7 @@ export class ProxyProbeScheduler {
       resolveResult = resolve;
     });
     const job: ScheduledProbe = new ScheduledProbe(key, node, url, networkEpoch,
-      this.generation, Date.now() + budget, priority, execute, current, resolveResult);
+      this.generation, Date.now() + budget, priority, execute, isCurrent, resolveResult);
     this.inFlight.set(key, { generation: this.generation, promise: result, job: job });
     this.queue.push(job);
     this.queue.sort((left: ScheduledProbe, right: ScheduledProbe): number => {
@@ -127,6 +144,14 @@ export class ProxyProbeScheduler {
       }
       return left.deadlineAt - right.deadlineAt;
     });
+    job.timerId = setTimeout((): void => {
+      const index: number = this.queue.indexOf(job);
+      if (index >= 0) {
+        this.queue.splice(index, 1);
+      }
+      this.settle(job, STICKY_PROBE_OFFLINE);
+      this.dispatch();
+    }, budget);
     this.dispatch();
     return result;
   }
@@ -134,7 +159,10 @@ export class ProxyProbeScheduler {
   private dispatch(): void {
     const limit: number = this.concurrency();
     while (this.running < limit && this.queue.length > 0) {
-      const job: ScheduledProbe = this.queue.shift()!;
+      const job: ScheduledProbe | undefined = this.queue.shift();
+      if (job === undefined || job.settled) {
+        continue;
+      }
       const remaining: number = job.deadlineAt - Date.now();
       if (job.generation !== this.generation || job.networkEpoch !== this.networkEpoch ||
         !job.current() || remaining <= 0) {
@@ -161,19 +189,19 @@ export class ProxyProbeScheduler {
   }
 
   private settle(job: ScheduledProbe, result: number): void {
+    if (job.settled) {
+      return;
+    }
+    job.settled = true;
+    if (job.timerId !== -1) {
+      clearTimeout(job.timerId);
+      job.timerId = -1;
+    }
     const flight: ProbeFlight | undefined = this.inFlight.get(job.key);
     if (flight !== undefined && flight.job === job) {
       this.inFlight.delete(job.key);
     }
     job.resolve(result);
-  }
-
-  private cancelQueued(): void {
-    const queued: Array<ScheduledProbe> = this.queue;
-    this.queue = [];
-    for (const job of queued) {
-      this.settle(job, STICKY_PROBE_OFFLINE);
-    }
   }
 
   private observe(wallMs: number, succeeded: boolean): void {

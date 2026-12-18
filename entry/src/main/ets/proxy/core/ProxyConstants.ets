@@ -29,16 +29,15 @@ export const PRIMARY_PROBE_URL: string = 'https://chatgpt.com/favicon.ico';
  */
 export const FALLBACK_PROBE_URL: string = 'https://www.gstatic.com/generate_204';
 
-/**
- * Per-probe timeout in milliseconds.
- *
- * Cold-start profiling measured concurrent 2-hop chained `/delay` probes
- * against the real edge: a 4000 ms budget reported 0/48 chains alive
- * (residential dial + TLS + edge TTFB routinely exceeds 4 s under a burst)
- * while 6000 ms recovered 38/48. The wider budget is required for accurate
- * batch speed tests; dead chains still fail closed at the same value.
- */
-export const PROBE_TIMEOUT_MS: number = 6000;
+/** Default bounded controller probe timeout; batch scans use a shared round budget. */
+export const PROBE_TIMEOUT_MS: number = 1800;
+/** Fast shortlist pre-screen budget. A proof probe uses its remaining wall budget. */
+export const FAST_PROBE_TIMEOUT_MS: number = 1200;
+/** Total single-node budget for a manual scan, including its optional fallback URL. */
+export const ONE_HOP_PROBE_ROUND_BUDGET_MS: number = 1800;
+export const TWO_HOP_PROBE_ROUND_BUDGET_MS: number = 2800;
+/** Socket slack over Mihomo's own timeout; kept inside a shared deadline. */
+export const PROBE_READ_TIMEOUT_PAD_MS: number = 150;
 
 /** Default local mixed (HTTP + SOCKS5) inbound port of the mihomo core. */
 export const DEFAULT_MIXED_PORT: number = 17892;

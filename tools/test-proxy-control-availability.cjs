@@ -47,7 +47,7 @@ v.autoSelecting=false;v.batchTesting=true;check(false,true);
 v.nodes=[];check(false,true);
 assert.equal(v.heroCardModel().batchAccessibility,'停止测速');
 v.progressStatusText=()=>v.batchTestStatusText;
-v.batchTestStatusText='正在测速 (3/220)…';
+v.batchTestStatusText='正在测速 (本轮新测 3/220 · 已有记录 0/220)…';
 assert.equal(v.heroCardModel().progressText,v.batchTestStatusText);
 assert.equal(v.heroCardModel().idleSummary,'');
 v.batchTesting=false;v.batchTestStatusText='测速已停止';

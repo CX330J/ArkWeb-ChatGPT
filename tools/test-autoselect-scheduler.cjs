@@ -129,6 +129,16 @@ async function check(name, body) {
     for (const gate of gates) gate.resolve(11);
   });
 
+  await check('resolves a probe by its wall deadline even if its executor never settles', async () => {
+    const scheduler = new ProxyProbeScheduler();
+    scheduler.configure(1, 1, false, true);
+    const started = Date.now();
+    const result = await scheduler.probe('stalled', 'u', 1, 35, ProbePriority.ACTIVE,
+      () => new Promise(() => {}), () => true);
+    assert.equal(result, -2);
+    assert.ok(Date.now() - started < 250, 'probe deadline must bound the waiter');
+  });
+
   console.log('RESULT passed=' + passed);
 })().catch(error => {
   console.error(error);
