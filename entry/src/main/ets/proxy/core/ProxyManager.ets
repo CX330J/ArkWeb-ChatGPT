@@ -35,6 +35,10 @@ import { ManualProbeProgress } from './ManualProbeProgress';
 import { normalizePoolTargetCount } from './PoolTargetPolicy';
 import { ProxyDiagnostics, classifyControlRoute } from './ProxyDiagnostics';
 import { HandoffProofDeadline } from './HandoffProofDeadline';
+import {
+  buildFastAutoSelectShortlist, confirmedAutoSelectUpgrade, AutoSelectConfirmRound
+} from './FastAutoSelectPolicy';
+import { AutoSwitchPolicy } from './AutoSwitchPolicy';
 import { fileIo } from '@kit.CoreFileKit';
 import { connection, http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
@@ -150,6 +154,7 @@ import {
 } from '../chain/FastFailoverPolicy';
 import {
   DEFAULT_MOBILE_STICKY_POLICY,
+  NodeHealthStats,
   NodeTopologyMeta,
   PoolTier,
   resolveLastGoodInPool,
@@ -5225,9 +5230,16 @@ export class ProxyManagerImpl implements IProxyManager {
       const active: string = this.snapshot.activeNode;
       if (measuredAdmission && active && validLatency(this.measuredDelays.get(active) ?? 0) &&
         cfg.preseededFallbackChains.indexOf(active) < 0) { return unchanged; }
+      this.lastApplyKernelStatusCode = 0;
       const reloaded: boolean = await this.hotReloadConfig(cfg, true);
       if (!reloaded) {
-        this.logWarn('pool replenish: candidate not committed');
+        const blockedByCooldown: boolean = Date.now() < this.hotReloadCooldownUntil;
+        const status: number = this.lastApplyKernelStatusCode;
+        this.logWarn('pool replenish: candidate not committed reason=' +
+          (blockedByCooldown ? 'cooldown' : 'notCommitted') +
+          ' status=' + status.toString() + ' alive=' + health.aliveCount.toString() +
+          '/' + health.members.length.toString() + ' dead=' + health.deadCount.toString() +
+          ' spare=' + health.unusedSpareCount.toString());
         return unchanged;
       }
       if (!current()) {
@@ -7254,32 +7266,53 @@ export class ProxyManagerImpl implements IProxyManager {
     }
   }
 
-  private async readRoute(group: string, leaf: string): Promise<boolean> {
+  private async readRoute(group: string, leaf: string, timeoutMs?: number): Promise<boolean> {
     const exit: string = this.snapshot.activeGroup;
     if (exit.length === 0 || group.length === 0 || leaf.length === 0) { return false; }
-    if (exit === group) { return (await this.fetchGroupNow(group)) === leaf; }
-    const selected: Array<string> = await Promise.all([this.fetchGroupNow(exit), this.fetchGroupNow(group)]);
+    if (exit === group) { return (await this.fetchGroupNow(group, timeoutMs)) === leaf; }
+    const selected: Array<string> = await Promise.all([
+      this.fetchGroupNow(exit, timeoutMs), this.fetchGroupNow(group, timeoutMs)
+    ]);
     return selected[0] === group && selected[1] === leaf;
+  }
+
+  private routeDeadlineBudget(deadlineAt: number | undefined, requestedMs: number): number {
+    if (deadlineAt === undefined) { return requestedMs; }
+    return Math.min(requestedMs, Math.max(0, deadlineAt - Date.now()));
   }
 
   private async writeRoute(group: string, leaf: string, generation: number, epoch: number,
     id: number, timeoutMs: number = STARTUP_PROBE_TIMEOUT_MS,
-    deadline?: HandoffProofDeadline): Promise<number> {
+    deadline?: HandoffProofDeadline, wallDeadlineAt?: number): Promise<number> {
     if (!this.routeCurrent(generation, epoch, id) || !group || !leaf || !this.snapshot.activeGroup) { return -1; }
-    const writes: Array<Promise<ControlResult>> = [this.putSelection(group, leaf)];
-    if (group !== this.snapshot.activeGroup) { writes.push(this.putSelection(this.snapshot.activeGroup, group)); }
+    let budget: number = this.routeDeadlineBudget(wallDeadlineAt, timeoutMs);
+    if (budget <= 0) { return -1; }
+    const writes: Array<Promise<ControlResult>> = [this.putSelection(group, leaf, budget)];
+    if (group !== this.snapshot.activeGroup) {
+      writes.push(this.putSelection(this.snapshot.activeGroup, group, budget));
+    }
     const results: Array<ControlResult> = await Promise.all(writes);
-    if (results.some((v: ControlResult): boolean => !v.ok) || !this.routeCurrent(generation, epoch, id) ||
-      !await this.readRoute(group, leaf) || !this.routeCurrent(generation, epoch, id)) { return -1; }
-    const delay: number = await this.probeWebRoute(timeoutMs, deadline);
-    if (delay <= 0 || !this.routeCurrent(generation, epoch, id) || !await this.readRoute(group, leaf) ||
+    if (results.some((v: ControlResult): boolean => !v.ok) || !this.routeCurrent(generation, epoch, id)) { return -1; }
+    budget = this.routeDeadlineBudget(wallDeadlineAt, timeoutMs);
+    if (budget <= 0 || !await this.readRoute(group, leaf, budget) ||
+      !this.routeCurrent(generation, epoch, id)) { return -1; }
+    budget = this.routeDeadlineBudget(wallDeadlineAt, timeoutMs);
+    const readbackReserve: number = wallDeadlineAt !== undefined
+      ? Math.min(300, Math.max(100, Math.floor(budget / 4))) : 0;
+    const proofBudget: number = budget - readbackReserve;
+    if (proofBudget <= 0) { return -1; }
+    const delay: number = await this.probeWebRoute(proofBudget, deadline);
+    if (delay <= 0 || !this.routeCurrent(generation, epoch, id)) { return -1; }
+    budget = this.routeDeadlineBudget(wallDeadlineAt, timeoutMs);
+    if (budget <= 0 || !await this.readRoute(group, leaf, budget) ||
       !this.routeCurrent(generation, epoch, id)) { return -1; }
     return delay;
   }
 
   private async selectVerifiedRoute(group: string, leaf: string, generation: number,
     epoch: number, id: number, timeoutMs: number = STARTUP_PROBE_TIMEOUT_MS,
-    deadline?: HandoffProofDeadline): Promise<number> {
+    deadline?: HandoffProofDeadline, wallDeadlineAt?: number,
+    rollbackDeadlineAt?: number): Promise<number> {
     if (this.routeWriting || !this.routeCurrent(generation, epoch, id) || isBuiltinProxyName(leaf) ||
       (this.mode === ProxyMode.CHAINED && !isStrictLandingChainName(leaf))) { return -1; }
     const tap: number = this.manualSelectionRevision;
@@ -7294,7 +7327,8 @@ export class ProxyManagerImpl implements IProxyManager {
         this.snapshot.verifiedExitReady = false;
         this.publish(ProxyRuntimeState.RUNNING);
       }
-      const measured: number = await this.writeRoute(group, leaf, generation, epoch, id, timeoutMs, deadline);
+      const measured: number = await this.writeRoute(group, leaf, generation, epoch, id, timeoutMs,
+        deadline, wallDeadlineAt);
       if (!this.routeCurrent(generation, epoch, id)) { this.reconcileNetwork(); return -1; }
       // Restore the incumbent if a tap superseded this automatic PUT during verification.
       if (measured > 0 && (!revocable || tap === this.manualSelectionRevision)) {
@@ -7305,7 +7339,8 @@ export class ProxyManagerImpl implements IProxyManager {
         const oldGroup: string = this.mode === ProxyMode.CHAINED && this.stickyTargetGroup.length > 0
           ? this.stickyTargetGroup : this.snapshot.activeGroup;
         const restored: number = old.length > 0
-          ? await this.writeRoute(oldGroup, old, generation, epoch, id, timeoutMs) : -1;
+          ? await this.writeRoute(oldGroup, old, generation, epoch, id, timeoutMs,
+            undefined, rollbackDeadlineAt ?? wallDeadlineAt) : -1;
         if (!this.routeCurrent(generation, epoch, id)) { this.reconcileNetwork(); return -1; }
         if (restored > 0) {
           // The HTTP proof is not a controller delay sample.
@@ -7847,6 +7882,226 @@ export class ProxyManagerImpl implements IProxyManager {
     return ordered.length > 0 ? ordered[0] : null;
   }
 
+  private async runFastManualAutoSelect(order: Array<string>, active: string, current: () => boolean,
+    deadlineAt: number): Promise<{ best: RouteSample | null; probed: number; keptIncumbent: boolean }> {
+    const incumbent: string = order.indexOf(active) >= 0 ? active : '';
+    const chained: boolean = this.effectiveProbeMode() === ProxyMode.CHAINED;
+    const concurrency: number = chained ? 4 : 8;
+    let probeUrl: string = PRIMARY_PROBE_URL;
+    let lastProgressPublishAt: number = Date.now();
+    let firstSuccessPublished: boolean = false;
+    const runWave = async (targets: Array<string>, budgetMs: number,
+      urlProbe: string = probeUrl): Promise<Array<NodeProbeOutcome>> => {
+      const end: number = Math.min(deadlineAt, Date.now() + budgetMs);
+      const rows: Array<NodeProbeOutcome> = [];
+      const cursor: ProbeState = new ProbeState();
+      const worker = async (): Promise<void> => {
+        while (current() && Date.now() < end) {
+          const index: number = cursor.cursor++;
+          if (index >= targets.length) { return; }
+          const name: string = targets[index];
+          const remaining: number = end - Date.now();
+          if (remaining <= 0) { return; }
+          let timer: number = -1;
+          const timeout: Promise<number> = new Promise<number>((resolve): void => {
+            timer = setTimeout((): void => resolve(STICKY_PROBE_OFFLINE), remaining);
+          });
+          const remainingForProbe: number = end - Date.now();
+          const operation: Promise<number> = this.probeDelay(name, urlProbe,
+            Math.min(FAST_PROBE_TIMEOUT_MS, remainingForProbe), false, undefined, ProbePriority.USER);
+          const delay: number = await Promise.race([operation, timeout]);
+          if (timer !== -1) { clearTimeout(timer); }
+          if (current() && Date.now() < end) {
+            rows.push({ name: name, delay: delay, index: index });
+            if (delay !== STICKY_PROBE_OFFLINE) {
+              this.recordMeasuredDelay(name, delay);
+              const now: number = Date.now();
+              if ((validLatency(delay) && !firstSuccessPublished) ||
+                now - lastProgressPublishAt >= 120) {
+                this.publish(this.state);
+                lastProgressPublishAt = now;
+                if (validLatency(delay)) { firstSuccessPublished = true; }
+              }
+            }
+          }
+        }
+      };
+      const workers: Array<Promise<void>> = [];
+      for (let index = 0; index < Math.min(targets.length, concurrency); index++) {
+        workers.push(worker());
+      }
+      await Promise.all(workers);
+      return rows;
+    };
+    let screen: Array<NodeProbeOutcome> = await runWave(order, FAST_PROBE_TIMEOUT_MS);
+    if (!current()) { return { best: null, probed: 0, keptIncumbent: false }; }
+    if (screen.length === 0) {
+      const kept: boolean = incumbent.length > 0 && this.snapshot.verifiedExitReady;
+      this.logInfo('auto-select deadline: keeping verified incumbent=' +
+        (kept ? incumbent : 'none') + ' phase=shortlist');
+      return { best: null, probed: 0, keptIncumbent: kept };
+    }
+    let activeRow: NodeProbeOutcome | undefined =
+      screen.find((row: NodeProbeOutcome): boolean => row.name === incumbent);
+    if (activeRow !== undefined && activeRow.delay === STICKY_PROBE_OFFLINE) {
+      this.logWarn('auto-select shortlist: controller offline; no route decision');
+      return { best: null, probed: screen.length, keptIncumbent: false };
+    }
+    if (incumbent.length > 0 && (activeRow === undefined || !validLatency(activeRow.delay))) {
+      probeUrl = FALLBACK_PROBE_URL;
+      const fallbackRows: Array<NodeProbeOutcome> =
+        await runWave(order, FAST_PROBE_TIMEOUT_MS, FALLBACK_PROBE_URL);
+      if (!current()) { return { best: null, probed: screen.length, keptIncumbent: false }; }
+      if (fallbackRows.length > 0) { screen = fallbackRows; }
+      activeRow = screen.find((row: NodeProbeOutcome): boolean => row.name === incumbent);
+    }
+    if (activeRow !== undefined && activeRow.delay === STICKY_PROBE_OFFLINE) {
+      this.logWarn('auto-select fallback: controller offline; no route decision');
+      return { best: null, probed: screen.length, keptIncumbent: false };
+    }
+    const incumbentFailed: boolean = incumbent.length > 0 &&
+      (activeRow === undefined || !validLatency(activeRow.delay));
+    const priorStats: Map<string, NodeHealthStats | null> = new Map<string, NodeHealthStats | null>();
+    for (const row of screen) {
+      priorStats.set(row.name, this.stickyHealth.computeStats(row.name));
+      this.stickyHealth.recordChainProbe(row.name, row.delay);
+    }
+    const activeDelay: number = activeRow !== undefined ? activeRow.delay : 0;
+    const challengers: Array<NodeProbeOutcome> = screen.filter((row: NodeProbeOutcome): boolean =>
+      row.name !== incumbent && validLatency(row.delay) && this.stickyHealth.eligible(row.name));
+    challengers.sort((left: NodeProbeOutcome, right: NodeProbeOutcome): number =>
+      left.delay - right.delay || left.index - right.index);
+    const finalists: Array<NodeProbeOutcome> = challengers.slice(0, 2);
+    if (finalists.length === 0) {
+      return {
+        best: activeRow !== undefined ? { name: incumbent, delay: activeDelay, score: 0 } : null,
+        probed: screen.length,
+        keptIncumbent: activeRow !== undefined
+      };
+    }
+
+    const activeRounds: Array<number> = [];
+    const candidateRounds: Map<string, Array<number>> = new Map<string, Array<number>>();
+    finalists.forEach((row: NodeProbeOutcome): void => candidateRounds.set(row.name, []));
+    let confirmationTimedOut: boolean = false;
+    for (let round = 0; round < 3; round++) {
+      if (!current() || Date.now() >= deadlineAt) {
+        confirmationTimedOut = true;
+        break;
+      }
+      const targets: Array<string> = incumbent.length > 0
+        ? [incumbent, ...finalists.map((row: NodeProbeOutcome): string => row.name)]
+        : finalists.map((row: NodeProbeOutcome): string => row.name);
+      const results: Array<NodeProbeOutcome> = await runWave(targets, FAST_PROBE_TIMEOUT_MS);
+      if (!current()) { return { best: null, probed: screen.length, keptIncumbent: false }; }
+      if (results.length < targets.length) { confirmationTimedOut = true; }
+      for (const result of results) {
+        this.recordMeasuredDelay(result.name, result.delay);
+        this.stickyHealth.recordChainProbe(result.name, result.delay);
+      }
+      if (incumbent.length > 0) {
+        const activeResult: NodeProbeOutcome | undefined =
+          results.find((row: NodeProbeOutcome): boolean => row.name === incumbent);
+        activeRounds.push(activeResult !== undefined ? activeResult.delay : STICKY_PROBE_OFFLINE);
+      }
+      for (const row of finalists) {
+        const result: NodeProbeOutcome | undefined =
+          results.find((sample: NodeProbeOutcome): boolean => sample.name === row.name);
+        const rows: Array<number> | undefined = candidateRounds.get(row.name);
+        if (rows !== undefined) { rows.push(result !== undefined ? result.delay : STICKY_PROBE_OFFLINE); }
+      }
+      if (confirmationTimedOut) { break; }
+    }
+    if (confirmationTimedOut) {
+      const kept: boolean = incumbent.length > 0 && this.snapshot.verifiedExitReady;
+      this.logInfo('auto-select deadline: keeping verified incumbent=' +
+        (kept ? incumbent : 'none') + ' phase=confirmation');
+      return {
+        best: activeRow !== undefined && kept ? { name: incumbent, delay: activeDelay, score: 0 } : null,
+        probed: screen.length,
+        keptIncumbent: kept
+      };
+    }
+    const median = (values: Array<number>): number => {
+      const valid: Array<number> = values.filter((value: number): boolean => validLatency(value))
+        .sort((left: number, right: number): number => left - right);
+      if (valid.length === 0) { return 0; }
+      const middle: number = Math.floor(valid.length / 2);
+      return valid.length % 2 === 0 ? (valid[middle - 1] + valid[middle]) / 2 : valid[middle];
+    };
+    let best: RouteSample | null = !incumbentFailed && activeRow !== undefined
+      ? { name: incumbent, delay: activeDelay, score: this.stickyHealth.liveRouteCost(incumbent, activeDelay) }
+      : null;
+    for (const row of finalists) {
+      const candidateValues: Array<number> = candidateRounds.get(row.name) ?? [];
+      const candidateMedian: number = median(candidateValues);
+      if (!validLatency(candidateMedian)) { continue; }
+      let eligibleByPolicy: boolean = incumbentFailed;
+      if (incumbent.length > 0 && !incumbentFailed) {
+        const activeMedian: number = median(activeRounds);
+        const confirmation: Array<AutoSelectConfirmRound> = [];
+        const count: number = Math.min(activeRounds.length, candidateValues.length);
+        for (let i = 0; i < count; i++) {
+          confirmation.push({ activeMs: activeRounds[i], candidateMs: candidateValues[i] });
+        }
+        const gain = AutoSwitchPolicy.evaluateGain(activeMedian, candidateMedian, this.autoSwitchGainMs);
+        eligibleByPolicy = gain.eligible &&
+          confirmedAutoSelectUpgrade(confirmation, this.autoSwitchGainMs);
+        const before: NodeHealthStats | null = priorStats.get(row.name) ?? null;
+        const after: NodeHealthStats | null = this.stickyHealth.computeStats(row.name);
+        const candidateHost: string = after !== null ? after.host : 'unknown';
+        const activeStats: NodeHealthStats | null = this.stickyHealth.computeStats(incumbent);
+        const independentHost: boolean = activeStats !== null && activeStats.host !== 'unknown' &&
+          candidateHost !== 'unknown' && activeStats.host !== candidateHost;
+        let rejection: string = '';
+        const candidateSuccesses: number =
+          candidateValues.filter((value: number): boolean => validLatency(value)).length;
+        if (!incumbentFailed &&
+          (!confirmedAutoSelectUpgrade(confirmation, this.autoSwitchGainMs) || !gain.eligible)) {
+          rejection = 'gain/minGain';
+        } else if (!incumbentFailed && (after === null || after.samples < 2)) {
+          rejection = 'samples';
+        } else if (!incumbentFailed && after !== null && after.successRate < 0.85) {
+          rejection = 'success';
+        } else if (!incumbentFailed && before !== null && before.samples > 0 && before.successRate < 0.85) {
+          rejection = 'success';
+        } else if (!incumbentFailed && !independentHost) {
+          rejection = 'host';
+        }
+        if (rejection.length > 0) {
+          this.logWarn('auto-select reject candidate=' + row.name + ' reason=' + rejection +
+            ' activeMedian=' + gain.activeMedianMs.toString() + ' candidateMedian=' +
+            gain.candidateMedianMs.toString() + ' gain=' + gain.gainMs.toString() +
+            ' minGain=' + gain.minGainMs.toString() + ' samples=' +
+            (after !== null ? after.samples : 0).toString() + ' success=' +
+            (after !== null ? after.successRate.toFixed(2) : '0') + ' hostIndependent=' +
+            (independentHost ? '1' : '0'));
+          continue;
+        }
+        if (incumbentFailed && candidateSuccesses < 2) { continue; }
+      } else {
+        const successes: number = candidateValues.filter((value: number): boolean => validLatency(value)).length;
+        if (successes < 2) { continue; }
+        eligibleByPolicy = true;
+      }
+      const score: number = this.stickyHealth.liveRouteCost(row.name, candidateMedian);
+      const beatsIncumbentByThreshold: boolean = row.name !== incumbent &&
+        incumbent.length > 0 && validLatency(activeDelay) &&
+        activeDelay - candidateMedian >= this.autoSwitchGainMs;
+      if (best === null ||
+        best.name === incumbent && beatsIncumbentByThreshold && eligibleByPolicy ||
+        best.name !== incumbent && incumbent.length === 0 && score < best.score ||
+        best.name !== incumbent && incumbent.length > 0 && candidateMedian < best.delay) {
+        best = { name: row.name, delay: candidateMedian, score: score };
+      }
+    }
+    return {
+      best: best,
+      probed: screen.length + finalists.length * 3 + (incumbent.length > 0 ? 3 : 0),
+      keptIncumbent: best !== null && best.name === incumbent
+    };
+  }
+
   /** Compare same-URL samples before committing a verified route. Cached delays only seed probe order. */
   private async runAutoSelectInternal(initial: boolean, generation: number,
     concurrency: number = fastBootRaceConfig(initial).concurrency,
@@ -7946,18 +8201,38 @@ export class ProxyManagerImpl implements IProxyManager {
       let bestName: string = preferredName;
       let bestDelay: number = preferredDelay;
       let probed: number = 1;
+      let best: RouteSample | null = null;
       if (!validLatency(preferredDelay)) {
-        const order: Array<string> = this.raceOrder(plan.candidates, active, initial);
+        const rankedOrder: Array<string> = this.raceOrder(plan.candidates, active, initial);
+        const order: Array<string> = initial ? rankedOrder :
+          buildFastAutoSelectShortlist(rankedOrder, active);
         const incumbent: string = order.indexOf(active) >= 0 ? active : '';
         if (!initial && active.length > 0 && incumbent.length === 0 && this.snapshot.verifiedExitReady) { return false; }
+        const end: number = probeStartedAt + totalBudgetMs;
+        if (!initial) {
+          const fast: { best: RouteSample | null; probed: number; keptIncumbent: boolean } =
+            await this.runFastManualAutoSelect(order, active, current, end);
+          if (!current()) { return false; }
+          probed = fast.probed;
+          if (fast.best === null) {
+            return fast.keptIncumbent;
+          }
+          // Leave time for the selector transaction and route proof. The
+          // incumbent is safer than starting a switch that cannot be proved.
+          if (fast.best.name !== active && end - Date.now() < 2200) {
+            this.logInfo('auto-select deadline: keeping verified incumbent=' + active +
+              ' phase=route-proof-reserve');
+            return this.snapshot.verifiedExitReady;
+          }
+          best = fast.best;
+        } else {
         const spent: HandoffProbeBatch | undefined = initial && this.snapshot.networkTransitionPending &&
           plan.exhaustedHandoff?.epoch === epoch && plan.exhaustedHandoff.networkId === id
           ? plan.exhaustedHandoff : undefined;
-        const end: number = (spent === undefined ? probeStartedAt : Math.min(probeStartedAt, spent.startedAt)) +
+        const startupEnd: number = (spent === undefined ? probeStartedAt : Math.min(probeStartedAt, spent.startedAt)) +
           totalBudgetMs;
         const primaryTargets: Array<string> = spent === undefined ? order :
           order.filter((name: string): boolean => spent.names.indexOf(name) < 0);
-        let best: RouteSample | null = null;
         let primaryWinner: RouteSample | null = null;
         probed = 0;
         for (const url of [PRIMARY_PROBE_URL, FALLBACK_PROBE_URL]) {
@@ -7972,7 +8247,7 @@ export class ProxyManagerImpl implements IProxyManager {
               initial ? ProbePriority.ACTIVE : ProbePriority.USER);
           const workers: number = initial && this.snapshot.networkTransitionPending && !this.appForeground
             ? Math.min(concurrency, HIDDEN_HANDOFF_PROBES) : concurrency;
-          const rows: Array<RouteSample> = await compareProbeWindow(targets, workers, end - Date.now(),
+          const rows: Array<RouteSample> = await compareProbeWindow(targets, workers, startupEnd - Date.now(),
             initial ? Math.max(graceAfterFirstMs, PIPELINED_BG_VERIFY_HEADSTART_MS) : graceAfterFirstMs,
             incumbent, probe, current);
           if (!current()) { return false; }
@@ -8002,9 +8277,8 @@ export class ProxyManagerImpl implements IProxyManager {
           if (best !== null || rows.length === 0 || rows.every((row: RouteSample): boolean =>
             row.delay === STICKY_PROBE_OFFLINE)) { break; }
         }
-        if (initial) {
-          this.lastBootProbeWallMs += Date.now() - probeStartedAt;
-          this.lastBootSlot0Hit = best !== null && best.name === order[0];
+        this.lastBootProbeWallMs += Date.now() - probeStartedAt;
+        this.lastBootSlot0Hit = best !== null && best.name === order[0];
         }
         if (best === null) { return false; }
         bestName = best.name;
@@ -8014,7 +8288,14 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       if (!current() || this.snapshot.activeNode !== expectedActive ||
         !validLatency(bestDelay) || bestName.length === 0) { return false; }
-      const proof: number = await this.selectVerifiedRoute(plan.targetGroup, bestName, generation, epoch, id);
+      const retainedIncumbent: boolean = !initial && bestName === expectedActive &&
+        this.snapshot.verifiedExitReady;
+      const proof: number = retainedIncumbent ? bestDelay :
+        await this.selectVerifiedRoute(plan.targetGroup, bestName, generation, epoch, id,
+          Math.max(1, probeStartedAt + totalBudgetMs - Date.now()), undefined,
+          initial ? undefined : probeStartedAt + totalBudgetMs -
+            (bestName !== expectedActive ? 1000 : 0),
+          initial || bestName === expectedActive ? undefined : probeStartedAt + totalBudgetMs);
       if (!current() || this.snapshot.activeNode !== expectedActive || proof <= 0) { return false; }
       this.stickyHealth.observeActive(bestName, this.tierForName(bestName));
       this.stickyHealth.recordChainProbe(bestName, bestDelay);
@@ -8590,6 +8871,11 @@ export class ProxyManagerImpl implements IProxyManager {
     this.publish(this.state);
     const qualifies = (row: RouteSample): boolean => this.stickyHealth.canUpgrade(active, baseline, row,
       this.tierForName(active) === PoolTier.FAR && this.tierForName(row.name) === PoolTier.NEAR);
+    for (const row of rows) {
+      if (row.name !== active && validLatency(row.delay) && !qualifies(row)) {
+        this.logUpgradeRejection(active, baseline, row);
+      }
+    }
     const candidates: Array<string> = rows.filter(qualifies).map((row: RouteSample): string => row.name);
     const verified: Array<RouteSample> = await this.stickyHealth.compareVerified(candidates, probe, current,
       policy.probeMaxBudgetMs, MANUAL_GRACE_AFTER_FIRST_MS);
@@ -8598,9 +8884,50 @@ export class ProxyManagerImpl implements IProxyManager {
     for (const row of verified) {
       if (!qualifies(row)) { continue; }
       if (await this.stickySwitch(row.name, this.tierForName(row.name), 'latency upgrade')) { return true; }
+      this.logWarn('auto-switch reject candidate=' + row.name + ' reason=notCommitted');
       if (!current()) { return false; }
     }
     return false;
+  }
+
+  private logUpgradeRejection(active: string, baseline: number, row: RouteSample): void {
+    const policy = DEFAULT_MOBILE_STICKY_POLICY;
+    const activeStats: NodeHealthStats | null = this.stickyHealth.computeStats(active);
+    const candidateStats: NodeHealthStats | null = this.stickyHealth.computeStats(row.name);
+    const gain = AutoSwitchPolicy.evaluateGain(baseline, row.delay, this.autoSwitchGainMs);
+    const degraded: boolean = baseline >= policy.proactiveDegradedMedianMs ||
+      (activeStats !== null && activeStats.successRate < policy.proactiveDegradedSuccess);
+    const minimumSamples: number = degraded ? policy.proactiveMinSamples : policy.fastUpgradeMinSamples;
+    const minimumSpan: number = degraded ? policy.proactiveMinSpanSec : 0;
+    const hostIndependent: boolean = activeStats !== null && candidateStats !== null &&
+      activeStats.host !== 'unknown' && candidateStats.host !== 'unknown' &&
+      activeStats.host !== candidateStats.host;
+    const age: number = candidateStats !== null ? Date.now() / 1000 - candidateStats.lastAt : Number.MAX_SAFE_INTEGER;
+    const dwell: number = this.stickyHealth.elapsedSeconds();
+    const cooldown: number = this.stickyHealth.getProactiveCooldownSec();
+    let reason: string = 'gain/minGain';
+    if (candidateStats === null || candidateStats.samples < minimumSamples) {
+      reason = 'samples';
+    } else if (candidateStats.spanSec < minimumSpan || age < 0 || age > 30) {
+      reason = 'span';
+    } else if (candidateStats.successRate < policy.proactiveMinSuccess) {
+      reason = 'success';
+    } else if (!hostIndependent) {
+      reason = 'host';
+    } else if (dwell < 60) {
+      reason = 'dwell';
+    } else if (dwell < cooldown) {
+      reason = 'cooldown';
+    }
+    this.logInfo('auto-switch reject candidate=' + row.name + ' reason=' + reason +
+      ' activeMedian=' + gain.activeMedianMs.toString() + ' candidateMedian=' +
+      gain.candidateMedianMs.toString() + ' gain=' + gain.gainMs.toString() +
+      ' minGain=' + gain.minGainMs.toString() + ' samples=' +
+      (candidateStats !== null ? candidateStats.samples : 0).toString() +
+      ' span=' + (candidateStats !== null ? candidateStats.spanSec : 0).toString() +
+      ' hostIndependent=' + (hostIndependent ? '1' : '0') + ' success=' +
+      (candidateStats !== null ? candidateStats.successRate.toFixed(2) : '0') +
+      ' cooldown=' + cooldown.toString() + ' dwell=' + dwell.toFixed(1));
   }
 
   private async stickySwitch(nodeName: string, tier: PoolTier, reason: string): Promise<boolean> {
@@ -9171,12 +9498,12 @@ export class ProxyManagerImpl implements IProxyManager {
     }
   }
 
-  private async fetchGroupNow(group: string): Promise<string> {
+  private async fetchGroupNow(group: string, timeoutMs?: number): Promise<string> {
     if (group.length === 0) {
       return '';
     }
     const result: ControlResult = await this.control(
-      '/proxies/' + encodeURIComponent(group), http.RequestMethod.GET);
+      '/proxies/' + encodeURIComponent(group), http.RequestMethod.GET, '', false, timeoutMs);
     if (!result.ok) {
       return '';
     }
@@ -9791,11 +10118,16 @@ export class ProxyManagerImpl implements IProxyManager {
       // Defaults preserve every non-probe caller; `readTimeoutMs` lets the
       // `/delay` probe path bound the socket read to its own probe budget.
       let readTimeout: number = probe ? 2000 : 10000;
+      let connectTimeout: number = 700;
+      const explicitBudget: boolean = readTimeoutMs !== undefined && readTimeoutMs > 0;
       if (readTimeoutMs !== undefined && readTimeoutMs > 0) {
-        readTimeout = Math.min(10000, Math.floor(readTimeoutMs));
+        const totalBudget: number = Math.min(10000, Math.floor(readTimeoutMs));
+        connectTimeout = Math.min(200, Math.max(1, Math.floor(totalBudget / 4)));
+        readTimeout = Math.max(1, totalBudget - connectTimeout);
       }
       const readiness: boolean = probe && method === http.RequestMethod.GET && path === '/version' &&
         readTimeoutMs !== undefined && readTimeoutMs > 0;
+      if (!explicitBudget && readiness) { connectTimeout = Math.min(700, readTimeout); }
       const operation: Promise<http.HttpResponse> = request.request(
         'http://127.0.0.1:' + port.toString() + path, {
         method: method,
@@ -9804,7 +10136,7 @@ export class ProxyManagerImpl implements IProxyManager {
           'Content-Type': 'application/json'
         },
         extraData: body,
-        connectTimeout: readiness ? Math.min(700, readTimeout) : 700,
+        connectTimeout: connectTimeout,
         readTimeout: readTimeout,
         expectDataType: http.HttpDataType.STRING,
         usingCache: false,
@@ -9847,10 +10179,10 @@ export class ProxyManagerImpl implements IProxyManager {
     }
   }
 
-  private async putSelection(group: string, name: string): Promise<ControlResult> {
+  private async putSelection(group: string, name: string, timeoutMs?: number): Promise<ControlResult> {
     const payload: SelectionBody = { name: name };
     return this.control('/proxies/' + encodeURIComponent(group),
-      http.RequestMethod.PUT, JSON.stringify(payload));
+      http.RequestMethod.PUT, JSON.stringify(payload), false, timeoutMs);
   }
 
   private applyWebProxy(mixedPort: number): Promise<void> {

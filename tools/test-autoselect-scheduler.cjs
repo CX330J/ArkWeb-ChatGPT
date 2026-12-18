@@ -20,6 +20,9 @@ Module._load = function (name, parent, main) {
 const root = path.resolve(__dirname, '../entry/src/main/ets');
 const { ProxyProbeScheduler, ProbePriority } =
   require(path.join(root, 'proxy/core/ProxyProbeScheduler.ets'));
+const {
+  buildFastAutoSelectShortlist, confirmedAutoSelectUpgrade
+} = require(path.join(root, 'proxy/core/FastAutoSelectPolicy.ets'));
 const deferred = () => {
   let resolve;
   const promise = new Promise(yes => { resolve = yes; });
@@ -137,6 +140,32 @@ async function check(name, body) {
       () => new Promise(() => {}), () => true);
     assert.equal(result, -2);
     assert.ok(Date.now() - started < 250, 'probe deadline must bound the waiter');
+  });
+
+  await check('warm shortlist keeps incumbent plus eleven challengers; cold shortlist uses eight', () => {
+    const names = Array.from({ length: 60 }, (_, index) => 'node-' + index);
+    assert.deepEqual(buildFastAutoSelectShortlist(names, 'node-20'),
+      ['node-20', ...names.filter(name => name !== 'node-20').slice(0, 11)]);
+    assert.deepEqual(buildFastAutoSelectShortlist(names, ''),
+      names.slice(0, 8));
+    assert.equal(buildFastAutoSelectShortlist(['a', 'a', 'b'], 'a').length, 2);
+  });
+
+  await check('2-of-3 fresh same-window confirmation uses the exact configured gain', () => {
+    const rounds = gain => [
+      { activeMs: 200, candidateMs: 200 - gain },
+      { activeMs: 200, candidateMs: 200 - gain },
+      { activeMs: 200, candidateMs: 200 - gain }
+    ];
+    assert.equal(confirmedAutoSelectUpgrade(rounds(29), 30), false);
+    assert.equal(confirmedAutoSelectUpgrade(rounds(30), 30), true);
+    assert.equal(confirmedAutoSelectUpgrade(rounds(31), 30), true);
+    assert.equal(confirmedAutoSelectUpgrade([
+      { activeMs: 200, candidateMs: 160 },
+      { activeMs: 200, candidateMs: -1 },
+      { activeMs: 200, candidateMs: 170 }
+    ], 30), true);
+    assert.equal(confirmedAutoSelectUpgrade(rounds(31).slice(0, 2), 30), false);
   });
 
   console.log('RESULT passed=' + passed);

@@ -1553,10 +1553,12 @@ export class StickyHealthController {
 
   /**
    * Multi-probe candidate verification: proven candidates need 2/3,
-   * unproven candidates need 3/3. Probes alternate URLs and exit early as
-   * soon as the outcome is mathematically settled (`verify_candidate`).
+   * unproven candidates need 3/3. Healthy upgrades can pin all rounds to the
+   * primary URL so RTTs stay comparable; emergency recovery may alternate
+   * endpoints to avoid treating a single-origin outage as a dead node.
    */
-  async verifyCandidate(nodeName: string, probeFn: StickyProbeFn): Promise<CandidateVerifyResult> {
+  async verifyCandidate(nodeName: string, probeFn: StickyProbeFn,
+    sameUrlOnly: boolean = false): Promise<CandidateVerifyResult> {
     const stats: NodeHealthStats | null = this.computeStats(nodeName);
     const proven: boolean = stats !== null && stats.samples >= this.policy.candidateMinSamples &&
       stats.successRate >= this.policy.candidateMinSuccess;
@@ -1566,7 +1568,8 @@ export class StickyHealthController {
     let failures: number = 0;
 
     for (let index = 0; index < this.policy.candidateVerifyProbes; index++) {
-      const url: string = (index % 2) === 0 ? this.policy.primaryUrl : this.policy.secondaryUrl;
+      const url: string = sameUrlOnly || (index % 2) === 0
+        ? this.policy.primaryUrl : this.policy.secondaryUrl;
       const value: number = await probeFn(nodeName, url, this.policy.verifyProbeBudgetMs);
       // Chain-only probe: never poison the shared front-host EWMA.
       this.recordProbeWithHostPolicy(nodeName, value, false);
@@ -3248,7 +3251,7 @@ export class StickyHealthController {
         return unproven;
       }
     } else {
-      const verify: CandidateVerifyResult = await this.verifyCandidate(candidate, probeFn);
+      const verify: CandidateVerifyResult = await this.verifyCandidate(candidate, probeFn, true);
       if (!verify.ok) {
         const lastProbe: number = verify.results.length > 0
           ? verify.results[verify.results.length - 1] : STICKY_PROBE_FAIL;

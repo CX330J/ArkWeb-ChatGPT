@@ -812,6 +812,9 @@ function cellular() {
 
     // 59s: still inside the accelerated gate → deferred, zero verification probes.
     fakeSec += 59;
+    // Refresh both routes so this assertion isolates cooldown from sample freshness.
+    ctrl.recordProbe('JP-Slow', 270);
+    ctrl.recordProbe('JP-Fast', 60);
     const early = await ctrl.evaluateProactiveOrPromote(probeFn, switchFn);
     assert.equal(early.action, 'proactive-deferred');
     assert.equal(early.switched, false);
@@ -820,6 +823,8 @@ function cellular() {
 
     // 61s: accelerated gate passed → multi-probe verification then seamless switch.
     fakeSec += 2;
+    ctrl.recordProbe('JP-Slow', 270);
+    ctrl.recordProbe('JP-Fast', 60);
     const late = await ctrl.evaluateProactiveOrPromote(probeFn, switchFn);
     assert.equal(late.action, 'proactive-switched');
     assert.equal(late.switched, true);

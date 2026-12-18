@@ -215,7 +215,8 @@ export class LatencyHealthController extends StickyHealthController {
     if (stats === null || !this.hasFreshStats(stats) ||
       (incumbent !== null && !this.hasFreshStats(incumbent)) ||
       stats.successRate < policy.proactiveMinSuccess ||
-      (incumbent !== null && incumbent.host !== 'unknown' && incumbent.host === stats.host)) { return false; }
+      incumbent === null || incumbent.host === 'unknown' || stats.host === 'unknown' ||
+      incumbent.host === stats.host) { return false; }
     if (!dramaticGain(baseline, row.delay) &&
       this.liveRouteCost(row.name, row.delay) > this.liveRouteCost(active, baseline)) { return false; }
     // A large gain is still multi-verified on both endpoints before switching.
@@ -291,7 +292,7 @@ export class LatencyHealthController extends StickyHealthController {
         const delay: number = await probe(leaf, url, Math.min(left, timeout));
         return current() && Date.now() < end ? delay : STICKY_PROBE_OFFLINE;
       };
-      const result: CandidateVerifyResult = await super.verifyCandidate(candidate, bounded);
+      const result: CandidateVerifyResult = await super.verifyCandidate(candidate, bounded, !this.emergency);
       if (!current()) { return STICKY_PROBE_OFFLINE; }
       if (checks !== undefined) { checks.set(candidate, result); }
       // Primary samples occupy even positions. Secondary samples prove reachability only.
@@ -314,8 +315,11 @@ export class LatencyHealthController extends StickyHealthController {
     }
   }
 
-  async verifyCandidate(name: string, probe: StickyProbeFn): Promise<CandidateVerifyResult> {
-    if (!this.emergency || this.shortlist.length === 0) { return super.verifyCandidate(name, probe); }
+  async verifyCandidate(name: string, probe: StickyProbeFn,
+    sameUrlOnly: boolean = false): Promise<CandidateVerifyResult> {
+    if (!this.emergency || this.shortlist.length === 0) {
+      return super.verifyCandidate(name, probe, sameUrlOnly);
+    }
     if (!this.compared) {
       this.compared = true;
       const slate: Array<string> = this.shortlist;
