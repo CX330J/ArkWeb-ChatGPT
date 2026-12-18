@@ -41,11 +41,13 @@ import { appLogger } from '../../core/logging/SafeLogger';
 import { classifyNodeRegion } from '../filter/RegionDict';
 import {
   ParsedSubscriptionData,
+  parseSubscriptionYamlAsync,
   SubscriptionLoader,
   SubscriptionParseResult
 } from './SubscriptionLoader';
 
 const TAG: string = 'Subscriptions';
+const POOL_OFFLOAD_NODES: number = 128;
 
 export const KEY_REGISTRY: string = 'chatgpt.subs.registry';
 export const KEY_ACTIVE_ID: string = 'chatgpt.subs.active_id';
@@ -783,6 +785,7 @@ export class Subscriptions {
   private encryptedUrls: Map<string, string> = new Map();
   /** id -> parsed data memory cache (populated by local reads and fetches). */
   private dataCache: Map<string, ParsedSubscriptionData> = new Map();
+  private fileWrites: Map<string, Promise<void>> = new Map();
   private registrationSequence: number = 0;
   private requestSequence: number = 0;
   private requestGenerations: Map<string, number> = new Map();
@@ -1027,11 +1030,7 @@ export class Subscriptions {
    * Returns null when no saved subscription has cached nodes.
    */
   async getPooledData(): Promise<ParsedSubscriptionData | null> {
-    const merged: ParsedSubscriptionData | null = await this.buildPooledData(false);
-    // Rebuild the chained-pool view from the caches just (re)loaded, so a
-    // refresh / activation can never leave getEnabledPooledData() stale.
-    await this.buildPooledData(true);
-    return merged;
+    return this.buildPooledData(false);
   }
 
   /**
@@ -1068,7 +1067,7 @@ export class Subscriptions {
     while (true) {
       const ordered: Array<SubscriptionRecord> = this.orderedRecords();
       const generation: number = this.poolGeneration;
-      const cacheKey: string = enabledOnly ? this.enabledPoolKey() : '';
+      const cacheKey: string = this.enabledPoolKey();
       if (enabledOnly && this.enabledPoolCacheValid && this.enabledPoolCacheKey === cacheKey) {
         this.enabledPoolHitCount++;
         const cached: ParsedSubscriptionData | null = this.enabledPoolCache;
@@ -1093,6 +1092,7 @@ export class Subscriptions {
       }
       const loaded: Array<ParsedSubscriptionData | null> = await Promise.all(loads);
       const inputs: Array<PooledSubscriptionInput> = [];
+      let nodeCount: number = 0;
       for (let i = 0; i < selected.length; i++) {
         const data: ParsedSubscriptionData | null = loaded[i];
         if (data !== null && data.proxies.length > 0) {
@@ -1101,19 +1101,23 @@ export class Subscriptions {
             data: data
           };
           inputs.push(input);
+          nodeCount += data.proxies.length;
         }
       }
       let merged: ParsedSubscriptionData | null = null;
       if (inputs.length > 0) {
-        merged = mergeSubscriptionPools(inputs);
+        merged = nodeCount < POOL_OFFLOAD_NODES ? mergeSubscriptionPools(inputs)
+          : await (await import('./ProxyParserTask')).mergeLargePool(inputs);
       }
       if (this.poolGeneration !== generation) {
         if (attempt >= 2) { return null; }
         attempt++;
         continue;
       }
-      if (enabledOnly) {
+      // Both views are identical when every provider participates.
+      if (enabledOnly || ordered.every(isSubscriptionEnabled)) {
         this.enabledPoolBuildCount++;
+        this.assignPoolView(true, merged !== null ? merged.proxies : [], merged !== null ? merged.groups : []);
         // Cache only when the generation did not move while the loads were in
         // flight; a concurrent mutation means this result may already be stale.
         if (this.enabledPoolKey() === cacheKey) {
@@ -1122,9 +1126,9 @@ export class Subscriptions {
           this.enabledPoolCacheValid = true;
         }
       }
-      this.assignPoolView(enabledOnly,
-        merged !== null ? merged.proxies : [],
-        merged !== null ? merged.groups : []);
+      if (!enabledOnly) {
+        this.assignPoolView(false, merged !== null ? merged.proxies : [], merged !== null ? merged.groups : []);
+      }
       return merged;
     }
   }
@@ -1443,20 +1447,9 @@ export class Subscriptions {
         }
       }
     }
-    const path: string = this.cachePath(id);
-    try {
-      if (fileIo.accessSync(path)) {
-        fileIo.unlinkSync(path);
-      }
-    } catch (err) {
-      this.logWarn('remove: cache unlink failed: ' + JSON.stringify(err));
-    }
-    // A stale atomic-write temp file must never outlive its subscription.
-    this.unlinkQuietly(path + '.tmp');
-    // The sibling parsed JSON cache (and its temp) must not linger either.
-    const parsedPath: string = this.parsedCachePath(id);
-    this.unlinkQuietly(parsedPath);
-    this.unlinkQuietly(parsedPath + '.tmp');
+    // Wait behind any in-flight rename for each path. A deleted provider must
+    // not reappear if a background serialization finishes after removal.
+    await Promise.all([this.removeCacheFile(this.cachePath(id)), this.removeCacheFile(this.parsedCachePath(id))]);
     await this.persist();
     // Rebuild the merged redundant pool without the removed provider.
     await this.getPooledData();
@@ -1682,30 +1675,18 @@ export class Subscriptions {
     if (mem !== undefined) {
       return mem;
     }
-    const path: string = this.cachePath(id);
-    // A stale `<id>.yaml.tmp` left by an interrupted atomic write is ignored:
-    // only the final path is a valid last-known-good cache.
+    const record: SubscriptionRecord | undefined = this.records.find((item: SubscriptionRecord) => item.id === id);
+    if (record === undefined) { return null; }
     try {
-      if (!fileIo.accessSync(path)) {
-        return null;
-      }
-      const content: string = fileIo.readTextSync(path);
-      if (content.length === 0) {
-        return null;
-      }
-      // Cold-start fast path: a fingerprint-validated JSON sibling rebuilds
-      // the exact parse result with native JSON.parse, skipping the full
-      // line-by-line YAML parse + per-node region regex classification.
-      const cached: ParsedSubscriptionData | null = this.readParsedCache(id, content);
-      if (cached !== null) {
-        this.dataCache.set(id, cached);
-        return cached;
-      }
-      const data: ParsedSubscriptionData = SubscriptionLoader.parseYaml(content);
+      const content: string = await fileIo.readText(this.cachePath(id));
+      if (content.length === 0) { return null; }
+      const cached: ParsedSubscriptionData | null = await this.readParsedCache(id, content);
+      const data: ParsedSubscriptionData = cached ?? await parseSubscriptionYamlAsync(content);
+      if (this.records.indexOf(record) < 0) { return null; }
+      const fresh: ParsedSubscriptionData | undefined = this.dataCache.get(id);
+      if (fresh !== undefined) { return fresh; }
       this.dataCache.set(id, data);
-      // Cache MISS: warm the sibling for the next cold start. Best-effort —
-      // a read must never fail because the cache could not be written.
-      this.writeParsedCache(id, content, data);
+      if (cached === null) { this.writeParsedCache(id, content, data); }
       return data;
     } catch (err) {
       this.logWarn('loadCached failed: ' + JSON.stringify(err));
@@ -1723,115 +1704,101 @@ export class Subscriptions {
   }
 
   /** Read + validate the parsed JSON sibling; null on ANY problem (a miss). */
-  private readParsedCache(id: string, rawYaml: string): ParsedSubscriptionData | null {
-    const path: string = this.parsedCachePath(id);
+  private async readParsedCache(id: string, rawYaml: string): Promise<ParsedSubscriptionData | null> {
     try {
-      // Read directly: a missing sibling throws and is handled as a cache
-      // miss below, avoiding an extra accessSync stat on the cold-start path.
-      const cachedJson: string = fileIo.readTextSync(path);
-      return tryDeserializeParsedSubscriptionCache(cachedJson, rawYaml);
+      const json: string = await fileIo.readText(this.parsedCachePath(id));
+      return await (await import('./ProxyParserTask')).deserializeCache(json, rawYaml);
     } catch (err) {
-      // An unreadable/corrupt cache is a miss, never a load failure.
       return null;
     }
   }
 
-  /**
-   * Best-effort ATOMIC write of the parsed JSON sibling (`.tmp` -> rename).
-   *
-   * Never throws and never fails the caller: the raw YAML stays the
-   * last-known-good source. On any failure both the temp file and the stale
-   * JSON are dropped so a half-written cache can never be read back.
-   */
-  private writeParsedCache(id: string, rawYaml: string, data: ParsedSubscriptionData): void {
-    const dir: string = this.filesDir + '/' + SUB_DIR;
-    const path: string = this.parsedCachePath(id);
-    const tmpPath: string = path + '.tmp';
+  // Serialize just one destination. Different subscriptions and the raw and
+  // derived files remain independent, including while the parser is busy.
+  private async queueFile(path: string, action: () => Promise<void>): Promise<void> {
+    const previous: Promise<void> = this.fileWrites.get(path) ?? Promise.resolve();
+    const result: Promise<void> = previous.then(action);
+    const tail: Promise<void> = result.catch(() => {});
+    this.fileWrites.set(path, tail);
     try {
-      if (!fileIo.accessSync(dir)) {
-        fileIo.mkdirSync(dir, true);
-      }
-      const json: string = serializeParsedSubscriptionCache(rawYaml, data);
-      const f = fileIo.openSync(tmpPath,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
-      try {
-        fileIo.writeSync(f.fd, json);
-      } finally {
-        fileIo.closeSync(f);
-      }
-      // POSIX rename: replaces the destination atomically in one step.
-      fileIo.renameSync(tmpPath, path);
-    } catch (err) {
-      // Intentionally silent: a missing cache only costs one extra YAML parse.
-      this.unlinkQuietly(tmpPath);
-      this.unlinkQuietly(path);
+      await result;
+    } finally {
+      if (this.fileWrites.get(path) === tail) { this.fileWrites.delete(path); }
     }
   }
 
-  /**
-   * ATOMIC disk persistence: write `<id>.yaml.tmp`, close the descriptor,
-   * then rename it over `<id>.yaml`. A process kill or write failure leaves
-   * the previous last-known-good YAML 100% intact; on any failure the temp
-   * file is unlinked best-effort so it can never be mistaken for a cache.
-   *
-   * `data` is the parse result for `yaml` (both call sites always have it):
-   * after the YAML rename commits, the sibling `<id>.parsed.json` cache is
-   * refreshed (or dropped when no data is supplied) so a restarted process
-   * reads the JSON instead of re-parsing. Cache I/O is always best-effort.
-   *
-   * Returns true only when the rename committed; false means the PREVIOUS
-   * cache (if any) is still authoritative and the caller must not record the
-   * fetch as complete.
-   */
-  private async writeRawYaml(id: string, yaml: string,
-    data?: ParsedSubscriptionData): Promise<boolean> {
-    if (yaml.length === 0) {
-      return false;
-    }
+  private async removeCacheFile(path: string): Promise<void> {
+    await this.queueFile(path, async () => {
+      await this.unlinkQuietly(path);
+      await this.unlinkQuietly(path + '.tmp');
+    });
+  }
+
+  private async replaceFile(path: string, text: string, id: string, generation: number | undefined): Promise<void> {
     const dir: string = this.filesDir + '/' + SUB_DIR;
-    const path: string = this.cachePath(id);
-    const tmpPath: string = path + '.tmp';
-    try {
-      if (!fileIo.accessSync(dir)) {
-        fileIo.mkdirSync(dir, true);
+    if (!await fileIo.access(dir)) {
+      try { await fileIo.mkdir(dir, true); } catch (err) {
+        if (!await fileIo.access(dir)) { throw new Error('Subscription directory unavailable'); }
       }
-      const f = fileIo.openSync(tmpPath,
+    }
+    const temp: string = path + '.tmp';
+    try {
+      const f: fileIo.File = await fileIo.open(temp,
         fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
       try {
-        fileIo.writeSync(f.fd, yaml);
+        await fileIo.write(f.fd, text);
+        await fileIo.fsync(f.fd);
       } finally {
-        fileIo.closeSync(f);
+        await fileIo.close(f);
       }
-      // POSIX rename: replaces the destination atomically in one step.
-      fileIo.renameSync(tmpPath, path);
-      // The authoritative on-disk node source changed: any merged view is
-      // stale from this instant.
+      if (await fileIo.readText(temp) !== text) { throw new Error('Incomplete cache write'); }
+      if (this.requestGenerations.get(id) !== generation) { throw new Error('Stale cache write'); }
+      await fileIo.rename(temp, path);
+    } catch (err) {
+      await this.unlinkQuietly(temp);
+      throw new Error('Could not replace subscription cache');
+    }
+  }
+
+  private async writeParsedCache(id: string, rawYaml: string, data: ParsedSubscriptionData): Promise<void> {
+    const path: string = this.parsedCachePath(id);
+    const generation: number | undefined = this.requestGenerations.get(id);
+    try {
+      await this.queueFile(path, async () => {
+        const json: string = await (await import('./ProxyParserTask')).serializeCache(rawYaml, data);
+        await this.replaceFile(path, json, id, generation);
+      });
+    } catch (err) {
+      // A previous sibling with a different fingerprint is always a miss.
+    }
+  }
+
+  private async writeRawYaml(id: string, yaml: string,
+    data?: ParsedSubscriptionData): Promise<boolean> {
+    if (yaml.length === 0) { return false; }
+    const path: string = this.cachePath(id);
+    const generation: number | undefined = this.requestGenerations.get(id);
+    try {
+      await this.queueFile(path, () => this.replaceFile(path, yaml, id, generation));
+      if (this.requestGenerations.get(id) !== generation) { return false; }
       this.invalidatePoolCache();
       if (data !== undefined) {
         this.writeParsedCache(id, yaml, data);
       } else {
-        // A rewritten YAML with no parsed payload to pair with: drop the
-        // stale sibling so a restarted process can never trust it.
-        const parsedPath: string = this.parsedCachePath(id);
-        this.unlinkQuietly(parsedPath);
-        this.unlinkQuietly(parsedPath + '.tmp');
+        await this.removeCacheFile(this.parsedCachePath(id));
       }
       return true;
     } catch (err) {
-      this.logWarn('writeRawYaml failed: ' + JSON.stringify(err));
-      this.unlinkQuietly(tmpPath);
+      this.logWarn('writeRawYaml failed');
       return false;
     }
   }
 
-  /** Best-effort unlink; a leftover temp file is harmless (never read). */
-  private unlinkQuietly(path: string): void {
+  private async unlinkQuietly(path: string): Promise<void> {
     try {
-      if (fileIo.accessSync(path)) {
-        fileIo.unlinkSync(path);
-      }
+      if (await fileIo.access(path)) { await fileIo.unlink(path); }
     } catch (err) {
-      // Intentionally ignored: cleanup must never mask the original error.
+      // Missing files and temp cleanup must not mask a previous error.
     }
   }
 

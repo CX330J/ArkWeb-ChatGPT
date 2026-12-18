@@ -43,7 +43,12 @@ const io = {
   async unlink(p) { disk.delete(p); }
 };
 const original = Module._load;
+const ark = { util: { TextEncoder, TextDecoder } };
 Module._load = function(id, parent, main) {
+  if (id === '@kit.ArkTS') return ark;
+  if (id === '@kit.NetworkKit') return { http: {} };
+  if (id === '@kit.PerformanceAnalysisKit') return { hilog: log };
+  if (id === 'libmihomo.so') return { default: {} };
   if (id === '@kit.CoreFileKit') return { fileIo: io };
   if (id === '@kit.ArkWeb') return { webview: {} };
   return original.call(this, id, parent, main);
@@ -114,9 +119,79 @@ async function checkDiagnostics() {
   console.log('PASS diagnostics hydration, debounce and clear during read');
 }
 
+async function checkSubscriptions() {
+  const dir = 'proxy/subscription/';
+  const { Subscriptions, mergeSubscriptionPools, serializeParsedSubscriptionCache } = load(dir + 'Subscriptions');
+  const { parseSubscriptionYamlAsync, SubscriptionLoader } = load(dir + 'SubscriptionLoader');
+  const workers = load(dir + 'ProxyParserTask');
+  const code = source('ets/' + dir + 'ProxyParserTask.ets');
+  for (const name of ['parseYamlConcurrent', 'mergePoolsConcurrent', 'deserializeParsedCacheConcurrent']) {
+    assert.match(code, new RegExp('@Concurrent\\s+export function ' + name + '\\('));
+  }
+  assert.doesNotMatch(code, /\b(this|AppStorage|ProxyManager|fileIo)\b/);
+  const yaml = 'proxies:\n  - name: JP01\n    type: ss\n    server: fixture.test\n    port: 443\n' +
+    'proxy-groups:\n  - name: Local\n    type: select\n    proxies: [JP01]\nrules:\n  - MATCH,Local\n';
+  const big = yaml + '#' + 'x'.repeat(48 * 1024);
+  const parsed = SubscriptionLoader.parseYaml(yaml);
+  assert.equal(parsed.proxies.length, 1);
+  assert.deepEqual(await parseSubscriptionYamlAsync(big), parsed);
+  const json = serializeParsedSubscriptionCache(big, parsed);
+  assert.deepEqual(await workers.deserializeCache(json, big), parsed);
+  assert.equal(await workers.deserializeCache(json, yaml), null);
+  const inputs = Array.from({ length: 128 }, () => ({ subscriptionName: 'same', data: parsed }));
+  assert.deepEqual(await workers.mergeLargePool(inputs), mergeSubscriptionPools(inputs));
+  const tasks = [];
+  let unblock;
+  const gate = new Promise(resolve => { unblock = resolve; });
+  ark.taskpool = {
+    Priority: { HIGH: 1 },
+    GenericsTask: class { constructor(fn, ...args) { this.fn = fn; this.args = structuredClone(args); } },
+    async execute({ fn, args }, priority) {
+      assert.equal(priority, 1);
+      tasks.push(fn.name);
+      if (fn.name === 'serializeParsedCacheConcurrent') await gate;
+      return structuredClone(fn(...args));
+    }
+  };
+  await parseSubscriptionYamlAsync(yaml);
+  assert.deepEqual(tasks, []);
+  const subs = new Subscriptions(null, '/sandbox', log);
+  subs.records = ['first', 'second'].map(id => ({ id, name: id, enabled: true }));
+  const many = 'proxies:\n' + Array.from({ length: 128 }, (_, i) =>
+    `  - name: JP${i}\n    type: ss\n    server: fixture.test\n    port: 443\n`).join('') + '#' + 'y'.repeat(49152);
+  disk.set(subs.cachePath('first'), big);
+  disk.set(subs.parsedCachePath('first'), json);
+  disk.set(subs.cachePath('second'), many);
+  let active = 0, peak = 0;
+  const read = io.readText;
+  io.readText = async p => {
+    peak = Math.max(peak, ++active);
+    try { return await read(p); } finally { active--; }
+  };
+  const pool = await subs.getPooledData();
+  assert.ok(peak >= 2);
+  assert.equal(pool.proxies.length, 129);
+  assert.equal(new Set(pool.proxies.map(n => n.name)).size, 129);
+  assert.equal(await subs.getEnabledPooledData(), pool);
+  assert.deepEqual(tasks.sort(), ['deserializeParsedCacheConcurrent', 'mergePoolsConcurrent',
+    'parseYamlConcurrent', 'serializeParsedCacheConcurrent']);
+  assert.ok(!disk.has(subs.parsedCachePath('second')));
+  const removal = subs.remove('second');
+  unblock();
+  await removal;
+  assert.ok(!disk.has(subs.parsedCachePath('second')) && !disk.has(subs.cachePath('second')));
+  assert.equal(subs.fileWrites.size, 0);
+  io.readText = read;
+  console.log('PASS parallel reads, TaskPool dispatch, Node fallback, cache validation and delete during write');
+}
+
 async function main() {
   checkNative();
   await checkProfiles();
   await checkDiagnostics();
+  await checkSubscriptions();
 }
-main().catch(err => { console.error(err); process.exitCode = 1; }).finally(() => { Module._load = original; });
+let finished = false;
+process.on('beforeExit', () => { if (!finished && !process.exitCode) throw Error('Unsettled Wave 4 checks'); });
+main().then(() => { finished = true; }).catch(err => { console.error(err); process.exitCode = 1; })
+  .finally(() => { Module._load = original; });

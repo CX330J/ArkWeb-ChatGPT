@@ -23,6 +23,12 @@ Object.assign(kit['@kit.CoreFileKit'].fileIo, {
   renameSync(from, to) { disk.set(to, disk.get(from)); disk.delete(from); },
   unlinkSync: key => disk.delete(key)
 });
+const asyncIo = kit['@kit.CoreFileKit'].fileIo;
+for (const op of ['access', 'mkdir', 'close', 'open', 'readText', 'write', 'rename', 'unlink']) {
+  asyncIo[op] = async (...args) => asyncIo[op + 'Sync'](...args);
+}
+asyncIo.fsync = async () => {};
+
 
 const cases = [];
 const test = (name, run) => cases.push({ name, run });
@@ -156,6 +162,8 @@ test('a merge invalidated on all three attempts never publishes an obsolete prov
   let attempts = 0;
   subs.loadCached = async () => { attempts++; subs.invalidatePoolCache(); return parsed('deleted'); };
   assert.equal(await subs.getPooledData(), null);
+  assert.equal(attempts, 3, 'the complete view must not trigger a second merge');
+  assert.equal(await subs.getEnabledPooledData(), null);
   assert.equal(attempts, 6, 'three bounded attempts for each of the complete and enabled pools');
   assert.deepEqual(subs.getLoadedNodes(), []);
   assert.deepEqual(subs.getEnabledLoadedNodes(), []);

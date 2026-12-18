@@ -61,6 +61,16 @@ export const MAX_COMBINED_PROVIDER_BYTES: number = MAX_SUBSCRIPTION_BODY_BYTES *
 /** Hard caps on parsed YAML list work. */
 export const MAX_PARSED_PROXY_NODES: number = 5000;
 export const MAX_PARSED_PROXY_GROUPS: number = 1000;
+const YAML_OFFLOAD_THRESHOLD: number = 48 * 1024;
+
+export function parseSubscriptionYaml(yaml: string): ParsedSubscriptionData {
+  return SubscriptionLoader.parseYaml(yaml);
+}
+
+export async function parseSubscriptionYamlAsync(yaml: string): Promise<ParsedSubscriptionData> {
+  if (yaml.length < YAML_OFFLOAD_THRESHOLD) { return parseSubscriptionYaml(yaml); }
+  return (await import('./ProxyParserTask')).parseLargeYaml(yaml);
+}
 
 function utf8ByteLength(value: string): number {
   if (value.length > MAX_SUBSCRIPTION_BODY_BYTES) {
@@ -1797,7 +1807,8 @@ export class SubscriptionLoader {
     input.providers = [];
     input.body = '';
     if (yamlText.length === 0) {
-      const fallback: SubscriptionParseResult = parseSubscriptionTextFallback(body);
+      const fallback: SubscriptionParseResult = body.length < YAML_OFFLOAD_THRESHOLD
+        ? parseSubscriptionTextFallback(body) : await (await import('./ProxyParserTask')).parseLargeFallback(body);
       if (fallback.ok) {
         return fallback;
       }
@@ -1812,7 +1823,7 @@ export class SubscriptionLoader {
       return failed;
     }
     body = '';
-    const parsed: ParsedSubscriptionData = SubscriptionLoader.parseYaml(yamlText);
+    const parsed: ParsedSubscriptionData = await parseSubscriptionYamlAsync(yamlText);
     if (parsed.proxies.length === 0) {
       failed.error = 'no nodes parsed from subscription';
       return failed;
