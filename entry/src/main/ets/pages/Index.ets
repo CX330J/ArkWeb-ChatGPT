@@ -947,7 +947,10 @@ struct WebComponent {
   /** 记录一个启动时间线阶段（纯数字，不包含 URL/账号）。 */
   private markStartupPhase(phase: StartupPhase): void {
     try {
-      this.coordinator.getStartupTimeline().mark(phase, Date.now());
+      const timeline = this.coordinator.getStartupTimeline();
+      if (!timeline.hasPhase(phase)) {
+        timeline.mark(phase, Date.now());
+      }
     } catch (err) {
       // 非 UI 测试环境没有 timeline；忽略即可。
     }
@@ -2628,8 +2631,8 @@ struct WebComponent {
         return;
       }
       this.lastPullRefreshAt = now;
-      this.controller.refresh();
       this.perfMark('pullRefresh');
+      this.controller.refresh();
     } catch (err) {
       console.error('下拉刷新失败:', JSON.stringify(err));
     }
@@ -3052,6 +3055,8 @@ struct WebComponent {
             // 移到外层容器后，菜单开合只重建 popup 挂载点，Web 子树保持不动。
             .onControllerAttached(() => {
               this.perfMark('controllerAttached');
+              this.markStartupPhase(StartupPhase.WEB_MOUNT);
+              this.markStartupPhase(StartupPhase.ATTACH);
               this.webAttached = true;
               // 第三方 Cookie 放开（auth.openai.com 登录态依赖）——必须在 loadUrl 之前
               try {
@@ -3187,6 +3192,8 @@ struct WebComponent {
               if (!this.firstPaintSeen) {
                 this.firstPaintSeen = true;
               }
+              this.markStartupPhase(StartupPhase.OVERLAY_RETIRED);
+              this.markStartupPhase(StartupPhase.INTERACTIVE);
               this.schedulePostPaintPrewarm();
               // FCP 兜底装配下载委托：它一定早于任何用户交互，也覆盖了"主框架 onPageEnd 未触发"
               // （例如页面一直有资源在加载）这一边界。与 onPageEnd 那条路径互为补充，
@@ -3453,6 +3460,7 @@ struct WebComponent {
                 return;
               }
               try {
+                this.perfMark('renderExited', 'reason=' + event.renderExitReason.toString());
                 this.showRenderRecoveryCover();
                 if (this.filePickerActiveCount > 0) {
                   // A picker may transiently tear down the render surface;

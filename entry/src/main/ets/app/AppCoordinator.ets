@@ -440,6 +440,8 @@ export interface AppUiSnapshot {
   autoSwitchCooldownSec: number;
   autoSwitchEnabled: boolean;
   autoSwitchGainMs: number;
+  refreshAfterSwitch: boolean;
+  autoSelectOnStart: boolean;
   autoScheduleSaving: boolean;
   chainSaving: boolean;
   filterSaving: boolean;
@@ -700,6 +702,8 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     autoSwitchGainMs: DEFAULT_AUTO_GAIN_MS,
     autoScheduleSaving: false,
     autoSwitchEnabled: true,
+    refreshAfterSwitch: true,
+    autoSelectOnStart: true,
     chainSaving: false,
     filterSaving: false,
     chainError: '',
@@ -1266,6 +1270,8 @@ export class AppCoordinator {
   private autoSwitchGainMs: number = DEFAULT_AUTO_GAIN_MS;
   private autoScheduleSaving: boolean = false;
   private autoSwitchEnabled: boolean = true;
+  private refreshAfterSwitch: boolean = true;
+  private autoSelectOnStart: boolean = true;
   private hasPendingScreeningResult: boolean = false;
   private chainSaving: boolean = false;
   private filterSaving: boolean = false;
@@ -1558,6 +1564,8 @@ export class AppCoordinator {
       }
 
       this.settings = settings;
+      this.refreshAfterSwitch = settings.getCached().refreshAfterSwitch;
+      this.autoSelectOnStart = settings.getCached().autoSelectOnStart;
       this.chainConfig = settings.getCached().chainAdvanced;
       this.filterConfig = this.loadFilterConfig();
       this.filterDraft = this.cloneFilterConfig(this.filterConfig);
@@ -1570,7 +1578,6 @@ export class AppCoordinator {
       // starts with the restored profile (never the placeholder).
       this.rebuildDocumentStartScripts();
       this.remountWebHost();
-      this.startupTimeline.mark(StartupPhase.WEB_MOUNT, Date.now());
 
       if (!this.proxySubscribed) {
         this.proxyUnsubscribe = this.proxyManager.subscribe((snap: ProxySnapshot): void => {
@@ -6025,6 +6032,28 @@ export class AppCoordinator {
     }
   }
 
+  async saveRefreshAfterSwitch(value: boolean): Promise<void> {
+    if (this.disposed || this.settings === null || value === this.refreshAfterSwitch) { return; }
+    try {
+      await this.settings.saveRefreshAfterSwitch(value);
+      this.refreshAfterSwitch = value;
+      this.publish();
+    } catch (err) {
+      if (!this.disposed) { this.toast('切换后刷新设置未保存，请重试'); }
+    }
+  }
+
+  async saveAutoSelectOnStart(value: boolean): Promise<void> {
+    if (this.disposed || this.settings === null || value === this.autoSelectOnStart) { return; }
+    try {
+      await this.settings.saveAutoSelectOnStart(value);
+      this.autoSelectOnStart = value;
+      this.publish();
+    } catch (err) {
+      if (!this.disposed) { this.toast('启动时自动选优设置未保存，请重试'); }
+    }
+  }
+
   // --------------------------------------------------------------------------
   // web host integration
   // --------------------------------------------------------------------------
@@ -7141,6 +7170,8 @@ export class AppCoordinator {
       autoSwitchCooldownSec: this.autoSwitchCooldownSec,
       autoSwitchEnabled: this.autoSwitchEnabled,
       autoSwitchGainMs: this.autoSwitchGainMs,
+      refreshAfterSwitch: this.refreshAfterSwitch,
+      autoSelectOnStart: this.autoSelectOnStart,
       autoScheduleSaving: this.autoScheduleSaving,
       chainSaving: this.chainSaving,
       filterSaving: this.filterSaving,

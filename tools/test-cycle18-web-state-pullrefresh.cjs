@@ -45,6 +45,7 @@ function createPullHarness(initialScrollTop, interactive = false) {
   const attributes = {};
   let nextFrame = 0;
   let refreshes = 0;
+  let nowMs = 1000;
   let appendedBar = null;
   const arc = { setAttribute: (name, value) => { attributes[name] = value; } };
   const bar = {
@@ -84,7 +85,7 @@ function createPullHarness(initialScrollTop, interactive = false) {
     window,
     document,
     Math,
-    Date,
+    Date: { now: () => nowMs },
     setTimeout,
     clearTimeout,
     getComputedStyle: () => {
@@ -99,7 +100,8 @@ function createPullHarness(initialScrollTop, interactive = false) {
     frames.clear();
     for (const callback of pending) callback();
   };
-  const touch = (eventName, y, x = 20, flush = true) => {
+  const touch = (eventName, y, x = 20, flush = true, advanceMs = 100) => {
+    nowMs += advanceMs;
     const callback = handlers.get(eventName);
     assert.equal(typeof callback, 'function', 'missing listener: ' + eventName);
     callback({ target, touches: [{ clientX: x, clientY: y }] });
@@ -134,6 +136,24 @@ test('only the script revision links coordinator changes to the Web modifier', (
   assert.match(coordinatorSource, /documentStartScripts: this\.documentStartScripts,/);
   assert.match(method('rebuildDocumentStartScripts', coordinatorSource),
     /push\(fingerprintScript\)[\s\S]*push\(restoreScript\)[\s\S]*push\(defaults\[i\]\)[\s\S]*this\.documentStartScripts = scripts/);
+});
+
+test('pull-to-refresh rejects fast downward flings even when held, while slow long pulls pass', () => {
+  const fast = createPullHarness(0);
+  fast.touch('touchstart', 100);
+  fast.touch('touchmove', 300);
+  fast.touch('touchmove', 300, 20, true, 500);
+  fast.touch('touchend');
+  assert.equal(fast.refreshes, 0, 'a fast fling stays rejected after a long hold');
+
+  const slow = createPullHarness(0);
+  slow.touch('touchstart', 100);
+  slow.touch('touchmove', 150);
+  slow.touch('touchmove', 200);
+  slow.touch('touchmove', 250);
+  slow.touch('touchmove', 300);
+  slow.touch('touchend');
+  assert.equal(slow.refreshes, 1, 'a deliberate slow pull held beyond the intent window refreshes');
 });
 
 function webProbe() {
