@@ -12,8 +12,8 @@
  *     滚动锁库（菜单/弹窗打开时锁背景滚动）依赖它们的 preventDefault；
  *     强行 passive 会让“菜单打开时背景仍能滚动”这类行为改变，收益却无法证明。
  *
- *   · SCROLL_PERF_JS —— documentEnd：滚动期间暂停重型动画与毛玻璃过渡，
- *     并补上元素级 scroll 监听的 passive 降级。
+ *   · SCROLL_PERF_JS —— documentEnd：补上元素级 scroll 被动监听，
+ *     并暂停屏幕外的装饰性媒体，保留消息与用户播放。
  *
  *   · MEASURED_RENDER_JS —— documentEnd：用 content-visibility 跳过屏幕外内容，
  *     同时把 MutationObserver 的扫描工作挪到滚动结束之后（或按 <4ms/帧 分摊），
@@ -71,7 +71,7 @@ export const PASSIVE_ROOT_LISTENERS_JS: string = '(function(){try{'
  * 侧栏与浮层不参与测量，避免影响外部 SVG 图标和菜单动画。
  *
  * 通用大页面（文章、文档、信息流、表格、代码块）：
- *   仅当文档足够大（高度或节点数超阈值）时才把 article / main>section /
+ *   仅当文档足够大（回合数或节点数超阈值）时才把 article / main>section /
  *   [role=article] / pre / table 也纳入观察。短页面不做任何额外扫描，
  *   避免为了一点收益给每个页面都加一层 MutationObserver/ResizeObserver 负担。
  *
@@ -162,10 +162,10 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(i===0&&latest.length===3)return;latest.splice(i,0,el);'
   + 'if(latest.length>3)latest.shift();syncLatest();}'
   // 常量集中声明：4ms 是每帧给 DOM 扫描的预算；通用模式的两个触发阈值
-  // （高度 10000px 约 12 屏手机 / 节点数 6000）与小块过滤阈值（160px）。
+  // （节点数 6000）与小块过滤阈值（160px）。
   // GENERAL_MIN_TURNS 是轻量结构提示（main 子节点数 / article 回合数），
   // GENERAL_FULL_INTERVAL 是轻量提示未命中时整文档节点计数的最小间隔。
-  + 'var BUDGET=4,GENERAL_MIN_HEIGHT=10000,GENERAL_MIN_NODES=6000,GENERAL_MIN_BLOCK=160,'
+  + 'var BUDGET=4,GENERAL_MIN_NODES=6000,GENERAL_MIN_BLOCK=160,'
   + 'GENERAL_MIN_TURNS=24,GENERAL_FULL_INTERVAL=20000;'
   + 'var queue=[],removed=[],resizePending=[],scheduled=0,fullScan=0,budgetStart=0;'
   + 'var general=false,lastGeneralCheck=-1,lastFullCount=-1;'
@@ -255,7 +255,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 大页面判定：
   //   · 先做轻量结构探测（main 子节点数 / article 回合数），长会话通常直接
   //     命中，根本不触碰 getElementsByTagName("*")；
-  //   · 高度只在 documentEnd 首次检查时读，避免在滚动/流式输出期间强制布局；
+  //   · 不读取文档高度，避免首次注入时为探测大小强制布局；
   //   · 轻量探测未命中时，整文档节点计数也至少间隔 GENERAL_FULL_INTERVAL，
   //     且调用方（maybeEnableGeneral）保证不在触摸/滚动/输入期间执行。
   //   · general 一旦开启就短路，不再做任何探测。
@@ -263,7 +263,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(main.children&&main.children.length>=GENERAL_MIN_TURNS)return true;'
   + 'var arts=main.getElementsByTagName("article");'
   + 'return !!(arts&&arts.length>=GENERAL_MIN_TURNS);}catch(e){return false;}}'
-  + 'function isLarge(checkHeight){try{'
+  + 'function isLarge(){try{'
   + 'if(general)return true;'
   + 'if(cheapLarge())return true;'
 
@@ -282,7 +282,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'function enableGeneral(){if(general)return;general=true;'
   + 'selector=msgSel+","+genSel;'
   + 'scanRoots();if(queue.length)schedule();}'
-  + 'function maybeEnableGeneral(checkHeight){if(general)return;'
+  + 'function maybeEnableGeneral(){if(general)return;'
   // 触摸/滚动/输入/组合输入期间直接返回（不推进 lastGeneralCheck，
   // 下次空闲时的 flush 或 boot 再检查）。
   + 'var t=now();'
@@ -290,7 +290,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // -1 是"还没检查过"的哨兵：performance.now() 在快页面上可能小于 2000，
   // 用 0 当哨兵会把首次检查也节流掉，导致通用大页面模式永远不启用。
   + 'if(lastGeneralCheck>=0&&t-lastGeneralCheck<2000)return;lastGeneralCheck=t;'
-  + 'if(isLarge(checkHeight))enableGeneral();}'
+  + 'if(isLarge())enableGeneral();}'
   // 【滚动期暂停已移除】旧实现依赖 SCROLL_PERF_JS 在 <html> 上切换
   // data-ohos-scrolling 来推迟 flush。该属性切换本身会让 Blink 重算整棵
   // 文档（6 万节点实测 3.8~4.9s），已从 SCROLL_PERF_JS 删除，这里不再检查
@@ -321,7 +321,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'for(var i=0;i<batch.length;i++){try{scan(batch[i]);}catch(e){}'
   + 'if(queue.length||now()-budgetStart>=BUDGET){'
   + 'if(i+1<batch.length){queue=batch.slice(i+1).concat(queue);}if(queue.length)schedule();return;}}}'
-  + 'maybeEnableGeneral(false);budgetStart=0;}'
+  + 'maybeEnableGeneral();budgetStart=0;}'
   + 'function schedule(){if(scheduled)return;scheduled=1;'
   + 'if(window.requestAnimationFrame){window.requestAnimationFrame(flush);}else{setTimeout(flush,16);}}'
   // 只观察 childList：属性变化（滚动中高频发生）不需要惊动这里。
@@ -374,14 +374,14 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(queue.length>1500){queue.length=0;fullScan=1;}'
   + 'schedule();});'
   + 'mutations.observe(d.documentElement,{childList:true,subtree:true});'
-  + 'budgetStart=now();maybeEnableGeneral(true);if(!general)scanRoots();'
+  + 'budgetStart=now();maybeEnableGeneral();if(!general)scanRoots();'
   + 'budgetStart=0;if(queue.length)schedule();'
   + '})();';
 
 /** Pause only offscreen decorative media; conversation and user playback stay untouched. */
 export const OFFSCREEN_MEDIA_JS: string = "(function(){"
   + "if(window.__ohosMediaPause||!window.IntersectionObserver||!window.MutationObserver)return;"
-  + "window.__ohosMediaPause=1;var d=document,active=true,frame=0,queue=[],items=[],touched=new WeakSet();"
+  + "window.__ohosMediaPause=1;var d=document,active=true,frame=0,queue=[],items=[],touched=new WeakSet();var MAX_MEDIA=96,MAX_ROOTS=64,SCAN_STEPS=128,SCAN_MS=4;"
   + "var SEL=\"video,[data-ohos-decorative],img[aria-hidden=true],svg[aria-hidden=true]\";"
   + "var KEEP=\"article,[data-message-id],[data-turn-id],[data-testid^=conversation-turn-],[data-chatgpt-search-unit-key],[data-ohos-live-turn],form,[contenteditable],[data-testid*=composer],[role=dialog]\";"
   + "function safe(el){if(!el.isConnected||touched.has(el)||el.closest(KEEP))return false;"
@@ -399,7 +399,7 @@ export const OFFSCREEN_MEDIA_JS: string = "(function(){"
   + "var io=new IntersectionObserver(function(entries){if(!active)return;"
   + "for(var i=0;i<entries.length;i++){var e=entries[i];"
   + "for(var j=0;j<items.length;j++)if(items[j].el===e.target){items[j].visible=e.isIntersecting;update(items[j]);break;}}});"
-  + "function enroll(el){if(items.length>=96||!el.matches(SEL)||!safe(el))return;"
+  + "function enroll(el){if(items.length>=MAX_MEDIA||!el.matches(SEL)||!safe(el))return;"
   + "for(var i=0;i<items.length;i++)if(items[i].el===el)return;"
   + "items.push({el:el,visible:true,paused:false,animations:[]});io.observe(el);}"
   + "function clock(){return window.performance?window.performance.now():Date.now();}"
@@ -407,10 +407,10 @@ export const OFFSCREEN_MEDIA_JS: string = "(function(){"
   + "for(var i=items.length-1;i>=0;i--){if(!safe(items[i].el)){io.unobserve(items[i].el);restore(items[i]);items.splice(i,1);}}"
   + "while(queue.length){var cursor=queue[0],el;"
   + "if(!cursor.root.isConnected){queue.shift();continue;}"
-  + "while((el=cursor.nextNode())){enroll(el);steps++;if(steps>=128||clock()-start>=4){schedule();return;}}queue.shift();}}"
+  + "while((el=cursor.nextNode())){enroll(el);steps++;if(steps>=SCAN_STEPS||clock()-start>=SCAN_MS){schedule();return;}}queue.shift();}}"
   + "function schedule(){if(active&&!frame)frame=window.requestAnimationFrame(flush);}"
   + "function enqueue(root){if(!root||root.nodeType!==1||root.closest(KEEP))return;"
-  + "if(queue.length>=64)return;"
+  + "if(queue.length>=MAX_ROOTS)return;"
   + "var walker=d.createTreeWalker(root,1,{acceptNode:function(el){return el.matches(KEEP)?2:1;}});"
   + "enroll(root);queue.push(walker);schedule();}"
   + "var mo=new MutationObserver(function(records){if(!active)return;"
@@ -436,7 +436,7 @@ export const OFFSCREEN_MEDIA_JS: string = "(function(){"
 /**
  * 滚动期间的额外减负。
  *
- * 只保留一件事：把 scroll 监听降级为 passive。
+ * 把 scroll 监听降级为 passive，并追加有界的屏幕外装饰媒体管理。
  *   根节点上的 scroll 已由 documentStart 的 PASSIVE_ROOT_LISTENERS_JS 处理；
  *   这里补它覆盖不到的元素级注册。scroll 事件本身不可取消（规范里它就是
  *   non-cancelable），所以加 passive 对网页逻辑零影响 —— 这是唯一的"白拿"优化。
