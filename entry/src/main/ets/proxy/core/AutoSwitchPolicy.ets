@@ -1,4 +1,8 @@
-import { DEFAULT_AUTO_GAIN_MS, clampAutoGainMs } from './ProxySettings';
+export const DEFAULT_AUTO_GAIN_MS: number = 30;
+
+export function clampAutoGainMs(value: number): number {
+  return Number.isFinite(value) ? Math.max(5, Math.min(500, Math.round(value))) : DEFAULT_AUTO_GAIN_MS;
+}
 
 export interface AutoSwitchGainEvaluation {
   activeMedianMs: number;

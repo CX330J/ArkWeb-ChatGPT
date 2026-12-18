@@ -3,7 +3,15 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const Module = require('node:module');
 const ts = require(process.argv[2] || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+const originalLoad = Module._load;
+Module._load = function (name, parent, main) {
+  if (name === '@kit.PerformanceAnalysisKit') {
+    return { hilog: { info() {}, debug() {}, warn() {}, error() {}, fatal() {} } };
+  }
+  return originalLoad.call(this, name, parent, main);
+};
 require.extensions['.ets'] = (module, filename) => {
   module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
     compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
@@ -60,4 +68,5 @@ controller.importStateJson(JSON.stringify({ nodeState: entries, hostState: hosts
 assert.equal(controller.nodeState.size, STICKY_MAX_TRACKED_NODES);
 assert.equal(controller.hostState.size, STICKY_MAX_TRACKED_HOSTS);
 assert.equal(controller.backoffUntil.size, 0, 'state restore clears derived runtime backoff');
+Module._load = originalLoad;
 console.log('PASS proxy-chain map/history bounds and deterministic pruning');

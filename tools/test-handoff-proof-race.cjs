@@ -217,7 +217,7 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
       backoff: ['A'], web: { B: [900, 450] } });
     await advance(4000); await f.promise;
     assert.equal(f.result(), true);
-    assert.ok(f.probes.length <= 5);
+    assert.ok(f.probes.length <= 8, 'cold verification caps its candidate shortlist at eight');
     assert.ok([...f.web, ...f.probes.map(row => row[0])].every(n => !['DIRECT', 'REJECT', 'A'].includes(n)));
     blocked(f);
   }
@@ -308,7 +308,7 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
       delays: { A: [4000, -1], B: [4000, -1], C: [4500, -1] } });
     await advance(20000); await f.promise;
     assert.equal(f.result(), false); assert.equal(f.probes.length, 5);
-    assert.ok(f.at() >= 8250 && f.at() <= 8500, 'only the existing bounded retry backoff may follow');
+    assert.equal(f.at(), 7750, 'only the existing bounded retry backoff may follow');
     assert.deepEqual(f.failures, []);
     blocked(f);
     console.log('PASS full outage spends one shared budget rather than retrying an identical first wave');

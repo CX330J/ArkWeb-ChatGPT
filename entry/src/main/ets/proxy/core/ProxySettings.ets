@@ -50,6 +50,9 @@ import {
   LEGACY_CANDIDATE_POOL_SIZE,
   LEGACY_MAX_SLOTS_PER_HOST
 } from './ProxyConstants';
+import { DEFAULT_AUTO_GAIN_MS, clampAutoGainMs } from './AutoSwitchPolicy';
+
+export { DEFAULT_AUTO_GAIN_MS, clampAutoGainMs } from './AutoSwitchPolicy';
 
 const TAG: string = 'ProxySettings';
 
@@ -89,11 +92,6 @@ export interface AutoScheduleSnapshot {
 
 export const DEFAULT_AUTO_PROBE_INTERVAL_SEC: number = 20;
 export const DEFAULT_AUTO_SWITCH_COOLDOWN_SEC: number = 60;
-export const DEFAULT_AUTO_GAIN_MS: number = 30;
-
-export function clampAutoGainMs(value: number): number {
-  return Number.isFinite(value) ? Math.max(5, Math.min(500, Math.round(value))) : DEFAULT_AUTO_GAIN_MS;
-}
 
 export function readAutoSchedule(raw: string): AutoScheduleSnapshot | null {
   if (!raw) { return null; }

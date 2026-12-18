@@ -49,6 +49,7 @@ let complete = false;
 process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error('unsettled ingress'); });
 (async () => {
   await gate.initialize();
+  gate.setAdvancedSecurityReady(true);
   assert.equal(gate.open(false, 0, 71), true);
   events.length = 0;
   gate.beginHandoff();
