@@ -302,34 +302,52 @@ export class ProfileRepository implements IProfileRepository {
     this.emptyIndexFallbackId = '';
   }
 
+  // Order complete transactions (including encryption and recovery), not just renames.
+  private storageTail: Promise<void> = Promise.resolve();
+
+  private serialize<T>(work: () => Promise<T>): Promise<T> {
+    const result: Promise<T> = this.storageTail.then(work);
+    this.storageTail = result.then(() => {}, () => {});
+    return result;
+  }
+
   async init(filesDir: string): Promise<void> {
+    return this.serialize(() => this.initLocked(filesDir));
+  }
+
+  private async initLocked(filesDir: string): Promise<void> {
     // Re-initialization can target a new app sandbox in tests/recovery; never
     // retain synthesized fingerprints from the previous repository lifetime.
+    this.initialized = false;
     this.fallbackFingerprints.clear();
     this.emptyIndexFallbackId = '';
     this.profilesDir = filesDir + '/profiles';
     this.indexPath = this.profilesDir + '/index.json';
-    this.ensureDir(this.profilesDir);
+    await this.ensureDir(this.profilesDir);
     await this.loadOrCreateIndex();
+    await this.recoverPortableProfiles();
     this.initialized = true;
-    this.recoverPortableProfiles();
     this.logger.info(TAG, 'init ok, profiles=' + this.index.profiles.length.toString());
   }
 
-  private readAccountFile(path: string): string | null {
+  private async readAccountFile(path: string): Promise<string | null> {
     try {
-      if (!fileIo.accessSync(path)) { return null; }
-      return fileIo.readTextSync(path);
+      if (!await fileIo.access(path)) { return null; }
+      return await fileIo.readText(path);
     } catch (err) {
       throw new Error('Cannot read account storage');
     }
   }
 
   async loadVaultStrict(id: string): Promise<ProfileVaultPayload | null> {
+    return this.serialize(() => this.loadVaultStrictLocked(id));
+  }
+
+  private async loadVaultStrictLocked(id: string): Promise<ProfileVaultPayload | null> {
     const entry: ProfileIndexEntry | null = this.findEntry(id);
     if (!entry || !/^[a-zA-Z0-9_-]{1,180}$/.test(id)) { throw new Error('Unknown account'); }
     const path: string = this.vaultPath(id);
-    const cipher: string | null = this.readAccountFile(path);
+    const cipher: string | null = await this.readAccountFile(path);
     if (cipher === null) {
       if (entry.cookieCount > 0) { throw new Error('Missing saved session'); }
       return null;
@@ -345,6 +363,10 @@ export class ProfileRepository implements IProfileRepository {
 
   /** Export snapshots only after the UI has collected an explicit selection. */
   async exportPortableProfiles(ids: Array<string>): Promise<string> {
+    return this.serialize(() => this.exportPortableProfilesLocked(ids));
+  }
+
+  private async exportPortableProfilesLocked(ids: Array<string>): Promise<string> {
     this.assertInitialized();
     if (!Array.isArray(ids) || !ids.length || new Set<string>(ids).size !== ids.length) {
       throw new Error('请选择需要备份的账号');
@@ -353,7 +375,7 @@ export class ProfileRepository implements IProfileRepository {
     for (const id of ids) {
       const entry: ProfileIndexEntry | null = this.findEntry(id);
       if (!entry || entry.isIncognito) { throw new Error('账号已变更，请重新选择'); }
-      const session: ProfileVaultPayload | null = await this.loadVaultStrict(id);
+      const session: ProfileVaultPayload | null = await this.loadVaultStrictLocked(id);
       if (entry !== this.findEntry(id)) { throw new Error('账号已变更，请重新选择'); }
       const row: PortableAccount = { id: entry.id, service: 'chatgpt', name: entry.name, accentColor: entry.accentColor,
         isIncognito: false, session: session as PortableSession | null };
@@ -363,9 +385,9 @@ export class ProfileRepository implements IProfileRepository {
   }
 
   /** This marker contains local generated IDs only. Never use a path from a backup. */
-  private recoverPortableProfiles(): void {
+  private async recoverPortableProfiles(): Promise<void> {
     const marker: string = this.indexPath + '.adding';
-    const raw: string | null = this.readAccountFile(marker);
+    const raw: string | null = await this.readAccountFile(marker);
     if (raw === null) { return; }
     let ids: Array<string>;
     try { ids = JSON.parse(raw) as Array<string>; } catch (_) { throw new Error('无法核对待恢复账号'); }
@@ -378,42 +400,26 @@ export class ProfileRepository implements IProfileRepository {
       const folder: string = this.profilesDir + '/' + id;
       const path: string = this.vaultPath(id);
       try {
-        if (fileIo.accessSync(path + '.tmp')) { fileIo.unlinkSync(path + '.tmp'); }
-        if (fileIo.accessSync(path)) { fileIo.unlinkSync(path); }
-        if (fileIo.accessSync(folder) && fileIo.listFileSync(folder).length === 0) {
-          fileIo.rmdirSync(folder);
+        if (await fileIo.access(path + '.tmp')) { await fileIo.unlink(path + '.tmp'); }
+        if (await fileIo.access(path)) { await fileIo.unlink(path); }
+        if (await fileIo.access(folder) && (await fileIo.listFile(folder)).length === 0) {
+          await fileIo.rmdir(folder);
         }
       } catch (_) { throw new Error('无法清理未完成的账号导入'); }
     }
-    try { fileIo.unlinkSync(marker); } catch (_) { throw new Error('无法清理账号导入标记'); }
-  }
-
-  private writeTransferFile(path: string, text: string): void {
-    const temp: string = path + '.tmp';
-    let file: fileIo.File | null = null;
-    try {
-      file = fileIo.openSync(temp, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      fileIo.writeSync(file.fd, text);
-      fileIo.fsyncSync(file.fd);
-      fileIo.closeSync(file);
-      file = null;
-      if (fileIo.readTextSync(temp) !== text) { throw new Error('Incomplete transfer'); }
-      fileIo.renameSync(temp, path);
-    } catch (_) {
-      if (file !== null) {
-        try { fileIo.closeSync(file); } catch (_) { /* closed during failure */ }
-      }
-      this.unlinkQuietly(temp);
-      throw new Error('无法完整保存导入的账号');
-    }
+    try { await fileIo.unlink(marker); } catch (_) { throw new Error('无法清理账号导入标记'); }
   }
 
   /** Add inactive profiles, leaving existing sessions, selections and shortcuts untouched. */
   async importPortableProfiles(source: CapsuleApp, raw: string): Promise<number> {
+    return this.serialize(() => this.importPortableProfilesLocked(source, raw));
+  }
+
+  private async importPortableProfilesLocked(source: CapsuleApp, raw: string): Promise<number> {
     this.assertInitialized();
     const accounts: Array<PortableAccount> = decodePortableAccounts(source, 'chatgpt', raw);
     if (accounts.length === 0) { return 0; }
-    this.recoverPortableProfiles();
+    await this.recoverPortableProfiles();
     const before: string = JSON.stringify(this.index);
     const next: ProfileIndexFile = JSON.parse(before) as ProfileIndexFile;
     const created: Array<string> = [];
@@ -453,26 +459,26 @@ export class ProfileRepository implements IProfileRepository {
     if (before !== JSON.stringify(this.index)) { throw new Error('账号状态已变更，请重试'); }
     for (const id of created) {
       try {
-        if (fileIo.accessSync(this.profilesDir + '/' + id)) { throw new Error('Occupied'); }
+        if (await fileIo.access(this.profilesDir + '/' + id)) { throw new Error('Occupied'); }
       } catch (_) { throw new Error('账号目录不可用，请重试'); }
     }
     const marker: string = this.indexPath + '.adding';
-    this.writeTransferFile(marker, JSON.stringify(created));
+    await this.writeFileAtomic(marker, JSON.stringify(created));
     try {
       for (const id of created) {
         const cipher: string | undefined = sealed.get(id);
         if (cipher !== undefined) {
-          this.ensureDir(this.profilesDir + '/' + id);
-          this.writeTransferFile(this.vaultPath(id), cipher);
+          await this.ensureDir(this.profilesDir + '/' + id);
+          await this.writeFileAtomic(this.vaultPath(id), cipher);
         }
       }
-      this.writeTransferFile(this.indexPath, JSON.stringify(next));
+      await this.writeFileAtomic(this.indexPath, JSON.stringify(next));
       this.index = next;
     } catch (_) {
-      this.recoverPortableProfiles();
+      await this.recoverPortableProfiles();
       throw new Error('导入中断，原账号未修改');
     }
-    this.unlinkQuietly(marker);
+    await this.unlinkQuietly(marker);
     return created.length;
   }
 
@@ -486,16 +492,16 @@ export class ProfileRepository implements IProfileRepository {
    * Create a directory tree, tolerating a concurrent creator. Throws a
    * contextual error only when the directory still does not exist afterwards.
    */
-  private ensureDir(dirPath: string): void {
+  private async ensureDir(dirPath: string): Promise<void> {
     try {
-      if (!fileIo.accessSync(dirPath)) {
-        fileIo.mkdirSync(dirPath, true);
+      if (!await fileIo.access(dirPath)) {
+        await fileIo.mkdir(dirPath, true);
       }
     } catch (err) {
       // A racing creator (EEXIST) is success as long as the dir now exists.
       let exists: boolean = false;
       try {
-        exists = fileIo.accessSync(dirPath);
+        exists = await fileIo.access(dirPath);
       } catch (accessErr) {
         exists = false;
       }
@@ -511,10 +517,10 @@ export class ProfileRepository implements IProfileRepository {
    * Best-effort unlink used for temp-file cleanup; the temp path is never a
    * valid last-known-good file, so a failed cleanup is harmless.
    */
-  private unlinkQuietly(path: string): void {
+  private async unlinkQuietly(path: string): Promise<void> {
     try {
-      if (fileIo.accessSync(path)) {
-        fileIo.unlinkSync(path);
+      if (await fileIo.access(path)) {
+        await fileIo.unlink(path);
       }
     } catch (err) {
       // Intentionally ignored: cleanup must never mask the original error.
@@ -525,20 +531,20 @@ export class ProfileRepository implements IProfileRepository {
    * Recursively deletes a directory tree, including every encrypted vault
    * file (`vault.enc`), `.tmp` leftovers and any nested subdirectory.
    *
-   * `fileIo.rmdirSync` only removes an EMPTY directory; calling it directly on
+   * `fileIo.rmdir` only removes an EMPTY directory; calling it directly on
    * `profiles/<id>/` left `vault.enc` (encrypted credential blob) on disk
    * forever. Children are unlinked first, deepest-last, then the now-empty
    * directory is removed. Errors are logged by the caller.
    */
-  private removeDirectoryRecursiveSync(dirPath: string): void {
+  private async removeDirectoryRecursive(dirPath: string): Promise<void> {
     let names: Array<string> = [];
     try {
-      names = fileIo.listFileSync(dirPath);
+      names = await fileIo.listFile(dirPath);
     } catch (err) {
       // Directory may already be gone; treat as already deleted.
       let exists: boolean = false;
       try {
-        exists = fileIo.accessSync(dirPath);
+        exists = await fileIo.access(dirPath);
       } catch (accessErr) {
         exists = false;
       }
@@ -550,18 +556,18 @@ export class ProfileRepository implements IProfileRepository {
     for (let i = 0; i < names.length; i++) {
       const childPath: string = dirPath + '/' + names[i];
       try {
-        const stat: fileIo.Stat = fileIo.statSync(childPath);
+        const stat: fileIo.Stat = await fileIo.stat(childPath);
         if (stat.isDirectory()) {
-          this.removeDirectoryRecursiveSync(childPath);
+          await this.removeDirectoryRecursive(childPath);
         } else {
-          fileIo.unlinkSync(childPath);
+          await fileIo.unlink(childPath);
         }
       } catch (err) {
         throw new Error('remove child failed for ' + childPath + ': ' + JSON.stringify(err));
       }
     }
     try {
-      fileIo.rmdirSync(dirPath);
+      await fileIo.rmdir(dirPath);
     } catch (err) {
       throw new Error('remove dir failed for ' + dirPath + ': ' + JSON.stringify(err));
     }
@@ -575,30 +581,32 @@ export class ProfileRepository implements IProfileRepository {
    * closed; on failure the temp file is unlinked best-effort and a contextual
    * error is rethrown.
    */
-  private writeFileAtomic(path: string, content: string): void {
+  private async writeFileAtomic(path: string, content: string): Promise<void> {
     const tmpPath: string = path + '.tmp';
     let file: fileIo.File | null = null;
     let committed: boolean = false;
     try {
-      file = fileIo.openSync(tmpPath,
+      file = await fileIo.open(tmpPath,
         fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      fileIo.writeSync(file.fd, content);
-      fileIo.closeSync(file);
+      await fileIo.write(file.fd, content);
+      await fileIo.fsync(file.fd);
+      await fileIo.close(file);
       file = null;
-      fileIo.renameSync(tmpPath, path);
+      if (await fileIo.readText(tmpPath) !== content) { throw new Error('Incomplete write'); }
+      await fileIo.rename(tmpPath, path);
       committed = true;
     } catch (err) {
       throw new Error('atomic write failed for ' + path + ': ' + JSON.stringify(err));
     } finally {
       if (file !== null) {
         try {
-          fileIo.closeSync(file);
+          await fileIo.close(file);
         } catch (closeErr) {
           // Descriptor may already be unusable; temp cleanup still applies.
         }
       }
       if (!committed) {
-        this.unlinkQuietly(tmpPath);
+        await this.unlinkQuietly(tmpPath);
       }
     }
   }
@@ -608,9 +616,9 @@ export class ProfileRepository implements IProfileRepository {
     let raw: string = '';
     let readFailed: boolean = false;
     try {
-      exists = fileIo.accessSync(this.indexPath);
+      exists = await fileIo.access(this.indexPath);
       if (exists) {
-        raw = fileIo.readTextSync(this.indexPath);
+        raw = await fileIo.readText(this.indexPath);
       }
     } catch (err) {
       // Distinguish a missing file (ENOENT → clean install) from a real IO
@@ -638,7 +646,7 @@ export class ProfileRepository implements IProfileRepository {
       const normalizedJson: string = JSON.stringify(this.index);
       if (normalizedJson !== raw) {
         try {
-          this.writeFileAtomic(this.indexPath, normalizedJson);
+          await this.writeFileAtomic(this.indexPath, normalizedJson);
         } catch (err) {
           this.logger.warn(TAG, 'index migration flush failed: ' + JSON.stringify(err));
         }
@@ -646,7 +654,7 @@ export class ProfileRepository implements IProfileRepository {
       return;
     }
     if (plan.action === ProfileIndexLoadAction.BACKUP_AND_RECREATE) {
-      this.backupCorruptIndex();
+      await this.backupCorruptIndex();
     }
     this.index = emptyProfileIndex();
     await this.createInitialProfile();
@@ -658,13 +666,13 @@ export class ProfileRepository implements IProfileRepository {
    * before the fresh index is written. A failed backup is logged but never
    * prevents recovery (the alternative is a permanently broken app).
    */
-  private backupCorruptIndex(): void {
+  private async backupCorruptIndex(): Promise<void> {
     try {
-      if (!fileIo.accessSync(this.indexPath)) {
+      if (!await fileIo.access(this.indexPath)) {
         return;
       }
       const backupPath: string = buildCorruptIndexBackupPath(this.indexPath, Date.now());
-      fileIo.renameSync(this.indexPath, backupPath);
+      await fileIo.rename(this.indexPath, backupPath);
       this.logger.warn(TAG, 'corrupt index backed up');
     } catch (err) {
       this.logger.error(TAG, 'corrupt index backup failed: ' + JSON.stringify(err));
@@ -701,7 +709,7 @@ export class ProfileRepository implements IProfileRepository {
   private async flushIndex(): Promise<void> {
     const json: string = JSON.stringify(this.index);
     try {
-      this.writeFileAtomic(this.indexPath, json);
+      await this.writeFileAtomic(this.indexPath, json);
     } catch (err) {
       this.logger.error(TAG, 'flushIndex failed: ' + JSON.stringify(err));
       throw err as Error;
@@ -839,6 +847,14 @@ export class ProfileRepository implements IProfileRepository {
     presetId?: string,
     timezone?: UsTimezoneId
   ): Promise<MuseAccountProfile> {
+    return this.serialize(() => this.createProfileLocked(name, presetId, timezone));
+  }
+
+  private async createProfileLocked(
+    name?: string,
+    presetId?: string,
+    timezone?: UsTimezoneId
+  ): Promise<MuseAccountProfile> {
     this.assertInitialized();
     const existingFps: Array<MobileUsFingerprint> = [];
     for (let i = 0; i < this.index.profiles.length; i++) {
@@ -871,6 +887,14 @@ export class ProfileRepository implements IProfileRepository {
     name: string,
     accentColor: string
   ): Promise<MuseAccountProfile | null> {
+    return this.serialize(() => this.updateProfileMetaLocked(id, name, accentColor));
+  }
+
+  private async updateProfileMetaLocked(
+    id: string,
+    name: string,
+    accentColor: string
+  ): Promise<MuseAccountProfile | null> {
     this.assertInitialized();
     const entry: ProfileIndexEntry | null = this.findEntry(id);
     if (entry === null) {
@@ -891,6 +915,13 @@ export class ProfileRepository implements IProfileRepository {
     id: string,
     fp: MobileUsFingerprint
   ): Promise<MuseAccountProfile | null> {
+    return this.serialize(() => this.updateProfileFingerprintLocked(id, fp));
+  }
+
+  private async updateProfileFingerprintLocked(
+    id: string,
+    fp: MobileUsFingerprint
+  ): Promise<MuseAccountProfile | null> {
     this.assertInitialized();
     const entry: ProfileIndexEntry | null = this.findEntry(id);
     if (entry === null) {
@@ -905,6 +936,10 @@ export class ProfileRepository implements IProfileRepository {
   }
 
   async regenerateFingerprint(id: string, presetId?: string): Promise<MuseAccountProfile | null> {
+    return this.serialize(() => this.regenerateFingerprintLocked(id, presetId));
+  }
+
+  private async regenerateFingerprintLocked(id: string, presetId?: string): Promise<MuseAccountProfile | null> {
     this.assertInitialized();
     const entry: ProfileIndexEntry | null = this.findEntry(id);
     if (entry === null) {
@@ -934,6 +969,10 @@ export class ProfileRepository implements IProfileRepository {
   }
 
   async deleteProfile(id: string): Promise<boolean> {
+    return this.serialize(() => this.deleteProfileLocked(id));
+  }
+
+  private async deleteProfileLocked(id: string): Promise<boolean> {
     this.assertInitialized();
     if (this.index.profiles.length <= 1) {
       this.logger.warn(TAG, 'refuse to delete the last remaining profile');
@@ -945,10 +984,10 @@ export class ProfileRepository implements IProfileRepository {
     }
     const dirPath: string = this.profilesDir + '/' + id;
     try {
-      if (fileIo.accessSync(dirPath)) {
-        // Must recurse: rmdirSync alone refuses a non-empty directory and
+      if (await fileIo.access(dirPath)) {
+        // Must recurse: rmdir alone refuses a non-empty directory and
         // would leave vault.enc (encrypted credentials) on disk.
-        this.removeDirectoryRecursiveSync(dirPath);
+        await this.removeDirectoryRecursive(dirPath);
       }
     } catch (err) {
       this.logger.error(TAG, 'vault dir cleanup failed for ' + id + ': ' + JSON.stringify(err));
@@ -976,6 +1015,10 @@ export class ProfileRepository implements IProfileRepository {
   }
 
   async setActiveProfileId(id: string): Promise<void> {
+    return this.serialize(() => this.setActiveProfileIdLocked(id));
+  }
+
+  private async setActiveProfileIdLocked(id: string): Promise<void> {
     this.assertInitialized();
     const entry: ProfileIndexEntry | null = this.findEntry(id);
     if (entry === null) {
@@ -991,9 +1034,13 @@ export class ProfileRepository implements IProfileRepository {
   }
 
   async saveVault(profileId: string, payload: ProfileVaultPayload): Promise<void> {
+    return this.serialize(() => this.saveVaultLocked(profileId, payload));
+  }
+
+  private async saveVaultLocked(profileId: string, payload: ProfileVaultPayload): Promise<void> {
     this.assertInitialized();
     const dirPath: string = this.profilesDir + '/' + profileId;
-    this.ensureDir(dirPath);
+    await this.ensureDir(dirPath);
     // Iter 51: a hostile/corrupt payload (null cookie array) must never throw
     // from JSON.stringify or the `.length` read below.
     const cookies: Array<CookieRecord> = Array.isArray(payload.cookies) ? payload.cookies : [];
@@ -1008,7 +1055,7 @@ export class ProfileRepository implements IProfileRepository {
     const cipher: string = await this.vault.encryptString(plain);
     const path: string = this.vaultPath(profileId);
     try {
-      this.writeFileAtomic(path, cipher);
+      await this.writeFileAtomic(path, cipher);
     } catch (err) {
       this.logger.error(TAG, 'saveVault failed for ' + profileId + ': ' + JSON.stringify(err));
       throw err as Error;
@@ -1025,13 +1072,17 @@ export class ProfileRepository implements IProfileRepository {
   }
 
   async loadVault(profileId: string): Promise<ProfileVaultPayload | null> {
+    return this.serialize(() => this.loadVaultLocked(profileId));
+  }
+
+  private async loadVaultLocked(profileId: string): Promise<ProfileVaultPayload | null> {
     this.assertInitialized();
     const path: string = this.vaultPath(profileId);
     try {
-      if (!fileIo.accessSync(path)) {
+      if (!await fileIo.access(path)) {
         return null;
       }
-      const cipher: string = fileIo.readTextSync(path);
+      const cipher: string = await fileIo.readText(path);
       if (cipher.length === 0) {
         return null;
       }
@@ -1067,11 +1118,15 @@ export class ProfileRepository implements IProfileRepository {
   }
 
   async clearVault(profileId: string): Promise<void> {
+    return this.serialize(() => this.clearVaultLocked(profileId));
+  }
+
+  private async clearVaultLocked(profileId: string): Promise<void> {
     this.assertInitialized();
     const path: string = this.vaultPath(profileId);
     try {
-      if (fileIo.accessSync(path)) {
-        fileIo.unlinkSync(path);
+      if (await fileIo.access(path)) {
+        await fileIo.unlink(path);
       }
     } catch (err) {
       this.logger.warn(TAG, 'clearVault failed: ' + JSON.stringify(err));

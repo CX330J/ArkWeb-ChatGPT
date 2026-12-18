@@ -25,4 +25,66 @@ function checkNative() {
   console.log('PASS arm64 exports', symbols);
 }
 
-checkNative();
+const Module = require('node:module');
+const ts = require(process.env.ARKWEB_TYPESCRIPT || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript');
+const disk = new Map();
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const events = [];
+const io = {
+  OpenMode: { READ_WRITE: 1, CREATE: 2, TRUNC: 4 },
+  async access(p) { return disk.has(p); },
+  async mkdir(p) { disk.set(p, null); },
+  async readText(p) { await tick(); if (!disk.has(p)) throw Error('missing'); return disk.get(p); },
+  async open(p) { events.push('open ' + p); await tick(); return { fd: p }; },
+  async write(p, text) { events.push('write ' + p); disk.set(p, text); return Buffer.byteLength(text); },
+  async fsync(p) { events.push('fsync ' + p); },
+  async close(f) { events.push('close ' + f.fd); },
+  async rename(p, dest) { events.push('rename ' + p); disk.set(dest, disk.get(p)); disk.delete(p); },
+  async unlink(p) { disk.delete(p); }
+};
+const original = Module._load;
+Module._load = function(id, parent, main) {
+  if (id === '@kit.CoreFileKit') return { fileIo: io };
+  if (id === '@kit.ArkWeb') return { webview: {} };
+  return original.call(this, id, parent, main);
+};
+function compile(m, file, code) {
+  m._compile(ts.transpileModule(code.replaceAll('import lazy ', 'import ').replace(/^@Concurrent\s*$/gm, ''), {
+    compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+  }).outputText, file);
+}
+require.extensions['.ets'] = (m, file) => compile(m, file, fs.readFileSync(file, 'utf8'));
+const load = file => {
+  assert.doesNotMatch(source('ets/' + file + '.ets'), /fileIo\.\w+Sync\(/);
+  return require(path.join(entry, 'src/main/ets', file + '.ets'));
+};
+const log = { info() {}, warn() {}, error() {}, debug() {} };
+
+async function checkProfiles() {
+  const { ProfileRepository } = load('profiles/ProfileRepository');
+  const vault = { async encryptString(s) { await tick(); return 'sealed:' + s; }, async decryptString(s) { return s.slice(7); } };
+  const repo = new ProfileRepository(vault, log);
+  await repo.init('/sandbox');
+  const id = repo.getActiveProfile().id;
+  const save = savedAt => repo.saveVault(id, { profileId: id, cookies: [], storage: {}, lastUrl: '', savedAt });
+  events.length = 0;
+  await Promise.all([save(1), save(2), save(3)]);
+  assert.deepEqual(events.map(e => e.split(' ')[0]), Array(6).fill(['open','write','fsync','close','rename']).flat());
+  assert.equal((await repo.loadVault(id)).savedAt, 3);
+  const sync = io.fsync;
+  io.fsync = async () => { throw Error('interrupted'); };
+  await assert.rejects(save(4));
+  io.fsync = sync;
+  assert.ok(!disk.has(repo.vaultPath(id) + '.tmp'));
+  await repo.init('/sandbox');
+  assert.equal((await repo.loadVault(id)).savedAt, 3);
+  await Promise.all([save(5), repo.clearVault(id)]);
+  assert.equal(await repo.loadVault(id), null);
+  console.log('PASS serialized profile transactions and fsync failure recovery');
+}
+
+async function main() {
+  checkNative();
+  await checkProfiles();
+}
+main().catch(err => { console.error(err); process.exitCode = 1; }).finally(() => { Module._load = original; });

@@ -15,24 +15,24 @@ const files = new Map();
 let failIndex=false, failSync=false, shortWrite=false, rejectVault=false, failRead=false;
 const fileIo = {
   OpenMode:{READ_WRITE:1, CREATE:2, TRUNC:4},
-  accessSync:p=>files.has(p), mkdirSync:p=>files.set(p,null), readTextSync:p=>{
+  access:async p=>files.has(p), mkdir:async p=>files.set(p,null), readText:async p=>{
     if (failRead && p.endsWith('/vault.enc')) throw Error('read error');
     return files.get(p);
   },
-  openSync:p=>({fd:p}), closeSync(){}, fsyncSync(p) {
+  open:async p=>({fd:p}), async close(){}, async fsync(p) {
     if (failSync && p.endsWith('/vault.enc.tmp')) throw Error('flush error');
   },
-  writeSync(p,text) {
+  async write(p,text) {
     const actual = shortWrite && p.endsWith('/vault.enc.tmp') ? text.slice(0,8) : text;
     files.set(p,actual);
     return Buffer.byteLength(actual);
   },
-  renameSync(from,to) {
+  async rename(from,to) {
     if (failIndex && to.endsWith(omni?'/services.json':'/index.json')) throw Error('index error');
     files.set(to,files.get(from));files.delete(from);
   },
-  unlinkSync:p=>files.delete(p), listFileSync:dir=>[...files.keys()].filter(k=>k.startsWith(dir+'/'))
-    .map(k=>k.slice(dir.length+1)), rmdirSync:p=>files.delete(p), statSync:()=>({isDirectory:()=>false})
+  unlink:async p=>files.delete(p), listFile:async dir=>[...files.keys()].filter(k=>k.startsWith(dir+'/'))
+    .map(k=>k.slice(dir.length+1)), rmdir:async p=>files.delete(p), stat:async ()=>({isDirectory:()=>false})
 };
 const previous=Module._load;
 Module._load=function(id,parent,isMain) {
