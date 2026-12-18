@@ -2902,6 +2902,14 @@ struct WebComponent {
       if (this.selfTestBarVisible()) {
         this.selfTestTopBar()
       }
+      if (!this.ui.proxyGateReady && !this.benchMode && this.retainedNetworkDocument && !this.hubVisible) {
+        Button('网络暂停 · 重试')
+          .height(36).fontSize(13).fontColor(this.palette().textPrimary)
+          .backgroundColor(this.palette().bgCard)
+          .accessibilityText(this.ui.proxyGateError.length > 0 ?
+            this.ui.proxyGateError + '，点击重试' : '网络暂停，点击重试')
+          .onClick((): void => { this.coordinator.retryProxyGate(); })
+      }
       // src 置空：首次导航延后到 onControllerAttached 里设完 UA 再用 loadUrl 发起，
       // 避免"先按默认 UA 加载一遍、再设 UA 刷新一遍"的整页二次加载。
       // renderMode: ASYNC_RENDER —— GPU 合成脱离 ArkUI 主线程（API 12+；
@@ -3714,7 +3722,7 @@ struct WebComponent {
           onRetry: (): void => { this.retryUnpaintedDocument(true); },
           onSettings: (): void => { this.hubTab = HubTab.PROXY; this.hubVisible = true; } })
       }
-      if (this.ui.initialized && !this.hubVisible) {
+      if (this.ui.initialized && !this.hubVisible && !this.selfTestBarVisible()) {
         EdgeControlPill({
           activeProfileBadge: this.ui.activeProfile.badgeText,
           activeProfileName: this.ui.activeProfile.name,
@@ -3821,15 +3829,7 @@ struct WebComponent {
         })
 
       if (!this.ui.proxyGateReady && !this.benchMode) {
-        if ((this.retainedNetworkDocument || this.firstPaintSeen) && !this.hubVisible) {
-          Button('网络暂停 · 重试')
-            .height(36).fontSize(13).fontColor(this.palette().textPrimary)
-            .backgroundColor(this.palette().bgCard)
-            .position({ x: 12, y: this.topInsetVp() + 8 })
-            .accessibilityText(this.ui.proxyGateError.length > 0 ?
-              this.ui.proxyGateError + '，点击重试' : '网络暂停，点击重试')
-            .onClick((): void => { this.coordinator.retryProxyGate(); })
-        } else if (!this.hubVisible && this.ui.proxyGateError.length > 0) {
+        if (!this.hubVisible && this.ui.proxyGateError.length > 0 && !this.retainedNetworkDocument) {
           Column({ space: 12 }) {
             Text(this.ui.proxyGateError).fontSize(14).fontColor(this.palette().textSecondary)
               .textAlign(TextAlign.Center)

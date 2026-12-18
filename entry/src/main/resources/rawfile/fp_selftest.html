@@ -46,7 +46,7 @@
     border-radius: 12px;
     padding: 12px 14px;
     margin-bottom: 12px;
-    word-break: break-all;
+    overflow-wrap: anywhere;
   }
   .card h2 {
     font-size: 13px;
@@ -55,9 +55,9 @@
     letter-spacing: .3px;
     text-transform: uppercase;
   }
-  .row { display: flex; gap: 8px; margin: 3px 0; }
+  .row { display: flex; gap: 8px; margin: 3px 0; min-width: 0; }
   .k { color: var(--muted); min-width: 118px; flex-shrink: 0; }
-  .v { font-family: ui-monospace, "Cascadia Mono", Menlo, monospace; font-size: 12.5px; }
+  .v { font-family: ui-monospace, "Cascadia Mono", Menlo, monospace; font-size: 12.5px; min-width: 0; overflow-wrap: anywhere; word-break: normal; }
   .ok { color: var(--good); font-weight: 600; }
   .fail { color: var(--bad); font-weight: 600; }
   canvas { border: 1px dashed var(--line); border-radius: 8px; margin: 6px 0; max-width: 100%; }

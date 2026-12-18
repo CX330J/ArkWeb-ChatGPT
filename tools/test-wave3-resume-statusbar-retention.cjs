@@ -225,7 +225,8 @@ function recoveryFixture(target = 'https://chatgpt.com/c/test') {
         assert.equal(policy(false, error, retained, ready, true, false, failed), false);
       }
     assert.equal(policy(false, 0, false, false, false, false, false), true);
-    assert.match(index, /retainedNetworkDocument \|\| this\.firstPaintSeen/);
+    assert.match(index, /this\.retainedNetworkDocument && !this\.hubVisible/);
+    assert.match(index, /proxyGateError\.length > 0 && !this\.retainedNetworkDocument/);
     assert.match(index, /proxyGateError\.length > 0 \?\s*this\.ui\.proxyGateError \+ '，点击重试' : '网络暂停，点击重试'/);
     assert.doesNotMatch(method(index, 'onPageShow'), /\.loadUrl\(|\.refresh\(/);
   });
