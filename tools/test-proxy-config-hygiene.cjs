@@ -668,7 +668,7 @@ async function test(name, body) {
       responseCode: 200,
       result: '{"version":"1.2.0","tagName":"v1.2.0","title":"ChatGPT 1.2.0"}'
     });
-    const state = await fetchLatestGitHubRelease('1.0.0', 0, 999999);
+    const state = await fetchLatestGitHubRelease('1.0.0', 0, false, true, 999999);
     assert.equal(state.status, UpdateCheckStatus.AVAILABLE);
     assert.equal(state.release.version, '1.2.0');
     assert.equal(createdHandles, 1);
@@ -680,13 +680,15 @@ async function test(name, body) {
     assert.equal(options.readTimeout, UPDATE_CHECK_MAX_TIMEOUT_MS);
     assert.equal(options.maxLimit, UPDATE_RESPONSE_MAX_BYTES);
     assert.equal(options.usingProxy, false);
+    assert.equal(options.usingCache, false);
+    assert.equal(options.reuseConnections, false);
 
     // A throwing destroy() must not mask the successful result.
     createdHandles = 0;
     destroyedHandles = 0;
     destroyThrows = true;
     requestOptions = [];
-    const resilient = await fetchLatestGitHubRelease('1.0.0', 0, 1000);
+    const resilient = await fetchLatestGitHubRelease('1.0.0', 0, false, true, 1000);
     assert.equal(resilient.status, UpdateCheckStatus.AVAILABLE);
     assert.equal(createdHandles, 1);
     assert.equal(destroyedHandles, 1);
@@ -700,7 +702,7 @@ async function test(name, body) {
     httpResponder = () => {
       throw new Error('transport down');
     };
-    const failed = await fetchLatestGitHubRelease('1.0.0', 0, 0);
+    const failed = await fetchLatestGitHubRelease('1.0.0', 0, false, true, 0);
     assert.equal(failed.status, UpdateCheckStatus.ERROR);
     assert.equal(createdHandles, 5);
     assert.equal(destroyedHandles, 5);
@@ -718,7 +720,7 @@ async function test(name, body) {
       responseCode: 200,
       result: 'x'.repeat(UPDATE_RESPONSE_MAX_BYTES + 1)
     });
-    const oversized = await fetchLatestGitHubRelease('1.0.0', 0, 1000);
+    const oversized = await fetchLatestGitHubRelease('1.0.0', 0, false, true, 1000);
     assert.equal(oversized.status, UpdateCheckStatus.ERROR);
     assert.equal(createdHandles, 5);
     assert.equal(destroyedHandles, 5);

@@ -25,6 +25,37 @@ export class WebContextMenuClassification {
   }
 }
 
+/** Inputs used to decide whether a native image download may leave the app. */
+export interface ImageProxyInput {
+  proxyRequired: boolean;
+  proxyPort: number;
+  gateOpen: boolean;
+  gateWaiting: boolean;
+  proxyGateReady: boolean;
+}
+
+/** Fail-closed egress policy for image downloads outside the Web component. */
+export interface ImageProxyDecision {
+  allow: boolean;
+  useLocalProxy: boolean;
+  proxyPort: number;
+}
+
+export function resolveImageDownloadProxy(input: ImageProxyInput): ImageProxyDecision {
+  const gateAllowed: boolean = input.gateOpen && !input.gateWaiting && input.proxyGateReady;
+  if (!gateAllowed) {
+    return { allow: false, useLocalProxy: false, proxyPort: 0 };
+  }
+  if (input.proxyRequired &&
+    (!Number.isInteger(input.proxyPort) || input.proxyPort <= 0 || input.proxyPort > 65535)) {
+    return { allow: false, useLocalProxy: false, proxyPort: 0 };
+  }
+  if (input.proxyRequired) {
+    return { allow: true, useLocalProxy: true, proxyPort: input.proxyPort };
+  }
+  return { allow: true, useLocalProxy: false, proxyPort: 0 };
+}
+
 /** Stop at the first match so empty selections do not trigger extra work. */
 export function classifyWebContextMenu(isEditable: boolean, mediaType: number,
   selectionText: string, unfilteredLinkUrl: string): WebContextMenuClassification | null {

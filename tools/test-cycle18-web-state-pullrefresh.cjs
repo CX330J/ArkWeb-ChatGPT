@@ -362,8 +362,20 @@ test('network image request limits the buffer, preserves proxy routing and relea
       destroy: () => { destroyed = true; }
     })
   };
-  const page = probe(['saveNetworkImageToGallery'], { http, ProxyRuntimeState: { RUNNING: 1 }, console: { error() {} } });
-  page.ui = { proxySnapshot: { state: 1, mixedPort: 7890 } };
+  const page = probe(['saveNetworkImageToGallery'], {
+    http,
+    ProxyRuntimeState: { RUNNING: 1 },
+    WebEgressGate: { isOpen: () => true, isWaitingForRoute: () => false },
+    resolveImageDownloadProxy: input => input.proxyRequired && input.proxyPort === 7890
+      ? { allow: true, useLocalProxy: true, proxyPort: input.proxyPort }
+      : { allow: false, useLocalProxy: false, proxyPort: 0 },
+    console: { error() {} }
+  });
+  page.ui = {
+    proxyRequired: true,
+    proxyGateReady: true,
+    proxySnapshot: { state: 1, mixedPort: 7890 }
+  };
   assert.equal(await page.saveNetworkImageToGallery('https://example.invalid/image'), false);
   assert.equal(options.expectDataType, 'buffer');
   assert.equal(options.maxLimit, 20 * 1024 * 1024);

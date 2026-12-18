@@ -34,7 +34,7 @@ import { PASSIVE_ROOT_LISTENERS_JS, MEASURED_RENDER_JS, SCROLL_PERF_JS, SIDEBAR_
 import { SVG_EVENODD_FIX_JS } from '../component/WebRenderingFixes';
 import { WEB_OVERLAY_NAVIGATION_JS, DISMISS_WEB_OVERLAY_JS } from '../component/WebOverlayNavigation';
 import { canonicalHandoffUrl, isHttpOrHttpsUrl, mayBeExternalScheme } from '../component/WebNavigationHelpers';
-import { WebContextMenuState, WebContextMenuType, classifyWebContextMenu } from '../component/WebContextMenuState';
+import { WebContextMenuState, WebContextMenuType, classifyWebContextMenu, resolveImageDownloadProxy } from '../component/WebContextMenuState';
 // 120Hz 交互窗口：onTouch 采样驱动的 displaySync 泵（零 onScroll IPC）。
 // 该模块只依赖 displaySync 与 UIContext 两个类型，直接 import 不会拉长冷启动。
 import { DisplaySync120HzBooster, FRAME_BOOST_FLING_MS, isFrameBoostReleaseTouch, shouldRearmFrameBoost, TOUCH_KIND_DOWN, TOUCH_KIND_MOVE } from '../core/performance/FrameRateHelper';
@@ -1822,6 +1822,18 @@ struct WebComponent {
     let imageSource: image.ImageSource | undefined = undefined;
     let imagePackerApi: image.ImagePacker | undefined = undefined;
     let fileFd: number = -1;
+    const decision = resolveImageDownloadProxy({
+      proxyRequired: this.ui.proxyRequired,
+      proxyPort: this.ui.proxySnapshot.state === ProxyRuntimeState.RUNNING
+        ? this.ui.proxySnapshot.mixedPort : 0,
+      gateOpen: WebEgressGate.isOpen(),
+      gateWaiting: WebEgressGate.isWaitingForRoute(),
+      proxyGateReady: this.ui.proxyGateReady
+    });
+    if (!decision.allow) {
+      console.error('image save refused: egress gate closed or proxy unavailable');
+      return false;
+    }
     try {
       // 1. 通过HTTP请求下载图片
       httpInstance = http.createHttp();
@@ -1832,20 +1844,15 @@ struct WebComponent {
         connectTimeout: 60000,
         readTimeout: 60000,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        maxLimit: 20 * 1024 * 1024
-      };
-      // 代理运行时让原生下载也走本地内核：ArkWeb 的 ProxyController 只覆盖 Web 组件，
-      // http.createHttp 需要显式传 usingProxy，否则图片会直连（被墙时保存必然失败）。
-      // Stage 3: the live proxy snapshot (coordinator projection) supplies the
-      // mixed port; DIRECT / non-RUNNING means a plain socket.
-      if (this.ui.proxySnapshot.state === ProxyRuntimeState.RUNNING && this.ui.proxySnapshot.mixedPort > 0) {
-        const proxyOption: http.HttpProxy = {
+        maxLimit: 20 * 1024 * 1024,
+        usingProxy: decision.useLocalProxy ? {
           host: '127.0.0.1',
-          port: this.ui.proxySnapshot.mixedPort,
+          port: decision.proxyPort,
           exclusionList: []
-        };
-        requestOptions.usingProxy = proxyOption;
-      }
+        } : false,
+        usingCache: false,
+        reuseConnections: false
+      };
       const response = await httpInstance.request(url, requestOptions);
 
       if (response.responseCode !== http.ResponseCode.OK) {

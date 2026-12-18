@@ -2301,7 +2301,9 @@ export class AppCoordinator {
     }
     this.updateCheckTimerId = setTimeout((): void => {
       this.updateCheckTimerId = -1;
-      if (this.disposed || this.updateChecking || !this.isAppForeground()) {
+      if (this.disposed || this.updateChecking || !this.isAppForeground() ||
+        (this.proxyRequired && (!WebEgressGate.isOpen() ||
+          this.proxySnapshot.state !== ProxyRuntimeState.RUNNING))) {
         return;
       }
       this.checkForAppUpdate(false);
@@ -2319,12 +2321,17 @@ export class AppCoordinator {
    * Check GitHub Releases for a newer build.
    *
    * Single-flight: a second tap joins the in-flight check (manual taps get a
-   * short toast). The active mihomo mixed port is used when the proxy is
-   * RUNNING, otherwise the request goes direct. A manual check always reports
-   * the outcome via toast; the silent startup check stays quiet.
+   * short toast). Required-proxy checks wait for an open egress gate and a
+   * RUNNING runtime; intentional DIRECT mode is passed explicitly. A manual
+   * check always reports the outcome via toast; the silent startup check stays
+   * quiet.
    */
   checkForAppUpdate(manual: boolean): void {
     if (!this.initialized) {
+      return;
+    }
+    if (!manual && this.proxyRequired && (!WebEgressGate.isOpen() ||
+      this.proxySnapshot.state !== ProxyRuntimeState.RUNNING)) {
       return;
     }
     if (this.updateChecking) {
@@ -2343,7 +2350,8 @@ export class AppCoordinator {
     this.publish();
     const proxyPort: number = this.proxySnapshot.state === ProxyRuntimeState.RUNNING
       ? this.proxySnapshot.mixedPort : 0;
-    fetchLatestGitHubRelease(currentVersion, proxyPort)
+    fetchLatestGitHubRelease(currentVersion, proxyPort, this.proxyRequired,
+      WebEgressGate.isOpen())
       .then((result: AppUpdateState): void => {
         this.updateChecking = false;
         this.applyUpdateResult(result, manual);
