@@ -213,6 +213,11 @@ export struct ListenerPortCard {
             .fontWeight(WEIGHT_REGULAR)
             .fontColor(this.palette().textSecondary)
             .width('100%')
+          Text('保存后将重启应用生效')
+            .fontSize(CAPTION)
+            .fontWeight(WEIGHT_REGULAR)
+            .fontColor(this.palette().warning)
+            .width('100%')
           if (this.feedback) {
             Text(this.feedback)
               .fontSize(CAPTION)

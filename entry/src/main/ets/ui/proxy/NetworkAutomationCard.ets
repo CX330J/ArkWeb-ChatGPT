@@ -828,6 +828,37 @@ export struct NetworkAutomationCard {
             .strokeWidth(CARD_BORDER)
 
           Row({ space: 8 }) {
+            Text('以太网')
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+              .width(70)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Column() {
+              SegmentedBar({
+                options: ACTION_SEGMENTS,
+                selectedValue: this.state.ethernetAction,
+                barHeight: SEGMENT_BAR_HEIGHT,
+                segmentFontSize: BUTTON_COMPACT,
+                onSelect: (value: string) => {
+                  if (!this.disposed) {
+                    this.onBaseActionChange('ethernet', toAutoAction(value));
+                  }
+                }
+              })
+            }
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .padding({ top: 3, bottom: 3 })
+          .alignItems(VerticalAlign.Center)
+
+          Divider()
+            .color(ProxyUiColors.divider(this.darkMode))
+            .strokeWidth(CARD_BORDER)
+
+          Row({ space: 8 }) {
             Text('离线')
               .fontSize(TITLE_ROW)
               .fontWeight(WEIGHT_MEDIUM)

@@ -208,6 +208,21 @@ test('NetworkAutomationCard preserves accessibility labels and predicate placeme
     'diagnostic log must remain in 通用设置');
 });
 
+test('settings expose Ethernet and persisted proxy preferences with restart guidance', () => {
+  const network = read('ui/proxy/NetworkAutomationCard.ets');
+  assert.match(network, /Text\('以太网'\)[\s\S]*selectedValue: this\.state\.ethernetAction/);
+  assert.match(network, /onBaseActionChange\('ethernet', toAutoAction\(value\)\)/);
+  const proxy = read('ui/proxy/ProxyTabView.ets');
+  assert.match(proxy, /Text\('切换后刷新网页'\)/);
+  assert.match(proxy, /Text\('启动时自动选优'\)/);
+  assert.match(proxy, /onRefreshAfterSwitchChange/);
+  assert.match(proxy, /onAutoSelectOnStartChange/);
+  assert.match(read('ui/hub/ListenerPortCard.ets'), /保存后将重启应用生效/);
+  const settings = read('proxy/core/ProxySettings.ets');
+  assert.match(settings, /ethernetAction: parseAutoAction/);
+  assert.match(settings, /const payload: string = JSON\.stringify\(cfg\)/);
+});
+
 // ---------------------------------------------------------------------------
 // BlanklessLoadingPolicy runtime hardening
 // ---------------------------------------------------------------------------
@@ -513,6 +528,19 @@ test('startup timeline rejects invalid phases/timestamps and overflowing arithme
   assert.equal(backwards.snapshot().launchToStageMs, timing.STARTUP_UNAVAILABLE_MS);
   const invalidTracker = new timing.StartupTimelineTracker(NaN);
   assert.equal(invalidTracker.snapshot().launchToStageMs, timing.STARTUP_UNAVAILABLE_MS);
+});
+
+test('startup mount and visible-frame milestones are anchored at real Web callbacks', () => {
+  const index = read('pages/Index.ets');
+  const coordinator = read('app/AppCoordinator.ets');
+  const attached = methodBody(index, '.onControllerAttached(() => {', '.onTitleReceive((event) => {');
+  const fcp = methodBody(index, '.onFirstContentfulPaint((event) => {', '.onFirstMeaningfulPaint((event) => {');
+  assert.match(attached, /markStartupPhase\(StartupPhase\.WEB_MOUNT\)/);
+  assert.match(attached, /markStartupPhase\(StartupPhase\.ATTACH\)/);
+  assert.doesNotMatch(coordinator, /remountWebHost\(\);\s*this\.startupTimeline\.mark\(StartupPhase\.WEB_MOUNT/);
+  assert.match(fcp, /markStartupPhase\(StartupPhase\.OVERLAY_RETIRED\)/);
+  assert.match(fcp, /markStartupPhase\(StartupPhase\.INTERACTIVE\)/);
+  assert.match(index, /if \(!timeline\.hasPhase\(phase\)\)/);
 });
 
 test('cookie marker parse/serialize/evaluate guard malformed, unsafe and null inputs', () => {
