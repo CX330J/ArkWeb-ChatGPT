@@ -1105,7 +1105,8 @@ struct WebComponent {
    * `proxyGateReady && gateOpenEpoch === epoch`，门禁关闭/页面销毁时零 socket。
    */
   private schedulePostPaintPrewarm(): void {
-    if (this.pageDisposed || !this.pageVisible || !this.firstPaintSeen) {
+    if (this.pageDisposed || !this.pageVisible || !this.firstPaintSeen ||
+      !isHttpOrHttpsUrl(this.currentUrl) || this.selfTestBarVisible()) {
       return;
     }
     const epoch: number = this.gateOpenEpoch;
@@ -1491,20 +1492,24 @@ struct WebComponent {
     return this.benchMode ? BENCH_START_SCRIPTS : this.composedStartScriptsCache;
   }
 
-  onDidBuild(): void {
-    // Web modifiers have now installed this revision. Navigate after this
-    // lifecycle callback, never while evaluating the declarative build tree.
-    this.renderedScriptsRevision = this.webScriptsRevision;
-    if (this.pendingScriptNavigation === null || this.scriptNavigationTimerId >= 0 || this.pageDisposed) {
-      return;
+  /**
+   * Called from the Web modifier on the initial build and on each dirty update
+   * that reads webScriptsRevision. ArkUI V1 does not call onDidBuild for those
+   * incremental updates, so the pending navigation drain must stay on this
+   * modifier path while startScriptsForWeb remains a pure getter.
+   */
+  private consumeStartScripts(revision: number): Array<ScriptItem> {
+    this.renderedScriptsRevision = revision;
+    if (this.pendingScriptNavigation !== null && this.scriptNavigationTimerId < 0 && !this.pageDisposed) {
+      this.scriptNavigationTimerId = setTimeout((): void => {
+        this.scriptNavigationTimerId = -1;
+        if (this.pageDisposed || this.renderedScriptsRevision < this.webScriptsRevision) { return; }
+        const navigate = this.pendingScriptNavigation;
+        this.pendingScriptNavigation = null;
+        if (navigate !== null) { navigate(); }
+      }, 0);
     }
-    this.scriptNavigationTimerId = setTimeout((): void => {
-      this.scriptNavigationTimerId = -1;
-      if (this.pageDisposed || this.renderedScriptsRevision < this.webScriptsRevision) { return; }
-      const navigate = this.pendingScriptNavigation;
-      this.pendingScriptNavigation = null;
-      if (navigate !== null) { navigate(); }
-    }, 0);
+    return this.startScriptsForWeb(revision);
   }
 
   private composedEndScripts(): Array<ScriptItem> {
@@ -1630,7 +1635,8 @@ struct WebComponent {
     // 资源加载抢网络/渲染进程（本页 6 万节点，加载期本来就很重）。
     // 只在落地页保留预取：那里才是"用户可能马上点登录"的场景。
     const u: string = this.currentUrl;
-    if (u.indexOf('/c/') >= 0 || u.indexOf('/g/') >= 0) {
+    if (!isHttpOrHttpsUrl(u) || this.selfTestBarVisible() ||
+      u.indexOf('/c/') >= 0 || u.indexOf('/g/') >= 0) {
       return;
     }
     const nextUrl: string = AUTH_ORIGIN;
@@ -2223,6 +2229,10 @@ struct WebComponent {
       } catch (err) {
         console.error('网页返回失败:', JSON.stringify(err));
       }
+    }
+    if (this.selfTestBarVisible()) {
+      this.handleNavCommand(WebNavCommand.HOME);
+      return true;
     }
     return false
   }
@@ -2894,16 +2904,17 @@ struct WebComponent {
               if (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen())) {
                 return;
               }
-              if (this.pageDisposed || this.handoffNav.hasFailed()) { return; }
+              const httpDocument: boolean = isHttpOrHttpsUrl(event.url);
+              if (this.pageDisposed || (httpDocument && this.handoffNav.hasFailed())) { return; }
               // A redirect without an intercept has no known HTTP method.
-              if (!this.benchMode && !this.handoffNav.matches(event.url)) {
-                if (!isHttpOrHttpsUrl(event.url) || this.dispatchFailed) { return; }
+              if (!this.benchMode && httpDocument && !this.handoffNav.matches(event.url)) {
+                if (this.dispatchFailed) { return; }
                 if (this.handoffNav.wasPrevious(event.url) && this.handoffNav.matches(this.currentUrlSafe())) { return; }
                 this.noteHandoffNavigation(event.url);
               }
-              if (!this.benchMode && !this.handoffNav.begin(event.url, WebEgressGate.generation())) { return; }
+              if (!this.benchMode && httpDocument && !this.handoffNav.begin(event.url, WebEgressGate.generation())) { return; }
               this.jsBridge.onNavigation(event.url);
-              if (isHttpOrHttpsUrl(event.url)) { this.currentUrl = event.url; }
+              if (httpDocument) { this.currentUrl = event.url; }
               this.refreshWebLoadState(true, false);
             })
             .onPageEnd((event) => {
@@ -2911,8 +2922,9 @@ struct WebComponent {
               if (event.url === 'about:blank') {
                 return;
               }
+              const httpDocument: boolean = isHttpOrHttpsUrl(event.url);
               if (this.pageDisposed || (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen() ||
-                !this.handoffNav.present(event.url, WebEgressGate.generation())))) { return; }
+                (httpDocument && !this.handoffNav.present(event.url, WebEgressGate.generation()))))) { return; }
               this.perfMark('pageEnd');
               // 页面成功加载完成 = 渲染进程已恢复正常，把崩溃重载计数清零。
               // 不清零的话计数只增不减，用久了到达上限后就再也不会自动恢复（永久白屏）。
@@ -2951,8 +2963,10 @@ struct WebComponent {
             })
             .onFirstContentfulPaint((event) => {
               // 首屏绘制即"有可见文档"（早于 onPageEnd）：切换时可以被保留。
+              const currentUrl: string = this.currentUrlSafe();
+              const httpDocument: boolean = isHttpOrHttpsUrl(currentUrl);
               if (this.pageDisposed || (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen() ||
-                !this.handoffNav.present(this.currentUrlSafe(), WebEgressGate.generation())))) { return; }
+                (httpDocument && !this.handoffNav.present(currentUrl, WebEgressGate.generation()))))) { return; }
               console.info('ArkWeb paint fcp=' + event.firstContentfulPaintMs.toString() + 'ms');
               this.perfMark('FCP', 'fcp=' + event.firstContentfulPaintMs + 'ms navTick=' + event.navigationStartTick);
               this.markStartupPhase(StartupPhase.FCP);
@@ -3046,7 +3060,7 @@ struct WebComponent {
             // Stage 3: the coordinator's per-profile fingerprint + localStorage
             // restore scripts run FIRST (index 0..n), then the host patches.
             // benchMode 下只跑生产脚本的 resource:// 版本（本地基准页）。
-            .runJavaScriptOnDocumentStart(this.startScriptsForWeb(this.webScriptsRevision))
+            .runJavaScriptOnDocumentStart(this.consumeStartScripts(this.webScriptsRevision))
             // documentEnd：视口补丁 + 隐藏横幅 + 长会话渲染减负
             .runJavaScriptOnDocumentEnd(this.composedEndScripts())
             // 多窗口：OAuth 登录弹窗承载 window.open

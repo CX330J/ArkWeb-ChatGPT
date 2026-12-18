@@ -36,6 +36,7 @@ function pageFixture() {
     webAttached: true, pageDisposed: false, webOverlayOpen: false,
     showMenu: false, calls: [],
     dismissCapsuleSettings: () => false,
+    selfTestBarVisible: () => false,
     hideMenu() { this.showMenu = false; this.calls.push('native-menu'); },
     controller: {
       accessStep: () => false,

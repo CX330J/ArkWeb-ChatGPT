@@ -40,7 +40,7 @@ const methods = [
   'isRetryableDocument', 'retryUnpaintedDocument', 'noteHandoffNavigation', 'markHandoffLoadStarted',
   'allowHandoffNavigation', 'handoffErrorIsCurrent', 'noteHandoffNavigationCut', 'dispatchBlanklessLoad',
   'handleDocumentFailure', 'handleNavCommand', 'onPageShow', 'onPageHide', 'aboutToDisappear',
-  'onUiChanged', 'currentUrlSafe', 'onPullRefresh', 'reloadAfterRenderExit'
+  'onUiChanged', 'currentUrlSafe', 'onPullRefresh', 'reloadAfterRenderExit', 'onBackPress'
 ].map(method);
 const events = ['onErrorReceive', 'onHttpErrorReceive', 'onPageBegin', 'onPageEnd', 'onFirstContentfulPaint'].map(callback);
 const compiled = compile('class Host {\n' + methods.concat(events).join('\n') + '\n}globalThis.Host = Host;');
@@ -60,7 +60,8 @@ function fixture(target = chat, verb = 'GET') {
   let now = 0, id = 0, epoch = 3, open = true, live = target;
   const ctx = {
     ...nav, ...helpers, ...bridge, url: home,
-    WebEgressGate: { generation: () => epoch, isOpen: () => open, isProtected: () => true, isWaitingForRoute: () => true },
+    WebEgressGate: { generation: () => epoch, isOpen: () => open, isProtected: () => true,
+      isWaitingForRoute: () => target === 'resource://rawfile/fp_selftest.html' ? false : true },
     console: { error: noop, warn: noop, info: noop },
     WebMemoryTrimSink: { detach: noop }, EmitterUtil: { off: noop }, webview: { WebCookieManager: { saveCookieAsync: noop } },
     WebNavCommand: { HOME: 'home', RELOAD: 'reload' }, StartupPhase: {}, ERR_ABORTED: -3, ERR_CACHE_MISS: -400,
@@ -77,6 +78,8 @@ function fixture(target = chat, verb = 'GET') {
     documentRetryTimerId: -1, dispatchFailed: false, firstPaintSeen: false, showingPreview: false,
     handoffNav: new nav.HandoffNavigation(), handoffReloadUrl: '', needsReloadOnGateOpen: false,
     currentUrl: target, retainedNetworkDocument: false, webNetworkSuspended: false, pendingHandoffHome: false,
+    webLoadState: { currentUrl: target, title: '', progress: 100, isLoading: false,
+      canGoBack: false, canGoForward: false, hasError: false, errorDescription: '' },
     lastGateReady: true, lastRouteTick: 0, lastBlanklessTransitionTick: 0,
     ui: { activeProfile: { isIncognito: true, lastUrl: next }, webMountKey: 'profile-A',
       proxyGateReady: true, proxySnapshot: { pipelinedSwitchTick: 0 }, blanklessTransitionTick: 0 },
@@ -84,12 +87,16 @@ function fixture(target = chat, verb = 'GET') {
     schedulePostPaintPrewarm: noop, prefetchNextPage: noop, resumeWebNetworkIfSuspended: noop,
     publishWebNetwork: noop, clearPostGatePrewarmTimer: noop, invalidateBlankless: noop, warmConnections: noop,
     clearWarmConnectionsTimer: noop, setWebActive: noop, reloadDeferredRenderExit: noop, hideMenu: noop,
+    dismissCapsuleSettings: () => false, dismissWebOverlay: () => false,
+    selfTestBarVisible: () => target === 'resource://rawfile/fp_selftest.html',
+    fpVisible: false, subVisible: false, hubVisible: false, oauthVisible: false, showMenu: false,
     filePickerActiveCount: 0, jsBridge: { onNavigation: noop }, coordinatorUnsub: null, coordinator: { onPageShow: noop, onPageHide: noop },
     showToast(message) { toasts.push(message); }, refreshWebLoadState(loading, error) { states.push([loading, error]); },
-    controller: { getUrl: () => live, stop: noop, refresh() { throw Error('unexpected Web refresh'); },
+    controller: { getUrl: () => live, stop: noop, accessStep: () => false, backward: noop,
+      refresh() { throw Error('unexpected Web refresh'); },
       loadUrl(url) { assert.ok(open && h.ui.proxyGateReady && h.pageVisible && !h.pageDisposed); loads.push(url); live = url; } }
   });
-  h.noteHandoffNavigation(target, current);
+  if (target.startsWith('http')) { h.noteHandoffNavigation(target, current); }
   h.onPageBegin({ url: target });
   return {
     h, current, loads, queue, states, toasts,
@@ -144,6 +151,22 @@ test('terminal error fences late End/FCP in either order and retries one safe GE
       assert.deepEqual(f.loads, [chat]);
     }
   }
+});
+
+test('local fingerprint self-test completes page lifecycle and Back falls back to Home', () => {
+  const selfTest = 'resource://rawfile/fp_selftest.html';
+  const f = fixture(selfTest);
+  assert.deepEqual(f.states, [[true, false]], 'resource pages still publish pageBegin loading state');
+  f.end(selfTest);
+  assert.equal(f.h.firstPaintSeen, true, 'resource pageEnd retires the startup overlay');
+  assert.deepEqual(f.states.at(-1), [false, false]);
+  assert.equal(nav.shouldShowStartupLoading(false, 0, false, true, f.h.firstPaintSeen, false, false), false);
+  f.paint(selfTest);
+  assert.equal(f.h.firstPaintSeen, true, 'resource FCP is accepted after the pageEnd path');
+  assert.equal(f.h.onBackPress(), true, 'Back is consumed by the self-test fallback');
+  assert.equal(f.loads.at(-1), home, 'the self-test fallback dispatches the Home document');
+  assert.match(index, /const httpDocument: boolean = isHttpOrHttpsUrl\(event\.url\)/);
+  assert.match(index, /httpDocument && !this\.handoffNav\.present\(event\.url/);
 });
 
 test('both a paused gate and a live route tick can win without replaying a pending retry', () => {

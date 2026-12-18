@@ -122,7 +122,13 @@ function createPullHarness(initialScrollTop, interactive = false) {
 test('only the script revision links coordinator changes to the Web modifier', () => {
   assert.match(indexSource, /@State private webScriptsRevision: number = 0/);
   assert.match(indexSource, /^  private composedStartScriptsCache: Array<ScriptItem>/m);
-  assert.match(indexSource, /\.runJavaScriptOnDocumentStart\(this\.startScriptsForWeb\(this\.webScriptsRevision\)\)/);
+  assert.match(indexSource, /\.runJavaScriptOnDocumentStart\(this\.consumeStartScripts\(this\.webScriptsRevision\)\)/);
+  assert.doesNotMatch(indexSource, /\bonDidBuild\s*\(/,
+    'script navigation must not depend on a lifecycle hook skipped by ArkUI V1 incremental updates');
+  assert.match(method('consumeStartScripts'), /this\.renderedScriptsRevision\s*=\s*revision/);
+  assert.match(method('consumeStartScripts'), /this\.pendingScriptNavigation/);
+  assert.match(method('prefetchNextPage'), /!isHttpOrHttpsUrl\(u\)/);
+  assert.match(method('schedulePostPaintPrewarm'), /!isHttpOrHttpsUrl\(this\.currentUrl\)/);
   assert.doesNotMatch(method('startScriptsForWeb') + method('composedEndScripts'), /this\.ui\b/);
   assert.match(indexSource, /this\.coordinator\.subscribe\([^{}]*\{\s*this\.syncComposedStartScripts\(snap\);\s*this\.ui = snap;/);
   assert.match(coordinatorSource, /documentStartScripts: this\.documentStartScripts,/);
@@ -133,7 +139,7 @@ test('only the script revision links coordinator changes to the Web modifier', (
 function webProbe() {
   const tasks = [], loads = [];
   const page = probe(['syncComposedStartScripts', 'startScriptsForWeb', 'onBenchModeFlagChanged',
-    'tryStartInitialNavigation', 'onUiChanged', 'onDidBuild'], {
+    'tryStartInitialNavigation', 'onUiChanged', 'consumeStartScripts'], {
     DOC_START_SCRIPTS: ['host'], BENCH_START_SCRIPTS: ['bench'], BENCH_PAGE_URL: 'local',
     BenchConsoleModifier: class {}, WebEgressGate: { isOpen: () => true }, url: 'home',
     setTimeout: callback => tasks.push(callback)
@@ -146,7 +152,7 @@ function webProbe() {
     handoffNav: { clear() {} }, syncBlanklessBoundaries() {}, resumeWebNetworkIfSuspended() {},
     markHandoffLoadStarted() {}, perfMark() {}, hideMenu() {}
   });
-  const render = () => { const scripts = page.startScriptsForWeb(page.webScriptsRevision); page.onDidBuild(); return scripts; };
+  const render = () => page.consumeStartScripts(page.webScriptsRevision);
   const publish = snap => { page.syncComposedStartScripts(snap); page.ui = snap; page.onUiChanged(); };
   return { page, publish, render, loads, flush: () => tasks.splice(0).forEach(task => task()) };
 }
@@ -193,6 +199,20 @@ test('bootstrap, profile changes and bench switches apply the right scripts befo
   assert.deepEqual(render(), ['fp-b', 'restore-b', 'defaults', 'host']);
   flush();
   assert.deepEqual(loads, ['a', 'b', 'local', 'home']);
+});
+
+test('incremental script rerender drains pending navigation without onDidBuild', () => {
+  const { page, publish, render, loads, flush } = webProbe();
+  publish({ activeProfile: { id: '' }, webMountKey: 'placeholder', documentStartScripts: [] });
+  render();
+  publish({ activeProfile: { id: 'a', lastUrl: 'home' }, webMountKey: 'a', proxyGateReady: true,
+    documentStartScripts: ['fp-a', 'restore-a'] });
+  assert.equal(page.pendingScriptNavigation !== null, true);
+  assert.deepEqual(render(), ['fp-a', 'restore-a', 'host']);
+  assert.deepEqual(loads, [], 'navigation waits until the modifier has handed scripts to Web');
+  flush();
+  assert.deepEqual(loads, ['home'], 'the modifier-side drain reaches applyUaAndLoad');
+  assert.equal(page.pendingScriptNavigation, null);
 });
 
 test('an explicit first target survives bootstrap and obsolete profile loads are dropped', () => {
