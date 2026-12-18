@@ -20,6 +20,8 @@ let httpResponse;
 let httpError;
 let normalizeSubscription = () => JSON.stringify({ ok: false, yaml: '', providers: [], error: 'use fallback' });
 let destroyedRequests = 0;
+let requestCalls = 0;
+let mutateOnRequest = null;
 const prefs = new Map();
 let persistedPrefs = new Map();
 const flushGates = [];
@@ -36,8 +38,10 @@ const http = {
   createHttp() {
     return {
       request: async (_url, options) => {
+        requestCalls++;
         http.lastOptions = options;
         if (httpError) throw httpError;
+        if (mutateOnRequest) { mutateOnRequest(); mutateOnRequest = null; }
         return httpResponse;
       },
       destroy() { destroyedRequests++; }
@@ -45,7 +49,8 @@ const http = {
   }
 };
 http.lastOptions = null;
-const native = { webEgressPort: () => 31999, webEgressBlock() {}, webEgressRoute: () => true };
+let nativePort = 31999;
+const native = { webEgressPort: () => nativePort, webEgressBlock() {}, webEgressRoute: () => true };
 const webview = { ProxyConfig, ProxyController: {
   applyProxyOverride(_config, callback) { ingressCallback = callback; }
 } };
@@ -171,14 +176,36 @@ async function main() {
   assert.equal(isAllowedProviderUrl('https://fcbarcelona.example.com/feed'), true);
 
   httpResponse = { responseCode: 200, header: {}, result: 'proxies:\n  - name: node\n    type: ss\n    server: node.example.com\n    port: 443' };
+  const closedCalls = requestCalls;
+  assert.equal((await SubscriptionLoader.fetchAndParse('https://provider.example/feed')).ok, false,
+    'closed gate rejects before creating an HTTP request');
+  assert.equal(requestCalls, closedCalls);
+  assert.equal(WebEgressGate.open(true, 7890, 0), true);
   const fetchResult = await SubscriptionLoader.fetchAndParse('https://provider.example/feed');
   assert.equal(fetchResult.ok, true);
   assert.equal(http.lastOptions.maxLimit, MAX_SUBSCRIPTION_BODY_BYTES);
+  assert.deepEqual(http.lastOptions.usingProxy, { host: '127.0.0.1', port: 31999, exclusionList: [] });
+  assert.equal(http.lastOptions.maxRedirects, 0);
   assert.equal(destroyedRequests, 1);
+  WebEgressGate.beginHandoff();
+  const waitingCalls = requestCalls;
+  assert.equal((await SubscriptionLoader.fetchAndParse('https://provider.example/feed')).ok, false);
+  assert.equal(requestCalls, waitingCalls);
+  assert.equal(WebEgressGate.open(true, 7890, 0), true);
+  nativePort = 0;
+  const invalidPortCalls = requestCalls;
+  assert.equal((await SubscriptionLoader.fetchAndParse('https://provider.example/feed')).ok, false);
+  assert.equal(requestCalls, invalidPortCalls);
+  nativePort = 31999;
+  mutateOnRequest = () => WebEgressGate.block();
+  assert.equal((await SubscriptionLoader.fetchAndParse('https://provider.example/feed')).ok, false,
+    'gate changes during request fail closed');
+  assert.equal(requestCalls, invalidPortCalls + 1);
+  assert.equal(WebEgressGate.open(true, 7890, 0), true);
   httpResponse = { responseCode: 200, header: {}, result: '界'.repeat(MAX_SUBSCRIPTION_BODY_BYTES / 2 + 1) };
   const oversized = await SubscriptionLoader.fetchAndParse('https://provider.example/feed');
   assert.equal(oversized.ok, false, 'cap is measured in UTF-8 bytes');
-  assert.equal(destroyedRequests, 2, 'response teardown runs after oversize rejection');
+  assert.equal(destroyedRequests, 3, 'response teardown runs after oversize rejection');
   httpResponse = { responseCode: 200, header: {}, result: '\uD800' };
   assert.equal((await SubscriptionLoader.fetchAndParse('https://provider.example/feed')).ok, false,
     'unpaired UTF-16 must not pass UTF-8 validation');
@@ -191,7 +218,7 @@ async function main() {
   assert.equal(requestFailure.ok, false);
   assert.doesNotMatch(requestFailure.error, /not-for-ui|provider\.example/);
   httpError = null;
-  assert.equal(destroyedRequests, 6, 'every HTTP success/error path destroys its request');
+  assert.equal(destroyedRequests, 7, 'every HTTP success/error path destroys its request');
 
   const fallbackNormalizer = normalizeSubscription;
   normalizeSubscription = () => JSON.stringify({ ok: true, yaml: '', error: '', providers: [
@@ -200,10 +227,10 @@ async function main() {
     { name: 'three', url: 'https://provider.example/three' }
   ] });
   httpResponse = { responseCode: 200, header: {}, result: 'x'.repeat(Math.floor(MAX_COMBINED_PROVIDER_BYTES / 3) + 1) };
-  const combined = await SubscriptionLoader.parsePasted('proxy-providers: {}');
+  const combined = await SubscriptionLoader.parsePasted('proxy-providers: {}', false);
   assert.equal(combined.ok, false);
   assert.match(combined.error, /combined proxy-provider bodies/);
-  assert.equal(destroyedRequests, 9);
+  assert.equal(destroyedRequests, 10);
   normalizeSubscription = () => JSON.stringify({ ok: true,
     yaml: '界'.repeat(Math.floor(MAX_SUBSCRIPTION_BODY_BYTES / 3) + 1), error: '', providers: [] });
   assert.match((await SubscriptionLoader.parsePasted('proxies: []')).error, /normalized subscription/);

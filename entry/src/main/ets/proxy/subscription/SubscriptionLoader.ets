@@ -2,8 +2,8 @@
  * SubscriptionLoader.ets — subscription download + parse into strict models.
  *
  * Pipeline (mirrors the vetted ArkWeb-ChatGPT implementation, generalized):
- *  1. HTTP GET the subscription (User-Agent: clash-verge/v2.0.0,
- *     usingProxy: false — never route subscription fetches through ourselves).
+ *  1. HTTP GET the subscription (User-Agent: clash-verge/v2.0.0) through the
+ *     protected loopback ingress, failing closed when its route is unavailable.
  *  2. Hand the raw body to MihomoCore.normalizeSubscriptionAsync, which accepts
  *     YAML, Base64 and V2Ray URI lists and returns mihomo YAML. Its response
  *     may list `proxy-providers` URLs that must be fetched separately —
@@ -19,8 +19,6 @@
  * INTERNAL relative indentation; ConfigBuilder re-indents with one prefix.
  */
 
-import { http } from '@kit.NetworkKit';
-import { MihomoCore } from '../core/MihomoCore';
 import {
   ProxyNode,
   ProxyGroup,
@@ -29,6 +27,7 @@ import {
 import { classifyNodeRegion } from '../filter/RegionDict';
 import { q } from '../config/ConfigBuilder';
 import { appLogger } from '../../core/logging/SafeLogger';
+import { SubscriptionIntervalBox } from './SubscriptionHttpTypes';
 
 interface ProviderPayload {
   name: string;
@@ -1726,83 +1725,9 @@ function isSectionKeyLine(trimmed: string, key: string): boolean {
   return next === ' ' || next === '\t';
 }
 
-/** Fetch a URL as text with subscription-friendly headers. */
-async function httpGetText(url: string, intervalOut: IntervalBox): Promise<string> {
-  const req = http.createHttp();
-  try {
-    const resp = await req.request(url, {
-      method: http.RequestMethod.GET,
-      header: {
-        'User-Agent': 'clash-verge/v2.0.0',
-        'Accept': 'text/yaml,application/yaml,*/*'
-      },
-      connectTimeout: 15000,
-      readTimeout: 20000,
-      expectDataType: http.HttpDataType.STRING,
-      maxLimit: MAX_SUBSCRIPTION_BODY_BYTES,
-      usingProxy: false
-    });
-    if (resp.responseCode !== 200) {
-      throw new Error('HTTP ' + resp.responseCode.toString());
-    }
-    intervalOut.hours = intervalFromHeaders(resp.header);
-    const result: string | Object = resp.result;
-    if (typeof result !== 'string') {
-      throw new Error('invalid subscription response');
-    }
-    if (utf8ByteLength(result) > MAX_SUBSCRIPTION_BODY_BYTES) {
-      throw new Error('subscription body exceeds the 8 MB limit');
-    }
-    return result;
-  } catch (err) {
-    // Keep only a numeric status code (safe, never the URL). Any other
-    // failure text may quote the URL — token in query or path — and this
-    // string reaches the UI/log, so it is never propagated verbatim.
-    if (err instanceof Error && /^HTTP \d{3}$/.test(err.message)) {
-      throw err;
-    }
-    throw new Error('http request failed');
-  } finally {
-    try {
-      req.destroy();
-    } catch (err) {
-      // Teardown failure must not mask a successful response or safe error.
-      appLogger.warn('SubscriptionLoader', 'http teardown failed');
-    }
-  }
-}
-
-/**
- * profile-update-interval response header -> hours (0 = not declared).
- * Header names vary in casing across providers; compare lowercased.
- */
-function intervalFromHeaders(header: Object): number {
-  if (header === undefined || header === null) {
-    return 0;
-  }
-  try {
-    const map: Record<string, string> = header as Record<string, string>;
-    const keys: Array<string> = Object.keys(map);
-    for (let i = 0; i < keys.length; i++) {
-      if (keys[i].toLowerCase() === 'profile-update-interval') {
-        const hours: number = Number(map[keys[i]]);
-        return !isNaN(hours) && hours > 0 ? hours : 0;
-      }
-    }
-  } catch (err) {
-    // Malformed header object: treat as "not declared".
-  }
-  return 0;
-}
-
-/** Mutable box so httpGetText can report the interval header. */
-class IntervalBox {
-  hours: number = 0;
-}
-
 export class SubscriptionLoader {
   /** Fetch a subscription URL, normalize (2-pass providers), and parse. */
-  static async fetchAndParse(url: string): Promise<SubscriptionParseResult> {
+  static async fetchAndParse(url: string, proxyRequired: boolean = true): Promise<SubscriptionParseResult> {
     const failed: SubscriptionParseResult = emptyResult();
     const trimmedUrl: string = url.trim();
     if (trimmedUrl.length === 0) {
@@ -1810,9 +1735,9 @@ export class SubscriptionLoader {
       return failed;
     }
     let body: string = '';
-    const interval: IntervalBox = new IntervalBox();
+    const interval: SubscriptionIntervalBox = new SubscriptionIntervalBox();
     try {
-      body = await httpGetText(trimmedUrl, interval);
+      body = await (await import('./SubscriptionHttpEgress')).httpGetText(trimmedUrl, interval, proxyRequired);
     } catch (err) {
       failed.error = 'fetch failed: ' + (err instanceof Error ? err.message : JSON.stringify(err));
       return failed;
@@ -1835,26 +1760,27 @@ export class SubscriptionLoader {
    * Parse DIRECTLY PASTED text (YAML, Base64, or URI list) — identical
    * normalization as remote fetch, no network involved.
    */
-  static async parsePasted(text: string): Promise<SubscriptionParseResult> {
+  static async parsePasted(text: string, proxyRequired: boolean = true): Promise<SubscriptionParseResult> {
     const failed: SubscriptionParseResult = emptyResult();
     if (text.trim().length === 0) {
       failed.error = 'pasted content is empty';
       return failed;
     }
-    return SubscriptionLoader.normalizeAndParse(text);
+    return SubscriptionLoader.normalizeAndParse(text, proxyRequired);
   }
 
   private static async normalize(input: NormalizeInput): Promise<NormalizeResult> {
     const payload: string = JSON.stringify(input);
+    const coreModule = await import('../core/MihomoCore');
     // Some local tests replace the entire facade with a sync-only mock.
-    const output: string = typeof MihomoCore.normalizeSubscriptionAsync === 'function'
-      ? await MihomoCore.normalizeSubscriptionAsync(payload)
-      : MihomoCore.normalizeSubscription(payload);
+    const output: string = typeof coreModule.MihomoCore.normalizeSubscriptionAsync === 'function'
+      ? await coreModule.MihomoCore.normalizeSubscriptionAsync(payload)
+      : coreModule.MihomoCore.normalizeSubscription(payload);
     return JSON.parse(output);
   }
 
   /** Shared normalize (incl. proxy-providers 2-pass) + parse pipeline. */
-  private static async normalizeAndParse(body: string): Promise<SubscriptionParseResult> {
+  private static async normalizeAndParse(body: string, proxyRequired: boolean = true): Promise<SubscriptionParseResult> {
     const failed: SubscriptionParseResult = emptyResult();
     // Hard body cap applies to BOTH the network fetch and direct paste paths,
     // before any parsing / decoding work can allocate on a hostile payload.
@@ -1885,10 +1811,10 @@ export class SubscriptionLoader {
             failed.error = 'proxy-provider url rejected (must be public http/https)';
             return failed;
           }
-          const providerInterval: IntervalBox = new IntervalBox();
+          const providerInterval: SubscriptionIntervalBox = new SubscriptionIntervalBox();
           let providerBody: string = '';
           try {
-            providerBody = await httpGetText(provider.url, providerInterval);
+            providerBody = await (await import('./SubscriptionHttpEgress')).httpGetText(provider.url, providerInterval, proxyRequired);
           } catch (err) {
             failed.error = 'proxy-provider fetch failed: ' +
               (err instanceof Error ? err.message : JSON.stringify(err));

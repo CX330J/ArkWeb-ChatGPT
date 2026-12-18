@@ -5,6 +5,16 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const entry = path.resolve(__dirname, '../entry');
 const source = file => fs.readFileSync(path.join(entry, 'src/main', file), 'utf8');
+const subscriptionLoaderSource = source('ets/proxy/subscription/SubscriptionLoader.ets');
+const parserTaskSource = source('ets/proxy/subscription/ProxyParserTask.ets');
+assert.doesNotMatch(parserTaskSource, /@kit\.NetworkKit|libmihomo\.so|SubscriptionHttpEgress/,
+  'TaskPool worker module stays independent of HTTP and native egress');
+assert.doesNotMatch(subscriptionLoaderSource, /^import .*(@kit\.NetworkKit|libmihomo\.so|MihomoCore)/m,
+  'pure parser imports do not eagerly load network or native modules');
+assert.match(subscriptionLoaderSource, /await import\('\.\/SubscriptionHttpEgress'\)/,
+  'network transport is lazy and only reached from fetch paths');
+assert.match(subscriptionLoaderSource, /await import\('\.\.\/core\/MihomoCore'\)/,
+  'native normalization is lazy and does not enter pure parser workers');
 
 function checkNative() {
   const cmake = source('cpp/CMakeLists.txt');

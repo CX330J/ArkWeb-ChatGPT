@@ -67,6 +67,8 @@ const { MihomoCore: core } = require(path.join(root, 'proxy/core/MihomoCore.ets'
 const { ProxyManagerImpl: Manager } = require(path.join(root, 'proxy/core/ProxyManager.ets'));
 const { ProxyRuntimeState: state, ProxyMode } = require(path.join(root, 'contracts/ProxyContracts.ets'));
 const { SubscriptionLoader: loader } = require(path.join(root, 'proxy/subscription/SubscriptionLoader.ets'));
+// Preload the explicitly opt-in direct HTTP fixture while platform mocks are installed.
+require(path.join(root, 'proxy/subscription/SubscriptionHttpEgress.ets'));
 Module._load = originalLoad;
 
 const pending = new Map();
@@ -303,14 +305,14 @@ async function test(name, body) {
         { name: 'one', url: 'https://provider.example/nodes' }
       ] }) : final;
     };
-    assert.equal((await loader.parsePasted('opaque')).rawYaml, yaml);
+    assert.equal((await loader.parsePasted('opaque', false)).rawYaml, yaml);
     assert.deepEqual(inputs, [
       { body: 'opaque', providers: [] },
       { body: 'opaque', providers: [{ name: 'one', body: 'provider-body' }] }
     ]);
     assert.equal(syncCalls, 0);
     delete native.normalizeSubscriptionAsync;
-    assert.equal((await loader.parsePasted('legacy')).rawYaml, yaml);
+    assert.equal((await loader.parsePasted('legacy', false)).rawYaml, yaml);
     assert.equal(syncCalls, 1);
     native.normalizeSubscriptionAsync = async () => { throw Error('worker failed'); };
     assert.equal((await loader.parsePasted(yaml)).ok, true);
@@ -353,7 +355,7 @@ async function test(name, body) {
     };
     providerBody = 'p'.repeat(limit);
     try {
-      assert.equal((await loader.parsePasted('s'.repeat(limit))).ok, true);
+      assert.equal((await loader.parsePasted('s'.repeat(limit), false)).ok, true);
       assert.deepEqual(sizes, [[limit], [limit, limit, limit]]);
     } finally {
       providerBody = 'provider-body';
