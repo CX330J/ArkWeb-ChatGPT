@@ -75,6 +75,7 @@ std::atomic<bool> exhaustDescriptors{false};
 thread_local int interruptedFd = -1;
 thread_local int firstTimeout = -1;
 thread_local int retryTimeout = -1;
+thread_local int lateReadyFd = -1;
 extern "C" int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 extern "C" int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
     void *(*entry)(void *), void *arg)
@@ -88,10 +89,17 @@ extern "C" int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *at
 extern "C" int __real_poll(pollfd *, nfds_t, int);
 extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout)
 {
+    if (count == 1 && lateReadyFd >= 0 && fds[0].fd == lateReadyFd) {
+        lateReadyFd = -1;
+        usleep(80000);
+        fds[0].revents = POLLIN;
+        return 1;
+    }
     if (count == 1 && interruptedFd >= 0 && fds[0].fd == interruptedFd) {
         if (firstTimeout < 0) {
             firstTimeout = timeout;
             usleep(40000);
+            fds[0].revents = POLLIN;
             errno = EINTR;
             return -1;
         }
@@ -208,6 +216,8 @@ struct FixtureServer {
     std::atomic<size_t> payloadBytes{0};
     std::atomic<bool> releaseReset{false};
     std::atomic<bool> resetIssued{false};
+    std::atomic<bool> holdResponses{false};
+    std::atomic<bool> releaseResponses{true};
     // Lives until test process exits, like the production gate owner.
     explicit FixtureServer(bool proxy, bool resetAfterHandshake = false, bool responseAfterEof = false)
     {
@@ -260,8 +270,12 @@ struct FixtureServer {
                     while (true) {
                         const std::string part = Read(client);
                         payloadBytes += part.size();
-                        if (part.empty() || (!responseAfterEof && !Send(client, part))) {
+                        if (part.empty()) {
                             break;
+                        }
+                        if (!responseAfterEof) {
+                            while (holdResponses && !releaseResponses) { usleep(1000); }
+                            if (!Send(client, part)) { break; }
                         }
                     }
                     if (responseAfterEof) {
@@ -556,11 +570,118 @@ void TestWaitDeadline()
 #ifdef MUSE_WEB_EGRESS_TEST_FAULTS
     Require(firstTimeout > 0 && firstTimeout <= 150 && retryTimeout > 0 && retryTimeout <= firstTimeout - 35,
         "EINTR retries with only the remaining poll budget");
+    lateReadyFd = pair[0];
+    Require(!muse::testing::WaitForTest(pair[0], 40),
+        "wait rejects readiness reported after the deadline");
 #endif
     Require(Send(pair[1], "x") && !muse::testing::WaitForTest(pair[0], 0) &&
         muse::testing::WaitForTest(pair[0], 150), "expired wait skips even a ready socket");
     close(pair[0]);
     close(pair[1]);
+}
+
+void TestDirectRequestPolicy()
+{
+    std::string host;
+    int port = 0;
+    bool tunnel = false;
+    std::string forward;
+    const std::string prefix = " http://example.test/path HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    for (const char *method : {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}) {
+        const std::string request = std::string(method) + prefix;
+        Require(muse::testing::DirectRequestForTest(request, host, port, tunnel, forward) &&
+            !tunnel && host == "example.test" && port == 80,
+            "direct request accepts an allowlisted HTTP method");
+    }
+    for (const char *method : {"TRACE", "CONNECTX", "get", "BAD@METHOD"}) {
+        const std::string request = std::string(method) + prefix;
+        Require(!muse::testing::DirectRequestForTest(request, host, port, tunnel, forward),
+            "direct request rejects methods outside the allowlist");
+    }
+    const std::string controlTarget = "GET http://example.test/a\x01" "b HTTP/1.1\r\n"
+        "Host: example.test\r\n\r\n";
+    Require(!muse::testing::DirectRequestForTest(controlTarget, host, port, tunnel, forward),
+        "direct request rejects control bytes in the request target");
+
+    const std::string wsHeaders = " HTTP/1.1\r\nHost: example.test\r\n"
+        "Connection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\n\r\n";
+    const std::string wsGet = "GET ws://example.test/socket" + wsHeaders;
+    Require(muse::testing::DirectRequestForTest(wsGet, host, port, tunnel, forward) &&
+        host == "example.test" && port == 80 &&
+        forward.find("GET /socket HTTP/1.1\r\n") == 0 &&
+        forward.find("Connection: Upgrade\r\nUpgrade: websocket\r\n") != std::string::npos,
+        "ws scheme is forwarded only as a canonical GET WebSocket upgrade");
+    const std::string upperWsGet = "GET WS://example.test/socket" + wsHeaders;
+    Require(muse::testing::DirectRequestForTest(upperWsGet, host, port, tunnel, forward) &&
+        host == "example.test" && port == 80 && forward.find("GET /socket HTTP/1.1\r\n") == 0,
+        "WebSocket absolute-form scheme is case-insensitive");
+    const std::string duplicateConnection =
+        "GET http://example.test/socket HTTP/1.1\r\nHost: example.test\r\n"
+        "Connection: Upgrade\r\ncOnNeCtIoN: keep-alive\r\nUpgrade: websocket\r\n\r\n";
+    Require(!muse::testing::DirectRequestForTest(duplicateConnection, host, port, tunnel, forward),
+        "duplicate Connection fields are rejected case-insensitively");
+    Require(!muse::testing::DirectRequestForTest("GET ws://example.test/socket HTTP/1.1\r\n"
+        "Host: example.test\r\n\r\n", host, port, tunnel, forward),
+        "ws scheme requires a WebSocket upgrade");
+    Require(!muse::testing::DirectRequestForTest("POST http://example.test/path" + wsHeaders,
+        host, port, tunnel, forward), "non-GET methods cannot request protocol upgrade");
+    const std::string optionsStar = "OPTIONS * HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    Require(muse::testing::DirectRequestForTest(optionsStar, host, port, tunnel, forward) &&
+        host == "example.test" && port == 80 &&
+        forward.find("OPTIONS * HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n") == 0,
+        "OPTIONS asterisk-form is forwarded with its Host authority");
+
+    for (const char *header : {"Bad Header: value", "Bad@: value", "NoColon", " Foo: value"}) {
+        const std::string request = std::string("GET http://example.test/path HTTP/1.1\r\n") +
+            header + "\r\n\r\n";
+        Require(!muse::testing::DirectRequestForTest(request, host, port, tunnel, forward),
+            "direct request rejects malformed header names and missing colons");
+    }
+    const std::string badValue = "GET http://example.test/path HTTP/1.1\r\nX-Test: a\x01" "b\r\n\r\n";
+    Require(!muse::testing::DirectRequestForTest(badValue, host, port, tunnel, forward),
+        "direct request rejects control bytes in header values");
+    const std::string connect = "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    Require(muse::testing::DirectRequestForTest(connect, host, port, tunnel, forward) &&
+        tunnel && host == "example.test" && port == 443,
+        "direct CONNECT remains available for HTTPS tunnels");
+    Require(!muse::testing::DirectRequestForTest("CONNECT example.test:443 HTTP/1.1\r\n"
+        "Bad Header: value\r\n\r\n", host, port, tunnel, forward),
+        "direct CONNECT also rejects malformed header names");
+}
+
+void TestDirectNetworkCheckThrottle()
+{
+    const unsigned before = muse::testing::DefaultNetworkChecksForTest();
+    Require(muse::testing::AllowOutboundForTest(true), "explicit default-network refresh approves direct route");
+    const unsigned checked = muse::testing::DefaultNetworkChecksForTest();
+    Require(checked == before + 1, "forced direct check queries default network once");
+    Require(muse::testing::AllowOutboundForTest(false) &&
+        muse::testing::DefaultNetworkChecksForTest() == checked,
+        "tight relay chunks reuse the recent default-network sample");
+    muse::testing::SetDefaultNetworkForTest(2);
+    Require(!muse::testing::AllowOutboundForTest(true) &&
+        muse::testing::DirectNetworkIdForTest() == 0,
+        "poll-wake refresh immediately cuts a direct route after default-network flip");
+    muse::testing::SetDefaultNetworkForTest(1);
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct after throttled network check");
+}
+
+void TestNoProxyHandoffDeadline(int gate)
+{
+    muse::BlockWebEgressGate(true);
+    const int waiting = Dial(gate);
+    Require(waiting >= 0, "client can wait during a no-proxy handoff");
+    pollfd held{waiting, POLLIN, 0};
+    Require(poll(&held, 1, 100) == 0, "no-proxy handoff holds the request before its deadline");
+    held.revents = 0;
+    Require(poll(&held, 1, muse::testing::HandoffWaitMsForTest() + 2000) > 0,
+        "no-proxy handoff watchdog expires waiting clients");
+    char byte = 0;
+    Require(recv(waiting, &byte, sizeof(byte), 0) == 0,
+        "expired no-proxy handoff closes the waiting client cleanly");
+    close(waiting);
+    muse::BlockWebEgressGate();
+    Require(muse::OpenWebEgressGate(0, 1), "new direct route opens after no-proxy timeout");
 }
 
 int ListenLoopback(sockaddr *address, socklen_t size)
@@ -689,7 +810,32 @@ int main()
     muse::testing::SetDefaultNetworkForTest(1);
     muse::BlockWebEgressGate();
     Require(muse::OpenWebEgressGate(0, 1), "restore direct after native network checks");
+    Require(muse::testing::DirectNetworkIdForTest() == 1,
+        "open direct route records its approved network id");
+    echo->holdResponses = true;
+    echo->releaseResponses = false;
+    const size_t inboundBytesBefore = echo->payloadBytes.load();
+    const int inbound = Tunnel(gate, authority);
+    Require(inbound >= 0 && Send(inbound, "inbound-only"),
+        "direct stream has an in-flight response for network change");
+    for (int i = 0; i < 200 && echo->payloadBytes.load() == inboundBytesBefore; ++i) { usleep(1000); }
+    Require(echo->payloadBytes.load() > inboundBytesBefore, "origin received data before holding its reply");
+    muse::testing::SetDefaultNetworkForTest(2);
+    echo->releaseResponses = true;
+    pollfd inboundPoll{inbound, POLLIN, 0};
+    Require(poll(&inboundPoll, 1, 1500) > 0 && Read(inbound).empty(),
+        "default network change blocks an existing direct inbound relay");
+    close(inbound);
+    echo->holdResponses = false;
+    muse::testing::SetDefaultNetworkForTest(1);
+    Require(muse::testing::DirectNetworkIdForTest() == 0,
+        "network change block clears the stale direct network id");
+    Require(muse::OpenWebEgressGate(0, 1), "restore direct route after inbound network gate");
+    TestDirectNetworkCheckThrottle();
+    Require(muse::testing::RelayThreadStackBytesForTest() >= 512 * 1024,
+        "relay, accept and watchdog threads use at least 512 KiB stacks");
     TestWaitDeadline();
+    TestDirectRequestPolicy();
     TestNumericAddresses(gate, echo->port, proxy->port);
 #ifdef MUSE_WEB_EGRESS_TEST_DNS
     CheckDialRace(gate, *echo);
@@ -911,6 +1057,7 @@ int main()
         }
     }
     Require(independent, "64 concurrent tunnels relay independently");
+    const unsigned limitTracesBefore = muse::testing::ClientLimitTracesForTest();
     const int overflow = Dial(gate);
     if (overflow >= 0) {
         Send(overflow, handshake);
@@ -919,6 +1066,8 @@ int main()
     } else {
         Require(false, "client cap rejects overflow tunnel");
     }
+    Require(muse::testing::ClientLimitTracesForTest() == limitTracesBefore + 1,
+        "64-client limit emits one numeric-only trace");
     for (int fd : clients) {
         close(fd);
     }
@@ -932,6 +1081,7 @@ int main()
         }
     }
     Require(recovered, "relay capacity recovers after concurrent tunnels close");
+    TestNoProxyHandoffDeadline(gate);
 
 #ifdef MUSE_WEB_EGRESS_IDLE_TIMEOUT_MS
     Require(muse::OpenWebEgressGate(0, 1), "restore direct for idle timeout check");

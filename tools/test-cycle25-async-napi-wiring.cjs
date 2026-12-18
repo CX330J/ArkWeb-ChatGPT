@@ -10,6 +10,30 @@ const timers = require('node:timers');
 const ts = require(process.env.TYPESCRIPT_MODULE ||
   'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
 const root = path.resolve(__dirname, '../entry/src/main/ets');
+const napiSource = fs.readFileSync(path.resolve(__dirname, '../entry/src/main/cpp/napi_init.cpp'), 'utf8');
+assert.match(napiSource, /MAX_NAPI_STRING_BYTES\s*=\s*32\s*\*\s*1024\s*\*\s*1024/);
+assert.match(napiSource, /embedded NUL bytes/);
+assert.match(napiSource, /33554432 UTF-8 bytes/);
+assert.match(napiSource, /class ScopedCoreEnvironment[\s\S]*?bool Restore\(\)[\s\S]*?RestoreValue\("SAFE_PATHS"[\s\S]*?RestoreValue\("HOME"/);
+function bodyOf(source, signature) {
+  const start = source.indexOf(signature);
+  assert.ok(start >= 0, `missing source signature: ${signature}`);
+  const opening = source.indexOf('{', start);
+  let depth = 0;
+  for (let index = opening; index < source.length; index++) {
+    if (source[index] === '{') depth++;
+    if (source[index] === '}' && --depth === 0) return source.slice(opening, index + 1);
+  }
+  assert.fail(`unterminated source body: ${signature}`);
+}
+assert.doesNotMatch(napiSource, /StopAction::Immediate/);
+assert.doesNotMatch(bodyOf(napiSource, 'napi_value StopOrCancel('), /PerformStop\s*\(/,
+  'sync stop bindings must not call Go fnStop on the JS thread');
+assert.match(napiSource, /void ReadStatus\(StatusWork &status\)[\s\S]*?g_kernelBusy \|\| g_startPending \|\| g_stopRequested/,
+  'status keeps an explicit lifecycle busy result');
+assert.match(napiSource, /struct StopCompletion[\s\S]*?g_stopCompletion[\s\S]*?g_stopping/);
+assert.match(napiSource, /stop\.completion->finished \|\| \(!g_kernelBusy && !g_statusReaders\)/,
+  'async stop joins an in-flight stop worker');
 const log = { info() {}, debug() {}, warn() {}, error() {}, fatal() {} };
 const bridge = { default: {} };
 let providerBody = 'provider-body';
@@ -290,6 +314,26 @@ async function test(name, body) {
     native.normalizeSubscriptionAsync = async () => { throw Error('worker failed'); };
     assert.equal((await loader.parsePasted(yaml)).ok, true);
     assert.equal(syncCalls, 1, 'worker failure uses the existing ArkTS parser');
+  });
+
+  await test('oversized normalization payloads are rejected before either native bridge call', async native => {
+    let syncCalls = 0;
+    let asyncCalls = 0;
+    native.normalizeSubscription = () => { syncCalls++; return '{}'; };
+    native.normalizeSubscriptionAsync = async () => { asyncCalls++; return '{}'; };
+    const oversized = 'x'.repeat(32 * 1024 * 1024 + 1);
+    const unicodeOversized = '\u0800'.repeat(11 * 1024 * 1024 + 1);
+    for (const result of [core.normalizeSubscription(oversized),
+      await core.normalizeSubscriptionAsync(oversized),
+      core.normalizeSubscription(unicodeOversized),
+      await core.normalizeSubscriptionAsync(unicodeOversized)]) {
+      assert.equal(JSON.parse(result).ok, false);
+      assert.match(JSON.parse(result).error, /exceeds native limit \(33554432 UTF-8 bytes\)/);
+    }
+    const embeddedNul = JSON.parse(core.normalizeSubscription('provider\u0000payload'));
+    assert.match(embeddedNul.error, /embedded NUL bytes/);
+    assert.equal(syncCalls, 0);
+    assert.equal(asyncCalls, 0);
   });
 
   await test('8 MiB subscription and 16 MiB of providers reach the async bridge intact', async native => {

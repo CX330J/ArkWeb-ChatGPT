@@ -68,12 +68,12 @@ export default function proxyStartupTest() {
       } finally { fileIo.closeSync(configFile); }
       const pending: Promise<CoreOpResult> = MihomoCore.start(configPath);
       const overlapping: Promise<CoreOpResult> = MihomoCore.start(configPath);
-      expect(MihomoCore.stop().ok).assertTrue();
+      expect((await MihomoCore.stopAsync()).ok).assertTrue();
       const result: CoreOpResult = await pending;
       const duplicate: CoreOpResult = await overlapping;
       expect(result.ok).assertFalse();
       expect(duplicate.ok).assertFalse();
-      expect(MihomoCore.status().running).assertEqual(0);
+      expect((await MihomoCore.statusAsync()).running).assertEqual(0);
       fileIo.unlinkSync(configPath);
     });
   });

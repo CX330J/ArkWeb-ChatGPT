@@ -16,8 +16,10 @@
  *   call on a legacy binary / test stub that lacks `loadCoreAsync`.
  * - `start(configPath)` parses config on a worker pool and resolves back on
  *   the JS thread; it is safe to await it from lifecycle code.
- * - `stop()` may be called while a start is still pending (the bridge requests
- *   cancellation) — enable/disable flows rely on this.
+ * - `stop()` invalidates pending starts and queues Go cleanup off the JS thread.
+ *   Its accepted result precedes teardown; status may report lifecycle busy.
+ *   Await `stopAsync()` to join queued/in-flight teardown. A still-running
+ *   start only acknowledges cancellation and retains ownership of its cleanup.
  * - Every result is a structured object with in-band error strings; nothing
  *   throws across the NAPI boundary.
  *
@@ -50,6 +52,7 @@ export interface MihomoCoreTestHooks {
 
 /** Proxy kernel singleton facade. */
 export class MihomoCore {
+  private static readonly MAX_NORMALIZE_INPUT_BYTES: number = 32 * 1024 * 1024;
   private static loaded: boolean = false;
   private static loadResult: CoreLoadResult | null = null;
   /** Test-only native seam (see {@link MihomoCoreTestHooks}); null in prod. */
@@ -80,14 +83,51 @@ export class MihomoCore {
 
   /** Normalize a subscription payload (YAML / Base64 / URI list) into mihomo YAML. */
   static normalizeSubscription(input: string): string {
+    const error: string = MihomoCore.normalizeInputError(input);
+    if (error.length > 0) {
+      return error;
+    }
     return mihomoNative.normalizeSubscription(input);
   }
 
   static async normalizeSubscriptionAsync(inputJson: string): Promise<string> {
+    const error: string = MihomoCore.normalizeInputError(inputJson);
+    if (error.length > 0) {
+      return error;
+    }
     if (mihomoNative && typeof mihomoNative.normalizeSubscriptionAsync === 'function') {
       return await mihomoNative.normalizeSubscriptionAsync(inputJson);
     }
     return MihomoCore.normalizeSubscription(inputJson);
+  }
+
+  private static normalizeInputError(input: string): string {
+    const tooLarge: string = '{"ok":false,"error":"subscription input exceeds native limit (33554432 UTF-8 bytes)","providers":[]}';
+    if (input.length > MihomoCore.MAX_NORMALIZE_INPUT_BYTES) {
+      return tooLarge;
+    }
+    let bytes: number = 0;
+    let embeddedNul: boolean = false;
+    // Count UTF-8 without allocating another payload; lone surrogates encode as U+FFFD.
+    for (let index: number = 0; index < input.length; index++) {
+      const code: number = input.charCodeAt(index);
+      embeddedNul = embeddedNul || code === 0;
+      if (code < 0x80) {
+        bytes++;
+      } else if (code < 0x800) {
+        bytes += 2;
+      } else if (code >= 0xD800 && code <= 0xDBFF && index + 1 < input.length &&
+        input.charCodeAt(index + 1) >= 0xDC00 && input.charCodeAt(index + 1) <= 0xDFFF) {
+        bytes += 4;
+        index++;
+      } else {
+        bytes += 3;
+      }
+      if (bytes > MihomoCore.MAX_NORMALIZE_INPUT_BYTES) {
+        return tooLarge;
+      }
+    }
+    return embeddedNul ? '{"ok":false,"error":"subscription input contains embedded NUL bytes","providers":[]}' : '';
   }
 
   /**
@@ -262,7 +302,7 @@ export class MihomoCore {
     }
   }
 
-  /** Release the JS gate even if the native cancel binding is absent or fails. */
+  /** Invalidate starts, request cleanup without waiting, and always release the JS gate. */
   static cancelStart(): CoreOpResult {
     const pending: boolean = MihomoCore.abortStart !== null;
     MihomoCore.invalidateStarts();
@@ -279,12 +319,13 @@ export class MihomoCore {
     }
   }
 
-  /** Stop listening. Safe to call repeatedly or while a start is pending. */
+  /** Queue teardown; an accepted result does not confirm stop completion. */
   static stop(): CoreOpResult {
     MihomoCore.invalidateStarts();
     return MihomoCore.invokeStop();
   }
 
+  /** Join queued/in-flight teardown; legacy bridges retain their synchronous contract. */
   static async stopAsync(): Promise<CoreOpResult> {
     if (!MihomoCore.hasAsyncStop()) {
       return MihomoCore.stop();

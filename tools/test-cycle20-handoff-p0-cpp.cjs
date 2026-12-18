@@ -22,6 +22,14 @@ const { NetworkWatcher: watcher, WebEgressGate: gate, ProxyMode: mode, ProxyRunt
   managerFixture, test, timers, callbacks, flush, ticks, cellular, kit, root, setNet, stats } = harness.exports;
 const { MihomoCore } = require(path.join(root, 'proxy/core/MihomoCore.ets'));
 const { UNKNOWN_WIFI_HOLD_LABEL } = require(path.join(root, 'proxy/core/NetworkAutoRuleEngine.ets'));
+const webGateSource = fs.readFileSync(path.join(root, 'proxy/core/WebEgressGate.ets'), 'utf8');
+const blockStart = webGateSource.indexOf('static block(): void {');
+const handoffStart = webGateSource.indexOf('static beginHandoff(): void {', blockStart);
+assert.ok(blockStart >= 0 && handoffStart > blockStart);
+const blockBody = webGateSource.slice(blockStart, handoffStart);
+assert.match(blockBody, /mihomoNative\.webEgressBlock\(\)/);
+assert.doesNotMatch(blockBody, /if\s*\(WebEgressGate\.port\s*>\s*0\)/,
+  'native gate block must run even before a positive ingress port is recorded');
 const wifi = (netId, ssid) => setNet({ netId, bearer: 1, ssid });
 const offline = () => setNet({ netId: 0, bearer: 0, ssid: '' });
 const settle = async m => {

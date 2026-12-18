@@ -55,6 +55,7 @@
 #include <dlfcn.h>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -77,6 +78,8 @@ using FnFree = void (*)(char *);
 using FnNormalize = char *(*)(const char *);
 
 namespace {
+
+constexpr size_t MAX_NAPI_STRING_BYTES = 32 * 1024 * 1024;
 
 struct CoreHandle {
     void *handle = nullptr;
@@ -106,6 +109,12 @@ uint64_t g_startGeneration = 0;
 StartWork *g_startPending = nullptr;
 bool g_kernelBusy = false;
 bool g_stopRequested = false;
+struct StopCompletion {
+    bool finished = false;
+    int ret = 0;
+};
+std::shared_ptr<StopCompletion> g_stopCompletion;
+bool g_stopping = false;
 unsigned g_statusReaders = 0;
 
 /** Consistent copy of the bound kernel symbols (taken under g_coreMutex). */
@@ -138,19 +147,111 @@ CoreSnapshot SnapshotCore() {
     return snapshot;
 }
 
-bool GetStringArg(napi_env env, napi_value value, std::string &out) {
+enum class StringArgError { Invalid, TooLarge, EmbeddedNul };
+
+const char *StringArgErrorText(StringArgError error, const char *invalid) {
+    if (error == StringArgError::TooLarge) {
+        return "input exceeds native limit (33554432 UTF-8 bytes)";
+    }
+    return error == StringArgError::EmbeddedNul ? "input contains embedded NUL bytes" : invalid;
+}
+
+bool GetStringArg(napi_env env, napi_value value, std::string &out, StringArgError *error = nullptr) {
+    out.clear();
+    if (error) {
+        *error = StringArgError::Invalid;
+    }
     size_t len = 0;
     if (napi_get_value_string_utf8(env, value, nullptr, 0, &len) != napi_ok || len == 0) {
         return false;
     }
+    if (len > MAX_NAPI_STRING_BYTES) {
+        if (error) {
+            *error = StringArgError::TooLarge;
+        }
+        return false;
+    }
     out.resize(len + 1);
     size_t copied = 0;
-    if (napi_get_value_string_utf8(env, value, &out[0], len + 1, &copied) != napi_ok) {
+    if (napi_get_value_string_utf8(env, value, &out[0], len + 1, &copied) != napi_ok || copied != len) {
+        out.clear();
         return false;
     }
     out.resize(copied);
+    if (out.find('\0') != std::string::npos) {
+        out.clear();
+        if (error) {
+            *error = StringArgError::EmbeddedNul;
+        }
+        return false;
+    }
     return true;
 }
+
+struct SavedEnvironmentValue {
+    bool existed = false;
+    std::string value;
+};
+
+int WriteEnvironmentValue(const char *name, const char *value) {
+#ifdef _WIN32
+    return _putenv_s(name, value);
+#else
+    return setenv(name, value, 1);
+#endif
+}
+
+int RemoveEnvironmentValue(const char *name) {
+#ifdef _WIN32
+    return _putenv_s(name, "");
+#else
+    return unsetenv(name);
+#endif
+}
+
+class ScopedCoreEnvironment {
+public:
+    bool Prepare(const std::string &safeDir) {
+        Capture("SAFE_PATHS", safePaths_);
+        Capture("HOME", home_);
+        active_ = true;
+        return WriteEnvironmentValue("SAFE_PATHS", safeDir.c_str()) == 0 &&
+            WriteEnvironmentValue("HOME", safeDir.c_str()) == 0;
+    }
+
+    bool Restore() {
+        if (!active_) {
+            return true;
+        }
+        const bool safePathsRestored = RestoreValue("SAFE_PATHS", safePaths_);
+        const bool homeRestored = RestoreValue("HOME", home_);
+        if (safePathsRestored && homeRestored) {
+            active_ = false;
+            return true;
+        }
+        return false;
+    }
+
+    ~ScopedCoreEnvironment() {
+        Restore();
+    }
+
+private:
+    static void Capture(const char *name, SavedEnvironmentValue &saved) {
+        const char *current = std::getenv(name);
+        saved.existed = current != nullptr;
+        saved.value = current ? current : "";
+    }
+
+    static bool RestoreValue(const char *name, const SavedEnvironmentValue &saved) {
+        return saved.existed ? WriteEnvironmentValue(name, saved.value.c_str()) == 0 :
+            RemoveEnvironmentValue(name) == 0;
+    }
+
+    SavedEnvironmentValue safePaths_;
+    SavedEnvironmentValue home_;
+    bool active_ = false;
+};
 
 napi_value MakeString(napi_env env, const std::string &s) {
     napi_value v = nullptr;
@@ -258,16 +359,20 @@ void PerformLoad(const std::string &bundleCodeDir, const std::string &safeDir,
         return;
     }
 
-    // [KEY] setenv before dlopen.
-    // safeDir is the app private directory (filesDir); the kernel writes
-    // rule-set caches under it.
+    // The Go package reads these paths during dlopen, then their prior process
+    // values are restored immediately so this app-private path is not global.
+    ScopedCoreEnvironment scopedEnvironment;
     if (!safeDir.empty()) {
-        setenv("SAFE_PATHS", safeDir.c_str(), 1);
-        // HOME too: mihomo's homeDir logic prefers HOME, and some path
-        // validation falls back to the home directory, so setting both
-        // removes edge cases.
-        setenv("HOME", safeDir.c_str(), 1);
-        OH_LOG_INFO(LOG_APP, "pre-dlopen SAFE_PATHS=%{public}s", safeDir.c_str());
+        if (!scopedEnvironment.Prepare(safeDir)) {
+            const bool restored = scopedEnvironment.Restore();
+            out.error = restored ? "failed to prepare kernel path environment" :
+                "failed to restore process environment after preparation";
+            std::lock_guard<std::mutex> coreLock(g_coreMutex);
+            g_core.loadError = out.error;
+            OH_LOG_ERROR(LOG_APP, "kernel path environment setup failed restored=%{public}d",
+                static_cast<int>(restored));
+            return;
+        }
     } else {
         OH_LOG_WARN(LOG_APP, "LoadCore missing safeDir, rule-set path validation may fail");
     }
@@ -277,16 +382,28 @@ void PerformLoad(const std::string &bundleCodeDir, const std::string &safeDir,
     const auto began = std::chrono::steady_clock::now();
 
     void *h = dlopen(libName, RTLD_NOW | RTLD_LOCAL);
-    if (h == nullptr) {
-        const char *e = dlerror();
-        out.path = libName;
-        out.error = e ? std::string(e) : std::string("dlopen returned nullptr");
+    const char *dlError = h == nullptr ? dlerror() : nullptr;
+    const std::string loadError = dlError ? std::string(dlError) : std::string("dlopen returned nullptr");
+    if (!scopedEnvironment.Restore()) {
+        out.error = "failed to restore process environment after kernel load";
         {
             std::lock_guard<std::mutex> coreLock(g_coreMutex);
             g_core.loadError = out.error;
         }
-        OH_LOG_ERROR(LOG_APP, "dlopen(%{public}s) failed: %{public}s", libName,
-                     out.error.c_str());
+        // A Go shared library may have started runtime goroutines in dlopen;
+        // keep its handle resident if process environment restoration failed.
+        OH_LOG_ERROR(LOG_APP, "kernel load environment restore failed loaded=%{public}d",
+            static_cast<int>(h != nullptr));
+        return;
+    }
+    if (h == nullptr) {
+        out.path = libName;
+        out.error = loadError;
+        {
+            std::lock_guard<std::mutex> coreLock(g_coreMutex);
+            g_core.loadError = out.error;
+        }
+        OH_LOG_ERROR(LOG_APP, "dlopen(%{public}s) failed: %{public}s", libName, out.error.c_str());
         return;
     }
 
@@ -380,17 +497,20 @@ napi_value LoadCore(napi_env env, napi_callback_info info) {
 
     ResultBuilder r(env);
     std::string dir;
-    if (!GetStringArg(env, args[0], dir)) {
+    StringArgError argError = StringArgError::Invalid;
+    if (argc == 0 || !GetStringArg(env, args[0], dir, &argError)) {
         r.SetBool("ok", false);
-        r.SetStr("error", std::string("missing bundleCodeDir argument"));
+        r.SetStr("error", StringArgErrorText(argError, "missing bundleCodeDir argument"));
         return r.Value();
     }
     // args[1] is the app private directory (filesDir); absent is tolerated
     // for parity with the historical signature, but logged as a warning by
     // PerformLoad.
     std::string safeDir;
-    if (argc >= 2) {
-        GetStringArg(env, args[1], safeDir);
+    if (argc >= 2 && !GetStringArg(env, args[1], safeDir, &argError) && argError != StringArgError::Invalid) {
+        r.SetBool("ok", false);
+        r.SetStr("error", StringArgErrorText(argError, "invalid safeDir argument"));
+        return r.Value();
     }
 
     LoadOutcome out;
@@ -460,16 +580,21 @@ napi_value LoadCoreAsync(napi_env env, napi_callback_info info) {
     }
 
     std::string dir;
-    if (argc == 0 || !GetStringArg(env, args[0], dir)) {
+    StringArgError argError = StringArgError::Invalid;
+    if (argc == 0 || !GetStringArg(env, args[0], dir, &argError)) {
         ResultBuilder result(env);
         result.SetBool("ok", false);
-        result.SetStr("error", std::string("missing bundleCodeDir argument"));
+        result.SetStr("error", StringArgErrorText(argError, "missing bundleCodeDir argument"));
         napi_resolve_deferred(env, load->deferred, result.Value());
         return promise;
     }
     std::string safeDir;
-    if (argc >= 2) {
-        GetStringArg(env, args[1], safeDir);
+    if (argc >= 2 && !GetStringArg(env, args[1], safeDir, &argError) && argError != StringArgError::Invalid) {
+        ResultBuilder result(env);
+        result.SetBool("ok", false);
+        result.SetStr("error", StringArgErrorText(argError, "invalid safeDir argument"));
+        napi_resolve_deferred(env, load->deferred, result.Value());
+        return promise;
     }
 
     // Fast path: already loaded -> resolve immediately, never re-dlopen.
@@ -555,12 +680,20 @@ struct StartWork : AsyncWork {
 // The caller owns the kernel until the stop returns. A concurrent stop joins
 // this one, and a new start cannot touch the singleton until cleanup finishes.
 int StopKernelLocked(std::unique_lock<std::mutex> &lock, const CoreSnapshot &core) {
+    if (!g_stopCompletion || g_stopCompletion->finished) {
+        g_stopCompletion = std::make_shared<StopCompletion>();
+    }
+    const auto completion = g_stopCompletion;
     g_kernelBusy = true;
+    g_stopping = true;
     lock.unlock();
     const int ret = core.fnStop();
     OH_LOG_INFO(LOG_APP, "MihomoStop ret=%{public}d", ret);
     lock.lock();
+    completion->ret = ret;
+    completion->finished = true;
     g_stopRequested = ret != 0;
+    g_stopping = false;
     g_kernelBusy = false;
     g_kernelIdle.notify_all();
     return ret;
@@ -662,10 +795,11 @@ napi_value CoreStart(napi_env env, napi_callback_info info) {
     startup->core = SnapshotCore();
     const CoreSnapshot &core = startup->core;
     std::string error;
+    StringArgError argError = StringArgError::Invalid;
     if (!core.handle || !core.fnInit || !core.fnStart || !core.fnStop) {
         error = "kernel not loaded";
-    } else if (argc == 0 || !GetStringArg(env, args[0], startup->configPath)) {
-        error = "missing config file path";
+    } else if (argc == 0 || !GetStringArg(env, args[0], startup->configPath, &argError)) {
+        error = StringArgErrorText(argError, "missing config file path");
     } else {
         std::lock_guard<std::mutex> lock(g_opMutex);
         if (g_startPending != nullptr) {
@@ -694,6 +828,7 @@ napi_value CoreStart(napi_env env, napi_callback_info info) {
 
 struct StopWork : AsyncWork {
     CoreSnapshot core;
+    std::shared_ptr<StopCompletion> completion;
     uint64_t rollbackGeneration = 0;
     bool cancelledStart = false;
     int ret = 0;
@@ -704,16 +839,20 @@ struct StopWork : AsyncWork {
         // stay hidden until its cleanup succeeds or a retry drains it.
         if (rollbackGeneration && rollbackGeneration == g_startGeneration && !g_kernelBusy) {
             g_stopRequested = false;
+            if (completion && !completion->finished) {
+                completion->ret = -1;
+                completion->finished = true;
+            }
             g_kernelIdle.notify_all();
         }
     }
 };
 
-enum class StopAction { Acknowledged, Immediate, Queue };
+enum class StopAction { Acknowledged, Queue, Join };
 
 // Invalidate on the calling JS thread, not when a possibly delayed stop
 // worker runs. Settle the start now so the ArkTS startTail gate can advance.
-StopAction RequestStop(napi_env env, StopWork &stop, bool cancelOnly, bool async) {
+StopAction RequestStop(napi_env env, StopWork &stop, bool cancelOnly) {
     napi_deferred deferred = nullptr;
     napi_async_work work = nullptr;
     StopAction action = StopAction::Acknowledged;
@@ -738,8 +877,14 @@ StopAction RequestStop(napi_env env, StopWork &stop, bool cancelOnly, bool async
             g_kernelIdle.notify_all();
         }
         // A running init/start owns its cleanup, even if it never returns.
-        if (!g_kernelBusy) {
-            action = (async || pending || g_statusReaders) ? StopAction::Queue : StopAction::Immediate;
+        if (!g_stopCompletion || g_stopCompletion->finished) {
+            g_stopCompletion = std::make_shared<StopCompletion>();
+        }
+        stop.completion = g_stopCompletion;
+        if (!g_kernelBusy || g_stopping) {
+            // Even the legacy synchronous bindings only enqueue Go cleanup.
+            // fnStop can wait for listeners and must never run on the JS thread.
+            action = g_stopping ? StopAction::Join : StopAction::Queue;
         }
     }
     if (work) {
@@ -752,15 +897,17 @@ StopAction RequestStop(napi_env env, StopWork &stop, bool cancelOnly, bool async
     return action;
 }
 
-int PerformStop(const CoreSnapshot &core) {
+int PerformStop(const StopWork &stop) {
     std::unique_lock<std::mutex> lock(g_opMutex);
-    // Once a stop is requested, new readers cannot enter. Only an async
-    // stop can encounter an existing reader here.
-    g_kernelIdle.wait(lock, [] { return !g_statusReaders || !g_stopRequested; });
-    if (!g_stopRequested || g_kernelBusy) {
-        return 0;
+    // Join the captured request, including its failure result. A replacement
+    // start may already have drained it; never stop that replacement kernel.
+    g_kernelIdle.wait(lock, [&stop] {
+        return stop.completion->finished || (!g_kernelBusy && !g_statusReaders);
+    });
+    if (stop.completion->finished) {
+        return stop.completion->ret;
     }
-    return StopKernelLocked(lock, core);
+    return StopKernelLocked(lock, stop.core);
 }
 
 napi_value BuildStopResult(napi_env env, int ret, const char *error = nullptr) {
@@ -776,7 +923,7 @@ napi_value BuildStopResult(napi_env env, int ret, const char *error = nullptr) {
 
 void ExecuteStop(napi_env, void *data) {
     auto *stop = static_cast<StopWork *>(data);
-    stop->ret = PerformStop(stop->core);
+    stop->ret = PerformStop(*stop);
 }
 
 void CompleteStop(napi_env env, napi_status status, void *data) {
@@ -803,8 +950,8 @@ napi_value StopOrCancel(napi_env env, bool cancelOnly, bool async) {
     if (!stop->core.fnStop) {
         error = cancelOnly ? nullptr : "kernel not loaded";
     } else {
-        const StopAction action = RequestStop(env, *stop, cancelOnly, async);
-        if (action == StopAction::Queue) {
+        const StopAction action = RequestStop(env, *stop, cancelOnly);
+        if (action == StopAction::Queue || (async && action == StopAction::Join)) {
             // Covers cancellation between ExecuteStart and CompleteStart.
             // A replacement start can also drain this request before init.
             if (QueueWork(env, "MihomoStop", stop, ExecuteStop, CompleteStop) ||
@@ -813,8 +960,6 @@ napi_value StopOrCancel(napi_env env, bool cancelOnly, bool async) {
             }
             stop->SchedulingFailed();
             error = "failed to schedule kernel stop task";
-        } else if (action == StopAction::Immediate) {
-            stop->ret = PerformStop(stop->core);
         }
     }
     napi_value result = BuildStopResult(env, stop->ret, error);
@@ -929,6 +1074,10 @@ constexpr const char *PARSER_NOT_READY =
     "{\"ok\":false,\"error\":\"subscription parser not ready\",\"providers\":[]}";
 constexpr const char *PARSE_FAILED =
     "{\"ok\":false,\"error\":\"subscription parse failed\",\"providers\":[]}";
+constexpr const char *INPUT_TOO_LARGE =
+    "{\"ok\":false,\"error\":\"subscription input exceeds native limit (33554432 UTF-8 bytes)\",\"providers\":[]}";
+constexpr const char *INPUT_EMBEDDED_NUL =
+    "{\"ok\":false,\"error\":\"subscription input contains embedded NUL bytes\",\"providers\":[]}";
 
 struct NormalizeWork : AsyncWork {
     CoreSnapshot core;
@@ -936,12 +1085,36 @@ struct NormalizeWork : AsyncWork {
     std::string output;
 };
 
-bool ReadNormalizeArgs(napi_env env, napi_callback_info info, NormalizeWork &task) {
+enum class NormalizeArgsResult { Ready, ParserNotReady, InvalidInput, TooLarge, EmbeddedNul };
+
+const char *NormalizeArgsError(NormalizeArgsResult result) {
+    switch (result) {
+        case NormalizeArgsResult::ParserNotReady: return PARSER_NOT_READY;
+        case NormalizeArgsResult::TooLarge: return INPUT_TOO_LARGE;
+        case NormalizeArgsResult::EmbeddedNul: return INPUT_EMBEDDED_NUL;
+        default: return PARSE_FAILED;
+    }
+}
+
+NormalizeArgsResult ReadNormalizeArgs(napi_env env, napi_callback_info info, NormalizeWork &task) {
     size_t argc = 1;
     napi_value args[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     task.core = SnapshotCore();
-    return task.core.fnNormalize && argc && GetStringArg(env, args[0], task.input);
+    if (!task.core.fnNormalize) {
+        return NormalizeArgsResult::ParserNotReady;
+    }
+    StringArgError error = StringArgError::Invalid;
+    if (argc == 0 || !GetStringArg(env, args[0], task.input, &error)) {
+        if (error == StringArgError::TooLarge) {
+            return NormalizeArgsResult::TooLarge;
+        }
+        if (error == StringArgError::EmbeddedNul) {
+            return NormalizeArgsResult::EmbeddedNul;
+        }
+        return NormalizeArgsResult::InvalidInput;
+    }
+    return NormalizeArgsResult::Ready;
 }
 
 void PerformNormalize(NormalizeWork &task) {
@@ -954,8 +1127,9 @@ void PerformNormalize(NormalizeWork &task) {
 
 napi_value NormalizeSubscription(napi_env env, napi_callback_info info) {
     NormalizeWork task;
-    if (!ReadNormalizeArgs(env, info, task)) {
-        return MakeString(env, PARSER_NOT_READY);
+    const NormalizeArgsResult argsResult = ReadNormalizeArgs(env, info, task);
+    if (argsResult != NormalizeArgsResult::Ready) {
+        return MakeString(env, NormalizeArgsError(argsResult));
     }
     PerformNormalize(task);
     return MakeString(env, task.output);
@@ -979,8 +1153,9 @@ napi_value NormalizeSubscriptionAsync(napi_env env, napi_callback_info info) {
         napi_throw_error(env, nullptr, "failed to create subscription parser promise");
         return nullptr;
     }
-    if (!ReadNormalizeArgs(env, info, *task)) {
-        napi_resolve_deferred(env, task->deferred, MakeString(env, PARSER_NOT_READY));
+    const NormalizeArgsResult argsResult = ReadNormalizeArgs(env, info, *task);
+    if (argsResult != NormalizeArgsResult::Ready) {
+        napi_resolve_deferred(env, task->deferred, MakeString(env, NormalizeArgsError(argsResult)));
     } else if (!QueueWork(env, "MihomoNormalize", task, ExecuteNormalize, CompleteNormalize)) {
         napi_resolve_deferred(env, task->deferred, MakeString(env, PARSE_FAILED));
     }

@@ -118,12 +118,10 @@ export class WebEgressGate {
     WebEgressGate.pausedKey = '';
     WebEgressGate.cutDirect = false;
     WebEgressGate.waiting = false;
-    if (WebEgressGate.port > 0) {
-      mihomoNative.webEgressBlock();
-      if (WebEgressGate.lastOpenedPort >= 0) {
-        appLogger.info('WebEgressGate', 'transport blocked');
-        WebEgressGate.lastOpenedPort = -1;
-      }
+    mihomoNative.webEgressBlock();
+    if (WebEgressGate.lastOpenedPort >= 0) {
+      appLogger.info('WebEgressGate', 'transport blocked');
+      WebEgressGate.lastOpenedPort = -1;
     }
   }
 

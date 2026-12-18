@@ -48,10 +48,15 @@ export interface MihomoNativeApi {
   loadCoreAsync(bundleCodeDir: string, safeDir: string): Promise<CoreLoadResult>;
   /** Parse config and start listening on a worker pool; resolves on the JS thread. */
   coreStart(configPath: string): Promise<CoreOpResult>;
-  /** Invalidate only the pending start without waiting for its worker. */
+  /** Invalidate a pending start; cleanup is queued or left to the running start worker. */
   coreCancelStart(): CoreOpResult;
-  /** Stop listening. Safe to call while a start is pending (requests cancellation). */
+  /**
+   * Request cancellation and enqueue Go cleanup off the JS thread. An accepted
+   * request returns {ok:true, ret:0} before teardown completes; coreStatus()
+   * may report lifecycle busy until then. Await coreStopAsync() for completion.
+   */
   coreStop(): CoreOpResult;
+  /** Await queued/in-flight teardown; a still-running start only acknowledges cancellation. */
   coreStopAsync(): Promise<CoreOpResult>;
   /** Query runtime status. */
   coreStatus(): CoreStatusResult;
