@@ -60,6 +60,7 @@ function fixture(target = chat, verb = 'GET') {
   const queue = new Map(), loads = [], states = [], toasts = [];
   let now = 0, id = 0, epoch = 3, open = true, live = target;
   const ctx = {
+    appLogger: { info: noop, warn: noop, error: noop },
     continuitySnapshot: { invalidate: noop, cancelCapture: noop, matching: noop },
     Wave3Telemetry: { renderExited: noop }, monotonicNowMs: () => now,
     RENDER_RECOVERY_COVER_TIMEOUT_MS: 15000,

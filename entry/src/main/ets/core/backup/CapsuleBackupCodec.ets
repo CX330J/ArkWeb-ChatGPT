@@ -11,6 +11,7 @@ export const LEGACY_PLAINTEXT_CAPSULE_VERSION: number = 2;
 export const ENCRYPTED_CAPSULE_VERSION: number = 1;
 export const CAPSULE_EXTENSION: string = '.arkwebbackup';
 export const MAX_CAPSULE_BYTES: number = 64 * 1024 * 1024;
+export const MAX_CAPSULE_SUBSCRIPTIONS: number = 1024;
 export const CHAIN_SETTING: string = 'chain';
 const SUBSCRIPTION_ID: RegExp = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -153,6 +154,10 @@ export function readCapsuleSnapshot(snapshot: CapsuleSnapshot | undefined, legac
     throw invalidCapsule();
   }
   const subscriptionIds: Set<string> = new Set<string>();
+  if (snapshot.subscriptions.length > MAX_CAPSULE_SUBSCRIPTIONS) {
+    throw invalidCapsule();
+  }
+  const detachedSubscriptions: Array<CapsuleSubscriptionCopy> = [];
   for (const copy of snapshot.subscriptions) {
     if (!copy || !copy.record || !isCapsuleSubscriptionId(copy.record.id) || subscriptionIds.has(copy.record.id) ||
       typeof copy.record.name !== 'string' || typeof copy.record.url !== 'string' ||
@@ -169,12 +174,22 @@ export function readCapsuleSnapshot(snapshot: CapsuleSnapshot | undefined, legac
     if (payloadBytes > MAX_CAPSULE_BYTES) {
       throw invalidCapsule();
     }
+    const detachedRecord: CapsuleSubscription = {
+      id: copy.record.id, name: copy.record.name, url: copy.record.url,
+      urlEncrypted: copy.record.urlEncrypted, updatedAt: copy.record.updatedAt,
+      nodeCount: copy.record.nodeCount, updateIntervalHours: copy.record.updateIntervalHours,
+      active: copy.record.active
+    };
+    if (copy.record.enabled !== undefined) {
+      detachedRecord.enabled = copy.record.enabled;
+    }
+    detachedSubscriptions.push({ record: detachedRecord, yaml: copy.yaml });
   }
   if (snapshot.activeSubscription.length > 0 && !subscriptionIds.has(snapshot.activeSubscription)) {
     throw invalidCapsule();
   }
   const result: CapsuleSnapshot = {
-    settings: settings, subscriptions: snapshot.subscriptions, activeSubscription: snapshot.activeSubscription
+    settings: settings, subscriptions: detachedSubscriptions, activeSubscription: snapshot.activeSubscription
   };
   if (snapshot.minGainMs !== undefined) {
     if (!Number.isInteger(snapshot.minGainMs) || snapshot.minGainMs < 5 || snapshot.minGainMs > 500) {

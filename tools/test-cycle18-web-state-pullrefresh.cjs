@@ -395,6 +395,7 @@ test('network image request limits the buffer, preserves proxy routing and relea
     resolveImageDownloadProxy: input => input.proxyRequired && input.proxyPort === 7890
       ? { allow: true, useLocalProxy: true, proxyPort: input.proxyPort }
       : { allow: false, useLocalProxy: false, proxyPort: 0 },
+    appLogger: { info() {}, warn() {}, error() {} },
     console: { error() {} }
   });
   page.ui = {

@@ -6074,7 +6074,8 @@ export class AppCoordinator {
     }
     if (this.context !== null) {
       const coordinator: WebDownloadCoordinator =
-        createWebDownloadCoordinator(controller, this.context);
+        createWebDownloadCoordinator(controller, this.context, (): boolean => this.proxyRequired,
+          (): boolean => this.proxyGateReady);
       coordinator.attachToController();
       this.downloadCoordinator = coordinator;
       this.subscribeDownloadEvents();
@@ -6497,12 +6498,12 @@ export class AppCoordinator {
     // sanitized Muse URL as a notification target instead, released the
     // instant the gate opens. Non-Muse / non-http URLs (about:blank, error
     // pages) always pass through — they open no socket.
-    if (!this.proxyGateReady && (url.startsWith('https://') || url.startsWith('http://'))) {
+    if (!this.proxyGateReady && /^https?:/i.test(url.trim())) {
       const safeTarget: string = sanitizeNotificationTargetUrl(url);
       if (safeTarget.length > 0) {
         this.pendingNotificationUrl = safeTarget;
-        return;
       }
+      return;
     }
     const controller: webview.WebviewController | null = this.controller;
     if (controller === null) {

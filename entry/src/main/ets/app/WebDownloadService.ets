@@ -29,6 +29,7 @@ import { fileIo, picker } from '@kit.CoreFileKit';
 import { DownloadTaskUiState } from '../contracts/WebContracts';
 import { CoreServices } from '../core/CoreServices';
 import { describeCatchError } from './WebErrorText';
+import { WebEgressGate } from '../proxy/core/WebEgressGate';
 
 const TAG: string = 'WebDownloadService';
 
@@ -446,6 +447,8 @@ export class WebDownloadCoordinator {
   private readonly delegate: webview.WebDownloadDelegate = new webview.WebDownloadDelegate();
   private readonly emitterBaseId: number;
   private readonly cacheDir: string;
+  private readonly proxyRequired: () => boolean;
+  private readonly proxyGateReady: () => boolean;
 
   private currentItem: webview.WebDownloadItem | null = null;
   private currentTempPath: string = '';
@@ -453,9 +456,12 @@ export class WebDownloadCoordinator {
   private callbacksBound: boolean = false;
   private attached: boolean = false;
 
-  constructor(controller: webview.WebviewController, cacheDir: string) {
+  constructor(controller: webview.WebviewController, cacheDir: string,
+    proxyRequired: () => boolean = () => true, proxyGateReady: () => boolean = () => true) {
     this.controller = controller;
     this.cacheDir = cacheDir;
+    this.proxyRequired = proxyRequired;
+    this.proxyGateReady = proxyGateReady;
     this.emitterBaseId = nextEmitterBaseId;
     nextEmitterBaseId += 2;
   }
@@ -517,6 +523,16 @@ export class WebDownloadCoordinator {
         // P2-20: publish the SANITIZED suggested name before the transfer
         // starts so the dialog can render the real file name immediately.
         this.postDownloadName(safeName);
+        const requestUrl: string = this.safeDownloadUrl(item);
+        if (requestUrl.length === 0 || !WebEgressGate.isOpen() ||
+          (this.proxyRequired() && !this.proxyGateReady())) {
+          try { item.cancel(); } catch (err) {
+            CoreServices.logger.warn(TAG, 'refused download cancel failed');
+          }
+          this.clearSession();
+          this.postState(DOWNLOAD_STATE_FAILED);
+          return;
+        }
         // Start immediately into the cache dir; the save picker runs on finish.
         item.start(this.currentTempPath);
         this.postState(DOWNLOAD_STATE_DOWNLOADING);
@@ -562,6 +578,36 @@ export class WebDownloadCoordinator {
       }
       this.postState(DOWNLOAD_STATE_SUCCESS);
     });
+  }
+
+  private safeDownloadUrl(item: webview.WebDownloadItem): string {
+    let value: string = '';
+    try { value = item.getUrl(); } catch (err) { return ''; }
+    if (value.length === 0 || /[\\\s\x00-\x1f\x7f]/.test(value) ||
+      /%(?:0[0-9a-f]|1[0-9a-f]|5c|7f)/i.test(value)) { return ''; }
+    const match: RegExpMatchArray | null = value.match(/^(https?):\/\/([^/?#]+)(?:[/?#].*)?$/);
+    if (match === null) { return ''; }
+    const scheme: string = match[1];
+    const authority: string = match[2];
+    if (authority.indexOf('@') >= 0 || authority.indexOf('%') >= 0) { return ''; }
+    let host: string = authority;
+    const colonIndex: number = authority.lastIndexOf(':');
+    if (colonIndex >= 0) {
+      if (authority.indexOf(':') !== colonIndex) { return ''; }
+      const portText: string = authority.substring(colonIndex + 1);
+      if (!/^[0-9]{1,5}$/.test(portText)) { return ''; }
+      const port: number = Number(portText);
+      if (port <= 0 || port > 65535 || port.toString() !== portText ||
+        (scheme === 'https' && port === 443) || (scheme === 'http' && port === 80)) { return ''; }
+      host = authority.substring(0, colonIndex);
+    }
+    if (host.length === 0 || host.length > 253 || host !== host.toLowerCase() ||
+      !/^[a-z0-9.-]+$/.test(host)) { return ''; }
+    const labels: Array<string> = host.split('.');
+    for (let i = 0; i < labels.length; i++) {
+      if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(labels[i])) { return ''; }
+    }
+    return value;
   }
 
   private clearSession(): void {
@@ -663,6 +709,7 @@ export class WebDownloadCoordinator {
  * coordinator never needs deprecated getContext() internally.
  */
 export function createWebDownloadCoordinator(controller: webview.WebviewController,
-  context: common.UIAbilityContext): WebDownloadCoordinator {
-  return new WebDownloadCoordinator(controller, context.cacheDir);
+  context: common.UIAbilityContext, proxyRequired: () => boolean = () => true,
+  proxyGateReady: () => boolean = () => true): WebDownloadCoordinator {
+  return new WebDownloadCoordinator(controller, context.cacheDir, proxyRequired, proxyGateReady);
 }

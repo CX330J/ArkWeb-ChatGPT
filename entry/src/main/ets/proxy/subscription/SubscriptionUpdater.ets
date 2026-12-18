@@ -1,3 +1,4 @@
+import { appLogger } from '../../core/logging/SafeLogger';
 /**
  * SubscriptionUpdater.ets — foreground interval-based subscription refresh.
  *
@@ -84,8 +85,7 @@ export class SubscriptionUpdater {
           SubscriptionUpdater.inFlight = null;
           try {
             // Redacted: exception text may embed the failing subscription URL.
-            console.warn(redactUrlSecrets(
-              'SubscriptionUpdater: round failed ' + JSON.stringify(err)));
+            appLogger.warn('SubscriptionUpdater', 'redacted diagnostic');
           } catch (ignored) {
             // Best-effort logging only.
           }
@@ -136,11 +136,11 @@ export class SubscriptionUpdater {
         if (result.error !== undefined) {
           // Fetch failed but the last-known-good cache was kept: surface it
           // (redacted) without failing the round.
-          console.warn(redactUrlSecrets('SubscriptionUpdater: [' + sub.name + '] ' + result.error));
+          appLogger.warn('SubscriptionUpdater', 'redacted diagnostic');
         }
       } else {
         errorText = result.error !== undefined ? result.error : 'subscription update failed';
-        console.warn(redactUrlSecrets('SubscriptionUpdater: [' + sub.name + '] ' + errorText));
+        appLogger.warn('SubscriptionUpdater', 'redacted diagnostic');
       }
     }
     // EVERY saved airport feeds the live merged pool, so a successful update

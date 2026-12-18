@@ -18,8 +18,40 @@ const appConfig = load('core/constants/AppConfig', { '../../app/WebSecurityPolic
 const notifications = load('core/notifications/NotificationModels', { '../constants/AppConfig': appConfig });
 const entryAbility = fs.readFileSync(path.join(__dirname,
   '../entry/src/main/ets/entryability/EntryAbility.ets'), 'utf8');
+const indexSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/Index.ets'), 'utf8');
+const stageSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/application/MyAbilityStage.ets'), 'utf8');
+const capsuleSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/core/backup/CapsuleBackupCodec.ets'), 'utf8');
+const coordinatorSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/app/AppCoordinator.ets'), 'utf8');
+const downloadSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/app/WebDownloadService.ets'), 'utf8');
 assert.match(entryAbility, /const host: string = strictHttpsHost\(uri\);/);
 assert.match(entryAbility, /host\.length > 0 && ALLOWED_DEEP_LINK_HOSTS\.includes\(host\)/);
+assert.match(indexSource, /\.fileAccess\(false\)/);
+assert.match(indexSource, /\.mixedMode\(MixedMode\.None\)/);
+assert.match(indexSource, /\.onInterceptRequest\(\(event\) =>/);
+assert.match(indexSource, /shouldBlockUrlForProxyGate\(requestUrl/);
+assert.match(indexSource, /\.onInterceptRequest\(\(event\) =>[\s\S]*?event\.request\.getRequestUrl\(\)/);
+assert.match(indexSource, /event\.data\.isMainFrame\(\)/);
+assert.match(indexSource, /lastUserGestureAtMs/);
+assert.match(indexSource, /event\.data\.isRequestGesture\(\)/);
+assert.match(indexSource, /isProfileSwitchActive\(this\.ui\.switchProgress\.stage\)/);
+assert.match(stageSource, /disableServiceWorker:\s*true/);
+assert.match(stageSource, /try \{\s*webview\.WebviewController\.setWebDebuggingAccess\(false\)/);
+assert.match(capsuleSource, /MAX_CAPSULE_SUBSCRIPTIONS: number = 1024/);
+assert.match(capsuleSource, /snapshot\.subscriptions\.length > MAX_CAPSULE_SUBSCRIPTIONS/);
+assert.match(capsuleSource, /subscriptions: detachedSubscriptions/);
+assert.match(downloadSource, /requestUrl\.length === 0 \|\| !WebEgressGate\.isOpen\(\)/);
+assert.match(downloadSource, /this\.proxyRequired\(\) && !this\.proxyGateReady\(\)/);
+const closedGateLoad = coordinatorSource.slice(coordinatorSource.indexOf('if (!this.proxyGateReady && /^https?:/'),
+  coordinatorSource.indexOf('const controller: webview.WebviewController | null = this.controller;',
+    coordinatorSource.indexOf('if (!this.proxyGateReady && /^https?:/')));
+assert.match(closedGateLoad, /if \(safeTarget\.length > 0\) \{[\s\S]*?this\.pendingNotificationUrl = safeTarget;\s*\}\s*return;/);
+assert.doesNotMatch(closedGateLoad, /controller\.loadUrl/);
+for (const relative of ['entryability/EntryAbility.ets', 'pages/Index.ets',
+  'delegate/IWebDownloadFile.ets', 'proxy/subscription/SubscriptionUpdater.ets']) {
+  const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets', relative), 'utf8');
+  assert.doesNotMatch(source, /console\.(?:log|info|warn|error|debug)\s*\(/, 'raw console sink: ' + relative);
+  assert.doesNotMatch(source, /hilog\.(?:info|warn|error|debug)\s*\(/, 'raw hilog sink: ' + relative);
+}
 const deepLinkHosts = ['chatgpt.com', 'auth.openai.com', 'chat.openai.com', 'ab.chatgpt.com'];
 function acceptsDeepLink(url) {
   const host = policy.strictHttpsHost(url);
@@ -67,6 +99,7 @@ const secrets = ['Cookie: a=short; b=second', 'Set-Cookie: ' + 'x'.repeat(2200) 
   'Bearer abc', '{"username":"private-person","full_name":"private-person"}',
   'cookie=a=short; b=second', '{"cookie":"a=short; b=second"}',
   'https://example.com/?prompt=private&x=short#access_token=fragment',
+  'https://example.com/#state=12345678',
   'email=person@example.test phone=12345678', 'Bearer shortToken',
   '{"id_token":"shortSecret","session":"sessionSecret"}', 'eyJhbGciOiJIUzI1NiJ9.payload.signature'];
 for (const input of secrets) {

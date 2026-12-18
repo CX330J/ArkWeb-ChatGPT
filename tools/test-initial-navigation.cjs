@@ -24,8 +24,9 @@ const compiled = ts.transpileModule('class Harness {\n' + methods.join('\n') + '
 }).outputText;
 const gate = { open: false, isOpen() { return this.open; } };
 const Harness = new Function('WebEgressGate', 'url', 'BENCH_PAGE_URL', 'BenchConsoleModifier',
-  'shouldReloadOnGateOpen', compiled + '\nreturn Harness;')(gate, 'https://chatgpt.com',
-  'resource://rawfile/chatgpt_fluency_bench.html', class {}, shouldReloadOnGateOpen);
+  'shouldReloadOnGateOpen', 'appLogger', compiled + '\nreturn Harness;')(gate, 'https://chatgpt.com',
+  'resource://rawfile/chatgpt_fluency_bench.html', class {}, shouldReloadOnGateOpen,
+  { info() {}, warn() {}, error() {} });
 function fixture() {
   gate.open = false;
   const page = new Harness();

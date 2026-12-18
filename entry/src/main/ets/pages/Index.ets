@@ -27,7 +27,7 @@ import { ControlHubModalHost, FingerprintSheetHost, SubscriptionSheetHost } from
 import { HubTab, isFingerprintSelfTestUrl } from '../ui/hub/ControlHubSheet';
 import { shouldShowUpdateBadge } from '../core/update/GitHubUpdateChecker';
 import { EdgeControlPill } from '../ui/shell/EdgeControlPill';
-import { MuseAccountProfile } from '../contracts/ProfileContracts';
+import { MuseAccountProfile, SwitchProgressStage } from '../contracts/ProfileContracts';
 import { ProxyRuntimeState } from '../contracts/ProxyContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
 import { fingerprintSheetTitle } from '../ui/accounts/FingerprintDetailSheet';
@@ -48,6 +48,7 @@ import { ANR_GRACE_PERIOD_MS, RenderAnrPolicy } from '../web/RenderAnrPolicy';
 import { BenchConsoleModifier, FULLSCREEN_VIDEO_OVERLAY } from '../web/WebAttributeModifiers';
 // 内存压力 -> ArkWeb 桥：EntryAbility.onMemoryLevel 通过静态 sink 找到当前页面控制器。
 import { WebMemoryTrimSink } from '../web/WebMemoryTrim';
+import { appLogger } from '../core/logging/SafeLogger';
 // ===== 网络切换（handoff）期间的文档保留（ArkWeb-Muse e7f7d33）=====
 // 原生入口（WebEgressGate）在切换时切断传输但保留 DOM；HandoffNavigation 负责
 // 区分"屏幕上仍是旧文档"与"新导航已在途"，让被切断的旧 epoch 错误不会顶掉会话页面。
@@ -81,6 +82,7 @@ import { StartupPhase } from '../app/StartupTimingPolicy';
 import {
   buildChatGptBridgePermission,
   isTrustedChatGptOrigin,
+  strictHttpsHost,
   shouldBlockUnsafeTopLevelNavigation,
   SCHEME_MAILTO, SCHEME_QQ_LOGIN, SCHEME_SMS, SCHEME_TEL, SCHEME_WEIXIN
 } from '../app/WebSecurityPolicy';
@@ -492,7 +494,7 @@ class OhosBridge {
     try {
       this.onPullRefreshRequest();
     } catch (err) {
-      console.error('onPullRefresh异常:', JSON.stringify(err));
+      appLogger.error('Index', 'redacted diagnostic');
     }
   }
 
@@ -534,6 +536,17 @@ const ERR_CACHE_MISS: number = -400;
 /** Dock width of the tablet/2in1 Control Hub panel (vp). */
 const TABLET_HUB_WIDTH_VP: number = 380;
 const RENDER_RECOVERY_COVER_TIMEOUT_MS: number = 15000;
+
+function shouldBlockUrlForProxyGate(requestUrl: string, gateReady: boolean): boolean {
+  if (gateReady) { return false; }
+  const lower: string = requestUrl.toLowerCase();
+  return lower.indexOf('http://') === 0 || lower.indexOf('https://') === 0;
+}
+
+function isProfileSwitchActive(stage: SwitchProgressStage): boolean {
+  return stage === SwitchProgressStage.CAPTURING || stage === SwitchProgressStage.WIPING ||
+    stage === SwitchProgressStage.RESTORING || stage === SwitchProgressStage.REMOUNTING;
+}
 
 
 @Entry
@@ -661,6 +674,9 @@ struct WebComponent {
   private composedStartScriptsProfileId: string = '';
   private composedStartScriptsMountKey: string = '';
   private previewController: webview.WebviewController = new webview.WebviewController();
+  private popupSequence: number = 0;
+  private lastUserGestureAtMs: number = 0;
+  private readonly userGestureWindowMs: number = 1500;
   private popupController: webview.WebviewController | undefined = undefined;
   uiContext: UIContext = this.getUIContext();
   context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -765,7 +781,7 @@ struct WebComponent {
           this.markHandoffLoadStarted(target);
           this.controller.loadUrl(target);
         } catch (err) {
-          console.error('benchMode 切换导航失败:', JSON.stringify(err));
+          appLogger.error('Index', 'redacted diagnostic');
         }
       };
     }
@@ -1030,7 +1046,7 @@ struct WebComponent {
     if (resumed || this.webNetworkSuspended) {
       this.publishWebNetwork(true);
       if (!homeRequested) {
-        console.info('handoff resumed without reload');
+        appLogger.info('Index', 'redacted diagnostic');
       }
     }
     // 补发只发生在"没有任何可见文档会被顶掉"的前提下：保留成功、或补发前文档已经可见，都不补发。
@@ -1069,7 +1085,7 @@ struct WebComponent {
     if (retain) {
       this.needsReloadOnGateOpen = false;
       this.handoffReloadUrl = '';
-      console.info('handoff document retained');
+      appLogger.info('Index', 'redacted diagnostic');
       if (shouldPublishWebNetworkOffline(retain, WebEgressGate.isWaitingForRoute())) {
         // 在线/离线事件帮助网页自己的重连逻辑；真正的屏障由原生入口执行，
         // 不是这条面向 JS 的标志。切换等待期间入口会把请求就地挂起，不需要离线错误。
@@ -1092,7 +1108,7 @@ struct WebComponent {
       // Do not resume a form submission or a navigation with unknown method.
       this.dispatchFailed = true;
     }
-    console.info('handoff document not retained');
+    appLogger.info('Index', 'redacted diagnostic');
   }
 
   /**
@@ -1104,7 +1120,7 @@ struct WebComponent {
       this.controller.setNetworkAvailable(available);
       this.webNetworkSuspended = !available;
     } catch (err) {
-      console.warn('setNetworkAvailable(' + (available ? '1' : '0') + ') 失败: ' + JSON.stringify(err));
+      appLogger.warn('Index', 'redacted diagnostic');
     }
   }
 
@@ -1341,7 +1357,7 @@ struct WebComponent {
       this.refreshWebLoadState(false, true, '网页加载失败');
       this.retireRenderRecoveryCover(true);
       this.syncStatusBarContrast();
-      console.error('loadUrl dispatch failed');
+      appLogger.error('Index', 'redacted diagnostic');
       return;
     }
     if (prepared !== null) {
@@ -1469,7 +1485,7 @@ struct WebComponent {
         this.dispatchBlanklessLoad(target);
         this.perfMark('profileRemountLoad', target);
       } catch (err) {
-        console.error('账号切换后加载失败:', JSON.stringify(err));
+        appLogger.error('Index', 'redacted diagnostic');
       }
     };
   }
@@ -1511,7 +1527,7 @@ struct WebComponent {
     try {
       this.getUIContext().getPromptAction().showToast(systemToastOptions(message));
     } catch (err) {
-      console.error('showToast异常:', JSON.stringify(err));
+      appLogger.error('Index', 'redacted diagnostic');
     }
   }
 
@@ -1549,7 +1565,7 @@ struct WebComponent {
     try {
       this.coordinator.noteWebLoadState(state);
     } catch (err) {
-      console.error('noteWebLoadState异常:', JSON.stringify(err));
+      appLogger.error('Index', 'redacted diagnostic');
     }
   }
 
@@ -1612,7 +1628,7 @@ struct WebComponent {
       this.refreshWebHistoryState();
       this.perfMark('navCommand', command);
     } catch (err) {
-      console.error('导航命令失败 ' + command + ':', JSON.stringify(err));
+      appLogger.error('Index', 'redacted diagnostic');
     }
   }
 
@@ -1687,7 +1703,7 @@ struct WebComponent {
 
   // 性能埋点：hilog 自带毫秒时间戳，PERF 序列即可还原冷启动时间线
   private perfMark(stage: string, detail?: string): void {
-    console.info('PERF ' + stage + (detail ? ' | ' + detail : ''));
+    appLogger.info('Index', 'performance checkpoint');
   }
 
   // 状态栏高度换算成 vp，供容器顶部让位使用。
@@ -1758,13 +1774,13 @@ struct WebComponent {
       this.controller.setCustomUserAgent(ua);
       this.perfMark('uaSet', ua.indexOf('Mobile') >= 0 ? 'mobile' : 'pc');
     } catch (error) {
-      console.error('setCustomUserAgent异常:', JSON.stringify(error));
+      appLogger.error('Index', 'redacted diagnostic');
     }
     try {
       // 网络可用只需在加载前声明一次；原先放在 onPageEnd 会随每次导航重复通知内核
       this.controller.setNetworkAvailable(true);
     } catch (error) {
-      console.error('setNetworkAvailable异常:', JSON.stringify(error));
+      appLogger.error('Index', 'redacted diagnostic');
     }
     // 【已移除：对当前页面的 prefetchPage】
     // 原实现在 loadUrl 之前调用 prefetchPage(currentUrl)，期望主文档命中缓存。
@@ -1781,7 +1797,7 @@ struct WebComponent {
       this.dispatchBlanklessLoad(this.currentUrl);
       this.perfMark('loadUrlCalled');
     } catch (error) {
-      console.error('首次 loadUrl 异常:', JSON.stringify(error));
+      appLogger.error('Index', 'redacted diagnostic');
     }
   }
 
@@ -1805,7 +1821,7 @@ struct WebComponent {
       this.perfMark('prefetchNext', nextUrl);
     } catch (error) {
       // 预取失败不影响任何功能，下次打开时正常加载即可
-      console.warn('prefetchNextPage 失败: ' + JSON.stringify(error));
+      appLogger.warn('Index', 'redacted diagnostic');
     }
   }
 
@@ -1847,7 +1863,7 @@ struct WebComponent {
       this.perfMark('bfCacheConfigured', 'size=' + BF_CACHE_SIZE);
     } catch (error) {
       // 配置失败只是回到默认容量（行为与改动前一致），不影响页面加载
-      console.error('setBackForwardCacheOptions异常:', JSON.stringify(error));
+      appLogger.error('Index', 'redacted diagnostic');
     }
   }
 
@@ -1861,7 +1877,7 @@ struct WebComponent {
     try {
       this.dispatchBlanklessLoad(this.currentUrl, true);
     } catch (error) {
-      console.error('渲染进程退出后重载异常:', JSON.stringify(error));
+      appLogger.error('Index', 'redacted diagnostic');
       // loadUrl 失败（如 controller 未绑定）：留到下次可见时再补，避免彻底白屏
       this.needReloadWhenVisible = true;
     }
@@ -1896,7 +1912,7 @@ struct WebComponent {
     try {
       event.result.handleFileList([]);
     } catch (err) {
-      console.error('handleFileList(空)异常:', JSON.stringify(err));
+      appLogger.error('Index', 'redacted diagnostic');
     }
   }
 
@@ -1981,14 +1997,14 @@ struct WebComponent {
     try {
       this.dispatchBlanklessLoad(this.currentUrl);
     } catch (error) {
-      console.error('深链loadUrl异常:', JSON.stringify(error));
+      appLogger.error('Index', 'redacted diagnostic');
     }
   }
 
   // 从网络URL加载并保存图片到相册
   async saveNetworkImageToGallery(url: string): Promise<boolean> {
     if (!url) {
-      console.error('图片URL为空');
+      appLogger.error('Index', 'redacted diagnostic');
       return false;
     }
 
@@ -2008,7 +2024,7 @@ struct WebComponent {
       proxyGateReady: this.ui.proxyGateReady
     });
     if (!decision.allow) {
-      console.error('image save refused: egress gate closed or proxy unavailable');
+      appLogger.error('Index', 'redacted diagnostic');
       return false;
     }
     try {
@@ -2033,13 +2049,13 @@ struct WebComponent {
       const response = await httpInstance.request(url, requestOptions);
 
       if (response.responseCode !== http.ResponseCode.OK) {
-        console.error('HTTP请求失败，状态码: ' + response.responseCode);
+        appLogger.error('Index', 'redacted diagnostic');
         return false;
       }
 
       const imageData: ArrayBuffer = response.result as ArrayBuffer;
       if (!imageData || imageData.byteLength === 0) {
-        console.error('获取到的图片数据为空');
+        appLogger.error('Index', 'redacted diagnostic');
         return false;
       }
 
@@ -2062,7 +2078,7 @@ struct WebComponent {
       return true;
     } catch (error) {
       const err: BusinessError = error as BusinessError;
-      console.error('保存图片失败。Code: ' + err.code + ', message: ' + err.message);
+      appLogger.error('Index', 'redacted diagnostic');
       return false;
     } finally {
       // 5. 无论成功失败都释放：文件句柄 → PixelMap → ImageSource → ImagePacker → HTTP
@@ -2070,35 +2086,35 @@ struct WebComponent {
         try {
           await fs.close(fileFd);
         } catch (err) {
-          console.error('关闭文件失败:', JSON.stringify(err));
+          appLogger.error('Index', 'redacted diagnostic');
         }
       }
       if (pixelMap !== undefined) {
         try {
           await pixelMap.release();
         } catch (err) {
-          console.error('释放PixelMap失败:', JSON.stringify(err));
+          appLogger.error('Index', 'redacted diagnostic');
         }
       }
       if (imageSource !== undefined) {
         try {
           await imageSource.release();
         } catch (err) {
-          console.error('释放ImageSource失败:', JSON.stringify(err));
+          appLogger.error('Index', 'redacted diagnostic');
         }
       }
       if (imagePackerApi !== undefined) {
         try {
           await imagePackerApi.release();
         } catch (err) {
-          console.error('释放ImagePacker失败:', JSON.stringify(err));
+          appLogger.error('Index', 'redacted diagnostic');
         }
       }
       if (httpInstance !== undefined) {
         try {
           httpInstance.destroy();
         } catch (err) {
-          console.error('销毁http实例失败:', JSON.stringify(err));
+          appLogger.error('Index', 'redacted diagnostic');
         }
       }
     }
@@ -2165,10 +2181,10 @@ struct WebComponent {
           try {
             const pasteData = pasteboard.createData('text/plain', targetLink);
             pasteboard.getSystemPasteboard().setData(pasteData).catch((error: BusinessError) => {
-              console.error('复制链接失败: ' + error.code + ', ' + error.message);
+              appLogger.error('Index', 'redacted diagnostic');
             });
           } catch (error) {
-            console.error('复制链接异常:', JSON.stringify(error));
+            appLogger.error('Index', 'redacted diagnostic');
           }
         })
       MenuItem({ content: '在系统浏览器打开' })
@@ -2197,13 +2213,13 @@ struct WebComponent {
         uri: targetUrl
       };
       context.startAbility(want).then((data) => {
-        console.info('系统浏览器打开成功: ' + JSON.stringify(data));
+        appLogger.info('Index', 'redacted diagnostic');
       }).catch((err: BusinessError) => {
-        console.error('系统浏览器打开失败: ' + err.code + ', ' + err.message);
+        appLogger.error('Index', 'redacted diagnostic');
         this.showToast('打开系统浏览器失败');
       });
     } catch (error) {
-      console.error('系统浏览器打开异常:', JSON.stringify(error));
+      appLogger.error('Index', 'redacted diagnostic');
       this.showToast('打开系统浏览器失败');
     }
   }
@@ -2217,14 +2233,14 @@ struct WebComponent {
       try {
         call.makeCall(phoneNumber, (err) => {
           if (!err) {
-            console.info('拉起拨号界面成功');
+            appLogger.info('Index', 'redacted diagnostic');
           } else {
-            console.error('拉起拨号界面失败: ' + JSON.stringify(err));
+            appLogger.error('Index', 'redacted diagnostic');
             this.showToast('拉起拨号界面失败');
           }
         });
       } catch (error) {
-        console.error('拨号异常:', JSON.stringify(error));
+        appLogger.error('Index', 'redacted diagnostic');
         this.showToast('拉起拨号界面失败');
       }
       return;
@@ -2243,13 +2259,13 @@ struct WebComponent {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       context.startAbility(want).then(() => {
-        console.info('外链拉起成功: ' + scheme);
+        appLogger.info('Index', 'redacted diagnostic');
       }).catch((err: BusinessError) => {
-        console.error('外链拉起失败: ' + scheme + ' ' + err.code + ', ' + err.message);
+        appLogger.error('Index', 'redacted diagnostic');
         this.showToast(scheme === SCHEME_MAILTO ? '拉起邮件应用失败，请检查是否安装邮件应用' : '拉起外部应用失败');
       });
     } catch (error) {
-      console.error('外链拉起异常:', JSON.stringify(error));
+      appLogger.error('Index', 'redacted diagnostic');
       this.showToast('拉起外部应用失败');
     }
   }
@@ -2365,13 +2381,13 @@ struct WebComponent {
         }
         // The page bridge owns visibility; false only means no control was hit.
         if (err) {
-          console.warn('dismissWebOverlay IPC failed: ' + String(err.code));
+          appLogger.warn('Index', 'redacted diagnostic');
         }
       });
       return true;
     } catch (err) {
       // Keep Back armed for retry instead of navigating beneath an open overlay.
-      console.warn('dismissWebOverlay unavailable');
+      appLogger.warn('Index', 'redacted diagnostic');
       return true;
     }
   }
@@ -2392,7 +2408,7 @@ struct WebComponent {
             wentBack = true;
           }
         } catch (err) {
-          console.error('OAuth 返回失败:', JSON.stringify(err));
+          appLogger.error('Index', 'redacted diagnostic');
         }
       }
       if (!wentBack) {
@@ -2411,7 +2427,7 @@ struct WebComponent {
           return true
         }
       } catch (err) {
-        console.error('网页返回失败:', JSON.stringify(err));
+        appLogger.error('Index', 'redacted diagnostic');
       }
     }
     if (this.selfTestBarVisible()) {
@@ -2507,7 +2523,7 @@ struct WebComponent {
     const host = this.uiContext.getHostContext();
     if (host !== undefined) {
       this.coordinator.init(host as common.UIAbilityContext, this.uiContext).catch((err: Error): void => {
-        console.error('AppCoordinator init failed: ' + err.name);
+        appLogger.error('Index', 'redacted diagnostic');
       });
     }
     this.perfMark('aboutToAppear');
@@ -2607,7 +2623,7 @@ struct WebComponent {
       this.perfMark('pullRefresh');
       this.controller.refresh();
     } catch (err) {
-      console.error('下拉刷新失败:', JSON.stringify(err));
+      appLogger.error('Index', 'redacted diagnostic');
     }
   }
 
@@ -2673,7 +2689,7 @@ struct WebComponent {
       webview.WebviewController.prepareForPageLoad(HOME_ORIGIN, true, 1);
       this.perfMark('warmConnections', HOME_ORIGIN);
     } catch (error) {
-      console.warn('回到前台预连接失败: ' + JSON.stringify(error));
+      appLogger.warn('Index', 'redacted diagnostic');
     }
     this.warmConnectionsTimerId = setTimeout(() => {
       this.warmConnectionsTimerId = -1;
@@ -2710,7 +2726,7 @@ struct WebComponent {
         this.inactiveAt = monotonicNowMs();
       }
     } catch (error) {
-      console.error('setWebActive failed');
+      appLogger.error('Index', 'redacted diagnostic');
     }
   }
 
@@ -2759,6 +2775,7 @@ struct WebComponent {
   private onWebTouch(event: TouchEvent): void {
     const kind: number = event.type;
     if (kind === TOUCH_KIND_DOWN) {
+      this.lastUserGestureAtMs = Date.now();
       this.frameBoostGestureActive = false;
       this.lastTouchDownXvp = -1;
       this.lastTouchDownYvp = -1;
@@ -2790,6 +2807,18 @@ struct WebComponent {
       this.frameBoostGestureActive = false;
       this.armFrameRateBoost(kind);
     }
+  }
+
+  private blockedWebResponse(): WebResourceResponse {
+    const response: WebResourceResponse = new WebResourceResponse();
+    response.setResponseCode(403);
+    response.setReasonMessage('Forbidden');
+    response.setResponseMimeType('text/plain');
+    response.setResponseEncoding('utf-8');
+    response.setResponseData('');
+    response.setResponseHeader([{ headerKey: 'Cache-Control', headerValue: 'no-store' }]);
+    response.setResponseIsReady(true);
+    return response;
   }
 
   /**
@@ -2856,7 +2885,7 @@ struct WebComponent {
     }
     webview.WebCookieManager.saveCookieAsync((error) => {
       if (error) {
-        console.error('Cookie保存失败: ' + error.code + ',  ' + error.message);
+        appLogger.error('Index', 'redacted diagnostic');
       }
     })
   }
@@ -2946,12 +2975,16 @@ struct WebComponent {
               }
               const requestUrl: string = event.data.getRequestUrl();
               const mainFrame: boolean = event.data.isMainFrame();
+              if (shouldBlockUrlForProxyGate(requestUrl,
+                this.ui.proxyGateReady && WebEgressGate.isOpen())) {
+                return true;
+              }
               // Top-level navigation is fail-closed. Keep HTTPS auth/ChatGPT,
               // resource/about/blob pages and known external hand-offs; block
               // javascript:, file:, data: and every unknown scheme. Subresources
               // are not intercepted so legitimate downloads keep working.
               if (mainFrame && shouldBlockUnsafeTopLevelNavigation(requestUrl)) {
-                console.warn('blocked unsafe top-level navigation: ' + requestUrl);
+                appLogger.warn('Index', 'redacted diagnostic');
                 return true;
               }
               // 首字母预判：绝大多数导航(https 开头的 h、r 等)在这里直接短路，不再跑 6 次 indexOf。
@@ -2981,8 +3014,22 @@ struct WebComponent {
                 // 命中首字母但不在 scheme 表里：放行，不做任何分配（主框架 http(s) 记入切换归属）。
                 return this.allowHandoffNavigation(requestUrl, mainFrame, event.data);
               }
-              this.dispatchExternalScheme(scheme, requestUrl);
+              if (mainFrame && event.data.isRequestGesture() &&
+                Date.now() - this.lastUserGestureAtMs <= this.userGestureWindowMs) {
+                this.dispatchExternalScheme(scheme, requestUrl);
+              }
               return true;
+            })
+            .onInterceptRequest((event) => {
+              const gateOpen: boolean = this.ui.proxyGateReady && WebEgressGate.isOpen();
+              if (!this.ui.proxyGateReady || (!WebEgressGate.isOpen() && !WebEgressGate.isWaitingForRoute())) {
+                return this.blockedWebResponse();
+              }
+              const requestUrl: string = event.request.getRequestUrl();
+              if (shouldBlockUrlForProxyGate(requestUrl, gateOpen)) {
+                return this.blockedWebResponse();
+              }
+              return null;
             })
             // ==================== 处理url scheme跳转外部应用 处理结束 ====================
             .onContextMenuShow((event) => {
@@ -3017,7 +3064,7 @@ struct WebComponent {
                 this.showMenu = true;
                 return true;
               } catch (error) {
-                console.error('onContextMenuShow异常:', JSON.stringify(error));
+                appLogger.error('Index', 'redacted diagnostic');
                 return false;
               }
             })
@@ -3035,7 +3082,7 @@ struct WebComponent {
               try {
                 webview.WebCookieManager.putAcceptThirdPartyCookieEnabled(true);
               } catch (error) {
-                console.error('开启第三方Cookie异常:', JSON.stringify(error));
+                appLogger.error('Index', 'redacted diagnostic');
               }
               // BFCache 容量：enableBackForwardCache 已在 MyAbilityStage 里打开了 BFCache，
               // 但**只开开关不改配置时容量默认是 1**（SDK：Default is 1, max is 50），
@@ -3058,7 +3105,7 @@ struct WebComponent {
               try {
                 this.coordinator.attachController(this.controller);
               } catch (err) {
-                console.error('attachController异常:', JSON.stringify(err));
+                appLogger.error('Index', 'redacted diagnostic');
               }
 
               // UA → loadUrl：一次到位。原先 setCustomUserAgent 后延迟 300ms refresh()
@@ -3146,7 +3193,7 @@ struct WebComponent {
               const httpDocument: boolean = isHttpOrHttpsUrl(currentUrl);
               if (this.pageDisposed || (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen() ||
                 (httpDocument && !this.handoffNav.present(currentUrl, WebEgressGate.generation()))))) { return; }
-              console.info('ArkWeb paint fcp=' + event.firstContentfulPaintMs.toString() + 'ms');
+              appLogger.info('Index', 'redacted diagnostic');
               this.perfMark('FCP', 'fcp=' + event.firstContentfulPaintMs + 'ms navTick=' + event.navigationStartTick);
               this.markStartupPhase(StartupPhase.FCP);
               // 首屏已绘制：主文档连接已建立，允许排程 post-gate 精简预连接。
@@ -3170,9 +3217,9 @@ struct WebComponent {
             })
             .onPermissionRequest((event) => {
               if (event) {
-                console.info('收到权限请求:', event.request.getOrigin());
+                appLogger.info('Index', 'redacted diagnostic');
                 const resources = event.request.getAccessibleResource();
-                console.info('请求的资源:', JSON.stringify(resources));
+                appLogger.info('Index', 'redacted diagnostic');
                 // Every request is origin-checked and resource-filtered by the
                 // process-shared coordinator; never use a global grant flag.
                 this.coordinator.handlePermissionRequest(event);
@@ -3223,7 +3270,7 @@ struct WebComponent {
             .domStorageAccess(true)
             .onlineImageAccess(true)
             .imageAccess(true)
-            .fileAccess(true)
+            .fileAccess(false)
             .javaScriptAccess(true)
             // 已移除 databaseAccess(true)：它是 Web SQL Database 的开关，
             // 而 SDK 文档明确写"ArkWeb 内核升级到 M132 后该 API 对 Web SQL 的控制已失效（内核已移除 Web SQL）"。
@@ -3231,7 +3278,7 @@ struct WebComponent {
             // 注意：真正被 chatgpt.com 依赖的存储是 localStorage / IndexedDB —— 前者由上面的
             // domStorageAccess(true) 负责（默认关闭，必须显式打开），后者默认可用，都不受这行影响。
             .copyOptions(CopyOptions.LocalDevice)
-            .mixedMode(MixedMode.All)
+            .mixedMode(MixedMode.None)
             .horizontalScrollBarAccess(false)
             .verticalScrollBarAccess(false)
             // 过滚回弹：显式钉死为 NEVER（关闭）。
@@ -3258,17 +3305,34 @@ struct WebComponent {
               if (!event) {
                 return;
               }
-              if (this.oauthVisible) { event.handler.setWebController(null); return; }
-              this.previewController = new webview.WebviewController();
-              // 必须在 onWindowNew 内立即关联尚未挂载的 controller。
-              // 等到 onControllerAttached 才关联会卡住新窗口，连带阻塞网页弹窗。
-              event.handler.setWebController(this.previewController);
-              if (this.oauthUrl !== event.targetUrl) {
-                this.oauthUrl = event.targetUrl;
+              const targetUrl: string = event.targetUrl;
+              const denyPopup = (): void => {
+                try { event.handler.setWebController(null); } catch (err) { appLogger.warn('Index', 'popup release failed'); }
+              };
+              if (this.pageDisposed || this.oauthVisible || !this.ui.initialized ||
+                isProfileSwitchActive(this.ui.switchProgress.stage) || !this.ui.proxyGateReady ||
+                !WebEgressGate.isOpen() || WebEgressGate.isWaitingForRoute() ||
+                strictHttpsHost(targetUrl).length === 0 || shouldBlockUnsafeTopLevelNavigation(targetUrl)) {
+                denyPopup();
+                return;
               }
-              if (!this.oauthVisible) {
-                this.oauthVisible = true;
+              const sequence: number = this.popupSequence + 1;
+              this.popupSequence = sequence;
+              const controller: webview.WebviewController = new webview.WebviewController();
+              try {
+                event.handler.setWebController(controller);
+              } catch (err) {
+                denyPopup();
+                return;
               }
+              if (sequence !== this.popupSequence || this.pageDisposed || !this.ui.proxyGateReady ||
+                !WebEgressGate.isOpen() || WebEgressGate.isWaitingForRoute()) {
+                denyPopup();
+                return;
+              }
+              this.previewController = controller;
+              this.oauthUrl = targetUrl;
+              this.oauthVisible = true;
             })
             // 文件/图片/拍照选择器
             .onShowFileSelector((event) => {
@@ -3302,7 +3366,7 @@ struct WebComponent {
                   }
                 }
                 const isCapture: boolean = event.fileSelector.isCapture();
-                console.info('onShowFileSelector accept=' + JSON.stringify(acceptTypes) + ' capture=' + isCapture + ' image=' + hasImage + ' video=' + hasVideo + ' other=' + hasOther);
+                appLogger.info('Index', 'redacted diagnostic');
                 if (isCapture) {
                   // 网页带 capture 属性：直接拉起系统相机拍照（无需相机权限，安全控件机制）
                   const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -3319,13 +3383,13 @@ struct WebComponent {
                         this.notifyFileSelectorAbort(event);
                       }
                     } catch (err) {
-                      console.error('相机结果回填异常:', JSON.stringify(err));
+                      appLogger.error('Index', 'redacted diagnostic');
                       this.notifyFileSelectorAbort(event);
                     } finally {
                       this.endFilePicker();
                     }
                   }).catch((err: BusinessError) => {
-                    console.error('相机拍照失败: ' + err.code + ', ' + err.message);
+                    appLogger.error('Index', 'redacted diagnostic');
                     // 拍照异常必须回填空列表：否则网页的 <input type=file> 会一直处于"等待选择"状态，
                     // 后续点击再无反应（观感就是"点上传没反应/卡死"）
                     this.notifyFileSelectorAbort(event);
@@ -3349,13 +3413,13 @@ struct WebComponent {
                         this.notifyFileSelectorAbort(event);
                       }
                     } catch (e) {
-                      console.error('handleFileList异常:', JSON.stringify(e));
+                      appLogger.error('Index', 'redacted diagnostic');
                       this.notifyFileSelectorAbort(event);
                     } finally {
                       this.endFilePicker();
                     }
                   }).catch((err: BusinessError) => {
-                    console.error('图片选择失败: ' + err.code + ', ' + err.message);
+                    appLogger.error('Index', 'redacted diagnostic');
                     this.notifyFileSelectorAbort(event);
                     this.endFilePicker();
                   });
@@ -3374,19 +3438,19 @@ struct WebComponent {
                         this.notifyFileSelectorAbort(event);
                       }
                     } catch (e) {
-                      console.error('handleFileList异常:', JSON.stringify(e));
+                      appLogger.error('Index', 'redacted diagnostic');
                       this.notifyFileSelectorAbort(event);
                     } finally {
                       this.endFilePicker();
                     }
                   }).catch((err: BusinessError) => {
-                    console.error('文档选择失败: ' + err.code + ', ' + err.message);
+                    appLogger.error('Index', 'redacted diagnostic');
                     this.notifyFileSelectorAbort(event);
                     this.endFilePicker();
                   });
                 }
               } catch (error) {
-                console.error('文件选择器异常:', JSON.stringify(error));
+                appLogger.error('Index', 'redacted diagnostic');
                 if (pickerStarted) {
                   this.endFilePicker();
                 }
@@ -3430,22 +3494,22 @@ struct WebComponent {
                 // 否则计数只增不减，用久了就再也无法从渲染进程退出中恢复（表现为页面永久白屏）。
                 if (event.renderExitReason === RenderExitReason.ProcessCrashed) {
                   if (this.renderReloadCountForCrashed >= this.renderReloadMaxForCrashed) {
-                    console.error('渲染进程崩溃重载次数已达上限: ' + this.renderReloadCountForCrashed);
+                    appLogger.error('Index', 'redacted diagnostic');
                     this.retireRenderRecoveryCover(true);
                     return;
                   }
                   this.renderReloadCountForCrashed++;
                   // 崩溃重载是低频事件，这条日志对排查"页面白屏后是否恢复过"很有用，保留；
                   // 统一用 warn 级别（与相邻的 error 一致），不再用 console.log。
-                  console.warn('渲染进程崩溃重载次数: ' + this.renderReloadCountForCrashed);
+                  appLogger.warn('Index', 'redacted diagnostic');
                 } else {
                   if (this.renderReloadCountForOthers >= this.renderReloadMaxForOthers) {
-                    console.error('渲染进程退出重载次数已达上限: ' + this.renderReloadCountForOthers);
+                    appLogger.error('Index', 'redacted diagnostic');
                     this.retireRenderRecoveryCover(true);
                     return;
                   }
                   this.renderReloadCountForOthers++;
-                  console.warn('渲染进程退出重载次数: ' + this.renderReloadCountForOthers);
+                  appLogger.warn('Index', 'redacted diagnostic');
                 }
                 // 页面不可见时 loadUrl 会被内核丢弃：先记账，回到可见再补，避免"回来一片空白"
                 if (!this.webIsVisible) {
@@ -3456,7 +3520,7 @@ struct WebComponent {
                 // 应用级代理设置可能已丢失（代理仍在 RUNNING 时尤其要确认）。
                 this.reloadAfterRenderExitChecked();
               } catch (err) {
-                console.error('onRenderExited异常:', JSON.stringify(err));
+                appLogger.error('Index', 'redacted diagnostic');
               }
             })
             // ==================== 渲染进程 ANR（Stage 2 / B.9.4）====================
@@ -3489,7 +3553,7 @@ struct WebComponent {
                   try {
                     terminated = this.controller.terminateRenderProcess();
                   } catch (err) {
-                    console.error('terminateRenderProcess异常:', JSON.stringify(err));
+                    appLogger.error('Index', 'redacted diagnostic');
                   }
                   if (terminated) {
                     this.anrPolicy.onRecoveryPerformed();
@@ -3497,7 +3561,7 @@ struct WebComponent {
                   }
                 }, ANR_GRACE_PERIOD_MS);
               } catch (err) {
-                console.error('onRenderProcessNotResponding异常:', JSON.stringify(err));
+                appLogger.error('Index', 'redacted diagnostic');
               }
             })
             .onRenderProcessResponding(() => {
@@ -3508,7 +3572,7 @@ struct WebComponent {
                   this.anrTimerId = -1;
                 }
               } catch (err) {
-                console.error('onRenderProcessResponding异常:', JSON.stringify(err));
+                appLogger.error('Index', 'redacted diagnostic');
               }
             })
             // 主框架 HTTP 5xx 错误
@@ -3523,7 +3587,7 @@ struct WebComponent {
                   this.handleDocumentFailure(failUrl, code, event.request);
                 }
               } catch (error) {
-                console.error('onHttpErrorReceive异常:', JSON.stringify(error));
+                appLogger.error('Index', 'redacted diagnostic');
               }
             })
             // 主框架加载错误
@@ -3542,11 +3606,11 @@ struct WebComponent {
                   if (code === ERR_ABORTED || code === ERR_CACHE_MISS) {
                     return;
                   }
-                  console.error('onErrorReceive mainFrame code=' + code);
+                  appLogger.error('Index', 'redacted diagnostic');
                   this.handleDocumentFailure(failUrl, code, event.request);
                 }
               } catch (error) {
-                console.error('onErrorReceive处理异常:', JSON.stringify(error));
+                appLogger.error('Index', 'redacted diagnostic');
               }
             })
             // 【注意】OAuth 半模态的 bindSheet 也已移到外层 Column（见 build 末尾）。
@@ -3592,7 +3656,7 @@ struct WebComponent {
                 try {
                   r.closeContextMenu();
                 } catch (err) {
-                  console.error('closeContextMenu异常:', JSON.stringify(err));
+                  appLogger.error('Index', 'redacted diagnostic');
                 }
               }
             }

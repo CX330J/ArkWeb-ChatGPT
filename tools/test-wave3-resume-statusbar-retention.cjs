@@ -34,7 +34,7 @@ function callback(source, name) {
   return name + '(event) {' + source.slice(start + marker.length, end) + '\n}';
 }
 function host(source, names, env = {}, events = []) {
-  const ctx = { console, ...env };
+  const ctx = { console, appLogger: { info() {}, warn() {}, error() {} }, ...env };
   vm.runInNewContext(compile('class Host {\n' + names.map(n => method(source, n))
     .concat(events.map(n => callback(source, n))).join('\n') +
     '\n}globalThis.Host=Host;'), ctx);

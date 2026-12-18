@@ -1,6 +1,7 @@
 import { webview } from '@kit.ArkWeb'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { fileIo, picker } from '@kit.CoreFileKit'
+import { appLogger } from '../core/logging/SafeLogger';
 
 const TAG = 'WebDownloadFileHelper'
 
@@ -109,7 +110,7 @@ export abstract class IAbstractDownloadHandler {
    */
   startDownload(customPath?: string): boolean {
     if (!this.webDownloadItem) {
-      console.warn(`${TAG} startDownload: 没有待下载项（onBeforeDownload 尚未到达或已结束）`)
+      appLogger.warn('IWebDownloadFile', 'redacted diagnostic');
       return false
     }
     try {
@@ -146,7 +147,7 @@ export abstract class IAbstractDownloadHandler {
       item.cancel()
       cancelled = true
     } catch (error) {
-      console.error(`${TAG} cancel 异常: ${JSON.stringify(error)}`)
+      appLogger.error('IWebDownloadFile', 'redacted diagnostic');
     }
     // 取消后立刻删掉临时半截文件，避免缓存膨胀
     if (tempPath !== '') {
@@ -235,7 +236,7 @@ export abstract class IAbstractDownloadHandler {
    * 修法：只记录，清理交给调用方按语义决定。
    */
   protected handleError(error: BusinessError): void {
-    console.error(`${TAG} ErrorCode: ${error?.code}, Message: ${error?.message}`)
+    appLogger.error('IWebDownloadFile', 'redacted diagnostic');
   }
 
   /**
@@ -279,10 +280,10 @@ export abstract class IAbstractDownloadHandler {
           this.deleteQuietly(full)
         }
       }).catch((err: BusinessError) => {
-        console.warn(`${TAG} listFile 失败: ${err?.code}`)
+        appLogger.warn('IWebDownloadFile', 'redacted diagnostic');
       })
     } catch (error) {
-      console.error(`${TAG} purgeTempFiles 异常: ${JSON.stringify(error)}`)
+      appLogger.error('IWebDownloadFile', 'redacted diagnostic');
     }
   }
 
@@ -371,14 +372,14 @@ export abstract class IAbstractDownloadHandler {
           try {
             previous.cancel()
           } catch (error) {
-            console.warn(`${TAG} cancel superseded download failed: ${JSON.stringify(error)}`)
+            appLogger.warn('IWebDownloadFile', 'redacted diagnostic');
           }
         }
         this.downloadProgress = 0
         this.isCustomPath = false
         this.handleDownloadStart()
       } catch (error) {
-        console.error(`${TAG} onBeforeDownload 异常: ${JSON.stringify(error)}`)
+        appLogger.error('IWebDownloadFile', 'redacted diagnostic');
       }
     })
 
@@ -394,7 +395,7 @@ export abstract class IAbstractDownloadHandler {
         this.downloadProgress = percent
         this.handleProgressUpdate(percent)
       } catch (error) {
-        console.error(`${TAG} onDownloadUpdated 异常: ${JSON.stringify(error)}`)
+        appLogger.error('IWebDownloadFile', 'redacted diagnostic');
       }
     })
 
@@ -405,7 +406,7 @@ export abstract class IAbstractDownloadHandler {
         }
         this.handleDownloadFailure('文件下载失败')
       } catch (error) {
-        console.error(`${TAG} onDownloadFailed 异常: ${JSON.stringify(error)}`)
+        appLogger.error('IWebDownloadFile', 'redacted diagnostic');
       }
     })
 
@@ -433,7 +434,7 @@ export abstract class IAbstractDownloadHandler {
         if (error instanceof UserCancelError) {
           this.handleDownloadFailure('已取消保存')
         } else {
-          console.error(`${TAG} onDownloadFinish 保存失败: ${JSON.stringify(error)}`)
+          appLogger.error('IWebDownloadFile', 'redacted diagnostic');
           this.handleDownloadFailure(this.isCustomPath ? '文件下载失败' : '文件保存失败')
         }
       }
@@ -505,10 +506,10 @@ export abstract class IAbstractDownloadHandler {
     }
     try {
       fileIo.unlink(path).catch((err: BusinessError) => {
-        console.warn(`${TAG} unlink 失败: ${path} code=${err?.code}`)
+        appLogger.warn('IWebDownloadFile', 'redacted diagnostic');
       })
     } catch (error) {
-      console.warn(`${TAG} unlink 异常: ${JSON.stringify(error)}`)
+      appLogger.warn('IWebDownloadFile', 'redacted diagnostic');
     }
   }
 
@@ -577,14 +578,14 @@ export abstract class IAbstractDownloadHandler {
         try {
           await fileIo.close(sourceFd)
         } catch (e) {
-          console.warn(`${TAG} close source 失败: ${JSON.stringify(e)}`)
+          appLogger.warn('IWebDownloadFile', 'redacted diagnostic');
         }
       }
       if (destFd !== null) {
         try {
           await fileIo.close(destFd)
         } catch (e) {
-          console.warn(`${TAG} close dest 失败: ${JSON.stringify(e)}`)
+          appLogger.warn('IWebDownloadFile', 'redacted diagnostic');
         }
       }
     }

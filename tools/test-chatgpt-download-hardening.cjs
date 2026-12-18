@@ -12,6 +12,27 @@ const callbackEnd = service.indexOf('private clearSession(): void', callbackStar
 const callbacks = service.substring(callbackStart, callbackEnd);
 assert.equal((callbacks.match(/if \(this\.currentItem === null \|\| item !== this\.currentItem\)/g) || []).length,
   3, 'all item callbacks reject null and stale sessions');
+assert.match(callbacks, /!WebEgressGate\.isOpen\(\)/);
+assert.match(callbacks, /this\.proxyRequired\(\) && !this\.proxyGateReady\(\)/);
+assert.match(callbacks, /this\.safeDownloadUrl\(item\)/);
+const safeUrlMethod = ts.createSourceFile('WebDownloadService.ets', service, ts.ScriptTarget.Latest, true)
+  .statements.flatMap(statement => ts.isClassDeclaration(statement) ? statement.members : [])
+  .find(member => ts.isMethodDeclaration(member) && member.name.getText() === 'safeDownloadUrl');
+assert.ok(safeUrlMethod, 'safeDownloadUrl validator is present');
+const compiledSafeUrl = ts.transpileModule('function safeDownloadUrl' + safeUrlMethod.getText().slice(
+  safeUrlMethod.getText().indexOf('(')), { compilerOptions: {
+  target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS
+} }).outputText;
+const safeDownloadUrl = new Function(compiledSafeUrl + '\nreturn safeDownloadUrl;')();
+for (const value of ['https://cdn.openai.com/assets/file.bin?signature=fixture',
+  'http://cdn.example.test/download']) {
+  assert.equal(safeDownloadUrl.call({}, { getUrl: () => value }), value);
+}
+for (const value of ['file:///data/private', 'https://evil.test\\@chatgpt.com/x',
+  'https://user@cdn.example.test/file', 'https://bad..example/file',
+  'https://cdn.example.test:443/file', 'https://cdn.example.test%00/file', ' https://cdn.example.test/file']) {
+  assert.equal(safeDownloadUrl.call({}, { getUrl: () => value }), '', 'reject non-canonical download URL');
+}
 
 const saveStart = service.indexOf('async saveCompletedFile(');
 const saveEnd = service.indexOf('/** Cancel the in-flight download', saveStart);

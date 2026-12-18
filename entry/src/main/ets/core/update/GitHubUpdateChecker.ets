@@ -962,12 +962,11 @@ interface HttpTextOutcome {
 /** Resolves update-check egress without ever falling back to direct traffic. */
 export function resolveUpdateProxySetting(proxyRequired: boolean, proxyPort: number,
   gateOpen: boolean): boolean | connection.HttpProxy | null {
-  if (!proxyRequired) {
-    return false;
-  }
-  if (!gateOpen || !Number.isInteger(proxyPort) || proxyPort <= 0 || proxyPort > 65535) {
+  const validPort: boolean = Number.isInteger(proxyPort) && proxyPort > 0 && proxyPort <= 65535;
+  if (!gateOpen || (proxyRequired && !validPort)) {
     return null;
   }
+  if (!validPort) { return false; }
   return {
     host: '127.0.0.1',
     port: proxyPort,

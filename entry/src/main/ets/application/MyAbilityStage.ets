@@ -150,10 +150,8 @@ export default class MyAbilityStage extends AbilityStage {
       // CDP debugging stays OFF in production: it would let any local
       // process read page content and the signed-in session.
       try {
-        if (deviceInfo.abiList.indexOf('x86_64') < 0) {
-          webview.WebviewController.setWebDebuggingAccess(false);
-          appLogger.info(TAG, 'web debugging access disabled');
-        }
+        webview.WebviewController.setWebDebuggingAccess(false);
+        appLogger.info(TAG, 'web debugging access disabled');
       } catch (debugErr) {
         appLogger.warn(TAG, 'setWebDebuggingAccess failed');
       }
@@ -247,10 +245,10 @@ export default class MyAbilityStage extends AbilityStage {
     try {
       const securityParams: webview.SecurityParams = {
         disableNonProxyUDP: true,
-        disableServiceWorker: false
+        disableServiceWorker: true
       };
       webview.WebviewController.enableAdvancedSecurityMode(securityParams);
-      appLogger.info(TAG, 'advanced security mode enabled (disableNonProxyUDP=1, disableServiceWorker=0)');
+      appLogger.info(TAG, 'advanced security mode enabled (disableNonProxyUDP=1, disableServiceWorker=1)');
     } catch (err) {
       appLogger.errorObject(TAG, 'enableAdvancedSecurityMode exception', err as Object);
     }

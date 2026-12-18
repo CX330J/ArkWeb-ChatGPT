@@ -172,7 +172,7 @@ function createApp(name, documents) {
     './CapsuleMergePolicy': planner, './PortableCapsule': portable, './PortableAccounts': accounts,
     './CapsuleAppPolicy': policy
   });
-  return { name, prefs, context, service, dock, proxy, sub, vault, accounts, io };
+  return { name, prefs, context, service, dock, proxy, sub, vault, accounts, io, codec };
 }
 
 const archivePath = '/share/test.arkwebbackup';
@@ -312,6 +312,26 @@ function selectedAccount(source) {
       storage: { origin: 'https://' + domain, localStorage: [], sessionStorage: [], capturedAt: 400 } } }]);
 }
 
+function testSubscriptionCodecBounds(codec) {
+  const settings = codec.CAPSULE_FIELDS.map((field) => ({ id: field.id,
+    value: field.type === 'string' ? '' : field.type === 'number' ? 0 : false }));
+  const subscriptions = [];
+  for (let i = 0; i < codec.MAX_CAPSULE_SUBSCRIPTIONS; i++) {
+    subscriptions.push({ record: { id: 'sub-' + i, name: '', url: '', urlEncrypted: '',
+      updatedAt: 0, nodeCount: 0, updateIntervalHours: 24, active: false }, yaml: null });
+  }
+  const source = { settings, subscriptions, activeSubscription: '' };
+  const result = codec.readCapsuleSnapshot(source, false);
+  assert.equal(result.subscriptions.length, codec.MAX_CAPSULE_SUBSCRIPTIONS);
+  assert.notEqual(result.subscriptions, subscriptions, 'subscription array must be detached');
+  assert.notEqual(result.subscriptions[0].record, subscriptions[0].record, 'subscription records must be detached');
+  subscriptions[0].record.name = 'mutated';
+  assert.equal(result.subscriptions[0].record.name, '', 'source mutation cannot alter the parsed snapshot');
+  assert.throws(() => codec.readCapsuleSnapshot({ ...source,
+    subscriptions: subscriptions.concat([{ record: { id: 'overflow', name: '', url: '', urlEncrypted: '',
+      updatedAt: 0, nodeCount: 0, updateIntervalHours: 24, active: false }, yaml: null }]) }, false));
+}
+
 async function exerciseFailures(source, opened) {
   const files = new Map();
   const app = createApp(source.name, files);
@@ -367,6 +387,7 @@ async function exerciseFailures(source, opened) {
   for (const name of apps) {
     const files = new Map();
     const source = createApp(name, files);
+    if (name === 'ChatGPT') testSubscriptionCodecBounds(source.codec);
     seedAppSettings(source, files);
     const expected = await seedProxy(source, files);
     const selected = selectedAccount(source);

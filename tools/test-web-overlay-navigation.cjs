@@ -28,8 +28,8 @@ const compiled = ts.transpileModule('class Harness {\n' +
   [method('dismissWebOverlay'), method('onBackPress', '')].join('\n') + '\n}', {
   compilerOptions: { target: ts.ScriptTarget.ES2021 }
 }).outputText;
-const Harness = new Function('DISMISS_WEB_OVERLAY_JS', compiled + '\nreturn Harness;')(
-  mod.exports.DISMISS_WEB_OVERLAY_JS);
+const Harness = new Function('DISMISS_WEB_OVERLAY_JS', 'appLogger', compiled + '\nreturn Harness;')(
+  mod.exports.DISMISS_WEB_OVERLAY_JS, { info() {}, warn() {}, error() {} });
 function pageFixture() {
   const page = new Harness();
   Object.assign(page, {

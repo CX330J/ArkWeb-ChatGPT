@@ -16,7 +16,8 @@ const ctx = {
   WEB_THEME_EVENT: 'theme', WEB_DARK_MODE: 'web', ConfigurationConstant: {
     ColorMode: { COLOR_MODE_DARK: 0, COLOR_MODE_LIGHT: 1 }
   },
-  hilog: { info() {} }, DOMAIN: 0, TAG: 'test', deviceInfo: { deviceType: 'phone' },
+  hilog: { info() {} }, appLogger: { info() {}, warn() {}, error() {} },
+  DOMAIN: 0, TAG: 'test', deviceInfo: { deviceType: 'phone' },
   isTrustedChatGptOrigin: url => url === 'https://chatgpt.com/'
 };
 const chromeExports = {};

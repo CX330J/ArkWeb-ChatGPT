@@ -17,10 +17,10 @@ const REDACTED: string = '<REDACTED>';
 
 /**
  * Long random-looking token (query/subscription style): 16+ chars from a
- * URL-safe alphabet. Guarded by the preceding `?[a-z_]*=` so ordinary words
+ * URL-safe alphabet. Guarded by a query/fragment key so ordinary words
  * are never eaten.
  */
-const TOKEN_PATTERN: RegExp = /[?&][a-z_]+=(?:mgst_)?[A-Za-z0-9_-]{16,}/g;
+const TOKEN_PATTERN: RegExp = /[?#&][a-z_]+=(?:mgst_)?[A-Za-z0-9_-]{8,}/g;
 
 /**
  * Bearer authorization tokens: "Bearer <token>".

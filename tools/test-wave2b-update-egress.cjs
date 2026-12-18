@@ -46,7 +46,7 @@ const checker = require(path.join(root, 'core/update/GitHubUpdateChecker.ets'));
 assert.equal(checker.resolveUpdateProxySetting(true, 17894, false), null);
 assert.equal(checker.resolveUpdateProxySetting(true, 0, true), null);
 assert.equal(checker.resolveUpdateProxySetting(true, 65536, true), null);
-assert.equal(checker.resolveUpdateProxySetting(false, 0, false), false);
+assert.equal(checker.resolveUpdateProxySetting(false, 0, false), null);
 assert.deepEqual(checker.resolveUpdateProxySetting(true, 17894, true), {
   host: '127.0.0.1', port: 17894, exclusionList: []
 });

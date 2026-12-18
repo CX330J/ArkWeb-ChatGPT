@@ -1,5 +1,4 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 // Stage 3: process-shared AppCoordinator (profiles / proxy / sessions).
@@ -13,6 +12,7 @@ import { APP_FOREGROUND_KEY } from '../core/notifications/NotificationModels';
 // 内存压力：策略是纯函数模块（无 Kit 调用），桥接层只在 onMemoryLevel 里用。
 // 这两条是"coordinator 尚不存在"时的兜底路径（例如 preload 同步失败）。
 import { MemoryPressurePolicy, MemoryTrimPlan } from '../core/performance/MemoryPressurePolicy';
+import { appLogger } from '../core/logging/SafeLogger';
 import { WebMemoryTrimSink } from '../web/WebMemoryTrim';
 import { SystemBarStyleQueue, resolveChromeDark } from '../web/WindowChromePolicy';
 import { TransientTailTask } from '../web/TransientTailTask';
@@ -20,7 +20,6 @@ import { STATUS_BAR_OVERLAY_COVERS_KEY, STATUS_BAR_OVERLAY_DARK_KEY, STATUS_BAR_
   TRANSIENT_TAIL_COMPLETED_EVENT, HIGH_REFRESH_REQUESTS_KEY, DEFER_INACTIVE_BACKGROUND_KEY } from '../core/constants/StorageKeys';
 import appRecovery from '@ohos.app.ability.appRecovery';
 
-const DOMAIN = 0x0000;
 const TAG = 'EntryAbility';
 const ALLOWED_DEEP_LINK_HOSTS: string[] = ['chatgpt.com', 'auth.openai.com', 'chat.openai.com', 'ab.chatgpt.com'];
 // 状态栏兜底高度（px）。仅在"取不到 TYPE_SYSTEM.topRect"时使用：全屏沉浸式下页面若拿到 0，
@@ -68,7 +67,7 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       this.logError('setColorMode exception', err);
     }
-    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onCreate');
+    appLogger.info('EntryAbility', 'redacted diagnostic');
 
     // Web 引擎预热与 BFCache 已前移到 MyAbilityStage.onCreate（更早，且不占 UIAbility 关键路径）
     this.context.eventHub.on(WEB_THEME_EVENT, this.onWebTheme);
@@ -104,19 +103,19 @@ export default class EntryAbility extends UIAbility {
     this.applyWave3Flags(want);
     AppStorage.setOrCreate('benchMode', benchMode);
     if (benchMode) {
-      hilog.info(DOMAIN, TAG, '%{public}s', 'benchMode enabled: local fluency bench page will be loaded');
+      appLogger.info('EntryAbility', 'redacted diagnostic');
     }
 
     // 冷启动深链：解析出允许域名的 https 链接时写入 AppStorage，供 Index 页读取
     let coldStartUrl: string = this.extractUrlFromWant(want);
     if (coldStartUrl.length > 0) {
       AppStorage.setOrCreate('coldStartUrl', coldStartUrl);
-      hilog.info(DOMAIN, TAG, 'cold start deep link: %{public}s', coldStartUrl);
+      appLogger.info('EntryAbility', 'redacted diagnostic');
     }
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onNewWant');
+    appLogger.info('EntryAbility', 'redacted diagnostic');
     this.applyWave3Flags(want);
     // benchMode 热启动切换：显式带参数才改写，未带参数的普通 aa start
     // 不会把已开启的 benchMode 清掉（否则基准脚本的后续 aa start 会打断基准页）。
@@ -124,18 +123,18 @@ export default class EntryAbility extends UIAbility {
     if (benchParam.length > 0) {
       const benchMode: boolean = benchParam === '1';
       AppStorage.setOrCreate('benchMode', benchMode);
-      hilog.info(DOMAIN, TAG, 'benchMode warm switch: %{public}s', benchMode ? '1' : '0');
+      appLogger.info('EntryAbility', 'redacted diagnostic');
     }
     // 热启动深链：Index 页通过 @StorageLink+@Watch 感知 coldStartUrl 变化
     let deepLinkUrl: string = this.extractUrlFromWant(want);
     if (deepLinkUrl.length > 0) {
       AppStorage.setOrCreate('coldStartUrl', deepLinkUrl);
-      hilog.info(DOMAIN, TAG, 'warm start deep link: %{public}s', deepLinkUrl);
+      appLogger.info('EntryAbility', 'redacted diagnostic');
     }
   }
 
   onDestroy(): void {
-    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onDestroy');
+    appLogger.info('EntryAbility', 'redacted diagnostic');
     // onWindowStageDestroy 不一定先于 onDestroy 到达，这里兜底注销，确保监听器不随 UIAbility 回收残留
     this.context.eventHub.off(WEB_THEME_EVENT, this.onWebTheme);
     this.context.eventHub.off(STATUS_BAR_OVERLAY_EVENT, this.onNativeCover);
@@ -156,7 +155,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onWindowStageCreate');
+    appLogger.info('EntryAbility', 'redacted diagnostic');
 
     // === 关键顺序：先同步拿主窗口并发布首帧所需的 AppStorage 状态，再 loadContent ===
     // loadContent 的回调代表页面已经构建完成（aboutToAppear 早已执行），
@@ -190,10 +189,10 @@ export default class EntryAbility extends UIAbility {
 
     windowStage.loadContent('pages/Index', (err: BusinessError) => {
       if (err && err.code) {
-        hilog.error(DOMAIN, TAG, 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
+        appLogger.error('EntryAbility', 'redacted diagnostic');
         return;
       }
-      hilog.info(DOMAIN, TAG, 'Succeeded in loading the content.');
+      appLogger.info('EntryAbility', 'redacted diagnostic');
       if (windowClass === null || windowClass !== this.mainWindow) {
         return;
       }
@@ -205,7 +204,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
-    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onConfigurationUpdate');
+    appLogger.info('EntryAbility', 'redacted diagnostic');
     const mode = newConfig.colorMode;
     if (mode !== ConfigurationConstant.ColorMode.COLOR_MODE_DARK &&
       mode !== ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT) {
@@ -252,7 +251,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
-    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onWindowStageDestroy');
+    appLogger.info('EntryAbility', 'redacted diagnostic');
     // 注销全部窗口监听，避免重复进入时监听器累积
     this.detachWindowListeners();
     this.systemBarWriter.invalidate();
@@ -261,7 +260,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
-    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onForeground');
+    appLogger.info('EntryAbility', 'redacted diagnostic');
     this.transientTail.cancel();
     // 长时任务的申请/释放由 AppCoordinator 统一管理（onPageShow/onPageHide +
     // disposeShared），Ability 层不再直接持有 BackgroundKeeper：
@@ -274,7 +273,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
-    hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onBackground');
+    appLogger.info('EntryAbility', 'redacted diagnostic');
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, false);
     this.transientTail.onBackground((): boolean => {
       return AppStorage.get<boolean>(APP_FOREGROUND_KEY) === false &&
@@ -318,10 +317,7 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       WebMemoryTrimSink.apply(plan);
-      hilog.info(DOMAIN, TAG,
-        'memory trim level=%{public}s purge=%{public}s ram=%{public}s bf=%{public}s',
-        plan.levelName, plan.purgeInactiveWebCaches ? '1' : '0',
-        plan.clearRamCache ? '1' : '0', plan.trimWebBackForwardCache ? '1' : '0');
+      appLogger.info('EntryAbility', 'redacted diagnostic');
     } catch (err) {
       this.logError('onMemoryLevel exception', err as Object);
     }
@@ -677,6 +673,6 @@ export default class EntryAbility extends UIAbility {
 
   // 统一异常处理：console 只保留该模块的 hilog 日志，避免 JSON.stringify 在循环引用错误上二次抛异常
   private logError(message: string, err: Object | BusinessError): void {
-    hilog.error(DOMAIN, TAG, '%{public}s: %{public}s', message, JSON.stringify(err));
+    appLogger.error('EntryAbility', 'redacted diagnostic');
   }
 }
