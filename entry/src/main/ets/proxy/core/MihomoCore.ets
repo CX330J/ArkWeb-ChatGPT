@@ -353,6 +353,16 @@ export class MihomoCore {
     }
   }
 
+  private static async withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+    let timer: number = 0;
+    const timeout: Promise<null> = new Promise<null>((resolve: (value: null) => void): void => {
+      timer = setTimeout((): void => resolve(null), timeoutMs);
+    });
+    const result: T | null = await Promise.race([promise, timeout]);
+    clearTimeout(timer);
+    return result;
+  }
+
   /** One native stop call with in-band error mapping (never throws). */
   private static invokeStop(): CoreOpResult {
     const hooks: MihomoCoreTestHooks | null = MihomoCore.testHooks;
