@@ -6649,6 +6649,7 @@ export class AppCoordinator {
     }
     this.downloadCompleted = false;
     this.downloadState = buildHiddenDownloadState();
+    this.syncDownloadKeeper(false);
     this.publish();
   }
 

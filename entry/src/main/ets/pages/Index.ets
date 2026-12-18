@@ -12,19 +12,17 @@ import { ProxyMode, ScreeningPhase, ProxyRuntimeState as CapsuleProxyState } fro
 
 import { CAPSULE_SETTINGS_OPEN_KEY } from '../ui/hub/CapsuleBackupPanel';
 import { webview } from '@kit.ArkWeb';
-import { BusinessError, pasteboard, deviceInfo, emitter } from '@kit.BasicServicesKit';
+import { BusinessError, pasteboard, deviceInfo } from '@kit.BasicServicesKit';
 import { WEB_DARK_MODE, WEB_THEME_EVENT } from '../core/constants/StorageKeys';
 import { common, Want } from '@kit.AbilityKit';
 import { resourceManager } from '@kit.LocalizationKit';
-import { DownloadConfirmDialog } from '../component/DownloadConfirmDialog'
-import { IAbstractDownloadHandler } from '../delegate/IWebDownloadFile'
-import { EmitterUtil, EmitterCallback } from '../utiles/EmitterUtil'
 import { OAuthSheet } from '../component/OAuthSheet'
 // ===== Stage 3: ArkWeb-Muse 1:1 shell =====
 // AppCoordinator 持有全部非 UI 服务（核心服务 / HUKS / 账号仓库 / 会话隔离 /
 // 代理管理器 / 订阅 / 指纹脚本 / 下载），每次状态迁移后推送一份不可变
 // AppUiSnapshot；本页只做投影与转发。EntryAbility.onCreate 已预载同一个实例。
 import { AppCoordinator, AppUiSnapshot, buildDefaultAppUiSnapshot } from '../app/AppCoordinator';
+import { DownloadConfirmDialog as CoordinatorDownloadConfirmDialog } from '../app/WebDownloadService';
 import { ControlHubModalHost, FingerprintSheetHost, SubscriptionSheetHost } from '../app/ShellPanels';
 import { HubTab, isFingerprintSelfTestUrl } from '../ui/hub/ControlHubSheet';
 import { shouldShowUpdateBadge } from '../core/update/GitHubUpdateChecker';
@@ -92,7 +90,6 @@ import {
 import { fileIo } from '@kit.CoreFileKit';
 // 以下模块只在事件回调里用到：改为 lazy，把它们的求值开销移出冷启动关键路径
 // （官方冷启动文档：减少启动路径上的模块数量与 import 规模）
-import lazy { WebDownloadFileHelper } from '../delegate/WebDownloadFileImpl'
 import lazy { http } from '@kit.NetworkKit';
 import lazy { image } from '@kit.ImageKit';
 import lazy { photoAccessHelper } from '@kit.MediaLibraryKit';
@@ -593,21 +590,8 @@ struct WebComponent {
   // 热启动（onNewWant --ps benchMode 1/0）通过 AppStorage 通知本页切换。
   @StorageProp('benchMode') @Watch('onBenchModeFlagChanged') benchModeFlag: boolean = false;
   private benchConsoleModifier: BenchConsoleModifier = new BenchConsoleModifier(false);
-  // 下载委托按需创建：页面构造期不再求值 WebDownloadFileImpl
-  webDownloadFile: IAbstractDownloadHandler | undefined = undefined;
-  downloadWebLoading: CustomDialogController = new CustomDialogController({
-    builder: DownloadConfirmDialog(),
-    customStyle: true,
-    alignment: DialogAlignment.Bottom,
-    autoCancel: false,
-    isModal: false,
-    openAnimation: {
-      duration: 200,
-      curve: Curve.Ease,
-      delay: 0,
-      playMode: PlayMode.Normal,
-    }
-  })
+  private downloadWebLoading: CustomDialogController | null = null;
+  private downloadDialogOpen: boolean = false;
   private result: WebContextMenuResult | undefined = undefined;
   // 上下文菜单显隐。命中/未命中都在外层容器上，不牵动 Web 子树。
   @State showMenu: boolean = false;
@@ -1407,6 +1391,7 @@ struct WebComponent {
     // Blankless / 门禁边界必须先于 webMountKey 早退处理：主题切换、
     // 门禁开合等快照变化并不一定改变 webMountKey。
     this.syncStatusBarContrast();
+    this.syncDownloadDialog();
     const key: string = this.ui.webMountKey;
     // A single snapshot may reopen the route and replace the profile. Do
     // not dispatch the outgoing profile's failed URL using the new session.
@@ -1824,25 +1809,28 @@ struct WebComponent {
     }
   }
 
-  // 下载能力按需装配：首次需要时才求值 WebDownloadFileImpl 模块，把开销推到首屏之后。
-  // 幂等：重复调用直接返回（内部 callbacksBound 也保证回调不重复注册）。
-  //
-  // 【为什么用 getInstance() 而不是 new】getInstance() 返回的是模块内已有的静态单例。
-  // 原实现这里写 new WebDownloadFileHelper()，而该模块顶部是
-  //     private static instance = new WebDownloadFileHelper()
-  // ——lazy import 在本函数首次访问该类时就求值模块、顺手建好了单例；
-  // 我们再 new 一个，就会同时存在两个实例（各持有一个 WebDownloadDelegate）。
-  // 更关键的是语义不一致：openDownloadPopUpWindow / cancelDownload / hasPendingDownload
-  // 这些静态方法操作的都是【单例】，而真正接到 controller 上的却是我们 new 的那个 ——
-  // 两个对象状态不同步，后续任何"在静态方法里改状态、在实例上读状态"的改动都会踩坑。
-  // 统一走单例后，全应用只有一个下载处理器，状态来源唯一。
-  private ensureDownloadDelegate(): void {
-    if (this.webDownloadFile !== undefined) {
-      return;
+  private syncDownloadDialog(): void {
+    if (this.ui.downloadState.visible) {
+      if (this.downloadDialogOpen) { return; }
+      this.downloadWebLoading = new CustomDialogController({
+        builder: CoordinatorDownloadConfirmDialog({
+          downloadState: this.ui.downloadState,
+          onStartRequested: (): boolean => this.coordinator.confirmDownloadDialog(),
+          onCancelRequested: (): void => { void this.coordinator.resolveDownloadDialog(); }
+        }),
+        customStyle: true,
+        alignment: DialogAlignment.Bottom,
+        autoCancel: false,
+        isModal: false,
+        openAnimation: { duration: 200, curve: Curve.Ease, delay: 0, playMode: PlayMode.Normal }
+      });
+      this.downloadWebLoading.open();
+      this.downloadDialogOpen = true;
+    } else if (this.downloadDialogOpen) {
+      this.downloadDialogOpen = false;
+      this.downloadWebLoading?.close();
+      this.downloadWebLoading = null;
     }
-    let helper: IAbstractDownloadHandler = WebDownloadFileHelper.getInstance();
-    this.webDownloadFile = helper;
-    helper.setDownloadDelegate(this.controller);
   }
 
   // BFCache（前进/后退缓存）容量配置。
@@ -2477,20 +2465,6 @@ struct WebComponent {
     }, 180);
   }
 
-  // 下载弹窗事件回调：必须保存具名引用，否则 off 时用新的匿名箭头函数永远注销不掉，
-  // 每次进出页面都会多留一个监听，弹窗开合越来越卡。
-  // 类型用 EmitterUtil 导出的 EmitterCallback（emitter.on 的回调签名），注销时原样传回即可匹配。
-  private downloadDialogOpen: boolean = false;
-  private readonly onDownloadEvent: EmitterCallback<number> = (event: emitter.GenericEventData<number>): void => {
-    if (event?.data === 1 && !this.downloadDialogOpen) {
-      this.downloadWebLoading.open();
-      this.downloadDialogOpen = true;
-    } else if (event?.data === 2 && this.downloadDialogOpen) {
-      this.downloadDialogOpen = false;
-      this.downloadWebLoading.close();
-    }
-  };
-
   aboutToAppear(): void {
     this.pageDisposed = false;
     this.webOverlayOpen = false;
@@ -2538,7 +2512,6 @@ struct WebComponent {
     }
     this.perfMark('aboutToAppear');
     this.perfMark('webBg', this.webIsDark ? '#000000' : '#FFFFFF');
-    EmitterUtil.on<number>('affffa', this.onDownloadEvent);
     // 冷启动深链：记录目标 URL，实际加载在 onControllerAttached 里设完 UA 后发起
     if (this.coldStartUrl && this.coldStartUrl.length > 0) {
       this.currentUrl = this.coldStartUrl;
@@ -2876,10 +2849,10 @@ struct WebComponent {
       this.coordinatorUnsub();
       this.coordinatorUnsub = null;
     }
-    EmitterUtil.off<number>('affffa', this.onDownloadEvent);
     if (this.downloadDialogOpen) {
       this.downloadDialogOpen = false;
-      this.downloadWebLoading.close();
+      this.downloadWebLoading?.close();
+      this.downloadWebLoading = null;
     }
     webview.WebCookieManager.saveCookieAsync((error) => {
       if (error) {
@@ -3080,9 +3053,8 @@ struct WebComponent {
               });
               // Stage 3: hand the live controller to the shared coordinator
               // (profile capture/switch, notification routing, downloads).
-              // Note: attachController installs the coordinator's download
-              // delegate; our own WebDownloadFileHelper re-binds on page end,
-              // preserving the existing DownloadConfirmDialog flow.
+              // AppCoordinator is the sole download delegate owner; its snapshot
+              // drives the confirmation/progress dialog mounted by this page.
               try {
                 this.coordinator.attachController(this.controller);
               } catch (err) {
@@ -3094,10 +3066,7 @@ struct WebComponent {
               // Remote navigation joins attachment with the confirmed native
               // route; the local benchmark can start immediately.
               this.tryStartInitialNavigation();
-              // 【下载委托不在这里同步创建】之前这里紧接着调用 ensureDownloadDelegate()，
-              // 它要 lazy import 求值 delegate 模块 + 一次跨进程 setDownloadDelegate IPC + 注册 4 个回调，
-              // 全部发生在主线程、且刚好卡在"loadUrl 已发出、网络正在等待"的那段时间里。
-              // 下载功能只有用户真的点下载时才用得到，没必要占用冷启动。改为延后到 onPageEnd 之后再创建。
+              // The coordinator delegate is already attached before navigation starts.
             })
             .onPageBegin((event) => {
               this.webOverlayOpen = false;
@@ -3152,14 +3121,6 @@ struct WebComponent {
               if (this.renderReloadCountForOthers !== 0) {
                 this.renderReloadCountForOthers = 0;
               }
-              // 下载委托延后到首屏加载完成后再装配：此时用户已经看到内容，
-              // 模块求值 + setDownloadDelegate IPC 赶不上也不影响体验。
-              // 【为什么这里不担心"下载丢失"】委托只在 onPageEnd 才注册，理论上存在窗口：
-              // 若网页在 onPageEnd 之前就自动触发下载（如 PDF 直链），请求会没有接收方。
-              // 但 onPageEnd 的语义是"主框架加载完成"，而下载由用户点击 / 页面脚本触发，
-              // 正常浏览路径上必然晚于 onPageEnd；且下面 FirstContentfulPaint 里还会再做一次
-              // 幂等装配（见该回调注释），两条路径谁先到谁生效。
-              this.ensureDownloadDelegate();
               this.markStartupPhase(StartupPhase.PAGE_END);
               // 首屏绘制完成：本 gate-open epoch 允许排程一次精简 CDN 预连接
               // （FCP 通常已经排过；predicate 保证每个 epoch 最多一次）。
@@ -3195,10 +3156,6 @@ struct WebComponent {
               this.markStartupPhase(StartupPhase.OVERLAY_RETIRED);
               this.markStartupPhase(StartupPhase.INTERACTIVE);
               this.schedulePostPaintPrewarm();
-              // FCP 兜底装配下载委托：它一定早于任何用户交互，也覆盖了"主框架 onPageEnd 未触发"
-              // （例如页面一直有资源在加载）这一边界。与 onPageEnd 那条路径互为补充，
-              // ensureDownloadDelegate 幂等，重复调用不会重复注册回调。
-              this.ensureDownloadDelegate();
             })
             .onFirstMeaningfulPaint((event) => {
               if (this.pageDisposed || !this.pageVisible || !this.webIsVisible ||

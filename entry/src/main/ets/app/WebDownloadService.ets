@@ -241,6 +241,10 @@ export struct DownloadConfirmDialog {
   @State completed: boolean = false;
   @State errorText: string = '';
   @State fileName: string = '';
+  @Prop downloadState: DownloadTaskUiState = {
+    visible: false, fileName: '', mimeType: '', totalBytes: 0, receivedBytes: 0,
+    percent: 0, isDownloading: false, completed: false, errorText: ''
+  };
   dialogController: CustomDialogController;
   /** Called when the user taps 保存: coordinator starts the download. */
   onStartRequested: () => boolean = (): boolean => false;
@@ -255,6 +259,11 @@ export struct DownloadConfirmDialog {
   aboutToAppear(): void {
     // Reset on open (B3): a fresh dialog never inherits a previous download.
     this.resetLocalState();
+    this.isDownloading = this.downloadState.isDownloading;
+    this.percent = this.downloadState.percent;
+    this.completed = this.downloadState.completed;
+    this.errorText = this.downloadState.errorText;
+    this.fileName = this.downloadState.fileName;
     const progressListener: Callback<emitter.GenericEventData<number>> =
       (eventData: emitter.GenericEventData<number>): void => {
         const value: number = eventData?.data ?? 0;
@@ -416,6 +425,7 @@ export struct DownloadConfirmDialog {
   /** Save the completed temp file through the system save picker. */
   private async onSaveCompleted(): Promise<void> {
     this.onCancelRequested(); // closes dialog; coordinator performs the save
+    this.dialogController.close();
   }
 }
 

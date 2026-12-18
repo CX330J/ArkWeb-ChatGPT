@@ -26,6 +26,11 @@ vm.runInNewContext(ts.transpileModule(script, { compilerOptions: {
   ProgressThrottle: class { reset() {} }, systemToastOptions: message => ({message}), promptAction: {showToast() {}}, console,
   getContext: () => ({cacheDir:'/cache'}), fileIo: {accessSync: () => false, unlink: async () => {}}});
 const hostPage = new api.Host();
+let visible = false;
+hostPage.onDownloadEvent = event => {
+  if (event.data === 1 && !visible) { visible = true; hostPage.downloadWebLoading.open(); }
+  else if (event.data === 2 && visible) { visible = false; hostPage.downloadWebLoading.close(); }
+};
 hostPage.downloadWebLoading = {open() {events.push('open');}, close() {events.push('close');}};
 const ui = new api.Dialog();
 const helper = api.WebDownloadFileHelper.getInstance();
