@@ -414,8 +414,18 @@ export function isValidBypassHost(host: string): boolean {
   if (isIpv6Literal(normalized)) {
     const compact: string = normalized.replace(/^\[|\]$/g, '');
     const lowerCompact: string = compact.toLowerCase();
-    return lowerCompact !== '::1' && lowerCompact.indexOf('fe80:') !== 0 &&
-      lowerCompact.indexOf('fc') !== 0 && lowerCompact.indexOf('fd') !== 0;
+    // Airport bypass is an explicit direct-egress exception. Only global
+    // unicast (2000::/3) is eligible; link-local, ULA, loopback, mapped and
+    // reserved/special-use ranges stay on the REJECT guard above.
+    const firstField: string = lowerCompact.split(':')[0];
+    if (firstField.length !== 4 || (firstField.charAt(0) !== '2' && firstField.charAt(0) !== '3')) {
+      return false;
+    }
+    if (lowerCompact.indexOf('2001:db8:') === 0 || lowerCompact.indexOf('2001:0:') === 0 ||
+      lowerCompact.indexOf('2001:20:') === 0 || lowerCompact.indexOf('3fff:') === 0) {
+      return false;
+    }
+    return true;
   }
   if (!isIpv4Literal(normalized) && !isIpv6Literal(normalized) &&
     !isValidHostname(normalized)) {

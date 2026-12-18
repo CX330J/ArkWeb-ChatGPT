@@ -53,6 +53,7 @@ const {
   filterRealProxyNodes,
   q
 } = require(path.join(root, 'proxy/config/ConfigBuilder.ets'));
+const { isValidBypassHost } = require(path.join(root, 'proxy/chain/ChainBuilder.ets'));
 const {
   applyStaticFilters,
   defaultFilterConfig,
@@ -150,6 +151,15 @@ async function test(name, body) {
 }
 
 (async () => {
+  assert.equal(isValidBypassHost('8.8.8.8'), true);
+  assert.equal(isValidBypassHost('127.0.0.1'), false);
+  assert.equal(isValidBypassHost('192.168.1.1'), false);
+  assert.equal(isValidBypassHost('169.254.1.1'), false);
+  assert.equal(isValidBypassHost('2001:4860:4860::8888'), true);
+  assert.equal(isValidBypassHost('fe80::1'), false);
+  assert.equal(isValidBypassHost('fc00::1'), false);
+  assert.equal(isValidBypassHost('::1'), false);
+  assert.equal(isValidBypassHost('2001:db8::1'), false);
   // ------------------------------------------------------------------ ConfigBuilder
   await test('q fast path and escaping stay identical', () => {
     assert.equal(q('plain-node'), '"plain-node"');
