@@ -390,6 +390,11 @@ interface VmessJson {
   tls?: string;
   sni?: string;
   scy?: string;
+  pbk?: string;
+  sid?: string;
+  fp?: string;
+  spx?: string;
+  serviceName?: string;
 }
 
 /** Builtin outbound names that must never be imported as proxy nodes. */
@@ -787,6 +792,58 @@ function queryFlag(query: UriQuery, key: string): boolean {
   return value === '1' || value === 'true';
 }
 
+function queryValueLocal(query: UriQuery, key: string): string {
+  for (let i = 0; i < query.keys.length; i++) {
+    if (query.keys[i] === key) { return query.values[i]; }
+  }
+  return '';
+}
+
+function appendTransportOpts(lines: Array<string>, network: string, host: string,
+  path: string, service: string): boolean {
+  if (network === '' || network === 'tcp') { return true; }
+  if (network === 'ws') {
+    appendWsOpts(lines, path, host);
+    return true;
+  }
+  if (network === 'grpc') {
+    lines.push('  network: grpc');
+    lines.push('  grpc-opts:');
+    if (service.length > 0) { lines.push('    grpc-service-name: ' + q(service)); }
+    return true;
+  }
+  if (network === 'h2' || network === 'http') {
+    lines.push('  network: ' + network);
+    lines.push('  ' + network + '-opts:');
+    if (host.length > 0) {
+      lines.push('    host:');
+      lines.push('      - ' + q(host));
+    }
+    if (path.length > 0) { lines.push('    path: ' + q(path)); }
+    return true;
+  }
+  return false;
+}
+
+function validBase64Url(value: string): boolean {
+  return value.length > 0 && /^[A-Za-z0-9_-]+$/.test(value);
+}
+
+function appendReality(lines: Array<string>, query: UriQuery): boolean {
+  const publicKey: string = queryValueLocal(query, 'pbk');
+  if (!validBase64Url(publicKey)) { return false; }
+  lines.push('  reality-opts:');
+  lines.push('    public-key: ' + q(publicKey));
+  const shortId: string = queryValueLocal(query, 'sid');
+  if (shortId.length > 0) { lines.push('    short-id: ' + q(shortId)); }
+  const spider: string = queryValueLocal(query, 'spx');
+  if (spider.length > 0) { lines.push('    spider-x: ' + q(spider)); }
+  const rawFingerprint: string = queryValueLocal(query, 'fp');
+  const fingerprint: string = rawFingerprint.length > 0 ? rawFingerprint : 'chrome';
+  lines.push('  client-fingerprint: ' + q(fingerprint));
+  return true;
+}
+
 /** Build a Shadowsocks proxy block from an `ss://` URI. */
 function buildSsProxy(uri: string): Array<string> {
   const lines: Array<string> = [];
@@ -798,8 +855,10 @@ function buildSsProxy(uri: string): Array<string> {
     name = decodeUriText(rest.substring(hash + 1)).trim();
     rest = rest.substring(0, hash);
   }
+  let pluginQuery: string = '';
   const queryIdx: number = rest.indexOf('?');
   if (queryIdx >= 0) {
+    pluginQuery = rest.substring(queryIdx + 1);
     rest = rest.substring(0, queryIdx);
   }
   let userInfo: string = '';
@@ -843,6 +902,33 @@ function buildSsProxy(uri: string): Array<string> {
   lines.push('  port: ' + parsed.port.toString());
   lines.push('  cipher: ' + q(cipher));
   lines.push('  password: ' + q(password));
+  if (pluginQuery.length > 0) {
+    const plugin: UriQuery = parseUriQuery(pluginQuery);
+    const pluginName: string = queryValueLocal(plugin, 'plugin');
+    if (pluginName.length === 0) { return []; }
+    const split: number = pluginName.indexOf(';');
+    const kind: string = (split >= 0 ? pluginName.substring(0, split) : pluginName).toLowerCase();
+    const rawOptions: string = split >= 0 ? pluginName.substring(split + 1) : '';
+    let mapped: string = '';
+    if (kind === 'v2ray-plugin') { mapped = 'v2ray-plugin'; }
+    else if (kind === 'obfs-local' || kind === 'simple-obfs') { mapped = 'obfs'; }
+    else if (kind === 'gost-plugin') { mapped = 'gost-plugin'; }
+    else { return []; }
+    lines.push('  plugin: ' + q(mapped));
+    if (rawOptions.length > 0) {
+      lines.push('  plugin-opts:');
+      const options: Array<string> = rawOptions.split(';');
+      for (let i = 0; i < options.length; i++) {
+        const pair: Array<string> = options[i].split('=');
+        if (pair.length > 1 && pair[0].length > 0) {
+          const key: string = pair[0] === 'obfs-host' ? 'host' : pair[0];
+          lines.push('    ' + key + ': ' + q(pair.slice(1).join('=')));
+        } else if (options[i].length > 0) {
+          lines.push('    mode: ' + q(options[i]));
+        }
+      }
+    }
+  }
   lines.push('  udp: true');
   return lines;
 }
@@ -889,17 +975,22 @@ function buildVmessProxy(uri: string): Array<string> {
   const network: string = json.net !== undefined ? json.net.toLowerCase() : '';
   const host: string = json.host !== undefined ? json.host : '';
   const path: string = json.path !== undefined ? json.path : '';
-  if (network === 'ws') {
-    appendWsOpts(lines, path, host);
-  } else if (network.length > 0 && network !== 'tcp') {
-    lines.push('  network: ' + network);
-  }
+  const service: string = json.serviceName !== undefined ? json.serviceName : path;
+  if (!appendTransportOpts(lines, network, host, path, service)) { return []; }
   const tls: string = json.tls !== undefined ? json.tls.toLowerCase() : '';
   if (tls === 'tls' || tls === 'reality') {
     lines.push('  tls: true');
     const sni: string = json.sni !== undefined && json.sni.length > 0 ? json.sni : host;
     if (sni.length > 0) {
       lines.push('  servername: ' + q(sni));
+    }
+    if (tls === 'reality') {
+      const realityQuery: UriQuery = {
+        keys: ['pbk', 'sid', 'fp', 'spx'],
+        values: [json.pbk !== undefined ? json.pbk : '', json.sid !== undefined ? json.sid : '',
+          json.fp !== undefined ? json.fp : '', json.spx !== undefined ? json.spx : '']
+      };
+      if (!appendReality(lines, realityQuery)) { return []; }
     }
   }
   return lines;
@@ -932,12 +1023,17 @@ function buildVlessProxy(uri: string): Array<string> {
     if (queryFlag(query, 'allowInsecure')) {
       lines.push('  skip-cert-verify: true');
     }
+    const fingerprint: string = queryValueLocal(query, 'fp');
+    if (fingerprint.length > 0) {
+      lines.push('  client-fingerprint: ' + q(fingerprint));
+    }
+    if (security === 'reality' && !appendReality(lines, query)) { return []; }
   }
-  if (network === 'ws') {
-    appendWsOpts(lines, queryValue(query, 'path'), queryValue(query, 'host'));
-  } else if (network.length > 0 && network !== 'tcp') {
-    lines.push('  network: ' + network);
-  }
+  const host: string = queryValueLocal(query, 'host');
+  const path: string = queryValueLocal(query, 'path');
+  const service: string = queryValueLocal(query, 'serviceName').length > 0
+    ? queryValueLocal(query, 'serviceName') : queryValueLocal(query, 'service');
+  if (!appendTransportOpts(lines, network, host, path, service)) { return []; }
   const flow: string = queryValue(query, 'flow');
   if (flow.length > 0) {
     lines.push('  flow: ' + q(flow));
@@ -1011,6 +1107,18 @@ function buildHysteria2Proxy(uri: string): Array<string> {
       lines.push('  obfs-password: ' + q(obfsPassword));
     }
   }
+  const alpn: string = queryValueLocal(query, 'alpn');
+  if (alpn.length > 0) { lines.push('  alpn: [' + q(alpn) + ']'); }
+  const ports: string = queryValueLocal(query, 'mport').length > 0
+    ? queryValueLocal(query, 'mport') : queryValueLocal(query, 'ports');
+  if (ports.length > 0) { lines.push('  ports: ' + q(ports)); }
+  const up: string = queryValueLocal(query, 'up').length > 0 ? queryValueLocal(query, 'up') : queryValueLocal(query, 'upmbps');
+  const down: string = queryValueLocal(query, 'down').length > 0 ? queryValueLocal(query, 'down') : queryValueLocal(query, 'downmbps');
+  if (up.length > 0) { lines.push('  up: ' + q(up)); }
+  if (down.length > 0) { lines.push('  down: ' + q(down)); }
+  if (queryFlag(query, 'salamander') || queryValueLocal(query, 'obfs').toLowerCase() === 'salamander') {
+    lines.push('  salamander: true');
+  }
   lines.push('  udp: true');
   return lines;
 }
@@ -1052,6 +1160,14 @@ function buildTuicProxy(uri: string): Array<string> {
   if (queryFlag(query, 'insecure') || queryFlag(query, 'allowInsecure')) {
     lines.push('  skip-cert-verify: true');
   }
+  const congestion: string = queryValueLocal(query, 'congestion_control').length > 0
+    ? queryValueLocal(query, 'congestion_control') : queryValueLocal(query, 'congestion-controller');
+  const relay: string = queryValueLocal(query, 'udp_relay_mode').length > 0
+    ? queryValueLocal(query, 'udp_relay_mode') : queryValueLocal(query, 'udp-relay-mode');
+  const alpn: string = queryValueLocal(query, 'alpn');
+  if (congestion.length > 0) { lines.push('  congestion-controller: ' + q(congestion)); }
+  if (relay.length > 0) { lines.push('  udp-relay-mode: ' + q(relay)); }
+  if (alpn.length > 0) { lines.push('  alpn: [' + q(alpn) + ']'); }
   lines.push('  udp: true');
   return lines;
 }
@@ -1105,6 +1221,9 @@ function buildHttpProxy(uri: string, tls: boolean): Array<string> {
     const sni: string = queryValue(parseUriQuery(parsed.query), 'sni');
     if (sni.length > 0) {
       lines.push('  sni: ' + q(sni));
+    }
+    if (queryFlag(parseUriQuery(parsed.query), 'insecure') || queryFlag(parseUriQuery(parsed.query), 'allowInsecure')) {
+      lines.push('  skip-cert-verify: true');
     }
   }
   lines.push('  udp: false');

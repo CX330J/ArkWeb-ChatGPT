@@ -220,19 +220,36 @@ export function sanitizeTransitLinesForMobile(lines: Array<string>, newName: str
 export function buildLandingProxyLines(chainName: string, transitName: string,
   landing: LandingExitConfig, decryptedSecret: string): Array<string> {
   const lines: Array<string> = [];
+  let landingServer: string = landing.server;
+  let secureHttp: boolean = false;
+  let secureSocks: boolean = false;
+  const lowerServer: string = landingServer.toLowerCase();
+  if (lowerServer.indexOf('https://') === 0) {
+    secureHttp = true;
+    landingServer = landingServer.substring('https://'.length);
+  } else if (lowerServer.indexOf('http://') === 0) {
+    landingServer = landingServer.substring('http://'.length);
+  } else if (lowerServer.indexOf('socks5+tls://') === 0) {
+    secureSocks = true;
+    landingServer = landingServer.substring('socks5+tls://'.length);
+  } else if (lowerServer.indexOf('://') >= 0) {
+    return [];
+  }
+  if (landingServer.length === 0 || landingServer.indexOf('/') >= 0) { return []; }
   lines.push('- name: ' + q(chainName));
   if (landing.protocol === LandingProtocol.HTTP) {
     lines.push('  type: http');
-    lines.push('  server: ' + q(landing.server));
+    lines.push('  server: ' + q(landingServer));
     lines.push('  port: ' + landing.port);
     lines.push('  username: ' + q(landing.username));
     lines.push('  password: ' + q(decryptedSecret));
+    if (secureHttp) { lines.push('  tls: true'); }
     lines.push('  dialer-proxy: ' + q(transitName));
     return lines;
   }
   if (landing.protocol === LandingProtocol.SOCKS5) {
     lines.push('  type: socks5');
-    lines.push('  server: ' + q(landing.server));
+    lines.push('  server: ' + q(landingServer));
     lines.push('  port: ' + landing.port);
     if (landing.username.length > 0) {
       lines.push('  username: ' + q(landing.username));
@@ -240,12 +257,13 @@ export function buildLandingProxyLines(chainName: string, transitName: string,
     }
     // TCP-only 2-hop exit: no UDP relay buffer on the landing.
     lines.push('  udp: false');
+    if (secureSocks) { lines.push('  tls: true'); }
     lines.push('  dialer-proxy: ' + q(transitName));
     return lines;
   }
   if (landing.protocol === LandingProtocol.VLESS) {
     lines.push('  type: vless');
-    lines.push('  server: ' + q(landing.server));
+    lines.push('  server: ' + q(landingServer));
     lines.push('  port: ' + landing.port);
     lines.push('  uuid: ' + q(decryptedSecret));
     // TCP-only 2-hop exit: `udp: true` used to allocate a landing UDP relay
@@ -263,7 +281,7 @@ export function buildLandingProxyLines(chainName: string, transitName: string,
   }
   // TROJAN.
   lines.push('  type: trojan');
-  lines.push('  server: ' + q(landing.server));
+  lines.push('  server: ' + q(landingServer));
   lines.push('  port: ' + landing.port);
   lines.push('  password: ' + q(decryptedSecret));
   // TCP-only 2-hop exit: no UDP relay buffer on the landing.
