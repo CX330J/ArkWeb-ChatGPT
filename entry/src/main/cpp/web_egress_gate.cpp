@@ -19,6 +19,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -591,7 +592,136 @@ bool ReadHeader(int client, std::string &request, size_t &headerEnd, const Route
     return false;
 }
 
-bool ParseAuthority(const std::string &authority, int defaultPort, std::string &host, int &port)
+enum class AuthorityStatus { INVALID, ALLOWED, FORBIDDEN };
+
+std::string Lower(std::string text);
+
+bool IsCanonicalIpv4(const std::string &host)
+{
+    size_t start = 0;
+    unsigned parts = 0;
+    while (start <= host.size()) {
+        const size_t end = host.find('.', start);
+        const size_t length = end == std::string::npos ? host.size() - start : end - start;
+        if (length == 0 || (length > 1 && host[start] == '0')) {
+            return false;
+        }
+        unsigned value = 0;
+        for (size_t i = start; i < start + length; ++i) {
+            if (host[i] < '0' || host[i] > '9') {
+                return false;
+            }
+            value = value * 10 + static_cast<unsigned>(host[i] - '0');
+            if (value > 255) {
+                return false;
+            }
+        }
+        ++parts;
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return parts == 4;
+}
+
+bool LooksLikeObfuscatedIpv4(const std::string &host)
+{
+    if (host.size() >= 2 && host[0] == '0' && (host[1] == 'x' || host[1] == 'X')) {
+        if (host.size() == 2) {
+            return true;
+        }
+        for (size_t i = 2; i < host.size(); ++i) {
+            const char ch = host[i];
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+                (ch >= 'A' && ch <= 'F'))) {
+                return false;
+            }
+        }
+        return true;
+    }
+    bool numeric = !host.empty();
+    for (char ch : host) {
+        numeric = numeric && ((ch >= '0' && ch <= '9') || ch == '.');
+    }
+    return numeric;
+}
+
+bool IsNonPublicIpv4(const in_addr &address)
+{
+    const uint32_t value = ntohl(address.s_addr);
+    return (value & 0xff000000U) == 0x00000000U || // 0.0.0.0/8
+        (value & 0xff000000U) == 0x0a000000U || // 10.0.0.0/8
+        (value & 0xffc00000U) == 0x64400000U || // 100.64.0.0/10
+        (value & 0xff000000U) == 0x7f000000U || // 127.0.0.0/8
+        (value & 0xffff0000U) == 0xa9fe0000U || // 169.254.0.0/16
+        (value & 0xfff00000U) == 0xac100000U || // 172.16.0.0/12
+        (value & 0xffffff00U) == 0xc0000000U || // 192.0.0.0/24
+        (value & 0xffff0000U) == 0xc0a80000U || // 192.168.0.0/16
+        (value & 0xfffe0000U) == 0xc6120000U || // 198.18.0.0/15
+        (value & 0xf0000000U) == 0xe0000000U || // 224.0.0.0/4
+        (value & 0xf0000000U) == 0xf0000000U;   // 240.0.0.0/4
+}
+
+bool IsNonPublicIpv6(const in6_addr &address)
+{
+    const unsigned char *bytes = address.s6_addr;
+    const bool mapped = std::memcmp(bytes, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) == 0;
+    if (mapped) {
+        in_addr mappedAddress{};
+        std::memcpy(&mappedAddress.s_addr, bytes + 12, sizeof(mappedAddress.s_addr));
+        return IsNonPublicIpv4(mappedAddress);
+    }
+    const bool loopback = std::all_of(bytes, bytes + 15,
+        [](unsigned char byte) { return byte == 0; }) && bytes[15] == 1;
+    return std::all_of(bytes, bytes + 16, [](unsigned char byte) { return byte == 0; }) ||
+        loopback || // ::1
+        (bytes[0] & 0xfeU) == 0xfcU || // fc00::/7
+        (bytes[0] == 0xfeU && (bytes[1] & 0xc0U) == 0x80U) || // fe80::/10
+        bytes[0] == 0xffU; // ff00::/8
+}
+
+AuthorityStatus ClassifyHost(const std::string &rawHost)
+{
+    if (rawHost.empty() || rawHost.find('%') != std::string::npos) {
+        return AuthorityStatus::INVALID;
+    }
+    std::string host = rawHost;
+    while (!host.empty() && host.back() == '.') {
+        host.pop_back();
+    }
+    if (host.empty()) {
+        return AuthorityStatus::INVALID;
+    }
+    const std::string lower = Lower(host);
+    if (lower == "localhost" ||
+        (lower.size() > 10 && lower.compare(lower.size() - 10, 10, ".localhost") == 0)) {
+        return AuthorityStatus::FORBIDDEN;
+    }
+
+    in_addr ipv4{};
+    if (inet_pton(AF_INET, host.c_str(), &ipv4) == 1) {
+        if (!IsCanonicalIpv4(host)) {
+            return AuthorityStatus::FORBIDDEN;
+        }
+        return IsNonPublicIpv4(ipv4) ? AuthorityStatus::FORBIDDEN : AuthorityStatus::ALLOWED;
+    }
+    if (LooksLikeObfuscatedIpv4(host)) {
+        return AuthorityStatus::FORBIDDEN;
+    }
+
+    in6_addr ipv6{};
+    if (inet_pton(AF_INET6, host.c_str(), &ipv6) == 1) {
+        return IsNonPublicIpv6(ipv6) ? AuthorityStatus::FORBIDDEN : AuthorityStatus::ALLOWED;
+    }
+    if (host.find(':') != std::string::npos) {
+        return AuthorityStatus::INVALID;
+    }
+    return AuthorityStatus::ALLOWED;
+}
+
+bool ParseAuthority(const std::string &authority, int defaultPort, std::string &host, int &port,
+    bool *forbidden = nullptr)
 {
     if (authority.empty() || authority.size() > 1024) {
         return false;
@@ -636,7 +766,14 @@ bool ParseAuthority(const std::string &authority, int defaultPort, std::string &
             port = port * 10 + (digit - '0');
         }
     }
-    return port > 0 && port <= 65535;
+    if (port <= 0 || port > 65535) {
+        return false;
+    }
+    const AuthorityStatus status = ClassifyHost(host);
+    if (forbidden != nullptr) {
+        *forbidden = status == AuthorityStatus::FORBIDDEN;
+    }
+    return status == AuthorityStatus::ALLOWED;
 }
 
 std::string Lower(std::string text)
@@ -737,8 +874,9 @@ bool ValidRequestTarget(const std::string &target)
 }
 
 bool DirectRequest(const std::string &request, size_t headerEnd, std::string &host,
-    int &port, bool &tunnel, std::string &forward)
+    int &port, bool &tunnel, std::string &forward, bool &forbidden)
 {
+    forbidden = false;
     const size_t lineEnd = request.find("\r\n");
     const size_t space = request.find(' ');
     const size_t version = request.find(' ', space == std::string::npos ? 0 : space + 1);
@@ -804,7 +942,7 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
     }
     tunnel = method == "CONNECT";
     if (tunnel) {
-        return ParseAuthority(target, 443, host, port);
+        return ParseAuthority(target, 443, host, port, &forbidden);
     }
     if (!AllowedDirectMethod(method)) {
         return false;
@@ -812,7 +950,7 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
     const bool wsTarget = Lower(target.substr(0, 5)) == "ws://";
     std::string resource;
     if (target == "*") {
-        if (method != "OPTIONS" || !ParseAuthority(hostAuthority, 80, host, port)) {
+        if (method != "OPTIONS" || !ParseAuthority(hostAuthority, 80, host, port, &forbidden)) {
             return false;
         }
         resource = "*";
@@ -823,7 +961,8 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
         const size_t authorityStart = wsTarget ? 5 : 7;
         const size_t pathStart = target.find_first_of("/?", authorityStart);
         const size_t authorityEnd = pathStart == std::string::npos ? target.size() : pathStart;
-        if (!ParseAuthority(target.substr(authorityStart, authorityEnd - authorityStart), 80, host, port)) {
+        if (!ParseAuthority(target.substr(authorityStart, authorityEnd - authorityStart), 80, host, port,
+            &forbidden)) {
             return false;
         }
         resource = pathStart == std::string::npos ? "/" : target.substr(pathStart);
@@ -846,6 +985,91 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
     }
     forward += request.substr(headerEnd);
     return true;
+}
+
+bool DirectRequest(const std::string &request, size_t headerEnd, std::string &host,
+    int &port, bool &tunnel, std::string &forward)
+{
+    bool forbidden = false;
+    return DirectRequest(request, headerEnd, host, port, tunnel, forward, forbidden);
+}
+
+enum class DestinationStatus { INVALID, ALLOWED, FORBIDDEN };
+
+DestinationStatus ValidateProxyDestination(const std::string &request, size_t headerEnd)
+{
+    const size_t lineEnd = request.find("\r\n");
+    const size_t firstSpace = request.find(' ');
+    const size_t secondSpace = firstSpace == std::string::npos ? std::string::npos :
+        request.find(' ', firstSpace + 1);
+    if (lineEnd == std::string::npos || firstSpace == std::string::npos ||
+        secondSpace == std::string::npos || secondSpace >= lineEnd || headerEnd > request.size() ||
+        headerEnd < lineEnd + 4) {
+        return DestinationStatus::INVALID;
+    }
+    const std::string method = request.substr(0, firstSpace);
+    const std::string target = request.substr(firstSpace + 1, secondSpace - firstSpace - 1);
+    if (method.empty() || target.empty() || request.substr(secondSpace + 1,
+        lineEnd - secondSpace - 1) != "HTTP/1.1" || !ValidRequestTarget(target)) {
+        return DestinationStatus::INVALID;
+    }
+
+    std::string hostAuthority;
+    bool hostSeen = false;
+    size_t start = lineEnd + 2;
+    while (start < headerEnd - 2) {
+        const size_t end = request.find("\r\n", start);
+        if (end == std::string::npos) {
+            return DestinationStatus::INVALID;
+        }
+        const std::string line = request.substr(start, end - start);
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos || colon == 0) {
+            return DestinationStatus::INVALID;
+        }
+        if (Lower(line.substr(0, colon)) == "host") {
+            if (hostSeen) {
+                return DestinationStatus::INVALID;
+            }
+            hostSeen = true;
+            const size_t first = line.find_first_not_of(" \t", colon + 1);
+            const size_t last = line.find_last_not_of(" \t");
+            hostAuthority = first == std::string::npos ? "" : line.substr(first, last - first + 1);
+        }
+        start = end + 2;
+    }
+
+    std::string authority;
+    int defaultPort = 80;
+    if (method == "CONNECT") {
+        authority = target;
+        defaultPort = 443;
+    } else if (target == "*" || target[0] == '/') {
+        authority = hostAuthority;
+    } else {
+        const std::string lowerTarget = Lower(target);
+        size_t schemeLength = 0;
+        if (lowerTarget.compare(0, 7, "http://") == 0 || lowerTarget.compare(0, 5, "ws://") == 0) {
+            schemeLength = lowerTarget.compare(0, 7, "http://") == 0 ? 7 : 5;
+            defaultPort = 80;
+        } else if (lowerTarget.compare(0, 8, "https://") == 0 ||
+            lowerTarget.compare(0, 6, "wss://") == 0) {
+            schemeLength = lowerTarget.compare(0, 8, "https://") == 0 ? 8 : 6;
+            defaultPort = 443;
+        } else {
+            return DestinationStatus::INVALID;
+        }
+        const size_t pathStart = target.find_first_of("/?", schemeLength);
+        authority = target.substr(schemeLength,
+            pathStart == std::string::npos ? target.size() - schemeLength : pathStart - schemeLength);
+    }
+    std::string host;
+    int port = 0;
+    bool forbidden = false;
+    if (!ParseAuthority(authority, defaultPort, host, port, &forbidden)) {
+        return forbidden ? DestinationStatus::FORBIDDEN : DestinationStatus::INVALID;
+    }
+    return DestinationStatus::ALLOWED;
 }
 
 bool Relay(int client, int upstream, const Route &route)
@@ -931,6 +1155,13 @@ bool Relay(int client, int upstream, const Route &route)
     return true;
 }
 
+void SendForbidden(int client, const Route &route)
+{
+    static constexpr char response[] =
+        "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    SendAll(client, response, sizeof(response) - 1, route);
+}
+
 void Serve(int client, Route route)
 {
     int upstream = -1;
@@ -959,9 +1190,18 @@ void Serve(int client, Route route)
         int port = 0;
         bool tunnel = false;
         if (route.upstreamPort > 0) {
-            upstream = Connect("127.0.0.1", route.upstreamPort, route);
-            forward = request;
-        } else if (DirectRequest(request, headerEnd, host, port, tunnel, forward)) {
+            const DestinationStatus destination = ValidateProxyDestination(request, headerEnd);
+            if (destination == DestinationStatus::FORBIDDEN) {
+                SendForbidden(client, route);
+            } else if (destination == DestinationStatus::ALLOWED) {
+                upstream = Connect("127.0.0.1", route.upstreamPort, route);
+                forward = request;
+            } else {
+                TraceIo(route, IoStage::HEADER, EPROTO);
+            }
+        } else {
+            bool forbidden = false;
+            if (DirectRequest(request, headerEnd, host, port, tunnel, forward, forbidden)) {
             upstream = Connect(host, port, route);
             if (upstream >= 0 && tunnel) {
                 const std::string established = "HTTP/1.1 200 Connection Established\r\n\r\n";
@@ -971,8 +1211,11 @@ void Serve(int client, Route route)
                 }
                 forward = request.substr(headerEnd);
             }
-        } else {
-            TraceIo(route, IoStage::HEADER, EPROTO);
+            } else if (forbidden) {
+                SendForbidden(client, route);
+            } else {
+                TraceIo(route, IoStage::HEADER, EPROTO);
+            }
         }
         if (upstream >= 0 && SendAll(upstream, forward.data(), forward.size(), route)) {
             const bool relayOk = Relay(client, upstream, route);

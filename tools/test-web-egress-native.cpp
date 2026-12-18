@@ -647,6 +647,24 @@ void TestDirectRequestPolicy()
     Require(!muse::testing::DirectRequestForTest("CONNECT example.test:443 HTTP/1.1\r\n"
         "Bad Header: value\r\n\r\n", host, port, tunnel, forward),
         "direct CONNECT also rejects malformed header names");
+
+    const char *blockedAuthorities[] = {
+        "127.0.0.1", "localhost", "foo.localhost", "[::1]", "[::ffff:127.0.0.1]",
+        "192.168.1.1", "10.0.0.1", "169.254.169.254", "100.64.0.1", "2130706433",
+        "0x7f000001", "127.1", "0.0.0.0"
+    };
+    for (const char *authority : blockedAuthorities) {
+        const std::string request = std::string("CONNECT ") + authority +
+            " HTTP/1.1\r\nHost: " + authority + "\r\n\r\n";
+        Require(!muse::testing::DirectRequestForTest(request, host, port, tunnel, forward),
+            "direct request rejects non-public or obfuscated destination");
+    }
+    for (const char *authority : {"chatgpt.com", "8.8.8.8", "[2001:4860:4860::8888]"}) {
+        const std::string request = std::string("CONNECT ") + authority +
+            " HTTP/1.1\r\nHost: " + authority + "\r\n\r\n";
+        Require(muse::testing::DirectRequestForTest(request, host, port, tunnel, forward),
+            "direct request allows public destination");
+    }
 }
 
 void TestDirectNetworkCheckThrottle()
