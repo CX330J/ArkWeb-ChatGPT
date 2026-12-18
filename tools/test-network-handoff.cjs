@@ -60,6 +60,7 @@ const kit = {
     getLinkedInfoSync: () => ({ ssid: environment.ssid }),
     on(name, callback) { callbacks[name] = callback; }, off() {}
   } },
+  '@kit.BasicServicesKit': { systemDateTime: { TimeType: { STARTUP: 0 }, getUptime: () => Date.now() } },
   '@kit.PerformanceAnalysisKit': { hilog: log },
   '@kit.CoreFileKit': { fileIo: { OpenMode: {} } },
   '@kit.ArkTS': { util: { generateRandomUUID: () => 'fixture-random',
@@ -325,7 +326,7 @@ function cellular() {
     assert.equal(shouldPublishWebNetworkOffline(true, WebEgressGate.isWaitingForRoute()), false);
     // No full-screen opaque loading mask over a retained, error-free document.
     assert.equal(shouldShowStartupLoading(false, 0, true, false, true, false, false), false);
-    assert.equal(shouldShowStartupLoading(false, 0, false, false, true, false, false), true);
+    assert.equal(shouldShowStartupLoading(false, 0, false, false, true, false, false), false);
 
     // Contrast: a hard block drops the waiting state and would emit the bogus
     // offline signal / force the destructive path.

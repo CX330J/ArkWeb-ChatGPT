@@ -25,14 +25,12 @@ const timers = new Map();
 let timerId = 1;
 let cancelListener;
 let taskLookup;
-let renewal;
 const backgroundTaskManager = {
   BackgroundMode: { DATA_TRANSFER: 1 },
   on(_name, callback) { cancelListener = callback; },
   startBackgroundRunning: async () => {},
   stopBackgroundRunning: async () => {},
-  getAllContinuousTasks: () => taskLookup ? taskLookup.promise : Promise.resolve([]),
-  updateBackgroundRunning: () => renewal.promise
+  getAllContinuousTasks: () => taskLookup ? taskLookup.promise : Promise.resolve([])
 };
 const sandbox = {
   exports: {}, common: {}, wantAgent: {
@@ -49,14 +47,13 @@ const ctx = { abilityInfo: { name: 'EntryAbility', bundleName: 'test.bundle' } }
 function reset() {
   keeper.active = false;
   keeper.cachedAgent = {};
-  keeper.renewTimer = 0;
+  keeper.starting = false;
   keeper.continuousTaskId = 0;
   keeper.lifecycleEpoch = 0;
   keeper.cancelListenerBound = false;
   keeper.pending = Promise.resolve();
   timers.clear();
   taskLookup = undefined;
-  renewal = deferred();
   cancelListener = undefined;
 }
 
@@ -67,7 +64,7 @@ async function flush() {
 (async () => {
   reset();
   taskLookup = deferred();
-  const acquiring = keeper.acquire(ctx);
+  const acquiring = keeper.acquire(ctx, true, true);
   await flush();
   assert.equal(keeper.active, true, 'system start completes before task discovery');
   cancelListener({ id: 0, reason: 1 });
@@ -79,23 +76,17 @@ async function flush() {
   assert.equal(timers.size, 0, 'canceled acquire does not arm renewal');
 
   reset();
-  keeper.active = true;
-  keeper.lifecycleEpoch = 9;
-  keeper.continuousTaskId = 10;
+  // A release queued during task discovery must win and remove the system task.
   taskLookup = deferred();
-  renewal = deferred();
-  keeper.startRenew(ctx);
-  const renewalTimer = keeper.renewTimer;
-  timers.get(renewalTimer)();
-  renewal.reject(new Error('delayed renewal failure'));
+  const starting = keeper.acquire(ctx, true, true);
   await flush();
-  keeper.lifecycleEpoch = 10;
-  keeper.continuousTaskId = 11;
-  taskLookup.resolve([]);
-  await flush();
-  assert.equal(keeper.active, true, 'stale renewal lookup cannot clear a newer active task');
-  assert.equal(keeper.continuousTaskId, 11, 'stale lookup preserves the newer task id');
-  assert.equal(keeper.renewTimer, renewalTimer, 'stale lookup leaves the newer renewal timer intact');
+  const stopping = keeper.release(ctx);
+  taskLookup.resolve([{ abilityName: 'EntryAbility', bundleName: 'test.bundle',
+    backgroundModes: ['dataTransfer'], continuousTaskId: 10 }]);
+  await starting; await stopping;
+  assert.equal(keeper.active, false);
+  assert.equal(keeper.continuousTaskId, 0);
+  assert.equal(timers.size, 0, 'no synthetic progress or renewal timer');
 
   console.log('Wave 8 BackgroundKeeper race regressions passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

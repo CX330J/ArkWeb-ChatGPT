@@ -478,10 +478,10 @@ test('handoff pure policies are strict-boolean and NaN/overflow safe', () => {
   assert.equal(handoff.shouldShowStartupLoading(false, Infinity, false, true, true, false, false), false);
   assert.equal(handoff.shouldShowStartupLoading(false, '1', false, true, true, false, false), false);
   assert.equal(handoff.shouldShowStartupLoading(false, 0, true, false, true, false, false), false);
-  assert.equal(handoff.shouldShowStartupLoading(false, 0, false, false, true, false, false), true);
+  assert.equal(handoff.shouldShowStartupLoading(false, 0, false, false, true, false, false), false);
   assert.equal(handoff.shouldShowStartupLoading(false, 0, false, true, false, false, false), true);
   assert.equal(handoff.shouldShowStartupLoading(false, 0, false, true, true, false, 'yes'), false);
-  assert.equal(handoff.shouldShowStartupLoading('yes', 0, false, false, true, false, false), true);
+  assert.equal(handoff.shouldShowStartupLoading('yes', 0, false, false, true, false, false), false);
 });
 
 // ---------------------------------------------------------------------------

@@ -1010,3 +1010,20 @@ export function clearAllBlanklessCacheSafe(): boolean {
     return false;
   }
 }
+
+let navigationCapacityAttempted: boolean = false;
+let navigationCapacityReady: boolean = false;
+
+/** Process-global capacity is attempted once, only at a stable-shell load.
+ * A phone-only/801 failure remains disabled for this process. */
+export function prepareBlanklessNavigationCapacity(): boolean {
+  if (!navigationCapacityAttempted) {
+    navigationCapacityAttempted = true;
+    navigationCapacityReady = configureBlanklessCacheCapacitySafe() >= 0;
+  }
+  return navigationCapacityReady;
+}
+
+export function isStableBlanklessLanding(target: string): boolean {
+  return /^https:\/\/(www\.)?chatgpt\.com\/?$/i.test(target);
+}

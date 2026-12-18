@@ -54,6 +54,15 @@ export const IS_DARK_MODE: string = 'chatgpt.core.isDarkMode';
 /** Effective main-document appearance beneath the transparent status bar. */
 export const WEB_DARK_MODE: string = 'chatgpt.web.isDark';
 export const WEB_THEME_EVENT: string = 'chatgpt.web.themeChanged';
+/** The native surface currently covering the status-bar safe area, if any. */
+export const STATUS_BAR_OVERLAY_COVERS_KEY: string = 'chatgpt.chrome.overlayCoversStatusBar';
+/** Dark/light contrast required by the opaque native overlay over the status bar. */
+export const STATUS_BAR_OVERLAY_DARK_KEY: string = 'chatgpt.chrome.overlayIsDark';
+export const STATUS_BAR_OVERLAY_EVENT: string = 'chatgpt.chrome.overlayChanged';
+export const TRANSIENT_TAIL_COMPLETED_EVENT: string = 'chatgpt.lifecycle.transientTailCompleted';
+export const HIGH_REFRESH_REQUESTS_KEY: string = 'chatgpt.highRefreshRequests';
+export const DEFER_INACTIVE_BACKGROUND_KEY: string = 'chatgpt.deferInactiveOnBackground';
+export const CONTINUITY_SNAPSHOT_REVISION_KEY: string = 'chatgpt.web.continuitySnapshotRevision';
 
 /** Validated ChatGPT deep-link URL pending navigation (empty = none). */
 export const DEEP_LINK_URL: string = 'chatgpt.core.deepLinkUrl';

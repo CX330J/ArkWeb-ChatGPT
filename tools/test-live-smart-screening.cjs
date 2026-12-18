@@ -22,7 +22,7 @@ const source = ts.createSourceFile('coordinator.ts', read('app/AppCoordinator'),
 const helpers = ts.createSourceFile('helpers.ts', read('app/CoordinatorHelpers'), ts.ScriptTarget.Latest, true);
 const cls = source.statements.find(s => s.name?.text === 'AppCoordinator');
 const methods = ['clearScreeningPublishTimer', 'updateScreeningProgress', 'setScreeningError', 'startSmartScreening', 'clearScreeningReport', 'cancelScreeningProbes', 'collectPreviouslyVettedNodes', 'buildChainedScreeningInputs',
-  'applyScreeningResult', 'cancelSmartScreening', 'onPageHide', 'updateFilterConfigDraft', 'updateFilterToggle', 'saveFilterConfig'];
+  'applyScreeningResult', 'cancelSmartScreening', 'onPageHide', 'syncBackgroundKeeper', 'updateFilterConfigDraft', 'updateFilterToggle', 'saveFilterConfig'];
 const body = methods.map(n => cls.members.find(s => s.name?.text === n).getText(source)).join('\n');
 const pure = ['copyProxyNode', 'mapPurityNamesToPlain'].map(n =>
   helpers.statements.find(s => s.name?.text === n).getText(helpers).replace('export ', '')).join('\n');

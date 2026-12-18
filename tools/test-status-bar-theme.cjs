@@ -19,6 +19,12 @@ const ctx = {
   hilog: { info() {} }, DOMAIN: 0, TAG: 'test', deviceInfo: { deviceType: 'phone' },
   isTrustedChatGptOrigin: url => url === 'https://chatgpt.com/'
 };
+const chromeExports = {};
+vm.runInNewContext(ts.transpileModule(read('web/WindowChromePolicy'), {
+  compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+}).outputText, { exports: chromeExports });
+Object.assign(ctx, { resolveChromeDark: chromeExports.resolveChromeDark,
+  STATUS_BAR_OVERLAY_COVERS_KEY: 'cover', STATUS_BAR_OVERLAY_DARK_KEY: 'coverDark' });
 const methods = ['onWebTheme', 'onConfigurationUpdate', 'syncWindowTheme',
   'applySystemBarStyle', 'applyWindowBackground'];
 const ast = ts.createSourceFile('ability.ts', ability, ts.ScriptTarget.Latest, true);
@@ -31,6 +37,7 @@ vm.runInNewContext(ts.transpileModule(bridge + '\nclass Ability {\n' + members.j
   compilerOptions: { target: ts.ScriptTarget.ES2021 }
 }).outputText, ctx);
 const a = Object.assign(new ctx.Ability(), {
+  systemBarWriter: new chromeExports.SystemBarStyleQueue(),
   webTheme: 'system', contentReady: true, mainWindow: {
     setWindowBackgroundColor(value) { bg.push(value); },
     setWindowSystemBarProperties(p) { ink.push(p.statusBarContentColor); return Promise.resolve(); }
@@ -56,34 +63,38 @@ const page = {
   addEventListener(name, fn) { if (name === 'pageshow') restored = fn; }
 };
 page.window = page.top = page;
-function expect(dark) {
+async function expect(dark) {
+  for (let i = 0; i < 8; i++) await Promise.resolve();
   assert.equal(storage.get('web'), dark);
   assert.equal(ink.at(-1), dark ? '#FFFFFF' : '#000000');
   assert.equal(bg.at(-1), dark ? '#000000' : '#FFFFFF');
 }
+(async () => {
 a.onConfigurationUpdate({ colorMode: 1 });
-expect(false);
+await expect(false);
 vm.runInNewContext(script, page);
 page.ohosBridge = { onWebTheme(value) { reports++; return b.onWebTheme(value); } };
-mode = 'dark'; retry(); expect(true);
+mode = 'dark'; retry(); await expect(true);
 for (let i = 0; i < 1000; i++) observed();
 assert.equal(reports, 1);
 assert.equal(ink.length, 2);
 a.onConfigurationUpdate({ colorMode: 0 });
-a.onConfigurationUpdate({ colorMode: 1 }); expect(true);
-mode = 'light'; observed(); expect(false);
-a.onConfigurationUpdate({ colorMode: 0 }); expect(false);
-mode = null; observed(); expect(true);
-a.onConfigurationUpdate({}); a.onConfigurationUpdate({ colorMode: -1 }); expect(true);
-a.onConfigurationUpdate({ colorMode: 1 }); expect(false);
-mode = 'dark'; observed(); expect(true);
-b.onNavigation('about:blank'); expect(false);
-restored({ persisted: true }); expect(true);
+a.onConfigurationUpdate({ colorMode: 1 }); await expect(true);
+mode = 'light'; observed(); await expect(false);
+a.onConfigurationUpdate({ colorMode: 0 }); await expect(false);
+mode = null; observed(); await expect(true);
+a.onConfigurationUpdate({}); a.onConfigurationUpdate({ colorMode: -1 }); await expect(true);
+a.onConfigurationUpdate({ colorMode: 1 }); await expect(false);
+mode = 'dark'; observed(); await expect(true);
+b.onNavigation('about:blank'); await expect(false);
+restored({ persisted: true }); await expect(true);
 url = 'https://other.invalid/';
 assert.equal(b.onWebTheme('light'), false);
-b.onNavigation(url); expect(false);
+b.onNavigation(url); await expect(false);
 url = 'https://chatgpt.com/';
 b.active = false;
 assert.equal(b.onWebTheme('dark'), false);
-assert.equal((index.match(/\.backgroundColor\(this\.webIsDark \?/g) || []).length, 2);
+assert.equal((index.match(/\.backgroundColor\(this\.webIsDark \?/g) || []).length, 5);
 console.log('PASS status bar, reactive backgrounds, explicit / system themes, retries, deduplication, navigation and trust');
+
+})().catch(error => { console.error(error); process.exitCode = 1; });

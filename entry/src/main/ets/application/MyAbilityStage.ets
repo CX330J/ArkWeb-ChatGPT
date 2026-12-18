@@ -17,7 +17,7 @@
  * launch — the engine simply runs with its defaults.
  */
 import { AbilityStage } from '@kit.AbilityKit';
-import { deviceInfo, SuppressWarnings, SuppressWarningsType } from '@kit.BasicServicesKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { STAGE_STARTED_AT_MS } from '../core/constants/StorageKeys';
@@ -26,34 +26,10 @@ import { CoreServices } from '../core/CoreServices';
 import { appLogger } from '../core/logging/SafeLogger';
 import { MihomoCore } from '../proxy/core/MihomoCore';
 import { CoreLoadResult } from 'libmihomo.so';
+import appRecovery from '@ohos.app.ability.appRecovery';
+import { Wave3Telemetry, monotonicNowMs } from '../core/performance/Wave3Telemetry';
 
 const TAG: string = 'WebWarmup';
-
-/**
- * Persistent Blankless first-screen cache budget in MB (SDK range 0..100,
- * default 30). 24 MB bounds both disk use and snapshot memory while leaving
- * room for a handful of ChatGPT routes. Only whole-document navigations
- * (cold start, login redirects, error-page reloads) use it — SPA route
- * changes never reload the document.
- */
-const BLANKLESS_CACHE_CAPACITY_MB: number = 24;
-
-/**
- * Applies the engine-global Blankless cache capacity.
- *
- * The API's system capability covers phones only: on tablet / 2in1 /
- * wearable the static analyzer warns and the runtime throws 801. The
- * suppression + try/catch keeps the module warning-free and degrades to the
- * engine default on unsupported devices.
- */
-@SuppressWarnings({ rules: [SuppressWarningsType.SYSCAP] })
-function applyBlanklessCacheCapacity(capacityMb: number): number {
-  try {
-    return webview.WebviewController.setBlanklessLoadingCacheCapacity(capacityMb);
-  } catch (err) {
-    return -1;
-  }
-}
 
 /**
  * Process-global guard. `initializeWebEngine` is documented to take effect
@@ -64,6 +40,11 @@ let webEngineInitialized: boolean = false;
 
 export default class MyAbilityStage extends AbilityStage {
   onCreate(): void {
+    try {
+      appRecovery.enableAppRecovery(appRecovery.RestartFlag.RESTART_WHEN_JS_CRASH,
+        appRecovery.SaveOccasionFlag.SAVE_WHEN_ERROR | appRecovery.SaveOccasionFlag.SAVE_WHEN_BACKGROUND,
+        appRecovery.SaveModeFlag.SAVE_WITH_SHARED_MEMORY);
+    } catch (_) { /* Optional; normal cold launch always remains available. */ }
     // Publish the real AbilityStage entry timestamp (AppStorage) so
     // AppCoordinator's monotonic startup timeline measures from this point.
     try {
@@ -120,11 +101,12 @@ export default class MyAbilityStage extends AbilityStage {
       return;
     }
     try {
-      const startMs: number = Date.now();
+      const startMs: number = monotonicNowMs();
       MihomoCore.loadAsync(this.context.bundleCodeDir, this.context.filesDir)
         .then((result: CoreLoadResult): void => {
+          Wave3Telemetry.phase(2, monotonicNowMs() - startMs);
           appLogger.info(TAG, 'corePreload ok=' + (result.ok ? '1' : '0')
-            + ' in ' + (Date.now() - startMs).toString() + 'ms');
+            + ' in ' + (monotonicNowMs() - startMs).toString() + 'ms');
         })
         .catch((err: Object): void => {
           // loadAsync maps native failures in-band; this only guards an
@@ -256,8 +238,7 @@ export default class MyAbilityStage extends AbilityStage {
 
     // Blankless first-screen cache budget (24 MB). Unsupported devices
     // return -1 and keep normal loading.
-    const blanklessCapacity: number = applyBlanklessCacheCapacity(BLANKLESS_CACHE_CAPACITY_MB);
-    appLogger.info(TAG, 'blankless capacity=' + blanklessCapacity.toString() + 'mb');
+    // Blankless capacity is configured lazily before an eligible static-shell load.
 
     // Advanced security mode (API 26): force WebRTC through the proxy tunnel
     // (no direct UDP — prevents real-IP leakage). Service Workers stay

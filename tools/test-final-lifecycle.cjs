@@ -75,16 +75,17 @@ function managerFixture() {
 }
 let tests = 0;
 async function test(name, body) { await body(); tests++; console.log('PASS ' + name); }
-const keeper = { acquire: async () => { events.push('acquire'); }, release: async () => { events.push('release'); } };
+const keeper = { acquire: async (_ctx, transfer, progress) => { events.push(transfer && progress ? 'acquire' : 'ineligible'); }, release: async () => { events.push('release'); } };
 const Coordinator = build('AppCoordinator', [
   method(coordinatorFile, 'initRuntimeBranch', 'private async '), method(coordinatorFile, 'dispose', ''),
   method(coordinatorFile, 'onPageHide', ''), method(coordinatorFile, 'enableKernelWithRecovery', 'private async '),
   method(coordinatorFile, 'runInit', 'private async '), method(coordinatorFile, 'startProxyEarlyIfReady', 'private async '),
+  method(coordinatorFile, 'syncBackgroundKeeper'),
   method(coordinatorFile, 'refreshGateView'), method(coordinatorFile, 'cancelSmartScreening', ''),
   method(coordinatorFile, 'cancelScreeningProbes', 'private '),
   method(coordinatorFile, 'clearScreeningPublishTimer', 'private '), method(coordinatorFile, 'clearScreeningReport', 'private ')
 ], {
-  BackgroundKeeper: keeper, ProxyRuntimeState: state,
+  continuitySnapshot: { invalidate: noop }, BackgroundKeeper: keeper, ProxyRuntimeState: state,
   buildEnableOutcome: (ok, busy) => ({ ok, busy }), shouldRetryEnableAfterFailure: () => true,
   PROXY_ENABLE_RECOVERY_RETRY_MS: 150, AppStorage: { get: () => 0 }, STAGE_STARTED_AT_MS: 'stage',
   resolveStartupAnchorMs: () => 1, StartupPhase: {},
@@ -96,7 +97,7 @@ function coordinatorFixture() {
   events.length = 0;
   const page = new Coordinator();
   Object.assign(page, {
-    disposed: false, screeningProbeCancels: new Set(), context: {}, proxySnapshot: { state: state.RUNNING }, proxyUnsubscribe: null,
+    finishTransientTail: noop, disposed: false, screeningProbeCancels: new Set(), context: {}, proxySnapshot: { state: state.RUNNING }, proxyUnsubscribe: null,
     lifecycleQueue: { dispose: noop }, listeners: [], ownMemoryLevelSink: null,
     downloadProgressListener: null, downloadStateListener: null, downloadNameListener: null,
     downloadCoordinator: null, clearUpdateCheckTimer: noop, cancelDirectPrewarm: noop,
@@ -230,12 +231,13 @@ function coordinatorFixture() {
     page.dispose(); gate.resolve(); await pending;
     assert.equal(enables, 1);
   });
-  await test('normal background keeps running tunnel; final destruction always releases keeper once', async () => {
+  await test('idle running proxy cannot acquire DATA_TRANSFER; final destruction releases keeper once', async () => {
     const page = coordinatorFixture(); page.onPageHide();
-    assert.ok(events.includes('foreground:false') && events.includes('acquire'));
+    assert.ok(events.includes('foreground:false') && events.includes('ineligible'));
+    assert.ok(!events.includes('acquire'));
     assert.ok(!events.includes('shutdown') && !events.includes('release'));
     page.dispose(); page.dispose(); page.onPageHide();
-    assert.deepEqual(events.filter(e => ['shutdown', 'acquire', 'release'].includes(e)), ['acquire', 'shutdown', 'release']);
+    assert.deepEqual(events.filter(e => ['shutdown', 'acquire', 'release'].includes(e)), ['shutdown', 'release']);
   });
   await test('disposed gate projection cannot reopen process-global egress', async () => {
     const page = coordinatorFixture(); page.dispose();

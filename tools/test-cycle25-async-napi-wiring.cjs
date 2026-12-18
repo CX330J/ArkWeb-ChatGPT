@@ -49,6 +49,7 @@ const mocks = {
   '@kit.ArkWeb': { webview: {} },
   '@kit.NetworkKit': { http, connection: {} },
   '@kit.ConnectivityKit': { wifiManager: {} },
+  '@kit.BasicServicesKit': { systemDateTime: { TimeType: { STARTUP: 0 }, getUptime: () => Date.now() } },
   '@kit.PerformanceAnalysisKit': { hilog: log },
   '@kit.CoreFileKit': { fileIo: { OpenMode: {} } },
   '@kit.ArkTS': { util: { generateRandomUUID: () => 'fixture', TextEncoder, TextDecoder } }

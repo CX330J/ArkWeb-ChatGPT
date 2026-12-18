@@ -240,7 +240,7 @@ function checkRunner() {
 
 function checkMotion() {
   const widgets = read('ui/proxy/ProxyUiWidgets');
-  const frame = load('core/performance/FrameRateHelper', { '@kit.ArkGraphics2D': {}, '@kit.ArkUI': {} });
+  const frame = load('core/performance/FrameRateHelper', { '@kit.ArkGraphics2D': {}, '@kit.ArkUI': {}, '../constants/StorageKeys': {}, '../notifications/NotificationModels': {} });
   const curves = { responsiveSpringMotion: (response, damping) => ({ response, damping }) };
   const theme = load('ui/theme/DesignTokens', { '@kit.ArkUI': { curves }, '../../contracts/ProxyContracts': contracts,
     '../../core/performance/FrameRateHelper': frame });

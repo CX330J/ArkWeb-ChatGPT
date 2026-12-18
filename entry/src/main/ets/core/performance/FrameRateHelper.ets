@@ -46,17 +46,33 @@
 
 import { displaySync } from '@kit.ArkGraphics2D';
 import { UIContext } from '@kit.ArkUI';
+import { HIGH_REFRESH_REQUESTS_KEY } from '../constants/StorageKeys';
+import { APP_FOREGROUND_KEY } from '../notifications/NotificationModels';
 
-/**
- * Locked 120 Hz request: render at 120 fps, never below 60 fps, never above
- * 120 fps. This is the canonical range for every explicit ArkUI animation in
- * the app.
- */
-export const FRAME_RATE_120HZ: ExpectedFrameRateRange = {
-  expected: 120,
-  min: 60,
-  max: 120
-};
+export type HighRefreshRequests = 'adaptive' | 'system-default';
+
+/** Adaptive is a compositor hint, never a forced panel mode or idle pump. */
+export function highRefreshRequests(): HighRefreshRequests {
+  try {
+    return AppStorage.get<string>(HIGH_REFRESH_REQUESTS_KEY) === 'system-default' ? 'system-default' : 'adaptive';
+  } catch (_) { return 'adaptive'; }
+}
+
+function canRequestHighRefresh(): boolean {
+  try {
+    return highRefreshRequests() === 'adaptive' && AppStorage.get<boolean>(APP_FOREGROUND_KEY) !== false;
+  } catch (_) { return true; }
+}
+
+/** Direct animation consumers share the A/B flag as well. SDK expected=0
+ * delegates to the app/compositor frame rate without holding a boost. */
+class AdaptiveFrameRateRange implements ExpectedFrameRateRange {
+  get expected(): number { return canRequestHighRefresh() ? 120 : 0; }
+  get min(): number { return canRequestHighRefresh() ? 60 : 0; }
+  get max(): number { return canRequestHighRefresh() ? 120 : 0; }
+}
+
+export const FRAME_RATE_120HZ: ExpectedFrameRateRange = new AdaptiveFrameRateRange();
 
 /** Lower bound for `animateAt120Hz` durations (0 = apply immediately). */
 export const MIN_ANIMATION_DURATION_MS: number = 0;
@@ -249,11 +265,9 @@ export function animateAt120Hz(uiContext: UIContext, durationMs: number,
   }
   let applied: boolean = false;
   try {
-    uiContext.animateTo({
-      duration: safeDuration,
-      curve: curve,
-      expectedFrameRateRange: FRAME_RATE_120HZ
-    }, (): void => {
+    const options: AnimateParam = { duration: safeDuration, curve: curve };
+    if (canRequestHighRefresh()) { options.expectedFrameRateRange = FRAME_RATE_120HZ; }
+    uiContext.animateTo(options, (): void => {
       applied = true;
       update();
     });
@@ -400,6 +414,7 @@ export class DisplaySync120HzBooster {
   /** Stable pump handler so `offFrame(handler)` matches `onFrame(...)`. */
   private readonly pumpFrameHandler: DisplaySyncFrameListener =
     (timestampNanos: number): void => {
+      if (!canRequestHighRefresh()) { this.stop(); return; }
       const listener: DisplaySyncFrameListener | null = this.frameListener;
       if (!this.disposed && listener !== null) {
         listener(timestampNanos);
@@ -429,7 +444,7 @@ export class DisplaySync120HzBooster {
   }
 
   /**
-   * Requests a locked 120 Hz burst for `durationMs`, restarting the pump if
+   * Requests a adaptive 120 Hz burst for `durationMs`, restarting the pump if
    * it had already relaxed. Re-entrant and safe to call on every gesture
    * event.
    *
@@ -442,6 +457,7 @@ export class DisplaySync120HzBooster {
     if (this.disposed) {
       return;
     }
+    if (!canRequestHighRefresh()) { this.stop(); return; }
     if (!this.ensureRunning()) {
       return;
     }

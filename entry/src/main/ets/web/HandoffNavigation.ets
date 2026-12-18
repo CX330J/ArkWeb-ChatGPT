@@ -344,9 +344,8 @@ export function shouldShowStartupLoading(benchMode: boolean, gateErrorLength: nu
   showingPreview: boolean, dispatchFailed: boolean): boolean {
   const hasGateError: boolean = typeof gateErrorLength === 'number'
     && Number.isFinite(gateErrorLength) && gateErrorLength > 0;
-  if (benchMode === true || hasGateError || retainedDocument === true) {
+  if (benchMode === true || hasGateError || retainedDocument === true || firstPaintSeen === true) {
     return false;
   }
-  return proxyGateReady !== true || (firstPaintSeen !== true && showingPreview !== true)
-    || dispatchFailed === true;
+  return proxyGateReady !== true || showingPreview !== true || dispatchFailed === true;
 }

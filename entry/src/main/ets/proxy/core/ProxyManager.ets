@@ -1,3 +1,4 @@
+import { Wave3Telemetry, monotonicNowMs } from '../../core/performance/Wave3Telemetry';
 /**
  * ProxyManager.ets — IProxyManager implementation: the single facade over the
  * mihomo kernel, controller API, ArkWeb proxy override, network automation,
@@ -6010,7 +6011,9 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.bundleCodeDir.length === 0 || this.filesDir.length === 0) {
       return null;
     }
-    return await MihomoCore.loadAsync(this.bundleCodeDir, this.filesDir);
+    const startedAt: number = monotonicNowMs();
+    try { return await MihomoCore.loadAsync(this.bundleCodeDir, this.filesDir); }
+    finally { Wave3Telemetry.phase(2, monotonicNowMs() - startedAt); }
   }
 
   // --------------------------------------------------------------------------
@@ -6424,6 +6427,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // unhandled rejection when the kernel-start path aborts first.
     webProxyPromise.catch((): void => {});
     const kernelStartedAt: number = Date.now();
+    const kernelMonotonicAt: number = monotonicNowMs();
     // P0-1: a retry from ERROR (or any re-enable) may run while the PREVIOUS
     // kernel is still alive (a failed verification deliberately keeps it up so
     // nothing escapes directly). `MihomoStart` returns 0 WITHOUT calling
@@ -6480,6 +6484,7 @@ export class ProxyManagerImpl implements IProxyManager {
       }
     }
     const kernelMs: number = Date.now() - kernelStartedAt;
+    Wave3Telemetry.phase(3, monotonicNowMs() - kernelMonotonicAt);
     // Bounded readiness probe: count + total-time double bound.
     const readyStartedAt: number = Date.now();
     const ready: boolean = await this.waitForControllerReady((): boolean =>
@@ -8953,6 +8958,7 @@ export class ProxyManagerImpl implements IProxyManager {
       !this.snapshot.verifiedExitReady || !old || !group || !snap || !nodes || !cfg.candidateYaml ||
       cfg.exitGroup !== this.snapshot.activeGroup || cfg.controllerPort !== this.snapshot.controllerPort ||
       cfg.mixedPort !== this.snapshot.mixedPort || cfg.candidateRevision !== this.selectionRevision) { return false; }
+    const hotReloadAt: number = monotonicNowMs();
     this.routeWriting = true;
     this.selectionRevision++;
     ProxyDiagnostics.record('hot_reload_start', true, 0, 0, background ? 'bg' : 'fg');
@@ -9071,6 +9077,7 @@ export class ProxyManagerImpl implements IProxyManager {
         if (generation === this.lifecycleGeneration && !this.poolTasksStopped) { this.fail('代理恢复失败，请重试'); }
       } finally {
         if (!committed) { removeActiveConfigFile(candidate); }
+        Wave3Telemetry.phase(4, monotonicNowMs() - hotReloadAt);
         this.routeWriting = false;
         this.reconcileNetwork();
         this.schedulePendingLifecycleDrain();
@@ -9327,6 +9334,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private beginNetworkChange(settled: boolean): void {
     if (this.poolTasksStopped) { return; }
     this.cancelNetworkRetry();
+    if (!this.snapshot.networkTransitionPending) { Wave3Telemetry.networkChange(); }
     if (this.snapshot.networkTransitionPending) {
       // Coalesce raw duplicates. A new raw observation during a proof must
       // invalidate that proof even when the network later bounces back.

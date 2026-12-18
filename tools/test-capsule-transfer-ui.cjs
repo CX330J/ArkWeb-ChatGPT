@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const ts = require(process.argv[2] || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
-const read = f => fs.readFileSync(path.join(__dirname, '../entry/src/main/ets', f + '.ets'), 'utf8');
+const read = f => fs.readFileSync(path.join(__dirname, '../entry/src/main/ets', f + '.ets'), 'utf8').replace(/\r\n/g, '\n');
 const panel = read('ui/hub/CapsuleBackupPanel');
 const coordinator = panel.match(/import lazy \{ (\w+Coordinator) \} from '\.\.\/\.\.\/app\//)[1];
 const app = read('app/' + coordinator);

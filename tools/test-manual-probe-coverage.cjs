@@ -217,7 +217,7 @@ const fixture=async(chained=false)=>{
     assert.ok(f.events.notices.every(msg=>msg==='测速已停止'));
   }
   assert.match(source,/this\.pageVisible = false;\s*this\.cancelBatchScan\?\.\(\);/);
-  assert.match(source,/this\.disposed = true;\s*this\.cancelBatchScan\?\.\(\);/);
+  assert.match(source,/this\.disposed = true;[\s\S]*?this\.cancelBatchScan\?\.\(\);/);
   for(const needed of [true,false]){
     const f=await fixture();f.ui.pageVisible=true;f.ui.shouldStartDirectPrewarm=()=>needed;
     f.m.getProbeTargets=async()=>['JP 100'];f.m.probeDelay=async()=>121;

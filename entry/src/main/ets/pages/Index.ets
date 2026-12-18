@@ -1,3 +1,9 @@
+import { continuitySnapshot } from '../web/ContinuitySnapshot';
+import { ContinuityFrame } from '../web/ContinuityFrame';
+import { Wave3Telemetry, monotonicNowMs } from '../core/performance/Wave3Telemetry';
+import { APP_FOREGROUND_KEY } from '../core/notifications/NotificationModels';
+import { STATUS_BAR_OVERLAY_COVERS_KEY, STATUS_BAR_OVERLAY_DARK_KEY, STATUS_BAR_OVERLAY_EVENT,
+  DEFER_INACTIVE_BACKGROUND_KEY, CONTINUITY_SNAPSHOT_REVISION_KEY } from '../core/constants/StorageKeys';
 import { systemToastOptions } from '../ui/shell/SystemToast';
 import { StartupLoadingView } from '../ui/shell/StartupLoadingView';
 import { NetworkHandoffToast } from '../ui/shell/NetworkHandoffToast';
@@ -53,6 +59,8 @@ import { HandoffNavigation, shouldPreserveDocumentAcrossHandoff, shouldPublishWe
 // Blankless 首屏快照两阶段协议（get before load / set after load）+ 账号/无痕
 // 隐私隔离；post-gate 精简 CDN 预连接（仅代理门禁验证通过且首屏绘制后）。
 import {
+  prepareBlanklessNavigationCapacity,
+  isStableBlanklessLanding,
   BlanklessCommitResult,
   BlanklessEligibilityInput,
   BlanklessInfoLike,
@@ -535,6 +543,19 @@ const TABLET_HUB_WIDTH_VP: number = 380;
 struct WebComponent {
   needReloadWhenVisible: boolean = false;
   webIsVisible: boolean = false;
+  private weMarkedItInactive: boolean = false;
+  private inactiveAt: number = -1;
+  private continuityRouteEpoch: number = 0;
+  private continuityRoute: string = '';
+  private recoveryNavigation: boolean = false;
+  private recoveryLoadStarted: boolean = false;
+  private recoveryMeaningfulPaint: boolean = false;
+  private recoveryFrameEpoch: number = 0;
+  private capturedRouteEpoch: number = -1;
+  @State private recoveryCoverVisible: boolean = false;
+  @State private recoveryPixels: image.PixelMap | undefined = undefined;
+  @StorageProp(CONTINUITY_SNAPSHOT_REVISION_KEY) @Watch('onContinuityInvalidated')
+  private continuityRevision: number = 0;
   // Web 组件与 controller 绑定完成、且首帧导航已发起的标记
   private webAttached: boolean = false;
   renderReloadMaxForCrashed: number = 5;
@@ -596,7 +617,7 @@ struct WebComponent {
   // 声明成 @State 时，每次赋值都会走一遍"标记脏 + 通知订阅者 + 触发重建检查"的流程，
   // 却没有任何 UI 依赖它 —— 纯属开销。改成普通字段即可。
   private currentUrl: string = url;
-  @State oauthVisible: boolean = false;
+  @State @Watch('syncStatusBarContrast') oauthVisible: boolean = false;
   @State oauthUrl: string = '';
   @StorageLink('coldStartUrl') @Watch('onColdStartUrlChange') coldStartUrl: string = '';
   // 系统状态栏高度（px）。EntryAbility 在 loadContent 之前写入 AppStorage，首帧即可读到。
@@ -617,13 +638,17 @@ struct WebComponent {
   @State private hubKeyboardHeight: number = 0;
   private restingHubSize: SheetSize = SheetSize.MEDIUM;
   @State @Watch('onHubVisibleChanged') hubVisible: boolean = false;
+  @State @Watch('syncStatusBarContrast') private hubSheetPresented: boolean = false;
+  @State @Watch('syncStatusBarContrast') private fpSheetPresented: boolean = false;
+  @State @Watch('syncStatusBarContrast') private subSheetPresented: boolean = false;
+  @State @Watch('syncStatusBarContrast') private oauthSheetPresented: boolean = false;
   /** 三页签当前页（账号 / 代理 / 高级），与 ControlHubModalHost 双向绑定。 */
   @State hubTab: HubTab = HubTab.ACCOUNTS;
   /** 指纹详情半模态。 */
-  @State fpVisible: boolean = false;
+  @State @Watch('syncStatusBarContrast') fpVisible: boolean = false;
   @State fpProfileId: string = '';
   /** 订阅管理半模态。 */
-  @State subVisible: boolean = false;
+  @State @Watch('syncStatusBarContrast') subVisible: boolean = false;
   /** 网页加载状态投影（hub 头部前进/后退按钮 + 指纹自检页顶栏用）。 */
   @State webLoadState: WebLoadState = buildEmptyWebLoadState();
   /** 进程共享 coordinator：EntryAbility.onCreate 已预载，这里只 join。 */
@@ -687,7 +712,7 @@ struct WebComponent {
   /** 已排程预连接的 gate epoch（每个 epoch 最多一次）。 */
   private postGatePrewarmArmedEpoch: number = -1;
   /** 首屏是否已经绘制（FCP / onPageEnd）——预连接绝早于它。 */
-  @State private firstPaintSeen: boolean = false;
+  @State @Watch('syncStatusBarContrast') private firstPaintSeen: boolean = false;
   @State private showingPreview: boolean = false;
   @State private dispatchFailed: boolean = false;
   private retriedInitialGet: boolean = false;
@@ -715,6 +740,7 @@ struct WebComponent {
   /** 系统深浅色变化：同步代理 UI 调色板（与 ArkWeb-Muse 参考实现一致）。 */
   private onSysDarkChanged(): void {
     setProxyUiDark(this.sysIsDark);
+    this.syncStatusBarContrast();
   }
 
   private onWebDarkChanged(): void {
@@ -785,6 +811,100 @@ struct WebComponent {
       if (this.hubKeyboardHeight !== 0) { this.hubKeyboardHeight = 0; }
     }
     this.coordinator.setHubVisible(this.hubVisible);
+    this.syncStatusBarContrast();
+  }
+
+  private nativeChromeCover(): boolean {
+    return this.hubVisible || this.fpVisible || this.subVisible || this.oauthVisible ||
+      this.hubSheetPresented || this.fpSheetPresented || this.subSheetPresented || this.oauthSheetPresented ||
+      shouldShowStartupLoading(this.benchMode, this.ui.proxyGateError.length,
+        this.retainedNetworkDocument, this.ui.proxyGateReady, this.firstPaintSeen,
+        this.showingPreview, this.dispatchFailed);
+  }
+
+  private syncStatusBarContrast(): void {
+    const cover: boolean = !this.pageDisposed && this.nativeChromeCover();
+    if (AppStorage.get<boolean>(STATUS_BAR_OVERLAY_COVERS_KEY) === cover &&
+      AppStorage.get<boolean>(STATUS_BAR_OVERLAY_DARK_KEY) === this.sysIsDark) { return; }
+    AppStorage.setOrCreate(STATUS_BAR_OVERLAY_COVERS_KEY, cover);
+    AppStorage.setOrCreate(STATUS_BAR_OVERLAY_DARK_KEY, this.sysIsDark);
+    this.context.eventHub.emit(STATUS_BAR_OVERLAY_EVENT);
+  }
+
+  private onContinuityInvalidated(): void { this.recoveryPixels = undefined; }
+
+  private advanceContinuityRoute(target: string): void {
+    const route: string = canonicalHandoffUrl(target);
+    if (this.recoveryNavigation && route === this.continuityRoute) { return; }
+    this.continuityRoute = route;
+    this.continuityRouteEpoch++;
+    this.recoveryMeaningfulPaint = false;
+    this.capturedRouteEpoch = -1;
+    this.recoveryFrameEpoch++;
+    continuitySnapshot.invalidate();
+    this.recoveryPixels = undefined;
+  }
+
+  private captureContinuityFrame(): void {
+    if (this.pageDisposed || !this.pageVisible || !this.webIsVisible || !this.webAttached ||
+      this.recoveryCoverVisible || this.ui.activeProfile.isIncognito ||
+      this.capturedRouteEpoch === this.continuityRouteEpoch ||
+      !this.coordinator.canCaptureContinuitySnapshot(this.ui.activeProfile.id) ||
+      !this.isRetryableDocument(this.currentUrlSafe())) { return; }
+    const epoch: number = this.continuityRouteEpoch;
+    const profile: string = this.ui.activeProfile.id;
+    const route: string = this.continuityRoute;
+    this.capturedRouteEpoch = epoch;
+    continuitySnapshot.capture(profile, epoch, false, monotonicNowMs(),
+      (): Promise<image.PixelMap> => this.uiContext.getComponentSnapshot().get('chatgpt-primary-web'),
+      (): boolean => !this.pageDisposed && this.pageVisible && this.webIsVisible &&
+        !this.recoveryCoverVisible && !this.ui.activeProfile.isIncognito &&
+        this.coordinator.canCaptureContinuitySnapshot(profile) &&
+        this.ui.activeProfile.id === profile && this.continuityRouteEpoch === epoch &&
+        canonicalHandoffUrl(this.currentUrlSafe()) === route);
+  }
+
+  private showRenderRecoveryCover(): void {
+    Wave3Telemetry.renderExited();
+    continuitySnapshot.cancelCapture();
+    this.recoveryFrameEpoch++;
+    this.capturedRouteEpoch = -1;
+    this.recoveryLoadStarted = false;
+    this.recoveryMeaningfulPaint = false;
+    this.recoveryPixels = continuitySnapshot.matching(this.ui.activeProfile.id,
+      this.continuityRouteEpoch, monotonicNowMs());
+    this.recoveryCoverVisible = true;
+    this.frameBooster?.stop();
+  }
+
+  private finishRenderRecoveryCover(): void {
+    if (!this.recoveryCoverVisible || !this.recoveryMeaningfulPaint || !this.pageVisible ||
+      !this.ui.proxyGateReady || !WebEgressGate.isOpen()) { return; }
+    const epoch: number = ++this.recoveryFrameEpoch;
+    try {
+      this.uiContext.postFrameCallback(new ContinuityFrame((): void => {
+        if (epoch !== this.recoveryFrameEpoch || this.pageDisposed || !this.pageVisible ||
+          !this.recoveryMeaningfulPaint || !this.ui.proxyGateReady || !WebEgressGate.isOpen()) { return; }
+        this.recoveryCoverVisible = false;
+        this.recoveryPixels = undefined;
+        Wave3Telemetry.nativeFrame();
+        this.captureContinuityFrame();
+      }));
+    } catch (_) { /* A destroyed native context keeps the neutral cover. */ }
+  }
+
+  private noteGatePresentation(): void {
+    if (!this.pageVisible || !this.firstPaintSeen || this.recoveryCoverVisible ||
+      !this.ui.proxyGateReady || !WebEgressGate.isOpen()) { return; }
+    const epoch: number = this.gateOpenEpoch;
+    try {
+      this.uiContext.postFrameCallback(new ContinuityFrame((): void => {
+        if (!this.pageDisposed && this.pageVisible && this.firstPaintSeen && !this.recoveryCoverVisible &&
+          epoch === this.gateOpenEpoch && this.ui.proxyGateReady && WebEgressGate.isOpen()) {
+          Wave3Telemetry.nativeFrame();
+        }
+      }));
+    } catch (_) { /* No frame is reported for an unavailable native context. */ }
   }
 
   // ==================== 冷启动加速：Blankless + post-gate 预连接 ====================
@@ -804,6 +924,10 @@ struct WebComponent {
    * 保证旧账号/旧主题的像素不可能跨边界存活。
    */
   private invalidateBlankless(reason: string, clearCache: boolean): void {
+    if (reason !== 'gate_closed') {
+      this.advanceContinuityRoute(this.currentUrlSafe());
+      this.recoveryMeaningfulPaint = false;
+    }
     const result = this.blanklessSession.invalidateOnTransition(reason, (): void => {
       if (clearCache) {
         clearAllBlanklessCacheSafe();
@@ -862,6 +986,9 @@ struct WebComponent {
    * 切换等待期间按下的主页命令在这里补执行；被切断且从未产生可见文档的导航在这里补发。
    */
   private onProxyGateOpened(): void {
+    this.finishRenderRecoveryCover();
+    this.noteGatePresentation();
+    this.reloadDeferredRenderExit();
     const homeRequested: boolean = this.pendingHandoffHome;
     this.pendingHandoffHome = false;
     if (!this.initialNavigationStarted) {
@@ -1012,6 +1139,7 @@ struct WebComponent {
     if (!this.handoffNav.request(canonicalHandoffUrl(target), WebEgressGate.generation(), request, hostGet)) {
       return;
     }
+    if (this.handoffNav.revision() !== revision) { this.advanceContinuityRoute(target); }
     if (!hostGet && this.handoffNav.revision() !== revision) {
       this.cancelDocumentRetry();
       this.failedTarget = '';
@@ -1147,7 +1275,8 @@ struct WebComponent {
     }
     let prepared: BlanklessPrepareResult | null = null;
     const profile: MuseAccountProfile = this.ui.activeProfile;
-    if (this.ui.proxyGateReady && !profile.isIncognito && isChatGptOrigin(target)) {
+    if (this.ui.proxyGateReady && !profile.isIncognito && isStableBlanklessLanding(target) &&
+      prepareBlanklessNavigationCapacity()) {
       const input: BlanklessEligibilityInput = {
         enabledByFeatureFlag: true,
         isIncognito: profile.isIncognito,
@@ -1232,6 +1361,7 @@ struct WebComponent {
   private onUiChanged(): void {
     // Blankless / 门禁边界必须先于 webMountKey 早退处理：主题切换、
     // 门禁开合等快照变化并不一定改变 webMountKey。
+    this.syncStatusBarContrast();
     const key: string = this.ui.webMountKey;
     // A single snapshot may reopen the route and replace the profile. Do
     // not dispatch the outgoing profile's failed URL using the new session.
@@ -1693,7 +1823,7 @@ struct WebComponent {
     if (this.dispatchFailed || this.handoffNav.hasFailed()) { return; }
     this.perfMark('renderReload');
     try {
-      this.dispatchBlanklessLoad(this.currentUrl);
+      this.dispatchBlanklessLoad(this.currentUrl, true);
     } catch (error) {
       console.error('渲染进程退出后重载异常:', JSON.stringify(error));
       // loadUrl 失败（如 controller 未绑定）：留到下次可见时再补，避免彻底白屏
@@ -1710,7 +1840,18 @@ struct WebComponent {
    * visibility gate / render-exit backoff call it from several paths.
    */
   private reloadAfterRenderExitChecked(): void {
-    this.reloadAfterRenderExit();
+    if (this.pageDisposed || !this.pageVisible || !this.webIsVisible || !this.webAttached ||
+      (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen()))) {
+      this.needReloadWhenVisible = true;
+      return;
+    }
+    if (this.recoveryCoverVisible) {
+      this.recoveryMeaningfulPaint = false;
+      this.recoveryLoadStarted = false;
+      this.recoveryFrameEpoch++;
+    }
+    this.recoveryNavigation = true;
+    try { this.reloadAfterRenderExit(); } finally { this.recoveryNavigation = false; }
   }
 
   // 文件选择被取消/异常时的收尾：回填空列表让网页的 <input type=file> 结束等待态。
@@ -2395,9 +2536,12 @@ struct WebComponent {
       return;
     }
     this.pageVisible = true;
-    this.setWebActive(true);
+    AppStorage.setOrCreate(APP_FOREGROUND_KEY, true);
     // Stage 3: coordinator 负责代理恢复 / 后台保活释放 / 流量轮询重启。
     this.coordinator.onPageShow();
+    this.setWebActive(true);
+    this.noteGatePresentation();
+    this.finishRenderRecoveryCover();
     this.reloadDeferredRenderExit();
     if (this.deferredDocumentRetry) { this.retryUnpaintedDocument(); }
     // 通知权限不在这里请求：本移植版没有接入 museNotifyBridge（网页通知桥），
@@ -2528,20 +2672,23 @@ struct WebComponent {
     }
   }
 
-  // active=true → onActive()（恢复出帧与 JS 定时器）；false → onInactive()（挂起渲染，省电且不抢 CPU）。
-  // controller 未绑定（17100001）或页面已销毁时直接跳过：这两个 API 都会抛异常。
+  // onInactive may pause animations, not JS timers. A/B retention never pauses global timers.
   private setWebActive(active: boolean): void {
-    if (!this.webAttached) {
-      return;
-    }
+    if (!this.webAttached) { return; }
     try {
-      if (active) {
+      if (active && this.weMarkedItInactive) {
         this.controller.onActive();
-      } else {
+        this.weMarkedItInactive = false;
+        if (this.inactiveAt >= 0) { Wave3Telemetry.phase(9, monotonicNowMs() - this.inactiveAt); }
+        this.inactiveAt = -1;
+      } else if (!active && !this.weMarkedItInactive &&
+        AppStorage.get<boolean>(DEFER_INACTIVE_BACKGROUND_KEY) !== true) {
         this.controller.onInactive();
+        this.weMarkedItInactive = true;
+        this.inactiveAt = monotonicNowMs();
       }
     } catch (error) {
-      console.error('setWebActive异常 active=' + active + ': ' + JSON.stringify(error));
+      console.error('setWebActive failed');
     }
   }
 
@@ -2636,6 +2783,10 @@ struct WebComponent {
   aboutToDisappear(): void {
     this.handoffToast.dispose();
     this.pageDisposed = true;
+    this.recoveryFrameEpoch++;
+    continuitySnapshot.invalidate();
+    this.recoveryPixels = undefined;
+    this.syncStatusBarContrast();
     this.cancelDocumentRetry();
     this.handoffNav.clear();
     this.failedTarget = '';
@@ -2705,6 +2856,7 @@ struct WebComponent {
       // renderMode: ASYNC_RENDER —— GPU 合成脱离 ArkUI 主线程（API 12+；
       // 手机/平板视口远小于 7680px 上限，无副作用）。
       Web({ src: '', controller: this.controller, renderMode: RenderMode.ASYNC_RENDER })
+            .id('chatgpt-primary-web')
             .layoutWeight(1)
             // 【手势拦截：修复"侧边栏/列表滑动不滚动、像在用鼠标拖拽"】
             //
@@ -2920,9 +3072,17 @@ struct WebComponent {
                 this.noteHandoffNavigation(event.url);
               }
               if (!this.benchMode && httpDocument && !this.handoffNav.begin(event.url, WebEgressGate.generation())) { return; }
+              if (this.recoveryCoverVisible) { this.recoveryLoadStarted = true; }
               this.jsBridge.onNavigation(event.url);
               if (httpDocument) { this.currentUrl = event.url; }
               this.refreshWebLoadState(true, false);
+            })
+            .onRefreshAccessedHistory((event) => {
+              if (this.pageDisposed || event.isMainFrame !== true) { return; }
+              const route: string = canonicalHandoffUrl(event.url);
+              if (route !== this.continuityRoute) {
+                this.advanceContinuityRoute(event.url);
+              }
             })
             .onPageEnd((event) => {
               // about:blank 加载完成不算"有可见文档"，也不做任何首屏记账。
@@ -2977,6 +3137,7 @@ struct WebComponent {
               console.info('ArkWeb paint fcp=' + event.firstContentfulPaintMs.toString() + 'ms');
               this.perfMark('FCP', 'fcp=' + event.firstContentfulPaintMs + 'ms navTick=' + event.navigationStartTick);
               this.markStartupPhase(StartupPhase.FCP);
+              this.captureContinuityFrame();
               // 首屏已绘制：主文档连接已建立，允许排程 post-gate 精简预连接。
               if (!this.firstPaintSeen) {
                 this.firstPaintSeen = true;
@@ -2986,6 +3147,17 @@ struct WebComponent {
               // （例如页面一直有资源在加载）这一边界。与 onPageEnd 那条路径互为补充，
               // ensureDownloadDelegate 幂等，重复调用不会重复注册回调。
               this.ensureDownloadDelegate();
+            })
+            .onFirstMeaningfulPaint((event) => {
+              if (this.pageDisposed || !this.pageVisible || !this.webIsVisible ||
+                (this.recoveryCoverVisible && !this.recoveryLoadStarted) ||
+                !this.isRetryableDocument(this.currentUrlSafe())) { return; }
+              Wave3Telemetry.meaningfulPaint();
+              this.recoveryMeaningfulPaint = true;
+              this.firstPaintSeen = true;
+              this.finishRenderRecoveryCover();
+              this.noteGatePresentation();
+              this.captureContinuityFrame();
             })
             .onPermissionRequest((event) => {
               if (event) {
@@ -3214,7 +3386,8 @@ struct WebComponent {
               }
               return true;  // 同步返回 true，异步回填选择结果
             })
-            .onVisibleAreaChange([0, 1.0], (isVisible: boolean) => {
+            .onVisibleAreaChange([0, 1.0], (isExpanding: boolean, currentRatio: number) => {
+              const isVisible: boolean = currentRatio > 0;
               this.webIsVisible = isVisible;
               // 滚出可视区域/页面被遮挡后不需要 120Hz：立即停泵。
               if (!isVisible) {
@@ -3235,6 +3408,7 @@ struct WebComponent {
                 return;
               }
               try {
+                this.showRenderRecoveryCover();
                 if (this.filePickerActiveCount > 0) {
                   // A picker may transiently tear down the render surface;
                   // defer recovery until the picker has returned.
@@ -3415,21 +3589,47 @@ struct WebComponent {
       // OAuth 半模态也挂在外层容器上（同样不再挂在 Web 上）。
       // oauthVisible 变化只会影响这里的 sheet，不会牵动 Web 及其 19 个回调。
       .bindSheet($$this.oauthVisible, this.OAuthSheetBuilder(), {
+        onAppear: (): void => { this.oauthSheetPresented = true; },
         height: SheetSize.MEDIUM,
         detents: [SheetSize.MEDIUM, SheetSize.LARGE],
         dragBar: true,
         showClose: true,
         backgroundColor: this.sysIsDark ? '#171717' : '#FFFFFF',
         onDisappear: () => {
+          this.oauthSheetPresented = false;
+          this.oauthVisible = false;
           this.popupController = undefined;
         }
       })
+
+      if (this.recoveryCoverVisible) {
+        Stack() {
+          if (this.recoveryPixels !== undefined) {
+            Image(this.recoveryPixels).width('100%').height('100%').objectFit(ImageFit.Fill)
+          } else {
+            Column({ space: 18 }) {
+              Row().width('55%').height(18).borderRadius(9)
+                .backgroundColor(this.webIsDark ? '#303030' : '#E9E9E9')
+              Row().width('80%').height(12).borderRadius(6)
+                .backgroundColor(this.webIsDark ? '#242424' : '#F2F2F2')
+            }.width('100%').padding(32)
+          }
+        }
+        .width('100%').height('100%').padding({ top: this.statusBarTopVp() })
+        .backgroundColor(this.webIsDark ? '#000000' : '#FFFFFF')
+        .hitTestBehavior(HitTestMode.Block).accessibilityText('正在恢复页面')
+      }
+      if (this.nativeChromeCover()) {
+        Row().width('100%').height(this.statusBarTopVp())
+          .backgroundColor(this.sysIsDark ? '#000000' : '#FFFFFF')
+          .position({ x: 0, y: 0 }).hitTestBehavior(HitTestMode.None)
+      }
 
       // ===== 账号/代理浮窗（叠在 Web 之上，贴右边缘）=====
       // 与 ArkWeb-Muse 1:1：收起时是带状态环的 G1/G2 徽章，
       // 第一次点击展开为账号名 + 路由摘要，第二次点击打开 Control Hub。
       // Hub 打开时隐藏浮窗（不压在遮罩上），与参考实现一致。
-      if (shouldShowStartupLoading(this.benchMode, this.ui.proxyGateError.length,
+      if (!this.recoveryCoverVisible && shouldShowStartupLoading(this.benchMode, this.ui.proxyGateError.length,
         this.retainedNetworkDocument, this.ui.proxyGateReady, this.firstPaintSeen,
         this.showingPreview, this.dispatchFailed)) {
         StartupLoadingView({ dark: this.sysIsDark, topInset: this.topInsetVp(),
@@ -3490,6 +3690,7 @@ struct WebComponent {
       Stack() {}
         .width(1).height(1).opacity(0)
         .bindSheet($$this.hubVisible, this.hubModalBuilder, {
+          onAppear: (): void => { this.hubSheetPresented = true; },
           onWillDismiss: (action: DismissSheetAction): void => {
             if (action.reason !== DismissReason.PRESS_BACK || !this.dismissCapsuleSettings()) {
               action.dismiss();
@@ -3508,6 +3709,7 @@ struct WebComponent {
           // 跨过 700vp 断点时手机 sheet 被销毁会触发 onDisappear，
           // 不能把 hubVisible 清掉（平板停靠面板接管）；只有手机布局内的真实消失才关闭。
           onDisappear: (): void => {
+            this.hubSheetPresented = false;
             if (this.screenWidthVp() < PHONE_BREAKPOINT_VP) {
               this.hubVisible = false;
             }
@@ -3518,37 +3720,39 @@ struct WebComponent {
       Stack() {}
         .width(1).height(1).opacity(0)
         .bindSheet($$this.fpVisible, this.fingerprintSheetBuilder, {
+          onAppear: (): void => { this.fpSheetPresented = true; },
           height: SheetSize.LARGE,
           scrollSizeMode: ScrollSizeMode.CONTINUOUS,
           dragBar: true,
           showClose: true,
           title: { title: this.fingerprintSheetTitleText() },
           backgroundColor: this.palette().bgPage,
-          onDisappear: (): void => { this.fpVisible = false; }
+          onDisappear: (): void => { this.fpSheetPresented = false; this.fpVisible = false; }
         })
 
       // 订阅管理半模态。
       Stack() {}
         .width(1).height(1).opacity(0)
         .bindSheet($$this.subVisible, this.subscriptionSheetBuilder, {
+          onAppear: (): void => { this.subSheetPresented = true; },
           height: SheetSize.LARGE,
           scrollSizeMode: ScrollSizeMode.CONTINUOUS,
           dragBar: true,
           // SubscriptionSheet 自带标题 + 完成按钮。
           showClose: false,
           backgroundColor: this.palette().bgPage,
-          onDisappear: (): void => { this.subVisible = false; }
+          onDisappear: (): void => { this.subSheetPresented = false; this.subVisible = false; }
         })
 
-      if (!this.ui.proxyGateReady && this.ui.proxyGateError.length > 0 && !this.benchMode) {
-        if (this.retainedNetworkDocument && !this.hubVisible) {
+      if (!this.ui.proxyGateReady && !this.benchMode) {
+        if ((this.retainedNetworkDocument || this.firstPaintSeen) && !this.hubVisible) {
           Button('网络暂停 · 重试')
             .height(36).fontSize(13).fontColor(this.palette().textPrimary)
             .backgroundColor(this.palette().bgCard)
             .position({ x: 12, y: this.topInsetVp() + 8 })
             .accessibilityText(this.ui.proxyGateError + '，点击重试')
             .onClick((): void => { this.coordinator.retryProxyGate(); })
-        } else if (!this.hubVisible) {
+        } else if (!this.hubVisible && this.ui.proxyGateError.length > 0) {
           Column({ space: 12 }) {
             Text(this.ui.proxyGateError).fontSize(14).fontColor(this.palette().textSecondary)
               .textAlign(TextAlign.Center)

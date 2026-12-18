@@ -29,8 +29,8 @@ const Harness = new Function('WebEgressGate', 'url', 'BENCH_PAGE_URL', 'BenchCon
 function fixture() {
   gate.open = false;
   const page = new Harness();
-  Object.assign(page, {
-    pageDisposed: false, webAttached: false, initialNavigationStarted: false,
+  Object.assign(page, { finishRenderRecoveryCover() {}, noteGatePresentation() {}, reloadDeferredRenderExit() {},
+    syncStatusBarContrast() {}, pageDisposed: false, webAttached: false, initialNavigationStarted: false,
     benchMode: false, benchModeFlag: false, currentUrl: 'https://chatgpt.com',
     ui: { proxyGateReady: false, webMountKey: 'new', activeProfile: { lastUrl: 'https://chatgpt.com/c/latest' } },
     pendingHandoffHome: false, retainedNetworkDocument: false, webNetworkSuspended: false,

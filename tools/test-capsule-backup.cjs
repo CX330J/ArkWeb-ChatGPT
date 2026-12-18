@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require(process.argv[2] || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
-const workspace = process.env.ARKWEB_WORKSPACE_ROOT || path.resolve(__dirname, '../..');
+const commonGit = require('node:child_process').execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' }).trim();
+const workspace = process.env.ARKWEB_WORKSPACE_ROOT || path.resolve(commonGit, '../..');
 
 const encoding = {
   TextEncoder: class {
@@ -112,7 +113,8 @@ function compile(filename, imports) {
 }
 
 function createApp(name, documents) {
-  const source = path.join(workspace, 'ArkWeb-' + name, 'entry/src/main/ets');
+  const source = name === 'ChatGPT' ? path.resolve(__dirname, '../entry/src/main/ets') :
+    path.join(workspace, 'ArkWeb-' + name, 'entry/src/main/ets');
   const from = (relative) => constants(path.join(source, relative));
   const sub = from('proxy/subscription/Subscriptions.ets');
   const dock = from('core/constants/StorageKeys.ets');

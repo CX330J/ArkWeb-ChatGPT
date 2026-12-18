@@ -145,7 +145,7 @@ function webProbe() {
     setTimeout: callback => tasks.push(callback)
   });
   Object.assign(page, {
-    webScriptsRevision: 0, renderedScriptsRevision: 0, pendingScriptNavigation: null, scriptNavigationTimerId: -1,
+    syncStatusBarContrast() {}, webScriptsRevision: 0, renderedScriptsRevision: 0, pendingScriptNavigation: null, scriptNavigationTimerId: -1,
     webAttached: true, benchMode: false, initialNavigationStarted: false, lastWebMountKey: '',
     applyUaAndLoad() { loads.push(this.currentUrl); }, dispatchBlanklessLoad(target) { loads.push(target); },
     controller: { getUrl: () => 'about:blank', loadUrl: target => loads.push(target) },
@@ -315,6 +315,9 @@ test('short, cancelled and retracted pulls leave no outstanding frame or refresh
 
 test('theme sync catches rejected system-bar promises and retries after window teardown', async () => {
   const errors = [];
+  let attempts = 0;
+  const chromeExports = {};
+  vm.runInNewContext(ts.transpileModule(read('web/WindowChromePolicy.ets'), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, { exports: chromeExports });
   const storage = new Map();
   const ability = probe(['syncWindowTheme', 'applySystemBarStyle', 'applyWindowBackground'], {
     AppStorage: {
@@ -322,34 +325,37 @@ test('theme sync catches rejected system-bar promises and retries after window t
       setOrCreate: (key, value) => storage.set(key, value)
     },
     WEB_DARK_MODE: 'web.isDark',
+    STATUS_BAR_OVERLAY_COVERS_KEY: 'cover', STATUS_BAR_OVERLAY_DARK_KEY: 'coverDark',
+    resolveChromeDark: chromeExports.resolveChromeDark,
     deviceInfo: { deviceType: 'phone' }
   }, abilitySource);
   const backgrounds = [];
   const makeWindow = () => ({
-    setWindowSystemBarProperties: () => Promise.reject({ code: 17100001, message: 'window destroyed' }),
+    setWindowSystemBarProperties: () => { attempts++; return Promise.reject({ code: 17100001, message: 'window destroyed' }); },
     setWindowBackgroundColor: value => backgrounds.push(value)
   });
   Object.assign(ability, {
+    systemBarWriter: new chromeExports.SystemBarStyleQueue(),
     webTheme: 'dark', contentReady: true, mainWindow: makeWindow(),
     logError: message => errors.push(message)
   });
   ability.syncWindowTheme(true);
-  await Promise.resolve();
+  for (let i = 0; i < 8; i++) await Promise.resolve();
   assert.equal(storage.get('web.isDark'), true);
   assert.deepEqual(backgrounds, ['#000000']);
-  assert.equal(errors.length, 1, 'the rejected system-bar IPC is caught');
+  assert.equal(attempts, 1, 'the rejected system-bar IPC is caught');
 
   const replacement = makeWindow();
   ability.mainWindow = replacement;
   ability.syncWindowTheme(true);
-  await Promise.resolve();
+  for (let i = 0; i < 8; i++) await Promise.resolve();
   assert.equal(ability.mainWindow, replacement, 'a late rejection leaves the replacement window intact');
   assert.equal(backgrounds.length, 2, 'the next theme sync applies the replacement background');
-  assert.equal(errors.length, 2, 'the replacement window is retried independently');
+  assert.equal(attempts, 2, 'the replacement window is retried independently');
 
   assert.match(abilitySource, /setWindowLayoutFullScreen\(true\)\.catch\(/);
   assert.match(abilitySource, /setSpecificSystemBarEnabled\('status', true, false\)\.catch\(/);
-  assert.match(abilitySource, /setWindowSystemBarProperties\(barProperties\)\.catch\(/);
+  assert.match(read('web/WindowChromePolicy.ets'), /await target\.setWindowSystemBarProperties\(properties\)/);
   assert.match(indexSource, /eventHub\.emit\(WEB_THEME_EVENT, mode\)/);
 });
 

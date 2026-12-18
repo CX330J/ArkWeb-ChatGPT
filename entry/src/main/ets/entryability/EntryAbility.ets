@@ -13,6 +13,11 @@ import { APP_FOREGROUND_KEY } from '../core/notifications/NotificationModels';
 // 这两条是"coordinator 尚不存在"时的兜底路径（例如 preload 同步失败）。
 import { MemoryPressurePolicy, MemoryTrimPlan } from '../core/performance/MemoryPressurePolicy';
 import { WebMemoryTrimSink } from '../web/WebMemoryTrim';
+import { SystemBarStyleQueue, resolveChromeDark } from '../web/WindowChromePolicy';
+import { TransientTailTask } from '../web/TransientTailTask';
+import { STATUS_BAR_OVERLAY_COVERS_KEY, STATUS_BAR_OVERLAY_DARK_KEY, STATUS_BAR_OVERLAY_EVENT,
+  TRANSIENT_TAIL_COMPLETED_EVENT, HIGH_REFRESH_REQUESTS_KEY, DEFER_INACTIVE_BACKGROUND_KEY } from '../core/constants/StorageKeys';
+import appRecovery from '@ohos.app.ability.appRecovery';
 
 const DOMAIN = 0x0000;
 const TAG = 'EntryAbility';
@@ -27,6 +32,11 @@ export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
   private contentReady: boolean = false;
   private webTheme: string = 'system';
+  private readonly systemBarWriter: SystemBarStyleQueue = new SystemBarStyleQueue();
+  private readonly transientTail: TransientTailTask = new TransientTailTask();
+  private backgroundDark: boolean | undefined = undefined;
+  private readonly onNativeCover = (): void => { this.syncWindowTheme(false); };
+  private readonly onTailCompleted = (): void => { this.transientTail.cancel(); };
   private readonly onWebTheme = (mode: string): void => {
     if (this.mainWindow === null || this.webTheme === mode) {
       return;
@@ -60,6 +70,16 @@ export default class EntryAbility extends UIAbility {
 
     // Web 引擎预热与 BFCache 已前移到 MyAbilityStage.onCreate（更早，且不占 UIAbility 关键路径）
     this.context.eventHub.on(WEB_THEME_EVENT, this.onWebTheme);
+    this.context.eventHub.on(STATUS_BAR_OVERLAY_EVENT, this.onNativeCover);
+    this.context.eventHub.on(TRANSIENT_TAIL_COMPLETED_EVENT, this.onTailCompleted);
+    try {
+      // API 14 runtime opt-in; onWindowStageCreate always loads a clean shell.
+      this.context.setRestoreEnabled(true);
+      // A fixed restart target excludes the original deep link and its parameters.
+      const restartWant: Want = { bundleName: this.context.abilityInfo.bundleName,
+        abilityName: this.context.abilityInfo.name };
+      appRecovery.setRestartWant(restartWant);
+    } catch (_) { /* Recovery is optional on unsupported devices. */ }
     AppStorage.setOrCreate('abilityWant', want);
     // 首次收到键盘高度前，EdgeControlPill 按键盘收起处理。
     this.publishedImeHeightPx = 0;
@@ -79,6 +99,7 @@ export default class EntryAbility extends UIAbility {
     // 并对该页执行同一套生产注入脚本 + 打开 onConsole 日志通道。
     // 正常启动路径（无该参数）完全不受影响。
     const benchMode: boolean = this.readBenchModeParam(want) === '1';
+    this.applyWave3Flags(want);
     AppStorage.setOrCreate('benchMode', benchMode);
     if (benchMode) {
       hilog.info(DOMAIN, TAG, '%{public}s', 'benchMode enabled: local fluency bench page will be loaded');
@@ -94,6 +115,7 @@ export default class EntryAbility extends UIAbility {
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onNewWant');
+    this.applyWave3Flags(want);
     // benchMode 热启动切换：显式带参数才改写，未带参数的普通 aa start
     // 不会把已开启的 benchMode 清掉（否则基准脚本的后续 aa start 会打断基准页）。
     const benchParam: string = this.readBenchModeParam(want);
@@ -114,6 +136,10 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onDestroy');
     // onWindowStageDestroy 不一定先于 onDestroy 到达，这里兜底注销，确保监听器不随 UIAbility 回收残留
     this.context.eventHub.off(WEB_THEME_EVENT, this.onWebTheme);
+    this.context.eventHub.off(STATUS_BAR_OVERLAY_EVENT, this.onNativeCover);
+    this.context.eventHub.off(TRANSIENT_TAIL_COMPLETED_EVENT, this.onTailCompleted);
+    this.transientTail.cancel();
+    this.systemBarWriter.invalidate();
     this.detachWindowListeners();
     this.mainWindow = null;
     this.contentReady = false;
@@ -145,6 +171,7 @@ export default class EntryAbility extends UIAbility {
       this.contentReady = false;
       this.webTheme = 'system';
       this.mainWindow = windowClass;
+      this.backgroundDark = undefined;
       // 纯读取、不产生同步 IPC 的部分（尺寸 / 深浅色 / 安全区）在 loadContent 之前完成；
       // 写系统栏样式等会同步 IPC 的部分延后到 loadContent 回调里，避免拉长首帧关键路径。
       this.publishWindowSize(windowClass);
@@ -197,9 +224,15 @@ export default class EntryAbility extends UIAbility {
       AppStorage.setOrCreate(WEB_DARK_MODE, dark);
     }
     const win: window.Window | null = this.mainWindow;
-    if (win !== null && this.contentReady && (changed || force)) {
-      this.applyWindowBackground(win, dark);
-      this.applySystemBarStyle(win, dark);
+    if (win !== null && this.contentReady) {
+      const cover: boolean = AppStorage.get<boolean>(STATUS_BAR_OVERLAY_COVERS_KEY) === true;
+      const coverDark: boolean = AppStorage.get<boolean>(STATUS_BAR_OVERLAY_DARK_KEY) === true;
+      const chromeDark: boolean = resolveChromeDark(dark, cover, coverDark);
+      if (this.backgroundDark !== chromeDark || force) {
+        this.applyWindowBackground(win, chromeDark);
+        this.backgroundDark = chromeDark;
+      }
+      this.applySystemBarStyle(win, chromeDark);
     }
   }
 
@@ -207,18 +240,20 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onWindowStageDestroy');
     // 注销全部窗口监听，避免重复进入时监听器累积
     this.detachWindowListeners();
+    this.systemBarWriter.invalidate();
     this.mainWindow = null;
     this.contentReady = false;
   }
 
   onForeground(): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onForeground');
+    this.transientTail.cancel();
     // 长时任务的申请/释放由 AppCoordinator 统一管理（onPageShow/onPageHide +
     // disposeShared），Ability 层不再直接持有 BackgroundKeeper：
     // 页面若在后台被销毁/重建，coordinator 的 onPageShow 仍会无条件释放。
     if (this.contentReady && AppStorage.get<boolean>(APP_FOREGROUND_KEY) === false) {
       this.publishDarkMode();
-      this.syncWindowTheme(true);
+      this.syncWindowTheme(false);
     }
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, true);
   }
@@ -226,10 +261,20 @@ export default class EntryAbility extends UIAbility {
   onBackground(): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onBackground');
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, false);
-    // 这里不申请后台保活：是否保活取决于用户的"后台保持连接"设置和代理状态，
-    // 这两个上下文由 coordinator 在 onPageHide 里读取。
+    this.transientTail.onBackground((): boolean => {
+      return AppStorage.get<boolean>(APP_FOREGROUND_KEY) === false &&
+        AppCoordinator.peekShared()?.hasTransientTailWork() === true;
+    });
     // 窗口监听也保持不动：回到前台时系统会重新上报 avoidArea/size，
     // 提前注销反而会让回前台首帧拿不到最新安全区。
+  }
+
+  onSaveState(reason: AbilityConstant.StateType, wantParam: Record<string, Object>): AbilityConstant.OnSaveResult {
+    // No route, draft, pixels, account/session data or credentials are exported.
+    if (reason !== AbilityConstant.StateType.APP_RECOVERY) { return AbilityConstant.OnSaveResult.ALL_REJECT; }
+    wantParam['wave3Schema'] = 1;
+    wantParam['pageStack'] = '';
+    return AbilityConstant.OnSaveResult.RECOVERY_AGREE;
   }
 
   /**
@@ -265,6 +310,19 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       this.logError('onMemoryLevel exception', err as Object);
     }
+  }
+
+  /** Device A/B via aa start --ps highRefreshRequests system-default|adaptive
+   * and --ps deferInactiveOnBackground 1|0. Never persisted. */
+  private applyWave3Flags(want: Want): void {
+    const params: Record<string, Object> | undefined = want.parameters;
+    if (params === undefined) { return; }
+    const refresh: string = params['highRefreshRequests']?.toString() ?? '';
+    if (refresh === 'adaptive' || refresh === 'system-default') {
+      AppStorage.setOrCreate(HIGH_REFRESH_REQUESTS_KEY, refresh);
+    }
+    const defer: string = params['deferInactiveOnBackground']?.toString() ?? '';
+    if (defer === '1' || defer === '0') { AppStorage.setOrCreate(DEFER_INACTIVE_BACKGROUND_KEY, defer === '1'); }
   }
 
   /** Reads the benchMode launch parameter ('' when absent, '1' / '0' otherwise). */
@@ -609,18 +667,7 @@ export default class EntryAbility extends UIAbility {
     if (deviceInfo.deviceType === '2in1') {
       return;
     }
-    let barProperties: window.SystemBarProperties = {
-      statusBarColor: '#00000000',
-      navigationBarColor: '#00000000',
-      statusBarContentColor: isDark ? '#FFFFFF' : '#000000'
-    };
-    try {
-      windowClass.setWindowSystemBarProperties(barProperties).catch((err: BusinessError) => {
-        this.logError('setWindowSystemBarProperties failed', err);
-      });
-    } catch (err) {
-      this.logError('setWindowSystemBarProperties exception', err);
-    }
+    this.systemBarWriter.request(windowClass, isDark);
   }
 
   // 未显式设置时跟随系统；Configuration 文档标注默认浅色，故仅 DARK 视为深色

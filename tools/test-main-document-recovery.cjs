@@ -59,6 +59,7 @@ function fixture(target = chat, verb = 'GET') {
   const queue = new Map(), loads = [], states = [], toasts = [];
   let now = 0, id = 0, epoch = 3, open = true, live = target;
   const ctx = {
+    continuitySnapshot: { invalidate: noop }, APP_FOREGROUND_KEY: 'foreground', AppStorage: { setOrCreate: noop },
     ...nav, ...helpers, ...bridge, url: home,
     WebEgressGate: { generation: () => epoch, isOpen: () => open, isProtected: () => true,
       isWaitingForRoute: () => target === 'resource://rawfile/fp_selftest.html' ? false : true },
@@ -72,6 +73,8 @@ function fixture(target = chat, verb = 'GET') {
   const h = new ctx.Host();
   const current = req(target, verb);
   Object.assign(h, {
+    advanceContinuityRoute: noop, captureContinuityFrame: noop, finishRenderRecoveryCover: noop, noteGatePresentation: noop,
+    reloadDeferredRenderExit: noop, syncStatusBarContrast: noop,
     handoffToast: { setVisible: noop, dispose: noop },
     pageDisposed: false, pageVisible: true, firstShowDone: false, benchMode: false, webAttached: true,
     initialNavigationStarted: true, failedTarget: '', retriedInitialGet: false, deferredDocumentRetry: false,

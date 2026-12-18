@@ -29,6 +29,7 @@ const methods = ['clearScreeningPublishTimer', 'updateScreeningProgress', 'setSc
 const interval = coordinatorSource.match(/const SCREENING_PUBLISH_INTERVAL_MS: number = (\d+);/);
 let runPipeline;
 const dependencies = {
+  continuitySnapshot: { invalidate() {} },
   ScreeningPhase: phase, ProxyMode, SCREENING_PUBLISH_INTERVAL_MS: Number(interval[1]),
   DIRECT_PREWARM_TRANSITION_DELAY_MS: 800, copyProxyNode: value => ({...value}),
   SCREENING_SLOTS: 5, DEFAULT_CONCURRENCY: 4, PRIMARY_PROBE_URL: 'https://example.invalid/probe',
@@ -59,7 +60,7 @@ async function checkScreeningThrottle() {
   const idle = dependencies.buildIdleScreeningProgress();
   const page = new Harness();
   Object.assign(page, {
-    disposed: false, pageVisible: true, screeningActive: false, screeningProbeCancels: new Set(), screeningPublishTimerId: -1,
+    finishTransientTail: noop, disposed: false, pageVisible: true, screeningActive: false, screeningProbeCancels: new Set(), screeningPublishTimerId: -1,
     screeningProgress: idle, filterError: '', snapshot: { screeningProgress: idle },
     ensureProbeAdmission: async () => true, cloneFilterConfig: () => ({}), clampMinAliveThreshold: () => 1,
     proxySnapshot: { mode: ProxyMode.STANDARD }, proxyManager: { getLoadedNodes: () => [{ name: 'sample' }], isAutoSelecting: () => false, shutdown: noop,

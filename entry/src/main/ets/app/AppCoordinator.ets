@@ -1,3 +1,6 @@
+import { Wave3Telemetry } from '../core/performance/Wave3Telemetry';
+import { continuitySnapshot } from '../web/ContinuitySnapshot';
+import { TRANSIENT_TAIL_COMPLETED_EVENT } from '../core/constants/StorageKeys';
 import { systemToastOptions } from '../ui/shell/SystemToast';
 /**
  * AppCoordinator.ets — Phase 3 shell state & service coordinator.
@@ -216,10 +219,8 @@ import {
   applyWebMemoryTrim,
   BF_CACHE_DEFAULT_SIZE,
   BF_CACHE_DEFAULT_TTL_SEC,
-  BLANKLESS_CACHE_CAPACITY_MB,
   buildDefaultEnhancementScripts,
   clearAllBlanklessCacheSafe,
-  configureBlanklessCacheCapacitySafe,
   configureControllerPerformance,
   isChatGptOrigin
 } from './WebHostBridge';
@@ -1523,12 +1524,6 @@ export class AppCoordinator {
       this.updateState = buildDefaultAppUpdateState(this.readInstalledVersionName());
       this.updateState.dismissedTag = this.updateDismissedTag;
       this.updateState.lastCheckedAt = this.updateLastCheckedAt;
-      // Iter 39: one engine-global Blankless cache budget for this process.
-      // Guarded wrapper: unsupported (801) engines return -1 and simply keep
-      // normal loading; numeric-only log.
-      const blanklessCapacityMb: number =
-        configureBlanklessCacheCapacitySafe(BLANKLESS_CACHE_CAPACITY_MB);
-      logger.info(TAG, 'blankless capacity=' + blanklessCapacityMb.toString() + 'mb');
       this.edgePillSide = prefs.getString(EDGE_PILL_SIDE, 'right') === 'left' ? 'left' : 'right';
       this.edgePillYRatio = this.clampEdgePillYRatio(
         prefs.getNumber(EDGE_PILL_Y_RATIO, 0.24));
@@ -1957,6 +1952,7 @@ export class AppCoordinator {
     const wasChanging: boolean = this.proxySnapshot.networkTransitionPending === true;
     const previousSub: string = this.proxySnapshot.activeSubscriptionId;
     this.proxySnapshot = this.withActiveSubscription(snap);
+    if (wasChanging && !this.proxySnapshot.networkTransitionPending) { this.finishTransientTail(); }
     if (snap.networkTransitionPending || previousSub !== this.proxySnapshot.activeSubscriptionId) {
       this.screeningToken?.cancel();
       this.cancelScreeningProbes();
@@ -2016,30 +2012,25 @@ export class AppCoordinator {
     }
   }
 
-  /**
-   * Keep the DATA_TRANSFER continuous task in sync with the proxy runtime:
-   * acquire while running (mihomo's 127.0.0.1 listener must survive
-   * backgrounding); release as soon as neither a running tunnel nor a file
-   * transfer needs it. Backgrounding itself is handled by onPageHide().
-   */
+  /** Idle proxy runtime never qualifies as user-visible DATA_TRANSFER. */
   private syncBackgroundKeeper(state: ProxyRuntimeState): void {
-    if (this.disposed) {
-      return;
-    }
-    const context: common.UIAbilityContext | null = this.context;
-    if (context === null) {
-      return;
-    }
-    if (state === ProxyRuntimeState.RUNNING || this.downloadState.isDownloading) {
-      BackgroundKeeper.acquire(context).catch((): void => {
-      });
-      return;
-    }
-    // Release in every non-transfer state, including background. Waiting for
-    // a foreground callback here would leave an idle DATA_TRANSFER task and
-    // its renewal timer alive indefinitely after a background stop/error.
-    BackgroundKeeper.release(context).catch((): void => {
-    });
+    if (this.disposed || this.context === null) { return; }
+    const hasUserVisibleTransfer: boolean = this.downloadState.visible && this.downloadState.isDownloading;
+    // SDK 26.0.0: no real progress Live View publisher is wired. Fail closed.
+    BackgroundKeeper.acquire(this.context, hasUserVisibleTransfer, false).catch((): void => {});
+  }
+
+  hasTransientTailWork(): boolean {
+    return !this.disposed && this.proxySnapshot.networkTransitionPending === true;
+  }
+
+  canCaptureContinuitySnapshot(profileId: string): boolean {
+    return !this.disposed && !this.switching && this.cookieJarRestoreHealthy &&
+      !this.activeProfile.isIncognito && this.activeProfile.id === profileId;
+  }
+
+  private finishTransientTail(): void {
+    this.context?.eventHub.emit(TRANSIENT_TAIL_COMPLETED_EVENT);
   }
 
   private withActiveSubscription(snap: ProxySnapshot): ProxySnapshot {
@@ -2467,6 +2458,7 @@ export class AppCoordinator {
     if (this.disposed) {
       return;
     }
+    const wasGateOpen: boolean = this.proxyGateReady && WebEgressGate.isOpen();
     const view: ProxyGateView = computeProxyGateView(this.initialized, this.proxyRequired,
       this.proxySnapshot, this.targetMode);
     if (view.ready) {
@@ -2490,6 +2482,7 @@ export class AppCoordinator {
     } else {
       WebEgressGate.block();
     }
+    if (view.ready && !wasGateOpen) { Wave3Telemetry.gateOpened(); }
     this.proxyGateReady = view.ready;
     this.proxyGateStatusText = view.statusText;
     // P2-APP-9: the runtime error may embed a subscription URL / secret token;
@@ -3107,6 +3100,8 @@ export class AppCoordinator {
    * leaves a dirty marker, so the next cold start performs the full restore.
    */
   private async beginCookieJarTransition(reason: string): Promise<void> {
+    continuitySnapshot.invalidate();
+    this.finishTransientTail();
     this.cookieJarEpoch = this.cookieJarEpoch > 0 ? this.cookieJarEpoch + 1 : 1;
     this.cookieJarCleanCommitted = false;
     this.cookieJarRestoreHealthy = false;
@@ -3206,6 +3201,8 @@ export class AppCoordinator {
    * previous account/incognito/theme/visual revision can never survive.
    */
   private clearBlanklessOnTransition(reason: string): void {
+    continuitySnapshot.invalidate();
+    this.finishTransientTail();
     this.blanklessTransitionTick = this.blanklessTransitionTick + 1;
     const cleared: boolean = clearAllBlanklessCacheSafe();
     CoreServices.logger.info(TAG, 'blankless transition reason=' + reason
@@ -6596,42 +6593,12 @@ export class AppCoordinator {
     this.downloadNameListener = nameListener;
   }
 
-  /**
-   * A real file transfer is the only non-proxy reason to hold DATA_TRANSFER:
-   * acquire when it starts while backgrounded, release once it finishes.
-   */
   private syncDownloadKeeper(downloading: boolean): void {
-    if (this.disposed) {
-      return;
-    }
-    const context: common.UIAbilityContext | null = this.context;
-    if (context === null) {
-      return;
-    }
-    if (downloading) {
-      if (!this.pageVisible) {
-        BackgroundKeeper.acquire(context).catch((): void => {
-        });
-      }
-      return;
-    }
-    this.releaseKeeperIfIdle();
+    this.syncBackgroundKeeper(this.proxySnapshot.state);
   }
 
-  /** Release the keeper when neither the proxy nor a download needs it. */
   private releaseKeeperIfIdle(): void {
-    const context: common.UIAbilityContext | null = this.context;
-    if (context === null) {
-      return;
-    }
-    if (this.proxySnapshot.state === ProxyRuntimeState.RUNNING) {
-      return;
-    }
-    if (this.downloadState.isDownloading) {
-      return;
-    }
-    BackgroundKeeper.release(context).catch((): void => {
-    });
+    this.syncBackgroundKeeper(this.proxySnapshot.state);
   }
 
   /** Dialog 保存 tap: true while the coordinator still owns the transfer. */
@@ -6876,6 +6843,7 @@ export class AppCoordinator {
       return;
     }
     const repeated: boolean = this.pageVisible && this.lastNetworkResumeAt > 0 && Date.now() - this.lastNetworkResumeAt < 500;
+    Wave3Telemetry.resume();
     this.pageVisible = true;
     // Background transitions cancel deferred update work; re-arm only while
     // the page is visible and the daily cooldown still allows it.
@@ -6887,10 +6855,10 @@ export class AppCoordinator {
     this.proxyManager.setAppForeground(true);
     this.refreshProxyData();
     this.refreshGateView();
+    if (this.proxyGateReady) { Wave3Telemetry.gateOpened(); }
     // Resume the 5 s live traffic poll only while the kernel is running.
     this.syncTrafficRefresh(this.proxySnapshot.state);
-    // A DATA_TRANSFER task acquired in onPageHide() is only still legitimate
-    // for a running proxy or an in-flight download.
+    // Re-evaluate real transfer eligibility on returning to foreground.
     this.releaseKeeperIfIdle();
     // The user is looking at the app again: drop this profile's shade
     // entries and reset the badge.
@@ -6963,18 +6931,7 @@ export class AppCoordinator {
     this.proxyManager.setAppForeground(false);
     // A hidden page has no visible counters: stop polling the controller.
     this.stopTrafficRefresh();
-    // DATA_TRANSFER is ONLY for real transfers: a RUNNING proxy tunnel or an
-    // active file download. Idle chat pages must NOT hold a continuous task
-    // (the system treats that as misuse and may suspend/cancel it).
-    const context: common.UIAbilityContext | null = this.context;
-    if (context === null) {
-      return;
-    }
-    if (this.proxySnapshot.state === ProxyRuntimeState.RUNNING
-      || this.downloadState.isDownloading) {
-      BackgroundKeeper.acquire(context).catch((): void => {
-      });
-    }
+    this.syncBackgroundKeeper(this.proxySnapshot.state);
   }
 
   // --------------------------------------------------------------------------
@@ -7010,6 +6967,10 @@ export class AppCoordinator {
    * remounted or killed, and the fail-closed proxy gate is never weakened.
    */
   handleMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    continuitySnapshot.memoryPressure(level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW ||
+      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL ||
+      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW ||
+      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL);
     if (this.disposed) {
       return;
     }
@@ -7072,6 +7033,8 @@ export class AppCoordinator {
       return;
     }
     this.disposed = true;
+    continuitySnapshot.invalidate();
+    this.finishTransientTail();
     this.cancelBatchScan?.();
     this.screeningToken?.cancel();
     this.cancelScreeningProbes();
