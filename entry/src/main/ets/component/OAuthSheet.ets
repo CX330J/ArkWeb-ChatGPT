@@ -1,23 +1,12 @@
 import { webview } from '@kit.ArkWeb';
 import { getThemePalette, ThemePalette, RADIUS_INPUT, SPACE_MD, SPACE_SM, SPACE_XS } from './DesignTokens';
 
-/** Extracts the host from an http(s) URL without pulling in the URL kit. */
-function extractHost(raw: string): string {
-  let value: string = raw.trim();
-  const schemeIndex: number = value.indexOf('://');
-  if (schemeIndex >= 0) {
-    value = value.substring(schemeIndex + 3);
-  }
-  const slashIndex: number = value.indexOf('/');
-  if (slashIndex >= 0) {
-    value = value.substring(0, slashIndex);
-  }
-  const queryIndex: number = value.indexOf('?');
-  if (queryIndex >= 0) {
-    value = value.substring(0, queryIndex);
-  }
-  return value;
-}
+import { AppCoordinator, AppUiSnapshot } from '../app/AppCoordinator';
+import { strictHttpsHost } from '../app/WebSecurityPolicy';
+import { WebEgressGate } from '../proxy/core/WebEgressGate';
+import { appLogger } from '../core/logging/SafeLogger';
+import { buildFingerprintDocumentStartScript } from '../fingerprint/FingerprintScriptBuilder';
+import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 
 /**
  * 保留原项目的纯网页半屏预览，新窗口由宿主预先关联 controller。
@@ -40,28 +29,87 @@ export struct OAuthSheet {
   @State private pageTitle: string = '';
   @State private host: string = '';
   private attached: boolean = false;
+  private disposed: boolean = false;
+  private unsubscribe: (() => void) | null = null;
+  private profileKey: string = '';
+  private pendingUrl: string = '';
+  private acceptLanguage: string = 'en-US,en;q=0.9';
+  @State private gateReady: boolean = false;
+  @State private incognito: boolean = true;
+  @State private startScripts: Array<ScriptItem> = [];
+
+  private onSnapshot(snap: AppUiSnapshot): void {
+    if (this.disposed) { return; }
+    if (this.profileKey.length > 0 && this.profileKey !== snap.webMountKey) {
+      this.disposed = true;
+      this.gateReady = false;
+      this.stopPage();
+      this.onRequestClose();
+      return;
+    }
+    if (this.profileKey.length === 0) {
+      this.profileKey = snap.webMountKey;
+      this.incognito = snap.activeProfile.isIncognito;
+      this.acceptLanguage = snap.activeProfile.fingerprint.acceptLanguage;
+      // Never copy pending localStorage restore scripts into a third-party origin.
+      this.startScripts = [{ script: buildFingerprintDocumentStartScript(snap.activeProfile.fingerprint),
+        scriptRules: ['*'] }];
+    }
+    this.gateReady = snap.proxyGateReady && WebEgressGate.isProtected() && WebEgressGate.isOpen();
+    if (!this.gateReady) { this.stopPage(); }
+  }
+
+  private canLoad(): boolean {
+    if (this.disposed) { return false; }
+    const coordinator: AppCoordinator | null = AppCoordinator.peekShared();
+    return coordinator !== null && coordinator.getSnapshot().webMountKey === this.profileKey &&
+      coordinator.getSnapshot().proxyGateReady && WebEgressGate.isProtected() && WebEgressGate.isOpen();
+  }
+
+  private stopPage(): void {
+    if (!this.attached) { return; }
+    try { this.controller.stop(); } catch (err) { appLogger.warn('OAuthSheet', 'stop failed'); }
+  }
+
+  private loadTarget(target: string): void {
+    if (strictHttpsHost(target).length === 0) { return; }
+    if (!this.attached || !this.canLoad()) { this.pendingUrl = target; return; }
+    try {
+      this.pendingUrl = '';
+      this.controller.loadUrl(target, [{ headerKey: 'Accept-Language', headerValue: this.acceptLanguage }]);
+    } catch (err) { appLogger.warn('OAuthSheet', 'load failed'); }
+  }
+
+  private blockedResponse(): WebResourceResponse {
+    const response: WebResourceResponse = new WebResourceResponse();
+    response.setResponseCode(403);
+    response.setReasonMessage('Forbidden');
+    response.setResponseMimeType('text/plain');
+    response.setResponseEncoding('utf-8');
+    response.setResponseData('');
+    response.setResponseHeader([{ headerKey: 'Cache-Control', headerValue: 'no-store' }]);
+    response.setResponseIsReady(true);
+    return response;
+  }
 
   aboutToAppear(): void {
-    this.host = extractHost(this.targetUrl);
+    this.host = strictHttpsHost(this.targetUrl);
+    const coordinator: AppCoordinator | null = AppCoordinator.peekShared();
+    if (coordinator !== null) {
+      this.unsubscribe = coordinator.subscribe((snap: AppUiSnapshot): void => this.onSnapshot(snap));
+    }
   }
 
   aboutToDisappear(): void {
-    if (this.attached) {
-      try {
-        this.controller.stop();
-      } catch (err) {
-        console.warn('停止预览失败:', JSON.stringify(err));
-      }
-    }
+    this.disposed = true;
+    if (this.unsubscribe !== null) { this.unsubscribe(); this.unsubscribe = null; }
+    this.stopPage();
     this.attached = false;
     this.onSheetClosed();
   }
 
   private onTargetUrlChanged(): void {
-    const nextHost: string = extractHost(this.targetUrl);
-    if (nextHost.length > 0) {
-      this.host = nextHost;
-    }
+    this.host = strictHttpsHost(this.targetUrl);
   }
 
   private palette(): ThemePalette {
@@ -69,13 +117,14 @@ export struct OAuthSheet {
   }
 
   private reloadPage(): void {
-    if (!this.attached) {
+    if (!this.attached || !this.canLoad()) {
       return;
     }
+    if (this.pendingUrl.length > 0) { this.loadTarget(this.pendingUrl); return; }
     try {
       this.controller.refresh();
     } catch (err) {
-      console.warn('刷新登录页失败:', JSON.stringify(err));
+      appLogger.warn('OAuthSheet', 'refresh failed');
     }
   }
 
@@ -137,39 +186,78 @@ export struct OAuthSheet {
   build() {
     Column() {
       this.glassTopBar()
+      if (!this.gateReady) {
+        Text('代理未就绪，已拦截直连；就绪后请刷新登录页面')
+          .fontSize(12).fontColor(this.palette().textPrimary)
+          .padding(SPACE_MD).width('100%').backgroundColor(this.palette().inputBg)
+      }
       Progress({ value: this.progress, total: 100, type: ProgressType.Linear })
         .width('100%')
         .height(2)
         .color(this.palette().accent)
         .backgroundColor(this.palette().inputBg)
         .style({ strokeWidth: 2 })
-      Web({ src: '', controller: this.controller, renderMode: RenderMode.ASYNC_RENDER })
+      Web({ src: '', controller: this.controller, incognitoMode: this.incognito, renderMode: RenderMode.ASYNC_RENDER })
         .enableMediaNetworkProxy(true)
         .optimizeParserBudget(true)
         .cacheMode(CacheMode.Default)
         .overScrollMode(OverScrollMode.NEVER)
         .enableDrag(false)
         .javaScriptAccess(true).domStorageAccess(true).onlineImageAccess(true).imageAccess(true)
-        .fileAccess(false).darkMode(WebDarkMode.Auto).mixedMode(MixedMode.Compatible)
-        .backgroundColor(this.isDark ? '#171717' : '#FFFFFF')
+        .fileAccess(false).geolocationAccess(false)
+        .darkMode(this.isDark ? WebDarkMode.On : WebDarkMode.Off).mixedMode(MixedMode.None)
+        .runJavaScriptOnDocumentStart(this.startScripts)
+        .backgroundColor(this.palette().canvasBg)
         .onControllerAttached(() => {
           this.attached = true;
+          try {
+            const coordinator: AppCoordinator | null = AppCoordinator.peekShared();
+            if (coordinator === null) { this.stopPage(); return; }
+            const snap: AppUiSnapshot = coordinator.getSnapshot();
+            this.controller.setCustomUserAgent(snap.activeProfile.fingerprint.userAgent);
+            this.controller.setUserAgentMetadata(snap.activeProfile.fingerprint.userAgent,
+              buildArkWebUserAgentMetadata(snap.activeProfile.fingerprint));
+          } catch (err) {
+            appLogger.warn('OAuthSheet', 'identity setup failed');
+            this.disposed = true;
+            this.stopPage();
+            this.onRequestClose();
+            return;
+          }
           this.onSheetWebAttached(this.controller);
+          if (!this.canLoad()) { this.stopPage(); }
         })
         .multiWindowAccess(true).allowWindowOpenMethod(true)
         .onWindowNew((event) => {
           if (!event) { return; }
           // 二级链接在当前预览打开；及时完成 handler，释放发起页面。
           event.handler.setWebController(null);
-          if (/^https?:\/\//i.test(event.targetUrl)) { this.controller.loadUrl(event.targetUrl); }
+          this.loadTarget(event.targetUrl);
+        })
+        .onLoadIntercept((event) => {
+          try {
+            const target: string = event.data.getRequestUrl();
+            if (strictHttpsHost(target).length === 0) { return true; }
+            if (!this.canLoad()) { this.pendingUrl = target; this.gateReady = false; return true; }
+            return false;
+          } catch (err) { return true; }
+        })
+        .onInterceptRequest((event) => {
+          if (!this.canLoad()) { return this.blockedResponse(); }
+          return null;
         })
         .onWindowExit(() => this.onRequestClose())
         .onPermissionRequest((event: OnPermissionRequestEvent) => event.request.deny())
         .onPageBegin((event: OnPageBeginEvent) => {
           // 新页面开始加载：先清掉上一页标题，避免顶栏短暂显示旧标题。
           this.pageTitle = '';
+          if (!this.canLoad() || strictHttpsHost(event.url).length === 0) {
+            this.host = '';
+            this.stopPage();
+            return;
+          }
           if (event.url.indexOf('http') === 0) {
-            const nextHost: string = extractHost(event.url);
+            const nextHost: string = strictHttpsHost(event.url);
             if (nextHost.length > 0) {
               this.host = nextHost;
             }
@@ -183,6 +271,6 @@ export struct OAuthSheet {
         })
         .width('100%')
         .layoutWeight(1)
-    }.width('100%').height('100%')
+    }.width('100%').height('100%').backgroundColor(this.palette().canvasBg)
   }
 }
