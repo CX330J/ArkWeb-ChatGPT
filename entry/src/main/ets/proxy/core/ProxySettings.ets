@@ -722,14 +722,16 @@ export class ProxySettingsStore {
   }
 
   async savePorts(mixedPort: number, controllerPort: number): Promise<void> {
+    const writes: Array<Promise<void>> = [];
     if (mixedPort > 0) {
       this.cached.mixedPort = mixedPort;
-      await this.putNumber(KEY_MIXED_PORT, mixedPort);
+      writes.push(this.putNumber(KEY_MIXED_PORT, mixedPort));
     }
     if (controllerPort > 0) {
       this.cached.controllerPort = controllerPort;
-      await this.putNumber(KEY_CONTROLLER_PORT, controllerPort);
+      writes.push(this.putNumber(KEY_CONTROLLER_PORT, controllerPort));
     }
+    await Promise.all(writes);
   }
 
   // --------------------------------------------------------------------------
