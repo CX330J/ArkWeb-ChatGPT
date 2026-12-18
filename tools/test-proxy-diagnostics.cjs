@@ -15,19 +15,21 @@ let failWrite = false;
 const files = new Map();
 const fakeFileIo = {
   OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
-  openSync(filePath) {
+  async open(filePath) {
     if (failWrite) throw new Error('disk full');
     return { fd: filePath };
   },
-  writeSync(fd, data) {
-    files.set(fd, String(data));
+  async write(fd, data) {
+    files.set(fd, String(data)); return Buffer.byteLength(data);
   },
-  closeSync() {},
-  readTextSync(filePath) {
+  async close() {},
+  async fsync() {},
+  async rename(tmp, path) { files.set(path, files.get(tmp)); files.delete(tmp); },
+  async readText(filePath) {
     if (!files.has(filePath)) throw new Error('ENOENT');
     return files.get(filePath);
   },
-  unlinkSync(filePath) {
+  async unlink(filePath) {
     files.delete(filePath);
   }
 };
@@ -47,6 +49,7 @@ const {
   sanitizeDiagDetail
 } = require(path.resolve(__dirname, '../entry/src/main/ets/proxy/core/ProxyDiagnostics.ets'));
 
+(async () => {
 try {
   // 1. Privacy & sanitization
   assert.equal(classifyControlRoute('/proxies/%E9%A6%99%E6%B8%AF01/delay?url=https://x'), 'delay');
@@ -59,7 +62,7 @@ try {
 
   // 2. Persistence & reload
   const dir = path.join(os.tmpdir(), 'diag-sim');
-  ProxyDiagnostics.configure(dir);
+  await ProxyDiagnostics.configure(dir);
   ProxyDiagnostics.clear();
   ProxyDiagnostics.record('hot_reload_start', true, 0, 12, 'bg');
   ProxyDiagnostics.record('hot_reload_fail', false, 3, 450, 'rollback_put');
@@ -72,8 +75,9 @@ try {
   assert.equal(rows[1].code, 3);
 
   // Reload from disk after simulated restart
-  ProxyDiagnostics.configure('');
-  ProxyDiagnostics.configure(dir);
+  await ProxyDiagnostics.flush();
+  await ProxyDiagnostics.configure('');
+  await ProxyDiagnostics.configure(dir);
   assert.equal(ProxyDiagnostics.count(), 3);
   const text = ProxyDiagnostics.exportText(10);
   assert.ok(text.includes('hot_reload_fail code=3 450ms (rollback_put)'));
@@ -84,20 +88,24 @@ try {
     ProxyDiagnostics.record('control_fail', false, 500, 100 + i, 'configs');
   }
   assert.ok(ProxyDiagnostics.count() <= PROXY_DIAG_MAX_ENTRIES);
+  await ProxyDiagnostics.flush();
   const stored = files.get(dir + PROXY_DIAG_FILENAME) || '';
   assert.ok(stored.length <= PROXY_DIAG_MAX_BYTES);
 
   // 4. Storage failure resilience
   failWrite = true;
   assert.doesNotThrow(() => ProxyDiagnostics.record('handoff_start', true, 1, 0, 'raw'));
+  await ProxyDiagnostics.flush();
   failWrite = false;
 
   // 5. Clear
   ProxyDiagnostics.clear();
   assert.equal(ProxyDiagnostics.count(), 0);
+  await ProxyDiagnostics.flush();
   assert.equal(files.has(dir + PROXY_DIAG_FILENAME), false);
 
   console.log('Proxy diagnostics: 5 behavior tests passed.');
 } finally {
   Module._load = origLoad;
 }
+})().catch(err => { console.error(err); process.exitCode = 1; });

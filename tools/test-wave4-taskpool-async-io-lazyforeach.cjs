@@ -83,8 +83,40 @@ async function checkProfiles() {
   console.log('PASS serialized profile transactions and fsync failure recovery');
 }
 
+async function checkDiagnostics() {
+  const { ProxyDiagnostics: store, PROXY_DIAG_FILENAME } = load('proxy/core/ProxyDiagnostics');
+  const path = '/diag' + PROXY_DIAG_FILENAME;
+  disk.set(path, JSON.stringify({ event: 'enable_ok', ts: 1, ok: true }));
+  events.length = 0;
+  store.record('enable_start', true);
+  const ready = store.configure('/diag');
+  for (let i = 0; i < 100; i++) {
+    store.record('control_fail', false, i);
+    assert.equal(store.count(), i + 2);
+    assert.equal(store.list(1)[0].code, i);
+    assert.match(store.exportText(1), /control_fail/);
+  }
+  await ready;
+  assert.equal(store.count(), 102);
+  assert.equal(store.list(0).at(-1).event, 'enable_ok');
+  assert.deepEqual(events, []);
+  await store.flush();
+  assert.equal(events.filter(x => x.startsWith('write ')).length, 1);
+  assert.equal(disk.get(path).split('\n').length, 102);
+  await store.configure('');
+  const reload = store.configure('/diag');
+  await Promise.resolve();
+  store.clear();
+  await reload;
+  await store.flush();
+  assert.equal(store.count(), 0);
+  assert.ok(!disk.has(path));
+  console.log('PASS diagnostics hydration, debounce and clear during read');
+}
+
 async function main() {
   checkNative();
   await checkProfiles();
+  await checkDiagnostics();
 }
 main().catch(err => { console.error(err); process.exitCode = 1; }).finally(() => { Module._load = original; });
