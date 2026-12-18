@@ -1962,14 +1962,15 @@ export class AppCoordinator {
     const previousState: ProxyRuntimeState = this.proxySnapshot.state;
     const wasChanging: boolean = this.proxySnapshot.networkTransitionPending === true;
     const previousSub: string = this.proxySnapshot.activeSubscriptionId;
-    const previousTick: number = this.proxySnapshot.pipelinedSwitchTick;
+    const previousTick: number = this.proxySnapshot.pipelinedSwitchTick ?? 0;
     this.proxySnapshot = this.withActiveSubscription(snap);
-    if (this.refreshAfterSwitch && WebEgressGate.isOpen() && this.proxySnapshot.pipelinedSwitchTick > previousTick &&
-      this.proxySnapshot.pipelinedSwitchTick !== this.lastHandledPipelinedSwitchTick && !this.switching) {
-      this.lastHandledPipelinedSwitchTick = this.proxySnapshot.pipelinedSwitchTick;
+    const currentTick: number = this.proxySnapshot.pipelinedSwitchTick ?? 0;
+    if (this.refreshAfterSwitch && WebEgressGate.isOpen() && currentTick > previousTick &&
+      currentTick !== this.lastHandledPipelinedSwitchTick && !this.switching) {
+      this.lastHandledPipelinedSwitchTick = currentTick;
       const controller: webview.WebviewController | null = this.controller;
-      if (controller !== null) {
-        try { controller.reload(); } catch (err) { /* Detached controller; next switch can retry. */ }
+      if (controller !== null && this.currentUrl.length > 0) {
+        this.loadUrl(this.currentUrl);
       }
     }
     if (wasChanging && !this.proxySnapshot.networkTransitionPending) { this.finishTransientTail(); }

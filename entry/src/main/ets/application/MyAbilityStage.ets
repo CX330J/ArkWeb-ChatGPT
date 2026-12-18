@@ -26,7 +26,6 @@ import { CoreServices } from '../core/CoreServices';
 import { appLogger } from '../core/logging/SafeLogger';
 import { MihomoCore } from '../proxy/core/MihomoCore';
 import { WebEgressGate } from '../proxy/core/WebEgressGate';
-import { WebEgressGate } from '../proxy/core/WebEgressGate';
 import { CoreLoadResult } from 'libmihomo.so';
 import appRecovery from '@ohos.app.ability.appRecovery';
 import { Wave3Telemetry, monotonicNowMs } from '../core/performance/Wave3Telemetry';
