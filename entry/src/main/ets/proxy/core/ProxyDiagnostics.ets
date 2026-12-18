@@ -53,6 +53,25 @@ export interface ProxyDiagEntry {
   detail: string;
 }
 
+function utf8ByteLength(text: string): number {
+  let bytes: number = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code: number = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes++;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length &&
+      text.charCodeAt(i + 1) >= 0xDC00 && text.charCodeAt(i + 1) <= 0xDFFF) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
 interface RawDiagEntry {
   ts?: number;
   event?: string;
@@ -180,17 +199,16 @@ class ProxyDiagnosticsStore {
     this.schedule();
   }
 
-  // All serialized fields are ASCII after sanitization, including hydrated rows.
   private append(entry: ProxyDiagEntry): void {
     this.entries.push(entry);
-    this.bytes += JSON.stringify(entry).length + 1;
+    this.bytes += utf8ByteLength(JSON.stringify(entry)) + 1;
     while (this.entries.length > PROXY_DIAG_MAX_ENTRIES || this.bytes > PROXY_DIAG_MAX_BYTES + 1) {
       this.evictOldest();
     }
   }
 
   private evictOldest(): void {
-    this.bytes -= JSON.stringify(this.entries[0]).length + 1;
+    this.bytes -= utf8ByteLength(JSON.stringify(this.entries[0])) + 1;
     this.entries.shift();
   }
 
@@ -221,20 +239,28 @@ class ProxyDiagnosticsStore {
     this.entries = [];
     this.bytes = 0;
     this.epoch++;
-    this.schedule();
+    if (this.timer !== -1) { clearTimeout(this.timer); }
+    this.timer = -1;
+    const path: string = this.filePath;
+    if (path.length > 0) {
+      // Queue behind any write already in progress, without waiting for hydration.
+      this.writes = this.writes.then(() => this.persistToDisk(path, []));
+    }
   }
 
   /**
    * Evicts the oldest in-memory entries under system memory pressure. The
-   * on-disk journal keeps its own strict byte cap; this only bounds the live
-   * array while the app is under pressure.
+   * on-disk journal follows the trimmed snapshot on the next bounded flush.
    */
   trimForMemoryPressure(maxEntries: number = PROXY_DIAG_MEMORY_TRIM_ENTRIES): void {
     let safeMax: number = PROXY_DIAG_MEMORY_TRIM_ENTRIES;
     if (Number.isFinite(maxEntries) && maxEntries > 0) {
       safeMax = Math.min(Math.floor(maxEntries), PROXY_DIAG_MAX_ENTRIES);
     }
-    while (this.entries.length > safeMax) { this.evictOldest(); }
+    if (this.entries.length > safeMax) {
+      while (this.entries.length > safeMax) { this.evictOldest(); }
+      this.schedule();
+    }
   }
 
   private async loadFromDisk(path: string, epoch: number): Promise<void> {
@@ -242,7 +268,7 @@ class ProxyDiagnosticsStore {
       await this.writes;
       if (epoch !== this.epoch) { return; }
       const text: string = await fileIo.readText(path);
-      if (epoch !== this.epoch || text.length > PROXY_DIAG_MAX_BYTES) { return; }
+      if (epoch !== this.epoch || utf8ByteLength(text) > PROXY_DIAG_MAX_BYTES) { return; }
       if (text.length === 0) {
         return;
       }
@@ -318,7 +344,7 @@ class ProxyDiagnosticsStore {
       const file: fileIo.File = await fileIo.open(temp,
         fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
       try {
-        if (await fileIo.write(file.fd, payload) !== payload.length) { throw new Error('Short write'); }
+        if (await fileIo.write(file.fd, payload) !== utf8ByteLength(payload)) { throw new Error('Short write'); }
         await fileIo.fsync(file.fd);
       } finally {
         await fileIo.close(file);

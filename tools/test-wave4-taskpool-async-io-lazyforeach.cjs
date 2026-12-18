@@ -94,7 +94,7 @@ async function checkProfiles() {
 }
 
 async function checkDiagnostics() {
-  const { ProxyDiagnostics: store, PROXY_DIAG_FILENAME } = load('proxy/core/ProxyDiagnostics');
+  const { ProxyDiagnostics: store, PROXY_DIAG_FILENAME, PROXY_DIAG_MAX_BYTES } = load('proxy/core/ProxyDiagnostics');
   const path = '/diag' + PROXY_DIAG_FILENAME;
   disk.set(path, JSON.stringify({ event: 'enable_ok', ts: 1, ok: true }));
   events.length = 0;
@@ -121,7 +121,72 @@ async function checkDiagnostics() {
   await store.flush();
   assert.equal(store.count(), 0);
   assert.ok(!disk.has(path));
-  console.log('PASS diagnostics hydration, debounce and clear during read');
+
+  store.record('enable_ok', true);
+  await store.flush();
+  store.record('enable_start', true);
+  assert.notEqual(store.timer, -1);
+  store.clear();
+  assert.equal(store.timer, -1, 'clear cancels the debounce timer');
+  await tick();
+  assert.ok(!disk.has(path), 'clear unlinks without an explicit flush or timer delay');
+
+  // A blocked hydration must not delay clear or resurrect its old snapshot.
+  const read = io.readText;
+  let finishRead;
+  disk.set(path, JSON.stringify({ event: 'enable_ok', ts: 1, ok: true }));
+  io.readText = p => p === path ? new Promise(resolve => { finishRead = resolve; }) : read(p);
+  await store.configure('');
+  const blocked = store.configure('/diag');
+  await tick();
+  assert.equal(typeof finishRead, 'function');
+  store.clear();
+  await tick();
+  assert.ok(!disk.has(path), 'clear does not await an outstanding hydration read');
+  finishRead(JSON.stringify({ event: 'enable_ok', ts: 1, ok: true }));
+  await blocked;
+  assert.equal(store.count(), 0);
+  io.readText = read;
+
+  // Exercise multibyte and surrogate accounting below the public sanitization layer.
+  const row = { event: 'enable_ok', ts: 1, ok: true, code: 0, durationMs: 0,
+    detail: '\u4e2d\u00e9\ud83d\ude80\ud800' };
+  store.append(row);
+  assert.equal(store.bytes, Buffer.byteLength(JSON.stringify(row)) + 1);
+  await store.persistToDisk(path, [row]);
+  assert.equal(disk.get(path), JSON.stringify(row), 'UTF-8 byte count accepts a complete multibyte write');
+  store.evictOldest();
+  assert.equal(store.bytes, 0);
+  const write = io.write;
+  io.write = async (p, payload) => { await write(p, payload); return payload.length; };
+  disk.set(path, 'last-good');
+  await store.persistToDisk(path, [row]);
+  assert.equal(disk.get(path), 'last-good', 'UTF-16 length cannot pass as a UTF-8 write count');
+  assert.ok(!disk.has(path + '.tmp'));
+  io.write = write;
+
+  for (let i = 0; i < 20; i++) store.record('control_fail', false, i);
+  await store.flush();
+  store.trimForMemoryPressure(5);
+  assert.notEqual(store.timer, -1, 'trim schedules persistence even with no later record');
+  const pendingTimer = store.timer;
+  store.trimForMemoryPressure(3);
+  assert.equal(store.timer, pendingTimer, 'repeated trims coalesce into one bounded flush');
+  await store.flush();
+  assert.equal(disk.get(path).split('\n').length, 3);
+  assert.ok(Buffer.byteLength(disk.get(path)) <= PROXY_DIAG_MAX_BYTES);
+  store.clear();
+  await store.flush();
+
+  const oversized = JSON.stringify({ event: 'enable_ok', ts: 1, detail: '\u4e2d'.repeat(12 * 1024) });
+  assert.ok(oversized.length < PROXY_DIAG_MAX_BYTES && Buffer.byteLength(oversized) > PROXY_DIAG_MAX_BYTES);
+  await store.configure('');
+  disk.set(path, oversized);
+  await store.configure('/diag');
+  assert.equal(store.count(), 0, 'hydration enforces byte cap before parsing');
+  store.clear();
+  await store.flush();
+  console.log('PASS diagnostics hydration, immediate clear, UTF-8 accounting, short writes and bounded trim flush');
 }
 
 async function checkSubscriptions() {
