@@ -10134,11 +10134,12 @@ export class ProxyManagerImpl implements IProxyManager {
       // `/delay` probe path bound the socket read to its own probe budget.
       let readTimeout: number = probe ? 2000 : 10000;
       let connectTimeout: number = 700;
+      let requestBudgetMs: number = readTimeout;
       const explicitBudget: boolean = readTimeoutMs !== undefined && readTimeoutMs > 0;
       if (readTimeoutMs !== undefined && readTimeoutMs > 0) {
-        const totalBudget: number = Math.min(10000, Math.floor(readTimeoutMs));
-        connectTimeout = Math.min(200, Math.max(1, Math.floor(totalBudget / 4)));
-        readTimeout = Math.max(1, totalBudget - connectTimeout);
+        requestBudgetMs = Math.min(10000, Math.floor(readTimeoutMs));
+        connectTimeout = Math.min(200, Math.max(1, Math.floor(requestBudgetMs / 4)));
+        readTimeout = Math.max(1, requestBudgetMs - connectTimeout);
       }
       const readiness: boolean = probe && method === http.RequestMethod.GET && path === '/version' &&
         readTimeoutMs !== undefined && readTimeoutMs > 0;
@@ -10164,7 +10165,7 @@ export class ProxyManagerImpl implements IProxyManager {
       const scanRead: boolean = pending !== undefined && method === http.RequestMethod.GET &&
         path.startsWith('/proxies/');
       const limit: HandoffProofDeadline | undefined = readiness || delayProbe
-        ? new HandoffProofDeadline(startedAt, readTimeout, readTimeout) : undefined;
+        ? new HandoffProofDeadline(startedAt, requestBudgetMs, requestBudgetMs) : undefined;
       const response: http.HttpResponse | null = (delayProbe || readiness || scanRead)
         ? await this.waitForNetworkProbe(operation, limit, scanRead ? pending : undefined) : await operation;
       if (response === null) {
