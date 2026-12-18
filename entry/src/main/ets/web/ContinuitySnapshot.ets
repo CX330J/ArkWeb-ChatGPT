@@ -11,11 +11,19 @@ export class ContinuitySnapshot {
   private capturing: boolean = false;
   private pressureBlocked: boolean = false;
 
-  cancelCapture(): void { this.generation++; }
+  cancelCapture(): void {
+    this.generation++;
+    this.capturing = false;
+  }
 
   invalidate(): void {
     this.generation++;
+    this.capturing = false;
     try { AppStorage.setOrCreate(CONTINUITY_SNAPSHOT_REVISION_KEY, this.generation); } catch (_) {}
+    this.clearPixels();
+  }
+
+  private clearPixels(): void {
     const old: image.PixelMap | undefined = this.pixels;
     this.pixels = undefined;
     this.profileId = '';
@@ -34,23 +42,23 @@ export class ContinuitySnapshot {
   matching(profileId: string, routeEpoch: number, now: number): image.PixelMap | undefined {
     if (this.profileId !== profileId || this.routeEpoch !== routeEpoch ||
       now - this.capturedAt > 120000 || now < this.capturedAt) {
-      this.invalidate();
+      this.clearPixels();
       return undefined;
     }
     return this.pixels;
   }
 
   async capture(profileId: string, routeEpoch: number, incognito: boolean,
-    now: number, get: () => Promise<image.PixelMap>, stillValid: () => boolean): Promise<void> {
-    if (incognito || this.pressureBlocked || this.capturing) { return; }
+    now: number, get: () => Promise<image.PixelMap>, stillValid: () => boolean): Promise<boolean> {
+    if (incognito || this.pressureBlocked || this.capturing) { return false; }
     this.capturing = true;
     const generation: number = this.generation;
     let pixels: image.PixelMap | undefined = undefined;
     try {
-      if (!stillValid()) { return; }
+      if (!stillValid()) { return false; }
       pixels = await get();
       if (generation !== this.generation || this.pressureBlocked || !stillValid()) {
-        return;
+        return false;
       }
       this.invalidate();
       this.pixels = pixels;
@@ -58,11 +66,13 @@ export class ContinuitySnapshot {
       this.routeEpoch = routeEpoch;
       this.capturedAt = now;
       pixels = undefined;
+      return true;
     } catch (_) {
       // Web surfaces can be unsupported; the themed native skeleton is sufficient.
+      return false;
     } finally {
       if (pixels !== undefined) { void pixels.release().catch(() => {}); }
-      this.capturing = false;
+      if (generation === this.generation) { this.capturing = false; }
     }
   }
 }

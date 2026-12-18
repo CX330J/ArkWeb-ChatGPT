@@ -848,7 +848,7 @@ struct WebComponent {
     this.recoveryPixels = undefined;
   }
 
-  private captureContinuityFrame(): void {
+  private async captureContinuityFrame(): Promise<void> {
     if (this.pageDisposed || !this.pageVisible || !this.webIsVisible || !this.webAttached ||
       this.recoveryCoverVisible || !this.recoveryMeaningfulPaint || this.ui.activeProfile.isIncognito ||
       this.capturedRouteEpoch === this.continuityRouteEpoch ||
@@ -857,14 +857,14 @@ struct WebComponent {
     const epoch: number = this.continuityRouteEpoch;
     const profile: string = this.ui.activeProfile.id;
     const route: string = this.continuityRoute;
-    this.capturedRouteEpoch = epoch;
-    continuitySnapshot.capture(profile, epoch, false, monotonicNowMs(),
+    const accepted: boolean = await continuitySnapshot.capture(profile, epoch, false, monotonicNowMs(),
       (): Promise<image.PixelMap> => this.uiContext.getComponentSnapshot().get('chatgpt-primary-web'),
       (): boolean => !this.pageDisposed && this.pageVisible && this.webIsVisible &&
         !this.recoveryCoverVisible && !this.ui.activeProfile.isIncognito &&
         this.coordinator.canCaptureContinuitySnapshot(profile) &&
         this.ui.activeProfile.id === profile && this.continuityRouteEpoch === epoch &&
         canonicalHandoffUrl(this.currentUrlSafe()) === route);
+    if (accepted && epoch === this.continuityRouteEpoch) { this.capturedRouteEpoch = epoch; }
   }
 
   private showRenderRecoveryCover(): void {
@@ -923,7 +923,7 @@ struct WebComponent {
           !this.recoveryMeaningfulPaint || !this.ui.proxyGateReady || !WebEgressGate.isOpen()) { return; }
         this.retireRenderRecoveryCover();
         Wave3Telemetry.nativeFrame();
-        this.captureContinuityFrame();
+        void this.captureContinuityFrame();
       }));
     } catch (_) { /* The bounded cover timer handles an unavailable native context. */ }
   }
@@ -3209,7 +3209,7 @@ struct WebComponent {
               this.firstPaintSeen = true;
               this.finishRenderRecoveryCover();
               this.noteGatePresentation();
-              this.captureContinuityFrame();
+              void this.captureContinuityFrame();
             })
             .onPermissionRequest((event) => {
               if (event) {

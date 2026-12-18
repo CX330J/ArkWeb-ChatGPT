@@ -61,7 +61,7 @@ function recoveryFixture(target = 'https://chatgpt.com/c/test') {
     isChatGptOrigin: load('app/WebHostBridge').isChatGptOrigin,
     WebEgressGate: { isOpen: () => open },
     Wave3Telemetry: { nativeFrame() {}, meaningfulPaint() {}, renderExited() {} },
-    continuitySnapshot: { cancelCapture() {}, matching() {}, capture(...args) { captures.push(args); } },
+      continuitySnapshot: { cancelCapture() {}, matching() {}, capture(...args) { captures.push(args); return Promise.resolve(true); } },
     ContinuityFrame: class { constructor(fn) { this.onFrame = fn; } },
     RenderExitReason: { ProcessCrashed: 1 },
     setTimeout(fn, ms) { assert.equal(ms, 15000); timers.set(++timerId, fn); return timerId; },
@@ -368,17 +368,52 @@ function recoveryFixture(target = 'https://chatgpt.com/c/test') {
     }
   });
 
-  await test('snapshot latches after genuine meaningful paint, including cover retirement, never at FCP', () => {
+  await test('snapshot latches after genuine meaningful paint, including cover retirement, never at FCP', async () => {
     assert.doesNotMatch(callback(index, 'onFirstContentfulPaint'), /captureContinuityFrame/);
     const { page, frames, captures } = recoveryFixture();
     page.recoveryMeaningfulPaint = false; page.captureContinuityFrame();
     assert.equal(captures.length, 0);
     page.onFirstMeaningfulPaint({}); assert.equal(captures.length, 1);
+    await flush();
     page.onFirstMeaningfulPaint({}); assert.equal(captures.length, 1, 'one capture per painted route');
     page.showRenderRecoveryCover(); page.recoveryLoadStarted = true;
     page.onFirstMeaningfulPaint({}); assert.equal(captures.length, 1, 'cover is never captured');
     for (const frame of frames.splice(0)) frame.onFrame();
+    await flush();
     assert.equal(captures.length, 2, 'recovered meaningful content replaces the old route frame');
+  });
+
+  await test('cancelled in-flight capture can be replaced and never latches an uncaptured route', async () => {
+    const { page, captures } = recoveryFixture();
+    let resolveOld;
+    let accepting = false;
+    page.continuityRouteEpoch = 1;
+    page.continuitySnapshot = {
+      cancelCapture() {}, matching() {},
+      capture(...args) { captures.push(args); return accepting ? Promise.resolve(true) : new Promise(resolve => { resolveOld = resolve; }); }
+    };
+    page.recoveryMeaningfulPaint = true;
+    const captureFrame = method(index, 'captureContinuityFrame');
+    const harness = host(index, ['captureContinuityFrame'], {
+      continuitySnapshot: page.continuitySnapshot,
+      monotonicNowMs: () => 100,
+      canonicalHandoffUrl: value => value
+    });
+    Object.assign(harness, page, { continuitySnapshot: page.continuitySnapshot, capturedRouteEpoch: -1,
+      pageDisposed: false, pageVisible: true, webIsVisible: true, webAttached: true, recoveryCoverVisible: false,
+      coordinator: { canCaptureContinuitySnapshot: () => true },
+      isRetryableDocument: () => true, currentUrlSafe: () => 'https://chatgpt.com/c/test' });
+    const oldCapture = harness.captureContinuityFrame();
+    await flush();
+    assert.equal(harness.capturedRouteEpoch, -1);
+    harness.continuityRouteEpoch = 2;
+    accepting = true;
+    await harness.captureContinuityFrame();
+    assert.equal(harness.capturedRouteEpoch, 2, 'accepted replacement route is latched');
+    resolveOld(false);
+    await oldCapture;
+    assert.equal(harness.capturedRouteEpoch, 2, 'late cancelled capture cannot overwrite the accepted epoch');
+    assert.match(captureFrame, /if \(accepted && epoch === this\.continuityRouteEpoch\)/);
   });
 
   await test('exhausted/failed recovery and bounded timeout retire the cover without changing egress', () => {
