@@ -2313,6 +2313,10 @@ export class ProxyManagerImpl implements IProxyManager {
   private timedRefreshRunning: boolean = false;
   /** Re-entrancy guard: one sticky heartbeat at a time (P1-PROXY-5). */
   private stickyTickRunning: boolean = false;
+  /** Shared heartbeat promise: foreground/background transitions never start a second tick. */
+  private stickyTickPromise: Promise<void> | null = null;
+  /** Network epoch observed when the last heartbeat began. */
+  private stickyHeartbeatNetworkEpoch: number = 0;
   /** Foreground resume requests one prompt active-route probe after an in-flight tick settles. */
   private stickyResumeProbePending: boolean = false;
   /** Shared admission, generation cancellation and dedupe for all /delay work. */
@@ -8595,6 +8599,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.stickyTimerId = setTimeout((): void => {
       this.stickyTimerId = -1;
       this.stickyHeartbeatDueAt = 0;
+      if (this.stickyTickPromise !== null) { return; }
       this.runStickyHeartbeatCycle();
     }, delay);
   }
@@ -8611,7 +8616,11 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.stickyResumeProbePending = false;
     const generation: number = this.stickyHeartbeatGeneration;
-    this.stickyTick().then((): void => {
+    this.stickyHeartbeatNetworkEpoch = this.networkHandoffEpoch;
+    const flight: Promise<void> = this.stickyTick();
+    this.stickyTickPromise = flight;
+    flight.then((): void => {
+      if (this.stickyTickPromise === flight) { this.stickyTickPromise = null; }
       if (generation === this.stickyHeartbeatGeneration) {
         if (this.shutDown || this.poolTasksStopped || this.state !== ProxyRuntimeState.RUNNING) {
           this.stopStickyHeartbeat();
@@ -8621,6 +8630,7 @@ export class ProxyManagerImpl implements IProxyManager {
         } else { this.rescheduleStickyHeartbeat(); }
       }
     }).catch((err: Object): void => {
+      if (this.stickyTickPromise === flight) { this.stickyTickPromise = null; }
       this.logWarn('sticky heartbeat failed: ' + this.errText(err));
       if (generation === this.stickyHeartbeatGeneration) {
         if (this.shutDown || this.poolTasksStopped || this.state !== ProxyRuntimeState.RUNNING) {
@@ -8691,6 +8701,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.appForeground === foreground) {
       return;
     }
+    const networkChanged: boolean = this.stickyHeartbeatNetworkEpoch !== this.networkHandoffEpoch;
     this.appForeground = foreground;
     this.probeScheduler.configure(this.lifecycleGeneration, this.networkHandoffEpoch,
       this.effectiveProbeMode() === ProxyMode.CHAINED, foreground);
@@ -8716,8 +8727,12 @@ export class ProxyManagerImpl implements IProxyManager {
       return;
     }
     if (foreground) {
+      if (this.stickyTickPromise !== null) {
+        this.stickyResumeProbePending = true;
+        return;
+      }
       if (this.stickyTimerId !== -1) {
-        if (this.stickyHeartbeatDueAt > Date.now() + 1000) {
+        if (networkChanged || this.stickyHeartbeatDueAt > Date.now() + 1000) {
           this.scheduleStickyHeartbeat(1000);
         }
       } else {
