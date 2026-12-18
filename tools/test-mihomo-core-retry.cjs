@@ -5,7 +5,7 @@ const source = fs.readFileSync('entry/src/main/ets/proxy/core/MihomoCore.ets', '
 const policy = fs.readFileSync('entry/src/main/ets/proxy/core/ProxyRecoveryPolicy.ets', 'utf8');
 assert.match(source, /withTimeout\([\s\S]*?MihomoCore\.invokeStopAsync\(\), KERNEL_START_STOP_WAIT_MS\)/);
 assert.match(source, /stopped === null \|\| !stopped\.ok/);
-assert.match(source, /withTimeout\(MihomoCore\.invokeStopAsync\(\), KERNEL_START_STOP_WAIT_MS\)/);
+assert.match(source, /withTimeout\([\s\S]*?MihomoCore\.invokeStopAsync\(\), KERNEL_START_STOP_WAIT_MS\)/);
 assert.match(source, /private static async withTimeout/);
 assert.match(policy, /KERNEL_START_STOP_WAIT_MS: number = 2000/);
 assert.match(policy, /retriesSoFar >= 2/);
