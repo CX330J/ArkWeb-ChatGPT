@@ -35,6 +35,7 @@ import mihomoNative, {
 } from 'libmihomo.so';
 import {
   KERNEL_START_RETRY_DELAY_MS,
+  KERNEL_START_STOP_WAIT_MS,
   KERNEL_STOP_START_GRACE_MS,
   shouldRetryKernelStart
 } from './ProxyRecoveryPolicy';
@@ -292,7 +293,8 @@ export class MihomoCore {
       if (stopEpoch !== MihomoCore.stopEpoch) {
         break;
       }
-      await MihomoCore.sleep(KERNEL_START_RETRY_DELAY_MS);
+      const retryDelayMs: number = KERNEL_START_RETRY_DELAY_MS * (retries > 1 ? 2 : 1);
+      await MihomoCore.sleep(retryDelayMs);
     }
     return MihomoCore.canceledResult();
   }

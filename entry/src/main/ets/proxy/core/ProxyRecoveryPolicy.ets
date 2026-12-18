@@ -230,7 +230,8 @@ export function isPortConflictError(message: string): boolean {
 export const KERNEL_STOP_START_GRACE_MS: number = 120;
 
 /** One clean retry delay for a start that lost the port to a dying kernel. */
-export const KERNEL_START_RETRY_DELAY_MS: number = 200;
+export const KERNEL_START_RETRY_DELAY_MS: number = 250;
+export const KERNEL_START_STOP_WAIT_MS: number = 2000;
 
 /**
  * True when a failed kernel start deserves exactly ONE clean retry.
@@ -239,7 +240,7 @@ export const KERNEL_START_RETRY_DELAY_MS: number = 200;
  * immediately instead of doubling the boot latency.
  */
 export function shouldRetryKernelStart(error: string, retriesSoFar: number): boolean {
-  if (retriesSoFar >= 1) {
+  if (retriesSoFar >= 2) {
     return false;
   }
   return isPortConflictError(error);
