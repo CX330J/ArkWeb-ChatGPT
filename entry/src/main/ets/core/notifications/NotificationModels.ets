@@ -210,7 +210,7 @@ export function nextNotificationNonce(): number {
  */
 export function sanitizeNotificationUrl(rawUrl: string): string {
   const trimmed: string = rawUrl.trim();
-  if (trimmed.length === 0 || !isAllowedChatGptHost(trimmed)) {
+  if (trimmed.length === 0 || trimmed !== rawUrl || !isAllowedChatGptHost(rawUrl)) {
     return '';
   }
   const rest: string = trimmed.substring('https://'.length);
@@ -400,12 +400,12 @@ function sanitizeTargetQuery(rawQuery: string): string {
  */
 export function sanitizeNotificationTargetUrl(rawUrl: string): string {
   const trimmed: string = rawUrl.trim();
-  if (trimmed.length === 0 || hasControlCharacters(trimmed)
+  if (trimmed.length === 0 || trimmed !== rawUrl || hasControlCharacters(trimmed)
     || hasEncodedControlCharacters(trimmed)) {
     return '';
   }
   // Scheme + host allowlist (also rejects chatgpt.com.evil.com suffix tricks).
-  if (!isAllowedChatGptHost(trimmed)) {
+  if (!isAllowedChatGptHost(rawUrl)) {
     return '';
   }
   const rest: string = trimmed.substring(HTTPS_PREFIX.length);

@@ -14,6 +14,8 @@ function load(relative, mocks = {}) {
   return module.exports;
 }
 const policy = load('app/WebSecurityPolicy');
+const appConfig = load('core/constants/AppConfig', { '../../app/WebSecurityPolicy': policy });
+const notifications = load('core/notifications/NotificationModels', { '../constants/AppConfig': appConfig });
 const entryAbility = fs.readFileSync(path.join(__dirname,
   '../entry/src/main/ets/entryability/EntryAbility.ets'), 'utf8');
 assert.match(entryAbility, /const host: string = strictHttpsHost\(uri\);/);
@@ -39,6 +41,22 @@ for (const url of ['https://chatgpt.com\\@evil.com', 'https://evil.com\\.chatgpt
   'https://chatgpt.com:444', 'https://[::1]', 'http://chatgpt.com', 'https://chatgpt.com.evil.com']) {
   assert.equal(policy.isTrustedChatGptOrigin(url), false, JSON.stringify(url));
 }
+for (const url of ['https://chatgpt.com/path', 'https://a.chatgpt.com:443/path',
+  'https://auth.openai.com/login', 'https://cdn.oaistatic.com/app.js']) {
+  assert.equal(appConfig.isAllowedChatGptHost(url), true, 'allowed ChatGPT surface: ' + url);
+}
+for (const url of ['https://evil.com\\.chatgpt.com/x', 'https://evil.com\\@chatgpt.com/x',
+  'https://evil.com%5c.chatgpt.com/x', 'https://user@chatgpt.com/x', 'https://chatgpt.com:444/x',
+  'https://chatgpt.com%00/x', 'https://chatgpt.com /x', ' https://chatgpt.com']) {
+  assert.equal(appConfig.isAllowedChatGptHost(url), false, 'strict allowlist must reject ' + JSON.stringify(url));
+  assert.equal(notifications.sanitizeNotificationTargetUrl(url), '', 'notification sanitizer must reject ' + JSON.stringify(url));
+  assert.equal(notifications.parseNotificationRoute(JSON.stringify({ url })), null,
+    'notification route parser must reject ' + JSON.stringify(url));
+}
+assert.equal(notifications.sanitizeNotificationTargetUrl('https://chatgpt.com/path?thread=abc#/chat/abc'),
+  'https://chatgpt.com/path?thread=abc#/chat/abc');
+assert.match(fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/profiles/SessionIsolator.ets'), 'utf8'),
+  /return isAllowedChatGptHost\(origin\);/);
 const calls = [];
 const hilog = Object.fromEntries(['debug', 'info', 'warn', 'error'].map(level => [level, (...args) => calls.push(args)]));
 const { redactSensitiveText, SafeLogger } = load('core/logging/SafeLogger', {

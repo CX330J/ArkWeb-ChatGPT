@@ -4,6 +4,7 @@
  * Pure data + pure functions only: no @ohos imports so this module is safe
  * to use (and unit test) in any environment, including the local JSVM.
  */
+import { strictHttpsHost } from '../../app/WebSecurityPolicy';
 
 /** Hosts that make up the ChatGPT/OpenAI web surface. */
 const CHATGPT_BASE_HOSTS: Array<string> = [
@@ -12,8 +13,6 @@ const CHATGPT_BASE_HOSTS: Array<string> = [
   'oaistatic.com',
   'oaiusercontent.com'
 ];
-const HTTPS_PREFIX: string = 'https://';
-
 /** Primary home page loaded by the web host. */
 export const CHATGPT_HOME_URL: string = 'https://chatgpt.com';
 
@@ -44,38 +43,7 @@ export const WEB_SOCKET_IDLE_TIMEOUT_S: number = 90;
  * Returns true only for https + allowed host.
  */
 export function isAllowedChatGptHost(url: string): boolean {
-  if (url.length === 0 || url.length <= HTTPS_PREFIX.length) {
-    return false;
-  }
-  if (!url.startsWith(HTTPS_PREFIX)) {
-    return false;
-  }
-  const rest: string = url.substring(HTTPS_PREFIX.length);
-  let host: string = rest;
-  const slashIndex: number = rest.indexOf('/');
-  if (slashIndex >= 0) {
-    host = rest.substring(0, slashIndex);
-  }
-  const queryIndex: number = host.indexOf('?');
-  if (queryIndex >= 0) {
-    host = host.substring(0, queryIndex);
-  }
-  const hashIndex: number = host.indexOf('#');
-  if (hashIndex >= 0) {
-    host = host.substring(0, hashIndex);
-  }
-  // Strip userinfo (https://user:pass@host).
-  const atIndex: number = host.lastIndexOf('@');
-  if (atIndex >= 0) {
-    host = host.substring(atIndex + 1);
-  }
-  // Strip port; IPv6 literals can never match the allowlist, so cutting at
-  // the first colon is sufficient and always safe here.
-  const colonIndex: number = host.indexOf(':');
-  if (colonIndex >= 0) {
-    host = host.substring(0, colonIndex);
-  }
-  const normalized: string = host.toLowerCase();
+  const normalized: string = strictHttpsHost(url);
   if (normalized.length === 0) {
     return false;
   }
