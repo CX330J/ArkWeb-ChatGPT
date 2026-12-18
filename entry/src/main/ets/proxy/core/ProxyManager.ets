@@ -233,6 +233,13 @@ export interface NodeProbeOutcome {
   index: number;
 }
 
+/** Result of the bounded user-triggered auto-select confirmation race. */
+interface FastManualAutoSelectResult {
+  best: RouteSample | null;
+  probed: number;
+  keptIncumbent: boolean;
+}
+
 /** Auto-select probe candidates plus the group the winner is selected in. */
 interface AutoSelectPlan {
   candidates: Array<string>;
@@ -7891,7 +7898,7 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private async runFastManualAutoSelect(order: Array<string>, active: string, current: () => boolean,
-    deadlineAt: number): Promise<{ best: RouteSample | null; probed: number; keptIncumbent: boolean }> {
+    deadlineAt: number): Promise<FastManualAutoSelectResult> {
     const incumbent: string = order.indexOf(active) >= 0 ? active : '';
     const chained: boolean = this.effectiveProbeMode() === ProxyMode.CHAINED;
     const concurrency: number = chained ? 4 : 8;
@@ -7944,7 +7951,7 @@ export class ProxyManagerImpl implements IProxyManager {
     let screen: Array<NodeProbeOutcome> = await runWave(order, FAST_PROBE_TIMEOUT_MS);
     if (!current()) { return { best: null, probed: 0, keptIncumbent: false }; }
     if (screen.length === 0) {
-      const kept: boolean = incumbent.length > 0 && this.snapshot.verifiedExitReady;
+      const kept: boolean = incumbent.length > 0 && this.snapshot.verifiedExitReady === true;
       this.logInfo('auto-select deadline: keeping verified incumbent=' +
         (kept ? incumbent : 'none') + ' phase=shortlist');
       return { best: null, probed: 0, keptIncumbent: kept };
@@ -7990,7 +7997,9 @@ export class ProxyManagerImpl implements IProxyManager {
 
     const activeRounds: Array<number> = [];
     const candidateRounds: Map<string, Array<number>> = new Map<string, Array<number>>();
-    finalists.forEach((row: NodeProbeOutcome): void => candidateRounds.set(row.name, []));
+    finalists.forEach((row: NodeProbeOutcome): void => {
+      candidateRounds.set(row.name, []);
+    });
     let confirmationTimedOut: boolean = false;
     for (let round = 0; round < 3; round++) {
       if (!current() || Date.now() >= deadlineAt) {
@@ -8021,7 +8030,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (confirmationTimedOut) { break; }
     }
     if (confirmationTimedOut) {
-      const kept: boolean = incumbent.length > 0 && this.snapshot.verifiedExitReady;
+      const kept: boolean = incumbent.length > 0 && this.snapshot.verifiedExitReady === true;
       this.logInfo('auto-select deadline: keeping verified incumbent=' +
         (kept ? incumbent : 'none') + ' phase=confirmation');
       return {
@@ -8218,7 +8227,7 @@ export class ProxyManagerImpl implements IProxyManager {
         if (!initial && active.length > 0 && incumbent.length === 0 && this.snapshot.verifiedExitReady) { return false; }
         const end: number = probeStartedAt + totalBudgetMs;
         if (!initial) {
-          const fast: { best: RouteSample | null; probed: number; keptIncumbent: boolean } =
+          const fast: FastManualAutoSelectResult =
             await this.runFastManualAutoSelect(order, active, current, end);
           if (!current()) { return false; }
           probed = fast.probed;
@@ -8230,7 +8239,7 @@ export class ProxyManagerImpl implements IProxyManager {
           if (fast.best.name !== active && end - Date.now() < 2200) {
             this.logInfo('auto-select deadline: keeping verified incumbent=' + active +
               ' phase=route-proof-reserve');
-            return this.snapshot.verifiedExitReady;
+            return this.snapshot.verifiedExitReady === true;
           }
           best = fast.best;
         } else {
@@ -8297,7 +8306,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (!current() || this.snapshot.activeNode !== expectedActive ||
         !validLatency(bestDelay) || bestName.length === 0) { return false; }
       const retainedIncumbent: boolean = !initial && bestName === expectedActive &&
-        this.snapshot.verifiedExitReady;
+        this.snapshot.verifiedExitReady === true;
       const proof: number = retainedIncumbent ? bestDelay :
         await this.selectVerifiedRoute(plan.targetGroup, bestName, generation, epoch, id,
           Math.max(1, probeStartedAt + totalBudgetMs - Date.now()), undefined,
