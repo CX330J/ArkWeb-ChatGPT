@@ -17,9 +17,28 @@ export const TRUSTED_CHATGPT_BRIDGE_HOSTS: Array<string> = [
 
 const WEB_SCHEMES: Array<string> = ['http:', 'https:', 'resource:', 'about:', 'blob:'];
 
+/** Reject browser-normalized separators before inspecting the authority. */
+export function strictHttpsHost(rawUrl: string): string {
+  if (/[\\\s\x00-\x1f\x7f]/.test(rawUrl) || /%(?:0[0-9a-f]|1[0-9a-f]|5c|7f)/i.test(rawUrl)) {
+    return '';
+  }
+  const match: RegExpMatchArray | null = rawUrl.match(/^https:\/\/([^/?#]+)/i);
+  if (match === null) { return ''; }
+  let host: string = match[1].toLowerCase();
+  if (host.endsWith(':443')) { host = host.substring(0, host.length - 4); }
+  if (host.length > 253 || !/^[a-z0-9.-]+$/.test(host)) { return ''; }
+  const labels: Array<string> = host.split('.');
+  for (let i: number = 0; i < labels.length; i++) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(labels[i])) { return ''; }
+  }
+  return host;
+}
+
 /** SSO redirects may leave first-party origins. This grants no bridge privileges. */
 export function isAllowedWebViewNavigation(rawUrl: string): boolean {
+  if (/[\\\x00-\x1f\x7f]/.test(rawUrl)) { return false; }
   const target: string = rawUrl.trim();
+  if (/^https:/i.test(target)) { return strictHttpsHost(target).length > 0; }
   if (target.length === 0) { return true; } // Initial empty Web src / OAuth window.
   const colon: number = target.indexOf(':');
   return colon > 0 && WEB_SCHEMES.indexOf(target.substring(0, colon + 1).toLowerCase()) >= 0;
@@ -47,6 +66,7 @@ export function externalNavigationPrefix(target: string): string {
  * hand-offs are retained for the existing mail/tel/sms/weixin/QQ routing.
  */
 export function shouldBlockUnsafeTopLevelNavigation(rawUrl: string): boolean {
+  if (/[\\\x00-\x1f\x7f]/.test(rawUrl)) { return true; }
   const target: string = rawUrl.trim();
   if (target.length === 0 || externalNavigationPrefix(target).length > 0) {
     return false;
@@ -58,50 +78,9 @@ export function shouldBlockUnsafeTopLevelNavigation(rawUrl: string): boolean {
   return !isAllowedWebViewNavigation(target);
 }
 
-function isDigitsOnly(value: string): boolean {
-  if (value.length === 0) {
-    return false;
-  }
-  for (let i = 0; i < value.length; i++) {
-    const code: number = value.charCodeAt(i);
-    if (code < 48 || code > 57) {
-      return false;
-    }
-  }
-  return true;
-}
-
 /** True only for HTTPS ChatGPT/OpenAI origins, including their subdomains. */
 export function isTrustedChatGptOrigin(rawUrl: string): boolean {
-  const trimmed: string = rawUrl.trim().toLowerCase();
-  const scheme: string = 'https://';
-  if (!trimmed.startsWith(scheme)) {
-    return false;
-  }
-  let authority: string = trimmed.substring(scheme.length);
-  const slash: number = authority.indexOf('/');
-  if (slash >= 0) {
-    authority = authority.substring(0, slash);
-  }
-  const query: number = authority.indexOf('?');
-  if (query >= 0) {
-    authority = authority.substring(0, query);
-  }
-  const hash: number = authority.indexOf('#');
-  if (hash >= 0) {
-    authority = authority.substring(0, hash);
-  }
-  if (authority.length === 0 || authority.indexOf('@') >= 0) {
-    return false;
-  }
-  const portColon: number = authority.lastIndexOf(':');
-  if (portColon >= 0) {
-    const port: string = authority.substring(portColon + 1);
-    if (!isDigitsOnly(port)) {
-      return false;
-    }
-    authority = authority.substring(0, portColon);
-  }
+  const authority: string = strictHttpsHost(rawUrl);
   return authority === 'chatgpt.com' || authority.endsWith('.chatgpt.com') ||
     authority === 'openai.com' || authority.endsWith('.openai.com');
 }

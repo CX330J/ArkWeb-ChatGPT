@@ -34,15 +34,8 @@ const BEARER_PATTERN: RegExp = /[Bb]earer\s+[A-Za-z0-9._~+/=-]{8,}/g;
 const QUERY_REDACTED: string = '<redacted>';
 
 /**
- * Sensitive URL query parameters, redacted regardless of VALUE length.
- *
- * `TOKEN_PATTERN` below only catches 16+ character values, so a short but
- * still credential-bearing `?token=abc` or `?pwd=123` used to reach the log
- * verbatim (iter25c D1-5/D5-3). Every known secret-bearing key now has its
- * value replaced, while benign diagnostic params (`plan=pro`, `page=2`, …)
- * survive so logs stay useful — the locked CoreSecurity contract pins that.
- * Idempotent: an existing `<redacted>` (or `<REDACTED>`) value re-replaces
- * to itself.
+ * Known query secrets are scrubbed early; the final query pass removes every
+ * remaining query/fragment value, including short values and PII.
  */
 const URL_QUERY_SECRET_PATTERN: RegExp =
   /([?&](?:access_?token|refresh_?token|id_?token|api_?key|authorization|password|passwd|session_?id|sessionid|signature|session|credential|ticket|secret|token|pwd|pass|auth|sig|code|key)[^=&#\s]*=)([^&#\s"'()\[\]{}]+)/gi;
@@ -59,7 +52,13 @@ const PASSWORD_PATTERN: RegExp =
  * THE LINE. Stopping at `;` would leave every cookie after the first one
  * (`Cookie: a=1; b=2` → `b=2`) in cleartext (P2-APP-10).
  */
-const COOKIE_PATTERN: RegExp = /((?:set-)?cookie\s*:\s*)(?:[^\r\n]{1,2048})/gi;
+const COOKIE_PATTERN: RegExp = /((?:set-)?cookie["']?\s*[:=]\s*)[^\r\n]*/gi;
+
+const EMAIL_PATTERN: RegExp = /[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+(?:@|%40)[A-Z0-9-]+(?:\.[A-Z0-9-]+)+/gi;
+const PRIVATE_VALUE_PATTERN: RegExp =
+  /((?:["']?)(?:authorization|id_?token|token|session|phone|email|user_?id|account_?id)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi;
+const QUERY_VALUE_PATTERN: RegExp = /([?&#][^\s?&#="'<>]+\s*=)(?:<REDACTED>|[^&#\s"'<>]+)/gi;
+const JWT_PATTERN: RegExp = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 
 /**
  * HTTP Basic authorization credentials: "Authorization: Basic <base64>".
@@ -99,7 +98,7 @@ function isUrlEndChar(c: string): boolean {
 
 /** Redact runs of >= 16 alphanumerics (path/signed-image tokens). */
 function redactLongPathTokens(path: string): string {
-  return path.replace(/[A-Za-z0-9]{16,}/g, REDACTED);
+  return path.replace(/[A-Za-z0-9_-]{16,}/g, REDACTED);
 }
 
 /**
@@ -186,6 +185,10 @@ export function redactSensitiveText(input: string): string {
   out = out.replace(URL_QUERY_SECRET_PATTERN, '$1' + QUERY_REDACTED);
   out = out.replace(OPENAI_KEY_PATTERN, REDACTED);
   out = out.replace(TOKEN_PATTERN, redactTokenMatch);
+  out = out.replace(EMAIL_PATTERN, REDACTED);
+  out = out.replace(PRIVATE_VALUE_PATTERN, '$1' + REDACTED);
+  out = out.replace(JWT_PATTERN, REDACTED);
+  out = out.replace(QUERY_VALUE_PATTERN, '$1' + QUERY_REDACTED);
   return out;
 }
 
@@ -219,24 +222,24 @@ export class SafeLogger implements ILogger {
   }
 
   debug(tag: string, msg: string): void {
-    hilog.debug(this.domain, tag, '%{public}s', this.clip(redactSensitiveText(msg)));
+    hilog.debug(this.domain, this.clip(redactSensitiveText(tag)), '%{public}s', this.clip(redactSensitiveText(msg)));
   }
 
   info(tag: string, msg: string): void {
-    hilog.info(this.domain, tag, '%{public}s', this.clip(redactSensitiveText(msg)));
+    hilog.info(this.domain, this.clip(redactSensitiveText(tag)), '%{public}s', this.clip(redactSensitiveText(msg)));
   }
 
   warn(tag: string, msg: string): void {
-    hilog.warn(this.domain, tag, '%{public}s', this.clip(redactSensitiveText(msg)));
+    hilog.warn(this.domain, this.clip(redactSensitiveText(tag)), '%{public}s', this.clip(redactSensitiveText(msg)));
   }
 
   error(tag: string, msg: string): void {
-    hilog.error(this.domain, tag, '%{public}s', this.clip(redactSensitiveText(msg)));
+    hilog.error(this.domain, this.clip(redactSensitiveText(tag)), '%{public}s', this.clip(redactSensitiveText(msg)));
   }
 
   /** Logs a serialized, redacted exception object at error level. */
   errorObject(tag: string, msg: string, err: Object): void {
-    hilog.error(this.domain, tag, '%{public}s %{public}s', this.clip(redactSensitiveText(msg)),
+    hilog.error(this.domain, this.clip(redactSensitiveText(tag)), '%{public}s %{public}s', this.clip(redactSensitiveText(msg)),
       this.clip(describeError(err)));
   }
 
