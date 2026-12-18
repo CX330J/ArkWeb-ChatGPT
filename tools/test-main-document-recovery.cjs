@@ -78,7 +78,7 @@ function fixture(target = chat, verb = 'GET') {
   const current = req(target, verb);
   Object.assign(h, {
     advanceContinuityRoute: noop, captureContinuityFrame: noop, finishRenderRecoveryCover: noop, noteGatePresentation: noop,
-    reloadDeferredRenderExit: noop, syncStatusBarContrast: noop,
+    reloadDeferredRenderExit: noop, syncStatusBarContrast: noop, syncDownloadDialog: noop,
     handoffToast: { setVisible: noop, dispose: noop },
     pageDisposed: false, pageVisible: true, firstShowDone: false, benchMode: false, webAttached: true,
     initialNavigationStarted: true, failedTarget: '', retriedInitialGet: false, deferredDocumentRetry: false,

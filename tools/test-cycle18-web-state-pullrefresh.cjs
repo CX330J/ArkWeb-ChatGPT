@@ -165,7 +165,7 @@ function webProbe() {
     setTimeout: callback => tasks.push(callback)
   });
   Object.assign(page, {
-    syncStatusBarContrast() {}, webScriptsRevision: 0, renderedScriptsRevision: 0, pendingScriptNavigation: null, scriptNavigationTimerId: -1,
+    syncStatusBarContrast() {}, syncDownloadDialog() {}, webScriptsRevision: 0, renderedScriptsRevision: 0, pendingScriptNavigation: null, scriptNavigationTimerId: -1,
     webAttached: true, benchMode: false, initialNavigationStarted: false, lastWebMountKey: '',
     applyUaAndLoad() { loads.push(this.currentUrl); }, dispatchBlanklessLoad(target) { loads.push(target); },
     controller: { getUrl: () => 'about:blank', loadUrl: target => loads.push(target) },
