@@ -5,7 +5,8 @@ import {
   StickyHealthController, StickyPersistedState, StickyPersistedTimestamp, StickyProbeFn, StickySwitchFn,
   StickyTickDecision
 } from '../chain/StickyHealthController';
-import { DEFAULT_AUTO_GAIN_MS, clampAutoGainMs } from './ProxySettings';
+import { DEFAULT_AUTO_GAIN_MS } from './ProxySettings';
+import { AutoSwitchPolicy } from './AutoSwitchPolicy';
 
 const FAILOVER_COMPARE_MS: number = 500;
 const FAILOVER_COMMIT_MARGIN_MS: number = 100;
@@ -123,9 +124,8 @@ export function rankLiveRoutes(rows: Array<RouteSample>, active: string): Array<
 export function upgradeAllowed(active: number, candidate: number, elapsed: number, cooldown: number,
   promotion: boolean, minGainMs: number = DEFAULT_AUTO_GAIN_MS): boolean {
   if (!validLatency(active) || !validLatency(candidate) || candidate >= active) { return false; }
-  const gain: number = active - candidate;
   const policy = DEFAULT_MOBILE_STICKY_POLICY;
-  if (gain < clampAutoGainMs(minGainMs)) { return false; }
+  if (!AutoSwitchPolicy.evaluateGain(active, candidate, minGainMs).eligible) { return false; }
   const gate: number = promotion ? policy.emergencyMinGapSec :
     (dramaticGain(active, candidate) ? Math.min(cooldown, DRAMATIC_UPGRADE_COOLDOWN_SEC) : cooldown);
   return elapsed >= Math.max(policy.emergencyMinGapSec, gate);
@@ -139,11 +139,6 @@ export function upgradeAllowed(active: number, candidate: number, elapsed: numbe
  */
 export class LatencyHealthController extends StickyHealthController {
   private changedAt: number = Date.now();
-  private minGainMs: number = DEFAULT_AUTO_GAIN_MS;
-
-  setUpgradeThreshold(minGainMs: number): void {
-    this.minGainMs = clampAutoGainMs(minGainMs);
-  }
   private readonly held: Map<string, number> = new Map<string, number>();
   private emergency: boolean = false;
   private compared: boolean = false;
@@ -210,13 +205,16 @@ export class LatencyHealthController extends StickyHealthController {
 
   canUpgrade(active: string, baseline: number, row: RouteSample, promotion: boolean): boolean {
     if (active === row.name || !this.eligible(row.name) ||
-      !upgradeAllowed(baseline, row.delay, this.elapsedSeconds(), this.getProactiveCooldownSec(), promotion, this.minGainMs)) {
+      !upgradeAllowed(baseline, row.delay, this.elapsedSeconds(), this.getProactiveCooldownSec(), promotion,
+        this.getUpgradeThreshold())) {
       return false;
     }
     const policy = DEFAULT_MOBILE_STICKY_POLICY;
     const stats: NodeHealthStats | null = this.computeStats(row.name);
     const incumbent: NodeHealthStats | null = this.computeStats(active);
-    if (stats === null || stats.successRate < policy.proactiveMinSuccess ||
+    if (stats === null || !this.hasFreshStats(stats) ||
+      (incumbent !== null && !this.hasFreshStats(incumbent)) ||
+      stats.successRate < policy.proactiveMinSuccess ||
       (incumbent !== null && incumbent.host !== 'unknown' && incumbent.host === stats.host)) { return false; }
     if (!dramaticGain(baseline, row.delay) &&
       this.liveRouteCost(row.name, row.delay) > this.liveRouteCost(active, baseline)) { return false; }
