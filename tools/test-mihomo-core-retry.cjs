@@ -1,0 +1,12 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const source = fs.readFileSync('entry/src/main/ets/proxy/core/MihomoCore.ets', 'utf8');
+const policy = fs.readFileSync('entry/src/main/ets/proxy/core/ProxyRecoveryPolicy.ets', 'utf8');
+assert.match(source, /withTimeout\([\s\S]*?MihomoCore\.invokeStopAsync\(\), KERNEL_START_STOP_WAIT_MS\)/);
+assert.match(source, /stopped === null \|\| !stopped\.ok/);
+assert.match(source, /private static async withTimeout/);
+assert.match(policy, /KERNEL_START_STOP_WAIT_MS: number = 2000/);
+assert.match(policy, /retriesSoFar >= 2/);
+assert.match(policy, /KERNEL_START_RETRY_DELAY_MS: number = 250/);
+console.log('PASS MihomoCore E-03: awaited bounded stop and two port-conflict retries');

@@ -284,7 +284,11 @@ export class MihomoCore {
       retries++;
       // This cleanup belongs to the retry. Keep queued starts in the same epoch.
       MihomoCore.lastStopAtMs = Date.now();
-      await MihomoCore.invokeStopAsync();
+      const stopped: CoreOpResult | null = await MihomoCore.withTimeout(
+        MihomoCore.invokeStopAsync(), KERNEL_START_STOP_WAIT_MS);
+      if (stopped === null || !stopped.ok) {
+        return { ok: false, error: 'port-conflict retry aborted: kernel stop did not complete' };
+      }
       if (stopEpoch !== MihomoCore.stopEpoch) {
         break;
       }
