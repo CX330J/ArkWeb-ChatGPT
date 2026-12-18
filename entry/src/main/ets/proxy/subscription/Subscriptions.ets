@@ -1030,7 +1030,11 @@ export class Subscriptions {
    * Returns null when no saved subscription has cached nodes.
    */
   async getPooledData(): Promise<ParsedSubscriptionData | null> {
-    return this.buildPooledData(false);
+    const merged: ParsedSubscriptionData | null = await this.buildPooledData(false);
+    if (!this.records.every(isSubscriptionEnabled)) {
+      await this.buildPooledData(true);
+    }
+    return merged;
   }
 
   /**

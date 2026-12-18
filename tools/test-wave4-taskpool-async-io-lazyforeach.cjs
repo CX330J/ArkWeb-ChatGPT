@@ -183,6 +183,25 @@ async function checkSubscriptions() {
   assert.equal(subs.fileWrites.size, 0);
   io.readText = read;
   console.log('PASS parallel reads, TaskPool dispatch, Node fallback, cache validation and delete during write');
+
+  const mixed = new Subscriptions(null, '/mixed', log);
+  mixed.records = ['disabled', 'enabled-a', 'enabled-b'].map(id => ({
+    id, name: id, enabled: id !== 'disabled'
+  }));
+  mixed.activeId = 'disabled';
+  for (const record of mixed.records) mixed.dataCache.set(record.id, parsed);
+  for (const activeId of ['disabled', 'enabled-a']) {
+    mixed.activeId = activeId;
+    mixed.invalidatePoolCache();
+    assert.equal((await mixed.getPooledData()).proxies.length, 3);
+    assert.equal(mixed.enabledPooledBuilt, true);
+    assert.equal(mixed.getEnabledLoadedNodes().length, 2);
+    assert.deepEqual(new Set(mixed.getEnabledLoadedNodes().map(n => n.airport)),
+      new Set(['enabled-a', 'enabled-b']));
+    assert.ok(mixed.getEnabledLoadedGroups().length > 0);
+    assert.deepEqual(mixed.getEnabledLoadedGroups(), (await mixed.getEnabledPooledData()).groups);
+  }
+  console.log('PASS complete pool rebuild also publishes enabled nodes and groups with a disabled provider');
 }
 
 function checkExplorer() {
