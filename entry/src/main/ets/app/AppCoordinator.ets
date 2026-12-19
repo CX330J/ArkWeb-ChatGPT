@@ -3997,6 +3997,7 @@ export class AppCoordinator {
       return;
     }
     // Optimistic: the button flips to 选优中 before the async pass starts.
+    const previousNode: string = this.proxySnapshot.activeNode;
     this.autoSelecting = true;
     this.publish();
     let ok: boolean = false;
@@ -4010,10 +4011,16 @@ export class AppCoordinator {
     if (ok) {
       const node: string = this.proxySnapshot.activeNode;
       const delay: number = this.proxySnapshot.activeDelayMs;
+      if (node === previousNode) {
+        this.toast('当前出口仍然可用，未发现达到切换阈值的更优节点');
+        return;
+      }
       this.toast(delay > 0 ? '已选择最优节点：' + node + ' · ' + delay.toString() + 'ms'
         : '已选择最优节点：' + node);
     } else {
-      this.toast('智能选优失败，请稍后重试');
+      const diagnostic: string = this.proxySnapshot.lastError;
+      this.toast(diagnostic.length > 0 ? '智能选优失败：' + diagnostic
+        : '未找到通过出口验证的候选节点，当前出口保持不变');
     }
   }
 
@@ -6854,6 +6861,12 @@ export class AppCoordinator {
     await this.lifecycleQueue.enqueue(PROXY_LANE_POOL, 'subscription-reload',
       async (seq: number): Promise<ProxyTransitionResult> => {
         if (this.disposed) {
+          return proxyTransitionDone();
+        }
+        if (this.proxySnapshot.state === ProxyRuntimeState.RUNNING &&
+          this.proxySnapshot.verifiedExitReady === true) {
+          this.refreshProxyData();
+          this.publish();
           return proxyTransitionDone();
         }
         restarted = await this.proxyManager.notifyPoolChanged();

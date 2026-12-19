@@ -188,9 +188,16 @@ async function fixture(delays, active, chained = false) {
     await test('a slower perfect-history route cannot displace a healthy incumbent, chain=' + chained, async () => {
       const { m } = await fixture({ JP: 91, US: 94 }, 'JP', chained);
       const route = name => chained ? chain(name) : name;
+      const probeDelay = m.probeDelay.bind(m);
+      m.probeDelay = async (...args) => {
+        assert.equal(m.snapshot.verifiedExitReady, true,
+          'the incumbent gate stays verified while alternatives are probed and scored');
+        return probeDelay(...args);
+      };
       for (let i = 0; i < 8; i++) m.stickyHealth.recordChainProbe(route('US'), 94);
       assert.equal(await m.runAutoSelectInternal(false, m.lifecycleGeneration), true);
       assert.equal(m.snapshot.activeNode, route('JP'));
+      assert.equal(m.snapshot.verifiedExitReady, true);
     });
   }
   await test('a recently failed route waits while healthy alternatives exist and recovers after backoff', async () => {

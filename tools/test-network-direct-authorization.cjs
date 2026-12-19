@@ -18,6 +18,7 @@ const contracts = load('contracts/ProxyContracts');
 const { ProxyMode: Mode, ProxyRuntimeState: State } = contracts;
 const automation = load('contracts/NetworkAutomationContracts');
 const engine = load('proxy/core/NetworkAutoRuleEngine');
+const { MihomoCore } = load('proxy/core/MihomoCore');
 const { computeProxyGateView } = load('proxy/core/ProxyRecoveryPolicy');
 const lastExit = load('app/LastExitMemory');
 const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8').replace(/\r/g, '');
@@ -94,6 +95,30 @@ process.on('beforeExit', () => {
   await m.applyAutomationNow(false);
   await ticks();
   assert.deepEqual(openings.at(-1), [0, 5], 'no SSID rules preserves explicit normal DIRECT behavior');
+  config.ssidRules = [{ enabled: true, pattern: 'home', matchMode: 'exact', action: 'disable_proxy' }];
+  environment.netId = 6;
+  environment.ssid = 'home';
+  m.state = m.snapshot.state = State.RUNNING;
+  m.mode = m.snapshot.mode = Mode.STANDARD;
+  m.snapshot.verifiedExitReady = true;
+  m.snapshot.networkTransitionPending = true;
+  m.networkObservationSettled = true;
+  m.networkHandoffEpoch++;
+  const stopKernel = MihomoCore.stop;
+  MihomoCore.stop = () => ({ ok: true });
+  try {
+    await m.applyAutomationNow(false);
+  } finally {
+    MihomoCore.stop = stopKernel;
+  }
+  await ticks();
+  assert.equal(m.snapshot.state, State.IDLE, m.snapshot.lastError);
+  assert.equal(m.snapshot.networkTransitionPending, false);
+  assert.equal(m.snapshot.approvedDirectNetworkId, 6,
+    'automation-approved DIRECT must carry the current validated network identity');
+  assert.deepEqual(openings.at(-1), [0, 6],
+    'foreground handoff to a matching direct rule must resume without a tap');
+  console.log('PASS foreground auto-disable approves DIRECT only on the validated current network');
   for (const state of [State.RUNNING, State.STARTING, State.STOPPING, State.ERROR]) {
     const snap = { ...m.snapshot, state, approvedDirectNetworkId: 5, verifiedExitReady: true };
     assert.equal(computeProxyGateView(true, false, snap, Mode.DIRECT).ready, false, state);

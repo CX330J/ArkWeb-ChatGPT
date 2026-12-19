@@ -225,6 +225,7 @@ process.on('beforeExit', () => {
   await test('P1-4 foreground subscription updater also detects a rule-only refresh', async () => {
     const { m, puts } = await runtime();
     const c = coordinator(m);
+    c.proxySnapshot = m.getSnapshot();
     SubscriptionLoader.fetchAndParse = async () => {
       const fresh = response('A');
       fresh.data.rules.reverse();
@@ -233,7 +234,9 @@ process.on('beforeExit', () => {
     c.maybeAutoUpdateSubscriptions();
     await SubscriptionUpdater.inFlight;
     await turn();
-    assert.equal(puts.length, 1);
+    assert.equal(puts.length, 0, 'an automatic cache refresh must not reload a verified running kernel');
+    assert.notDeepEqual(m.subs.getActiveLoadedData().rules, data().rules,
+      'the refreshed local subscription data remains available');
   });
   await test('P1-4 ignored rules produce no PUT, rejected PUT keeps the last verified digest', async () => {
     const { m, puts } = await runtime();
