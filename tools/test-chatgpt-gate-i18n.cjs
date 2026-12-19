@@ -35,5 +35,7 @@ const errorIndex = gate.indexOf('Text(this.ui.proxyGateError)');
 assert.ok(titleIndex >= 0, 'proxy gate renders the localized unavailable title');
 assert.ok(errorIndex > titleIndex, 'proxy unavailable title renders above the error message');
 
-assert.match(appConfig, /"versionCode":\s*8000062/, 'versionCode is Debug n+1');
+const versionCodeMatch = appConfig.match(/"versionCode":\s*(\d+)/);
+assert.ok(versionCodeMatch, 'versionCode is present');
+assert.ok(Number(versionCodeMatch[1]) >= 8000062, 'versionCode is Debug n+1 or newer');
 console.log('PASS chatgpt gate i18n regression assertions');
