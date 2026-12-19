@@ -6449,6 +6449,11 @@ export class AppCoordinator {
       this.profiles, this.activeProfile.id, route.profileId);
     if (resolution.missingTarget) {
       this.toast('目标账号已不存在，已保留当前账号');
+      return;
+    }
+    if (!resolution.shouldSwitch && route.profileId.length > 0 &&
+      this.activeProfile.id !== route.profileId) {
+      return;
     }
     if (resolution.shouldSwitch) {
       // The current controller belongs to the OLD profile and is about to be
@@ -6461,9 +6466,7 @@ export class AppCoordinator {
       if (this.activeProfile.id !== resolution.targetProfileId) {
         // Switch failed (busy / deleted): never leave a stale route pending.
         this.pendingNotificationUrl = '';
-        if (route.url.length > 0) {
-          this.applyPendingNotificationUrl(route.url);
-        }
+        return;
       }
     } else if (route.url.length > 0) {
       // Gate-aware: load now on a warm start, or hold until the proxy gate

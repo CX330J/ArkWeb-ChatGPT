@@ -1,7 +1,7 @@
 import { continuitySnapshot } from '../web/ContinuitySnapshot';
 import { ContinuityFrame } from '../web/ContinuityFrame';
 import { Wave3Telemetry, monotonicNowMs } from '../core/performance/Wave3Telemetry';
-import { APP_FOREGROUND_KEY } from '../core/notifications/NotificationModels';
+import { APP_FOREGROUND_KEY, NOTIFICATION_ROUTE_KEY } from '../core/notifications/NotificationModels';
 import { STATUS_BAR_OVERLAY_COVERS_KEY, STATUS_BAR_OVERLAY_DARK_KEY, STATUS_BAR_OVERLAY_EVENT,
   DEFER_INACTIVE_BACKGROUND_KEY, CONTINUITY_SNAPSHOT_REVISION_KEY } from '../core/constants/StorageKeys';
 import { systemToastOptions } from '../ui/shell/SystemToast';
@@ -620,6 +620,7 @@ struct WebComponent {
   @State @Watch('syncStatusBarContrast') oauthVisible: boolean = false;
   @State oauthUrl: string = '';
   @StorageLink('coldStartUrl') @Watch('onColdStartUrlChange') coldStartUrl: string = '';
+  @StorageProp(NOTIFICATION_ROUTE_KEY) @Watch('onNotificationRouteChanged') notificationRouteJson: string = '';
   // 系统状态栏高度（px）。EntryAbility 在 loadContent 之前写入 AppStorage，首帧即可读到。
   // 用于给页面容器加顶部让位，避免网页顶栏画到状态栏上（真机实测必须显式让位，隐式安全区不生效）。
   @StorageProp('insets.top') insetsTopPx: number = 0;
@@ -2001,6 +2002,15 @@ struct WebComponent {
     }
   }
 
+  private onNotificationRouteChanged(): void {
+    const routeJson: string = this.notificationRouteJson;
+    if (routeJson.length === 0) { return; }
+    AppStorage.setOrCreate(NOTIFICATION_ROUTE_KEY, '');
+    this.coordinator.handleNotificationRoute(routeJson).catch((err: Error): void => {
+      appLogger.error('Index', 'redacted diagnostic');
+    });
+  }
+
   // 从网络URL加载并保存图片到相册
   async saveNetworkImageToGallery(url: string): Promise<boolean> {
     if (!url) {
@@ -2483,6 +2493,13 @@ struct WebComponent {
 
   aboutToAppear(): void {
     this.pageDisposed = false;
+    const pendingNotificationRoute: string | undefined = AppStorage.get<string>(NOTIFICATION_ROUTE_KEY);
+    if (pendingNotificationRoute !== undefined && pendingNotificationRoute.length > 0) {
+      AppStorage.setOrCreate(NOTIFICATION_ROUTE_KEY, '');
+      this.coordinator.handleNotificationRoute(pendingNotificationRoute).catch((err: Error): void => {
+        appLogger.error('Index', 'redacted diagnostic');
+      });
+    }
     this.webOverlayOpen = false;
     // 网络切换状态从干净状态开始（页面重建 = 新的 Web 会话）。
     this.handoffNav.clear();

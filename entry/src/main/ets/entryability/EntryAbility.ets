@@ -8,7 +8,8 @@ import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { AppCoordinator } from '../app/AppCoordinator';
 import { strictHttpsHost } from '../app/WebSecurityPolicy';
 import { STAGE_STARTED_AT_MS, WEB_DARK_MODE, WEB_THEME_EVENT } from '../core/constants/StorageKeys';
-import { APP_FOREGROUND_KEY } from '../core/notifications/NotificationModels';
+import { APP_FOREGROUND_KEY, NOTIFICATION_ROUTE_KEY, NotificationRoute,
+  serializeNotificationRoute } from '../core/notifications/NotificationModels';
 // 内存压力：策略是纯函数模块（无 Kit 调用），桥接层只在 onMemoryLevel 里用。
 // 这两条是"coordinator 尚不存在"时的兜底路径（例如 preload 同步失败）。
 import { MemoryPressurePolicy, MemoryTrimPlan } from '../core/performance/MemoryPressurePolicy';
@@ -27,6 +28,8 @@ const ALLOWED_DEEP_LINK_HOSTS: string[] = ['chatgpt.com', 'auth.openai.com', 'ch
 // 取 38vp 量级（密度 3~3.5 时约 114~133px）宁多勿少：多出的部分只是页面顶部留白，
 // 少掉的部分则是"内容被状态栏压住"。
 const FALLBACK_STATUS_BAR_PX: number = 126;
+const MAX_NOTIFICATION_ID: number = 2147483647;
+const MAX_SAFE_NONCE: number = 9007199254740991;
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
@@ -82,6 +85,7 @@ export default class EntryAbility extends UIAbility {
       appRecovery.setRestartWant(restartWant);
     } catch (_) { /* Recovery is optional on unsupported devices. */ }
     AppStorage.setOrCreate('abilityWant', want);
+    this.publishNotificationRoute(want);
     // 首次收到键盘高度前，EdgeControlPill 按键盘收起处理。
     this.publishedImeHeightPx = 0;
     AppStorage.setOrCreate('ime.heightPx', 0);
@@ -117,6 +121,7 @@ export default class EntryAbility extends UIAbility {
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     appLogger.info('EntryAbility', 'redacted diagnostic');
     this.applyWave3Flags(want);
+    this.publishNotificationRoute(want);
     // benchMode 热启动切换：显式带参数才改写，未带参数的普通 aa start
     // 不会把已开启的 benchMode 清掉（否则基准脚本的后续 aa start 会打断基准页）。
     const benchParam: string = this.readBenchModeParam(want);
@@ -375,6 +380,34 @@ export default class EntryAbility extends UIAbility {
       return uri;
     }
     return '';
+  }
+
+  /** Validate and serialize the notification WantAgent contract for Index. */
+  private extractNotificationRoute(want: Want): string {
+    const params: Record<string, Object> | undefined = want.parameters;
+    if (params === undefined) { return ''; }
+    const profileId: string = params['chatgpt.profileId']?.toString() ?? '';
+    const sessionId: string = params['chatgpt.sessionId']?.toString() ?? '';
+    const url: string = params['chatgpt.url']?.toString() ?? '';
+    const action: string = params['chatgpt.action']?.toString() ?? '';
+    const rawNotificationId: Object | undefined = params['chatgpt.notificationId'];
+    const rawNonce: Object | undefined = params['chatgpt.nonce'];
+    if (profileId.length === 0 || profileId.length > 128 || sessionId.length === 0 || sessionId.length > 256 ||
+      action !== 'open' || rawNotificationId === undefined || rawNonce === undefined) { return ''; }
+    const notificationId: number = Number(rawNotificationId.toString());
+    const nonce: number = Number(rawNonce.toString());
+    if (!Number.isInteger(notificationId) || notificationId <= 0 || notificationId > MAX_NOTIFICATION_ID ||
+      !Number.isInteger(nonce) || nonce <= 0 || nonce > MAX_SAFE_NONCE) { return ''; }
+    const host: string = strictHttpsHost(url);
+    if (host.length === 0 || !ALLOWED_DEEP_LINK_HOSTS.includes(host)) { return ''; }
+    const route: NotificationRoute = { profileId: profileId, sessionId: sessionId, url: url,
+      notificationId: notificationId, action: action, nonce: nonce };
+    return serializeNotificationRoute(route);
+  }
+
+  private publishNotificationRoute(want: Want): void {
+    const routeJson: string = this.extractNotificationRoute(want);
+    if (routeJson.length > 0) { AppStorage.setOrCreate(NOTIFICATION_ROUTE_KEY, routeJson); }
   }
 
   // ==================== 首帧前（loadContent 之前）发布的 AppStorage 契约 ====================
