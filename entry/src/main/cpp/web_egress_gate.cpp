@@ -376,7 +376,16 @@ struct PendingDials {
     }
 };
 
-bool IsDialableSockaddr(const sockaddr *address, socklen_t length);
+bool IsFakeIpIpv4(const sockaddr *address, socklen_t length)
+{
+    if (address == nullptr || address->sa_family != AF_INET || length < sizeof(sockaddr_in)) {
+        return false;
+    }
+    const auto *v4 = reinterpret_cast<const sockaddr_in *>(address);
+    return (ntohl(v4->sin_addr.s_addr) & 0xfffe0000U) == 0xc6120000U;
+}
+
+bool IsDialableSockaddr(const sockaddr *address, socklen_t length, bool allowFakeIp = false);
 
 // Alternate IPv4/IPv6 while preserving the resolver's order within each
 // family. Literal addresses take the same path, without heap allocations.
@@ -406,12 +415,13 @@ struct DialOrder {
     }
 };
 
-int DialAddresses(const addrinfo *addresses, const Route &route, bool internalProxy)
+int DialAddresses(const addrinfo *addresses, const Route &route, bool internalProxy, bool allowFakeIp = false)
 {
     const int64_t deadline = NowMs() + CONNECT_TIMEOUT_MS;
     DialOrder order(addresses);
     PendingDials pending;
     int64_t launchAt = 0;
+    bool sawDialable = false;
     while ((order.next || pending.count > 0) && Current(route, deadline) && NowMs() < deadline) {
         if (order.next && (pending.count == 0 || NowMs() >= launchAt)) {
             // Do not throw away a slow first attempt just to start a second.
@@ -422,12 +432,16 @@ int DialAddresses(const addrinfo *addresses, const Route &route, bool internalPr
             const addrinfo *address = nullptr;
             while (order.next) {
                 const addrinfo *candidate = order.Pop();
-                if (internalProxy || IsDialableSockaddr(candidate->ai_addr, candidate->ai_addrlen)) {
+                if (internalProxy || IsDialableSockaddr(candidate->ai_addr, candidate->ai_addrlen, allowFakeIp)) {
                     address = candidate;
+                    sawDialable = true;
                     break;
                 }
             }
             if (!address) {
+                if (!sawDialable && pending.count == 0) {
+                    TraceIo(route, IoStage::DNS, EACCES);
+                }
                 continue;
             }
             const int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
@@ -588,7 +602,9 @@ int Connect(const std::string &host, int port, const Route &route)
         return -1;
     }
     // DNS can outlive its route. Discard stale results before opening any socket.
-    const int connected = Current(route) ? DialAddresses(addresses, route, false) : -1;
+    // Direct-mode DNS on OpenWrt/Clash fake-IP Wi-Fi returns 198.18.0.0/15;
+    // loopback, LAN, metadata and literal 198.18/15 targets remain blocked.
+    const int connected = Current(route) ? DialAddresses(addresses, route, false, route.upstreamPort == 0) : -1;
 #ifdef MUSE_OHOS_NETWORK_BINDING
     if (route.upstreamPort == 0) {
         OH_NetConn_FreeDnsResult(addresses);
@@ -692,7 +708,7 @@ bool IsNonPublicIpv6(const in6_addr &address)
         bytes[0] == 0xffU; // ff00::/8
 }
 
-bool IsDialableSockaddr(const sockaddr *address, socklen_t length)
+bool IsDialableSockaddr(const sockaddr *address, socklen_t length, bool allowFakeIp)
 {
     if (address == nullptr) {
         return false;
@@ -703,6 +719,9 @@ bool IsDialableSockaddr(const sockaddr *address, socklen_t length)
             (address->sa_family == AF_INET6 && length >= sizeof(sockaddr_in6));
     }
 #endif
+    if (allowFakeIp && IsFakeIpIpv4(address, length)) {
+        return true;
+    }
     if (address->sa_family == AF_INET && length >= sizeof(sockaddr_in)) {
         const auto *v4 = reinterpret_cast<const sockaddr_in *>(address);
         return !IsNonPublicIpv4(v4->sin_addr);
