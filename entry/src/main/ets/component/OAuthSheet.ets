@@ -55,8 +55,12 @@ export struct OAuthSheet {
       this.startScripts = [{ script: buildFingerprintDocumentStartScript(snap.activeProfile.fingerprint),
         scriptRules: ['*'] }];
     }
+    const wasLoadable: boolean = this.gateReady && this.canLoad();
     this.gateReady = snap.proxyGateReady && WebEgressGate.isProtected() && WebEgressGate.isOpen();
     if (!this.gateReady) { this.stopPage(); }
+    if (!wasLoadable && this.canLoad() && this.pendingUrl.length > 0) {
+      this.loadTarget(this.pendingUrl);
+    }
   }
 
   private canLoad(): boolean {
@@ -200,7 +204,7 @@ export struct OAuthSheet {
       Web({ src: '', controller: this.controller, incognitoMode: this.incognito, renderMode: RenderMode.ASYNC_RENDER })
         .enableMediaNetworkProxy(true)
         .optimizeParserBudget(true)
-        .cacheMode(CacheMode.Default)
+        .cacheMode(this.incognito ? CacheMode.None : CacheMode.Default)
         .overScrollMode(OverScrollMode.NEVER)
         .enableDrag(false)
         .javaScriptAccess(true).domStorageAccess(true).onlineImageAccess(true).imageAccess(true)

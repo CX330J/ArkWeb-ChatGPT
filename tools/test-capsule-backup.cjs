@@ -120,9 +120,12 @@ function createApp(name, documents) {
   const dock = from('core/constants/StorageKeys.ets');
   const autoPolicyFile = path.join(source, 'proxy/core/AutoSwitchPolicy.ets');
   const autoPolicy = fs.existsSync(autoPolicyFile) ? compile(autoPolicyFile, {}) : null;
+  const proxyConstants = { DEFAULT_MIXED_PORT: 17892, DEFAULT_CONTROLLER_PORT: 19092,
+    DEFAULT_CANDIDATE_POOL_SIZE: 60, DEFAULT_MAX_SLOTS_PER_HOST: 4,
+    LEGACY_CANDIDATE_POOL_SIZE: 5, LEGACY_MAX_SLOTS_PER_HOST: 2 };
   const proxyImports = {
     '../../core/logging/SafeLogger': {appLogger:{}}, '../../contracts/ProxyContracts':{},
-    '../../contracts/NetworkAutomationContracts':{}, './NetworkAutoRuleEngine':{}, './ProxyConstants':{}
+    '../../contracts/NetworkAutomationContracts':{}, './NetworkAutoRuleEngine':{}, './ProxyConstants':proxyConstants
   };
   if (autoPolicy !== null) { proxyImports['./AutoSwitchPolicy'] = autoPolicy; }
   const proxy = compile(path.join(source, 'proxy/core/ProxySettings.ets'), proxyImports);
@@ -172,6 +175,7 @@ function createApp(name, documents) {
     '../storage/PreferencesStore': { PREFS_FILE_NAME: 'fixture' },
     '../../proxy/subscription/Subscriptions': { ...sub, redactUrlSecrets: () => '<redacted>' },
     '../../proxy/core/ProxySettings': proxy,
+    '../../proxy/core/ProxyConstants': proxyConstants,
     './CapsuleBackupCodec': codec,
     './CapsuleMergePolicy': planner, './PortableCapsule': portable, './PortableAccounts': accounts,
     './CapsuleAppPolicy': policy
@@ -305,6 +309,30 @@ async function verifyOlderVersions(source, expected, envelope, files) {
   await assert.rejects(() => target.service.previewCapsuleRestore(target.context, proxyOnly(invalid.snapshot)));
 }
 
+async function verifyCapsuleListenerPortNormalization(snapshot) {
+  const cases = [
+    { mixed: 0, controller: 19092, expected: { mixed: 17892, controller: 19092 } },
+    { mixed: 21000, controller: 21000, expected: { mixed: 17892, controller: 19092 } },
+    { mixed: 1, controller: 65535, expected: { mixed: 1, controller: 65535 } }
+  ];
+  for (const item of cases) {
+    const files = new Map();
+    const app = createApp('ChatGPT', files);
+    const restored = structuredClone(snapshot);
+    restored.subscriptions = [];
+    restored.activeSubscription = '';
+    restored.settings.find(setting => setting.id === 'chain').value = '{}';
+    restored.settings.find(setting => setting.id === 'mixedPort').value = item.mixed;
+    restored.settings.find(setting => setting.id === 'controllerPort').value = item.controller;
+    files.set(app.context.filesDir + '/arkweb-capsule-restore-v1.json', Buffer.from(JSON.stringify(restored)));
+    await app.service.applyPendingCapsuleRestore(app.context);
+    assert.equal(app.prefs.get(app.proxy.KEY_MIXED_PORT), item.expected.mixed,
+      JSON.stringify(Array.from(app.prefs.entries())));
+    assert.equal(app.prefs.get(app.proxy.KEY_CONTROLLER_PORT), item.expected.controller,
+      JSON.stringify(Array.from(app.prefs.entries())));
+  }
+}
+
 function selectedAccount(source) {
   const app = source.name.toLowerCase();
   const service = app === 'omni' ? 'muse' : app;
@@ -430,8 +458,10 @@ async function exerciseFailures(source, opened) {
       console.log(`${name} -> ${targetName}: proxy + ${allowed ? 'selected accounts' : 'settings only'}`);
     }
     await exerciseFailures(source, own);
-    if (name === 'ChatGPT') await verifyOlderVersions(source, expected,
-      { format: envelope.format, version: 3, snapshot: own.snapshot }, files);
+    if (name === 'ChatGPT') {
+      await verifyOlderVersions(source, expected, { format: envelope.format, version: 3, snapshot: own.snapshot }, files);
+      await verifyCapsuleListenerPortNormalization(own.snapshot);
+    }
   }
   console.log('PASS encrypted transfers, all 16 ownership paths, V1/V2/V3, concurrency, stale previews and interruption.');
 })().catch((error) => {

@@ -8,7 +8,9 @@ import { CoreServices } from '../CoreServices';
 import { HUKS_PAYLOAD_PREFIX } from '../security/HuksVault';
 import { PREFS_FILE_NAME } from '../storage/PreferencesStore';
 import { ChainAdvancedConfig } from '../../contracts/ProxyContracts';
-import { AutoScheduleSnapshot, KEY_AUTO_SCHEDULE, readAutoSchedule, DEFAULT_AUTO_GAIN_MS } from '../../proxy/core/ProxySettings';
+import { AutoScheduleSnapshot, KEY_AUTO_SCHEDULE, readAutoSchedule, DEFAULT_AUTO_GAIN_MS,
+  ListenerPortValues, resolveListenerPorts } from '../../proxy/core/ProxySettings';
+import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT } from '../../proxy/core/ProxyConstants';
 import { KEY_ACTIVE_ID, KEY_REGISTRY, SUB_DIR, redactUrlSecrets } from '../../proxy/subscription/Subscriptions';
 import {
   CAPSULE_FIELDS, CAPSULE_FORMAT, CAPSULE_VERSION, LEGACY_PLAINTEXT_CAPSULE_VERSION, ENCRYPTED_CAPSULE_VERSION,
@@ -394,7 +396,12 @@ async function transferLandingCredentials(setting: CapsuleSetting, restore: bool
   if (typeof setting.value !== 'string' || !setting.value.length) {
     return;
   }
-  const chain: ChainAdvancedConfig = JSON.parse(setting.value);
+  let chain: ChainAdvancedConfig;
+  try {
+    chain = JSON.parse(setting.value) as ChainAdvancedConfig;
+  } catch (err) {
+    throw invalidCapsule();
+  }
   if (!chain || typeof chain !== 'object' || !chain.landing ||
     typeof chain.landing.passwordEncrypted !== 'string' || typeof chain.landing.uuidOrSecretEncrypted !== 'string') {
     throw invalidCapsule();
@@ -665,6 +672,19 @@ export async function applyPendingCapsuleRestore(context: common.Context): Promi
     registry.push(copy.record);
   }
   const prefs: preferences.Preferences = getStore(context);
+  const mixedPortSetting: CapsuleSetting | undefined = snapshot.settings.find((item: CapsuleSetting): boolean =>
+    item.id === 'mixedPort');
+  const controllerPortSetting: CapsuleSetting | undefined = snapshot.settings.find((item: CapsuleSetting): boolean =>
+    item.id === 'controllerPort');
+  const ports: ListenerPortValues = {
+    mixedPort: mixedPortSetting && typeof mixedPortSetting.value === 'number'
+      ? mixedPortSetting.value : DEFAULT_MIXED_PORT,
+    controllerPort: controllerPortSetting && typeof controllerPortSetting.value === 'number'
+      ? controllerPortSetting.value : DEFAULT_CONTROLLER_PORT
+  };
+  resolveListenerPorts(ports, ports.mixedPort, ports.controllerPort);
+  if (mixedPortSetting) { mixedPortSetting.value = ports.mixedPort; }
+  if (controllerPortSetting) { controllerPortSetting.value = ports.controllerPort; }
   for (const field of CAPSULE_FIELDS) {
     const setting: CapsuleSetting | undefined =
       snapshot.settings.find((item: CapsuleSetting): boolean => item.id === field.id);

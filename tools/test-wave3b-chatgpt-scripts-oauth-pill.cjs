@@ -51,7 +51,9 @@ sheet.attached = true;
 sheet.loadTarget('https://accounts.example/login'); assert.equal(loads.length, 0);
 sheet.reloadPage(); assert.equal(refreshed, 0);
 gate = true; snapshot.proxyGateReady = true; listener(snapshot);
-sheet.reloadPage(); assert.equal(loads.length, 1);
+assert.equal(loads.length, 1, 'pending popup URL replays when the proxy gate opens');
+assert.equal(sheet.pendingUrl, '');
+sheet.reloadPage(); assert.equal(refreshed, 1);
 assert.deepEqual(loads[0][1], [{headerKey: 'Accept-Language', headerValue: 'en-US'}]);
 assert.equal(scriptsBuilt, 1, 'progress snapshots do not regenerate scripts');
 for (const target of ['javascript:alert(1)', 'http://evil.test', 'https://evil.com\\.openai.com', 'https://user@openai.com']) {
@@ -72,6 +74,8 @@ snapshot = {...snapshot, webMountKey: 'account-2'};
 listener(snapshot); assert.equal(closed, 1); assert.equal(sheet.canLoad(), false);
 sheet.aboutToDisappear(); assert.equal(unsubscribed, true); assert.equal(sheet.attached, false);
 assert.match(oauth, /incognitoMode: this\.incognito/);
+assert.match(oauth, /cacheMode\(this\.incognito \? CacheMode\.None : CacheMode\.Default\)/,
+  'incognito OAuth sessions must disable the Web cache');
 assert.match(oauth, /mixedMode\(MixedMode\.None\)/);
 assert.match(oauth, /setUserAgentMetadata\(/);
 assert.match(oauth, /runJavaScriptOnDocumentStart\(this\.startScripts\)/);

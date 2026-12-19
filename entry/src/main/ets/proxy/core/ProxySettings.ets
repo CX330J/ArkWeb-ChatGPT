@@ -79,6 +79,21 @@ export const KEY_AUTO_SWITCH_COOLDOWN_SEC: string = 'chatgpt.proxy.auto_switch_c
 export const KEY_AUTO_SWITCH_ENABLED: string = 'chatgpt.proxy.auto_switch_enabled';
 export const KEY_AUTO_SCHEDULE: string = 'chatgpt.proxy.auto_schedule.v2';
 
+export interface ListenerPortValues {
+  mixedPort: number;
+  controllerPort: number;
+}
+
+// A valid explicit port pair is a preference, even if it came from a backup.
+// Only a live local bind check can decide whether another app owns a port.
+export function resolveListenerPorts(snapshot: ListenerPortValues, mixed: number, controller: number): void {
+  const inbound: number = Number.isInteger(mixed) && mixed > 0 && mixed <= 65535 ? mixed : DEFAULT_MIXED_PORT;
+  const api: number = Number.isInteger(controller) && controller > 0 && controller <= 65535
+    ? controller : DEFAULT_CONTROLLER_PORT;
+  snapshot.mixedPort = inbound === api ? DEFAULT_MIXED_PORT : inbound;
+  snapshot.controllerPort = inbound === api ? DEFAULT_CONTROLLER_PORT : api;
+}
+
 /** User-adjustable auto-probe / auto-switch schedule. */
 export interface AutoScheduleSnapshot {
   /** Foreground probe heartbeat interval (15..1800 s). */
@@ -129,7 +144,7 @@ export interface GroupSelectionEntry {
 }
 
 /** Everything the proxy runtime persists, as one typed snapshot. */
-export interface ProxySettingsSnapshot {
+export interface ProxySettingsSnapshot extends ListenerPortValues {
   mode: ProxyMode;
   enabled: boolean;
   chainAdvanced: ChainAdvancedConfig;
@@ -143,8 +158,6 @@ export interface ProxySettingsSnapshot {
   pendingPreferredNode: string;
   refreshAfterSwitch: boolean;
   autoSelectOnStart: boolean;
-  mixedPort: number;
-  controllerPort: number;
   /** Live foreground heartbeat interval (default 20 s). */
   autoProbeIntervalSec: number;
   /** Proactive / fast-upgrade switch cooldown (default 60 s). */
@@ -521,10 +534,8 @@ export class ProxySettingsStore {
       snap.enabled = prefs.getBoolean(KEY_PROXY_ENABLED, false);
       snap.refreshAfterSwitch = prefs.getBoolean(KEY_REFRESH_AFTER_SWITCH, true);
       snap.autoSelectOnStart = prefs.getBoolean(KEY_AUTO_SELECT_ON_START, true);
-      const mixedPort: number = prefs.getNumber(KEY_MIXED_PORT, DEFAULT_MIXED_PORT);
-      snap.mixedPort = mixedPort > 0 ? mixedPort : DEFAULT_MIXED_PORT;
-      const ctrlPort: number = prefs.getNumber(KEY_CONTROLLER_PORT, DEFAULT_CONTROLLER_PORT);
-      snap.controllerPort = ctrlPort > 0 ? ctrlPort : DEFAULT_CONTROLLER_PORT;
+      resolveListenerPorts(snap, prefs.getNumber(KEY_MIXED_PORT, DEFAULT_MIXED_PORT),
+        prefs.getNumber(KEY_CONTROLLER_PORT, DEFAULT_CONTROLLER_PORT));
       snap.chainAdvanced = parseChainAdvanced(this.parseJson(prefs.getString(KEY_CHAIN_ADVANCED, '')));
       // The auto schedule is backward-compatible: a legacy install has no
       // keys, so the switch cooldown inherits the persisted chain cooldown
@@ -722,16 +733,16 @@ export class ProxySettingsStore {
   }
 
   async savePorts(mixedPort: number, controllerPort: number): Promise<void> {
-    const writes: Array<Promise<void>> = [];
-    if (mixedPort > 0) {
-      this.cached.mixedPort = mixedPort;
-      writes.push(this.putNumber(KEY_MIXED_PORT, mixedPort));
+    const previousMixed: number = this.cached.mixedPort;
+    const previousController: number = this.cached.controllerPort;
+    resolveListenerPorts(this.cached, mixedPort > 0 ? mixedPort : previousMixed,
+      controllerPort > 0 ? controllerPort : previousController);
+    if (mixedPort > 0 || this.cached.mixedPort !== previousMixed) {
+      await this.putNumber(KEY_MIXED_PORT, this.cached.mixedPort);
     }
-    if (controllerPort > 0) {
-      this.cached.controllerPort = controllerPort;
-      writes.push(this.putNumber(KEY_CONTROLLER_PORT, controllerPort));
+    if (controllerPort > 0 || this.cached.controllerPort !== previousController) {
+      await this.putNumber(KEY_CONTROLLER_PORT, this.cached.controllerPort);
     }
-    await Promise.all(writes);
   }
 
   // --------------------------------------------------------------------------

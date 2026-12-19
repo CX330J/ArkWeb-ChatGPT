@@ -143,9 +143,11 @@ assert.doesNotMatch(method(index, 'startScriptsForWeb') + method(index, 'compose
 assert.ok(stage.indexOf('setAutoPreconnect(false);') < stage.indexOf('initializeWebEngine();'));
 assert.doesNotMatch(stage, /setWebDestroyMode\(/, 'unvalidated global FAST_MODE is not enabled');
 for (const setting of ['renderMode: RenderMode.ASYNC_RENDER', 'enableMediaNetworkProxy(true)',
-  'optimizeParserBudget(true)', 'cacheMode(CacheMode.Default)', 'overScrollMode(OverScrollMode.NEVER)', 'enableDrag(false)']) {
+  'optimizeParserBudget(true)', 'overScrollMode(OverScrollMode.NEVER)', 'enableDrag(false)']) {
   assert.ok(oauth.includes(setting), setting);
 }
+assert.match(oauth, /cacheMode\(this\.incognito \? CacheMode\.None : CacheMode\.Default\)/,
+  'OAuth disables the cache for incognito profiles');
 const beforeDismiss = overlay.slice(0, overlay.indexOf('window.__ohosDismissWebOverlay=function'));
 assert.doesNotMatch(beforeDismiss, /elementFromPoint/);
 assert.match(overlay, /for\(var p=n;p;p=p\.parentElement\)/, 'tracked attributes include body/html ancestors');
