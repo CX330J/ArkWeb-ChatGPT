@@ -324,6 +324,20 @@ process.on('beforeExit', () => {
     m.stopNetworkWatcher();
     console.log('PASS an anonymous same-handle callback cannot restore a stale name at 80 ms');
   }
+  {
+    const m = await start();
+    Object.assign(net, { netId: 2, ssid: 'new-wifi-identity' });
+    const at = now;
+    callbacks.netAvailable({ netId: 2 });
+    assert.equal(gate.isOpen(), false, 'new Wi-Fi identity closes the old route synchronously');
+    await advance(m, 79);
+    assert.deepEqual(opened, [], 'new Wi-Fi identity still passes the 80 ms confirmation');
+    await advance(m, 1);
+    assert.ok(opened.some(([t, port]) => t === at + 80 && port === 7891),
+      'confirmed new SSID starts the verified proxy route at the 80 ms debounce');
+    m.stopNetworkWatcher();
+    console.log('PASS confirmed new Wi-Fi identity uses the 80 ms online debounce');
+  }
   watcher.stop();
   finished = true;
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });
