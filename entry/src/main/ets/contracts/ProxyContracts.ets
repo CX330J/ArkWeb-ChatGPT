@@ -143,6 +143,7 @@ export interface LandingExitConfig {
   uuidOrSecretEncrypted: string;
   sni: string;
   skipCertVerify: boolean;
+  tls?: boolean;
 }
 
 /** Advanced chained-mode configuration. */

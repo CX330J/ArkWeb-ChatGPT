@@ -268,6 +268,7 @@ export interface LandingEditorDraft {
   username: string;
   secret: string;
   sni: string;
+  tls?: boolean;
 }
 
 /** Map a parsed quick-import draft onto the editor working fields. */
@@ -279,7 +280,8 @@ export function quickDraftToEditor(draft: QuickLandingDraft): LandingEditorDraft
     portText: draft.port.toString(),
     username: draft.username,
     secret: draft.secret,
-    sni: draft.sni
+    sni: draft.sni,
+    tls: draft.tls === true
   };
   return editor;
 }
@@ -325,6 +327,7 @@ export struct ChainedProxyCard {
   @State editUsername: string = '';
   @State editSecret: string = '';
   @State editSni: string = '';
+  @State editTls: boolean = false;
   @State editSkipCertVerify: boolean = false;
 
   // ---- transit candidate picker ------------------------------------------
@@ -607,6 +610,9 @@ export struct ChainedProxyCard {
     if (this.editSni !== config.landing.sni) {
       this.editSni = config.landing.sni;
     }
+    if (this.editTls !== (config.landing.tls === true)) {
+      this.editTls = config.landing.tls === true;
+    }
     if (this.editSkipCertVerify !== config.landing.skipCertVerify) {
       this.editSkipCertVerify = config.landing.skipCertVerify;
     }
@@ -650,6 +656,7 @@ export struct ChainedProxyCard {
       uuidOrSecretEncrypted: this.editSecret.length > 0 ? this.editSecret
         : this.config.landing.uuidOrSecretEncrypted,
       sni: this.editSni,
+      tls: this.editTls,
       skipCertVerify: this.editSkipCertVerify
     };
     const next: ChainAdvancedConfig = {
@@ -714,6 +721,9 @@ export struct ChainedProxyCard {
     }
     if (this.editSni !== editor.sni) {
       this.editSni = editor.sni;
+    }
+    if (this.editTls !== (editor.tls === true)) {
+      this.editTls = editor.tls === true;
     }
     // From this instant the editor owns the credential fields: a stale async
     // config echo must not re-sync and blank them.

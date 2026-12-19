@@ -11,7 +11,7 @@ export class HandoffProofDeadline {
   private timer: number = -1;
   private revision: number = 0;
   private reserveReady: boolean = false;
-  private cancel: (() => void) | null = null;
+  private cancels: Set<() => void> = new Set<() => void>();
   private closed: boolean = false;
   expired: boolean = false;
 
@@ -23,8 +23,13 @@ export class HandoffProofDeadline {
 
   attach(cancel: () => void): void {
     if (this.closed) { return; }
-    this.cancel = cancel;
+    this.cancels.add(cancel);
     this.arm();
+  }
+
+  detach(cancel: () => void): void {
+    if (!this.cancels.delete(cancel)) { return; }
+    if (this.cancels.size === 0) { this.clearTimer(); }
   }
 
   markReserveReady(): void {
@@ -35,8 +40,19 @@ export class HandoffProofDeadline {
 
   finish(): void {
     this.closed = true;
-    this.cancel = null;
+    this.cancels.clear();
     this.clearTimer();
+  }
+
+  remainingMs(): number {
+    if (this.closed || this.expired) { return 0; }
+    const budget: number = this.reserveReady ? this.withReserveMs : this.hardMs;
+    const remaining: number = Math.min(budget, this.started + budget - Date.now());
+    if (remaining <= 0) {
+      this.expired = true;
+      return 0;
+    }
+    return remaining;
   }
 
   private clearTimer(): void {
@@ -45,11 +61,10 @@ export class HandoffProofDeadline {
   }
 
   private arm(): void {
-    if (this.cancel === null) { return; }
+    if (this.cancels.size === 0) { return; }
     this.clearTimer();
     const revision: number = this.revision;
-    const budget: number = this.reserveReady ? this.withReserveMs : this.hardMs;
-    const remaining: number = Math.min(budget, this.started + budget - Date.now());
+    const remaining: number = this.remainingMs();
     if (remaining <= 0) { this.expire(); return; }
     this.timer = setTimeout((): void => {
       if (this.closed || this.revision !== revision) { return; }
@@ -59,10 +74,11 @@ export class HandoffProofDeadline {
   }
 
   private expire(): void {
-    const cancel: (() => void) | null = this.cancel;
-    if (this.closed || cancel === null) { return; }
+    if (this.closed || this.cancels.size === 0) { return; }
     this.expired = true;
+    const pending: Array<() => void> = [];
+    this.cancels.forEach((cancel: () => void): void => { pending.push(cancel); });
     this.finish();
-    cancel();
+    pending.forEach((cancel: () => void): void => { cancel(); });
   }
 }

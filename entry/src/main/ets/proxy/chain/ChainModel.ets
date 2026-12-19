@@ -109,6 +109,7 @@ export interface ParsedLandingInput {
   port: number;
   username: string;
   password: string;
+  tls?: boolean;
 }
 
 /**
@@ -466,6 +467,7 @@ interface QuickSchemeSplit {
   hasScheme: boolean;
   protocol: LandingProtocol;
   rest: string;
+  tls?: boolean;
 }
 
 /** Case-insensitive scheme detection for the landing quick-import grammar. */
@@ -475,7 +477,8 @@ function splitQuickScheme(input: string): QuickSchemeSplit {
     const httpsSplit: QuickSchemeSplit = {
       hasScheme: true,
       protocol: LandingProtocol.HTTP,
-      rest: input.substring('https://'.length)
+      rest: input.substring('https://'.length),
+      tls: true
     };
     return httpsSplit;
   }
@@ -494,6 +497,15 @@ function splitQuickScheme(input: string): QuickSchemeSplit {
       rest: input.substring('socks5h://'.length)
     };
     return socks5hSplit;
+  }
+  if (lower.indexOf('socks5+tls://') === 0) {
+    const socks5TlsSplit: QuickSchemeSplit = {
+      hasScheme: true,
+      protocol: LandingProtocol.SOCKS5,
+      rest: input.substring('socks5+tls://'.length),
+      tls: true
+    };
+    return socks5TlsSplit;
   }
   if (lower.indexOf('socks5://') === 0) {
     const socks5Split: QuickSchemeSplit = {
@@ -657,7 +669,11 @@ export function parseLandingQuickString(raw: string): ParsedLandingInput | null 
     if (authority.length === 0) {
       return null;
     }
-    return parseQuickAuthority(authority, scheme.protocol, false);
+    const parsed: ParsedLandingInput | null = parseQuickAuthority(authority, scheme.protocol, false);
+    if (parsed !== null) {
+      parsed.tls = scheme.tls === true;
+    }
+    return parsed;
   }
   // Bare form. A userinfo `@` routes through the authority parser so
   // `user:pass@host:port` (and passwords containing `@`) work; when that
@@ -688,7 +704,8 @@ export function landingConfigFromQuick(parsed: ParsedLandingInput, name: string,
     passwordEncrypted: passwordEncrypted,
     uuidOrSecretEncrypted: '',
     sni: '',
-    skipCertVerify: false
+    skipCertVerify: false,
+    tls: parsed.tls === true
   };
   return cfg;
 }

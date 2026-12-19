@@ -221,8 +221,8 @@ export function buildLandingProxyLines(chainName: string, transitName: string,
   landing: LandingExitConfig, decryptedSecret: string): Array<string> {
   const lines: Array<string> = [];
   let landingServer: string = landing.server;
-  let secureHttp: boolean = false;
-  let secureSocks: boolean = false;
+  let secureHttp: boolean = landing.tls === true;
+  let secureSocks: boolean = landing.tls === true;
   const lowerServer: string = landingServer.toLowerCase();
   if (lowerServer.indexOf('https://') === 0) {
     secureHttp = true;

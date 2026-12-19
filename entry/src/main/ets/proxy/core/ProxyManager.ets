@@ -7960,13 +7960,17 @@ export class ProxyManagerImpl implements IProxyManager {
           const name: string = targets[index];
           const remaining: number = end - Date.now();
           if (remaining <= 0) { return; }
+          const pending: Set<() => void> = new Set<() => void>();
           let timer: number = -1;
           const timeout: Promise<number> = new Promise<number>((resolve): void => {
-            timer = setTimeout((): void => resolve(STICKY_PROBE_OFFLINE), remaining);
+            timer = setTimeout((): void => {
+              pending.forEach((cancel: () => void): void => { cancel(); });
+              resolve(STICKY_PROBE_OFFLINE);
+            }, remaining);
           });
           const remainingForProbe: number = end - Date.now();
           const operation: Promise<number> = this.probeDelay(name, urlProbe,
-            Math.min(FAST_PROBE_TIMEOUT_MS, remainingForProbe), false, undefined, ProbePriority.USER);
+            Math.min(FAST_PROBE_TIMEOUT_MS, remainingForProbe), false, pending, ProbePriority.USER);
           const delay: number = await Promise.race([operation, timeout]);
           if (timer !== -1) { clearTimeout(timer); }
           if (current() && Date.now() < end) {
@@ -8010,15 +8014,31 @@ export class ProxyManagerImpl implements IProxyManager {
       const fallbackRows: Array<NodeProbeOutcome> =
         await runWave(order, FAST_PROBE_TIMEOUT_MS, FALLBACK_PROBE_URL);
       if (!current()) { return { best: null, probed: screen.length, keptIncumbent: false }; }
-      if (fallbackRows.length > 0) { screen = fallbackRows; }
+      if (fallbackRows.length > 0) {
+        // Fallback probes are partial: retain primary samples for nodes that
+        // were not re-measured, and never replace a valid primary sample with
+        // an offline/failed fallback result.
+        const merged: Map<string, NodeProbeOutcome> = new Map<string, NodeProbeOutcome>();
+        for (const row of screen) { merged.set(row.name, row); }
+        for (const row of fallbackRows) {
+          const prior: NodeProbeOutcome | undefined = merged.get(row.name);
+          if (prior === undefined || validLatency(row.delay)) {
+            merged.set(row.name, row);
+          }
+        }
+        screen = Array.from(merged.values());
+      }
       activeRow = screen.find((row: NodeProbeOutcome): boolean => row.name === incumbent);
     }
     if (activeRow !== undefined && activeRow.delay === STICKY_PROBE_OFFLINE) {
       this.logWarn('auto-select fallback: controller offline; no route decision');
       return { best: null, probed: screen.length, keptIncumbent: false };
     }
-    const incumbentFailed: boolean = incumbent.length > 0 &&
-      (activeRow === undefined || !validLatency(activeRow.delay));
+    // `undefined` means the incumbent was not sampled in this wave. It is
+    // distinct from an explicit failed sample and must never trigger the
+    // emergency-failover path.
+    const incumbentFailed: boolean = incumbent.length > 0 && activeRow !== undefined &&
+      !validLatency(activeRow.delay);
     const priorStats: Map<string, NodeHealthStats | null> = new Map<string, NodeHealthStats | null>();
     for (const row of screen) {
       priorStats.set(row.name, this.stickyHealth.computeStats(row.name));
@@ -8034,7 +8054,8 @@ export class ProxyManagerImpl implements IProxyManager {
       return {
         best: activeRow !== undefined ? { name: incumbent, delay: activeDelay, score: 0 } : null,
         probed: screen.length,
-        keptIncumbent: activeRow !== undefined
+        keptIncumbent: incumbent.length > 0 && !incumbentFailed &&
+          this.snapshot.verifiedExitReady === true
       };
     }
 
@@ -8072,16 +8093,6 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       if (confirmationTimedOut) { break; }
     }
-    if (confirmationTimedOut) {
-      const kept: boolean = incumbent.length > 0 && this.snapshot.verifiedExitReady === true;
-      this.logInfo('auto-select deadline: keeping verified incumbent=' +
-        (kept ? incumbent : 'none') + ' phase=confirmation');
-      return {
-        best: activeRow !== undefined && kept ? { name: incumbent, delay: activeDelay, score: 0 } : null,
-        probed: screen.length,
-        keptIncumbent: kept
-      };
-    }
     const median = (values: Array<number>): number => {
       const valid: Array<number> = values.filter((value: number): boolean => validLatency(value))
         .sort((left: number, right: number): number => left - right);
@@ -8089,22 +8100,38 @@ export class ProxyManagerImpl implements IProxyManager {
       const middle: number = Math.floor(valid.length / 2);
       return valid.length % 2 === 0 ? (valid[middle - 1] + valid[middle]) / 2 : valid[middle];
     };
+    const activeMedian: number = median(activeRounds);
+    if (confirmationTimedOut) {
+      const kept: boolean = incumbent.length > 0 && !incumbentFailed &&
+        this.snapshot.verifiedExitReady === true;
+      this.logInfo('auto-select deadline: keeping verified incumbent=' +
+        (kept ? incumbent : 'none') + ' phase=confirmation');
+      return {
+        best: incumbent.length > 0 && !incumbentFailed && kept
+          ? { name: incumbent, delay: activeMedian, score: 0 } : null,
+        probed: screen.length,
+        keptIncumbent: kept
+      };
+    }
     let best: RouteSample | null = !incumbentFailed && activeRow !== undefined
-      ? { name: incumbent, delay: activeDelay, score: this.stickyHealth.liveRouteCost(incumbent, activeDelay) }
+      ? { name: incumbent, delay: activeMedian, score: this.stickyHealth.liveRouteCost(incumbent, activeMedian) }
       : null;
+    let incumbentGainMs: number = 0;
+    let incumbentGainEligible: boolean = false;
     for (const row of finalists) {
       const candidateValues: Array<number> = candidateRounds.get(row.name) ?? [];
       const candidateMedian: number = median(candidateValues);
       if (!validLatency(candidateMedian)) { continue; }
       let eligibleByPolicy: boolean = incumbentFailed;
       if (incumbent.length > 0 && !incumbentFailed) {
-        const activeMedian: number = median(activeRounds);
         const confirmation: Array<AutoSelectConfirmRound> = [];
         const count: number = Math.min(activeRounds.length, candidateValues.length);
         for (let i = 0; i < count; i++) {
           confirmation.push({ activeMs: activeRounds[i], candidateMs: candidateValues[i] });
         }
         const gain = AutoSwitchPolicy.evaluateGain(activeMedian, candidateMedian, this.autoSwitchGainMs);
+        incumbentGainMs = gain.gainMs;
+        incumbentGainEligible = gain.eligible;
         eligibleByPolicy = gain.eligible &&
           confirmedAutoSelectUpgrade(confirmation, this.autoSwitchGainMs);
         const before: NodeHealthStats | null = priorStats.get(row.name) ?? null;
@@ -8146,8 +8173,8 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       const score: number = this.stickyHealth.liveRouteCost(row.name, candidateMedian);
       const beatsIncumbentByThreshold: boolean = row.name !== incumbent &&
-        incumbent.length > 0 && validLatency(activeDelay) &&
-        activeDelay - candidateMedian >= this.autoSwitchGainMs;
+        incumbent.length > 0 && incumbentGainEligible &&
+        incumbentGainMs >= this.autoSwitchGainMs;
       if (best === null ||
         best.name === incumbent && beatsIncumbentByThreshold && eligibleByPolicy ||
         best.name !== incumbent && incumbent.length === 0 && score < best.score ||
@@ -8158,7 +8185,8 @@ export class ProxyManagerImpl implements IProxyManager {
     return {
       best: best,
       probed: screen.length + finalists.length * 3 + (incumbent.length > 0 ? 3 : 0),
-      keptIncumbent: best !== null && best.name === incumbent
+      keptIncumbent: best !== null ? best.name === incumbent :
+        incumbent.length > 0 && !incumbentFailed && this.snapshot.verifiedExitReady === true
     };
   }
 
