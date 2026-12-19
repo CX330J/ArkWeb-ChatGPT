@@ -5093,6 +5093,7 @@ export class AppCoordinator {
       enabled: config.landing.enabled,
       name: config.landing.name,
       protocol: config.landing.protocol,
+      tls: config.landing.tls === true,
       server: config.landing.server,
       port: config.landing.port,
       username: config.landing.username,
