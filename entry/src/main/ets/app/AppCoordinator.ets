@@ -4373,7 +4373,7 @@ export class AppCoordinator {
               collector.record(name, delay);
             }
             const now: number = Date.now();
-            if (finished < names.length && now - lastUpdate >= 120) {
+            if (finished < names.length && now - lastUpdate >= 200) {
               lastUpdate = now;
               this.batchTestStatusText = '正在测速 (本轮新测 ' + freshFinished.toString() + '/' +
                 plan.remaining.length.toString() + ' · 已有记录 ' + previous.toString() + '/' +
@@ -4474,12 +4474,9 @@ export class AppCoordinator {
     if (delays.size === 0) {
       return;
     }
-    // STANDARD mode keys are plain node names, so the direct merge paints the
-    // batch immediately. In CHAINED mode the keys are structured chain names
-    // that can never equal a plain ProxyNode.name; refreshProxyData() re-
-    // projects the manager's mirrored measured-delay map (chain sample →
-    // plain row) so those rows light up live as each batch finishes.
-    this.nodes = applyDelaysToNodes(this.nodes, delays);
+    // refreshProxyData() projects the manager's measured-delay map to both
+    // STANDARD and CHAINED rows. Applying this batch before refreshing would
+    // duplicate the STANDARD merge and traverse the full node list twice.
     this.refreshProxyData();
     this.publish();
   }

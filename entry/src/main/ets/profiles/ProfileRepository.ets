@@ -38,6 +38,7 @@ import {
 } from '../fingerprint/FingerprintGenerator';
 
 const TAG: string = 'ProfileRepository';
+const MAX_FALLBACK_FINGERPRINT_CACHE: number = 64;
 
 /** Canonical home URL used when a persisted `lastUrl` is not acceptable. */
 export const FALLBACK_LAST_URL: string = 'https://chatgpt.com';
@@ -797,6 +798,12 @@ export class ProfileRepository implements IProfileRepository {
     }
     const generated: MobileUsFingerprint =
       generateUniqueMobileFingerprint([], undefined, 'America/New_York');
+    if (this.fallbackFingerprints.size >= MAX_FALLBACK_FINGERPRINT_CACHE) {
+      const oldestEntryId: string | undefined = this.fallbackFingerprints.keys().next().value;
+      if (oldestEntryId !== undefined) {
+        this.fallbackFingerprints.delete(oldestEntryId);
+      }
+    }
     this.fallbackFingerprints.set(entryId, generated);
     return generated;
   }

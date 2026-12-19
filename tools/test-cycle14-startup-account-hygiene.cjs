@@ -106,23 +106,18 @@ test('AccountTabView has lifecycle epoch, deterministic teardown and guarded ani
   assert.match(disappear, /this\.setRenameDraftText\(''\)/);
   assert.match(disappear, /this\.scrollBooster\.dispose\(\)/);
   assert.match(disappear, /this\.clearCreateGuardTimer\(\)/);
-  assert.match(disappear, /this\.clearRenameFocusTimer\(\)/);
-  assert.match(disappear, /this\.clearConfirmTimer\(\)/);
   assert.match(source, /private clearCreateGuardTimer\(\): void/);
-  assert.match(source, /private clearRenameFocusTimer\(\): void/);
-  assert.match(source, /private clearConfirmTimer\(\): void/);
+  assert.doesNotMatch(source, /renameFocusTimer|confirmTimer|clearRenameFocusTimer|clearConfirmTimer/);
 
   // Only the guarded helper calls animateAt120Hz and every timer lane checks
-  // disposed + epoch plus its own timer identity.
+  // disposed + epoch; only the same-tick creation guard remains timer-backed.
   assert.equal(countMatches(source, /animateAt120Hz\(/g), 1);
   const anim = methodBody(source, 'private animateGuarded(', 'private handleCreateProfile(');
   assert.match(anim, /curves\.responsiveSpringMotion\(0\.3, 0\.9\)/);
   assert.match(anim, /this\.disposed \|\| epoch !== this\.lifecycleEpoch/);
-  assert.ok(countMatches(source, /this\.disposed \|\| epoch !== this\.lifecycleEpoch/g) >= 4,
-    'animation + every timer/handoff lane must check disposed and epoch');
+  assert.ok(countMatches(source, /this\.disposed \|\| epoch !== this\.lifecycleEpoch/g) >= 2,
+    'animation and asynchronous menu handoff must check disposed and epoch');
   assert.match(source, /if \(this\.createGuardTimer !== timerId\)/);
-  assert.match(source, /if \(this\.renameFocusTimer !== timerId\)/);
-  assert.match(source, /if \(this\.confirmTimer !== timerId\)/);
 
   // Rendered state writes are equality-guarded through setters.
   for (const [field, setter] of [

@@ -672,7 +672,7 @@ collectCodes(ALL_CITY_ALIASES);
 const REGION_SEARCH_ALIAS_CACHE: Map<string, string> = new Map<string, string>();
 export function regionSearchAliases(code: string): string {
   const upper: string = code.trim().toUpperCase();
-  if (upper.length === 0 || upper === REGION_OTHER) {
+  if (upper.length === 0 || upper === REGION_OTHER || !REGION_CODE_SET.has(upper)) {
     return '';
   }
   const cached: string | undefined = REGION_SEARCH_ALIAS_CACHE.get(upper);

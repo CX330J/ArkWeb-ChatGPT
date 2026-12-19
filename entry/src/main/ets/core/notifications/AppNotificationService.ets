@@ -51,6 +51,10 @@ const WANT_AGENT_REQUEST_CODE: number = 0x3001;
 const ROLLING_ID_START: number = 1000;
 /** Upper bound so ids stay in the positive signed 32-bit range. */
 const MAX_NOTIFICATION_ID: number = 2147483647;
+/** Bound process-local notification bookkeeping across profiles and sessions. */
+const MAX_TRACKED_PROFILES: number = 32;
+const MAX_TRACKED_IDS_PER_PROFILE: number = 64;
+const MAX_SESSION_IDS: number = 256;
 /** System error: the user rejected notification authorization. */
 const ERROR_NOTIFICATION_DISABLED: number = 1600004;
 /** System error: a notification dialog box is already displayed. */
@@ -194,8 +198,8 @@ export class AppNotificationService {
       // sessionId (possibly empty) so any close() variant resolves the exact
       // published id instead of hashing a different suffix.
       const suffix: string = payload.sessionId.length > 0 ? payload.sessionId : payload.kind;
-      this.sessionIds.set(this.sessionKey(payload.profileId, suffix), notificationId);
-      this.sessionIds.set(this.sessionKey(payload.profileId, payload.sessionId), notificationId);
+      this.rememberSessionId(this.sessionKey(payload.profileId, suffix), notificationId);
+      this.rememberSessionId(this.sessionKey(payload.profileId, payload.sessionId), notificationId);
       return true;
     } catch (err) {
       // Missing permission / publish rejection: never propagate to the UI.
@@ -432,13 +436,33 @@ export class AppNotificationService {
     return profileId + ':' + sessionOrKind;
   }
 
+  /** Inserts a session mapping in FIFO order while keeping the cache bounded. */
+  private rememberSessionId(key: string, id: number): void {
+    if (!this.sessionIds.has(key) && this.sessionIds.size >= MAX_SESSION_IDS) {
+      const oldestKey: string | undefined = this.sessionIds.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.sessionIds.delete(oldestKey);
+      }
+    }
+    this.sessionIds.set(key, id);
+  }
+
   private trackId(profileId: string, id: number): void {
     let ids: Array<number> | undefined = this.trackedIds.get(profileId);
     if (ids === undefined) {
+      if (this.trackedIds.size >= MAX_TRACKED_PROFILES) {
+        const oldestProfileId: string | undefined = this.trackedIds.keys().next().value;
+        if (oldestProfileId !== undefined) {
+          this.trackedIds.delete(oldestProfileId);
+        }
+      }
       ids = [];
       this.trackedIds.set(profileId, ids);
     }
     if (ids.indexOf(id) < 0) {
+      if (ids.length >= MAX_TRACKED_IDS_PER_PROFILE) {
+        ids.shift();
+      }
       ids.push(id);
     }
   }

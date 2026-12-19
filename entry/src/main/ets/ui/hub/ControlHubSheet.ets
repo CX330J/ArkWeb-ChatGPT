@@ -857,6 +857,9 @@ export struct ControlHubSheet {
     if (tab === this.currentTab) {
       return;
     }
+    // Mount a first-visit body on the tap path, independently of the thumb
+    // animation callback, so lazy content never waits for the 180 ms glide.
+    this.markTabVisited(tab);
     // Before measurement the percent anchor already targets the selected
     // cell. Only animate a glide between two measured vp offsets.
     if (!this.measuredReady()) {
