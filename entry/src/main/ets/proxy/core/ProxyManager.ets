@@ -2454,6 +2454,9 @@ export class ProxyManagerImpl implements IProxyManager {
   /** Post-boot warm-up passes already run this boot cycle. */
   private postBootWarmupPass: number = 0;
   private postBootWarmupPassLimit: number = POST_BOOT_SILENT_WARMUP_MAX_PASSES;
+  private yamlWriteTail: Promise<void> = Promise.resolve();
+  private activeYamlContent: string = '';
+  private candidateYamlContent: string = '';
   /** Serialize catalogue reads with selection and config replacement. */
   private probeAdmissionRunning: boolean = false;
 
@@ -2496,6 +2499,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.filesDir = filesDir;
     ProxyDiagnostics.configure(filesDir);
     removeActiveConfigFile(filesDir + ACTIVE_CONFIG_FILENAME + '.candidate');
+    this.candidateYamlContent = '';
     this.bundleCodeDir = bundleCodeDir;
     // Phase 2 passes concrete implementations; this branch compiles against
     // the contracts only. Casts through Object are the documented DI seam.
@@ -2650,6 +2654,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // P0-2: the shell/page is being torn down; the on-disk config (controller
     // secret + node credentials) must not survive in the app sandbox.
     removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+    this.activeYamlContent = '';
   }
 
   // --------------------------------------------------------------------------
@@ -3033,6 +3038,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // session — unlink it so the controller secret + node credentials do
       // not linger at rest in the app sandbox.
       removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+      this.activeYamlContent = '';
       // Only a confirmed teardown supersedes errors from the previous route.
       this.lastError = '';
       this.snapshot.lastError = '';
@@ -3065,6 +3071,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // Best-effort cleanup on the same teardown path: the kernel was asked
       // to stop, so the on-disk config must not outlive the disable.
       removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+      this.activeYamlContent = '';
       this.fail(this.errText(err));
     } finally {
       this.busy = false;
@@ -3434,6 +3441,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // The probe-only config holds node credentials + the controller secret;
       // never leave it at rest once the probe kernel is gone.
       removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
+      this.activeYamlContent = '';
       this.restoreStandbyPorts();
     }
     // Standby probes never seed a REAL chained runtime; a stale pool would
@@ -4614,6 +4622,7 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private async maybeRunSilentPoolScreen(source: string,
     manual: boolean = false, targetAlive?: number, owns?: () => boolean): Promise<number> {
+    if (!manual && !this.appForeground) { return 0; }
     const policy: number = this.silentPolicyRevision;
     const current = (): boolean => !this.poolTasksStopped && !this.snapshot.networkTransitionPending &&
       (manual || (this.autoSilentScreenEnabled && this.silentPolicyRevision === policy)) &&
@@ -6337,18 +6346,11 @@ export class ProxyManagerImpl implements IProxyManager {
       const tmpPath: string = configPath + '.tmp';
       const writeStartedAt: number = Date.now();
       try {
-        const f = fileIo.openSync(tmpPath,
-          fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
-        try {
-          fileIo.writeSync(f.fd, yaml);
-        } finally {
-          fileIo.closeSync(f);
-        }
-        fileIo.renameSync(tmpPath, configPath);
+        await this.writeYamlAtomically(tmpPath, configPath, yaml, false);
       } catch (err) {
         // Never leave a partial temp file behind for the next start to trip on.
         try {
-          fileIo.unlinkSync(tmpPath);
+          await fileIo.unlink(tmpPath);
         } catch (cleanupErr) {
           // Best effort: the temp file is inert if it cannot be removed.
         }
@@ -6915,8 +6917,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private armPostBootSilentWarmup(generation: number, delayMs: number): void {
     if (this.shutDown || this.poolTasksStopped || generation !== this.lifecycleGeneration ||
       this.state !== ProxyRuntimeState.RUNNING) { return; }
-    const backgroundFloorMs: number = 15000;
-    const effectiveDelayMs: number = this.appForeground ? delayMs : Math.max(backgroundFloorMs, delayMs);
+    if (!this.appForeground) { return; }
+    const effectiveDelayMs: number = delayMs;
     this.postBootWarmupTimerId = setTimeout((): void => {
       this.postBootWarmupTimerId = -1;
       if (this.shutDown || this.poolTasksStopped || generation !== this.lifecycleGeneration ||
@@ -6952,6 +6954,38 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.postBootWarmupPass = 0;
     this.postBootWarmupPassLimit = POST_BOOT_SILENT_WARMUP_MAX_PASSES;
+  }
+
+  /** Serialize YAML disk writes off the caller's synchronous path. */
+  private async writeYamlAtomically(tempPath: string, path: string, yaml: string,
+    candidate: boolean): Promise<void> {
+    const write: Promise<void> = this.yamlWriteTail.then(async (): Promise<void> => {
+      const previous: string = candidate ? this.candidateYamlContent : this.activeYamlContent;
+      if (previous === yaml) { return; }
+      const file: fileIo.File = await fileIo.open(tempPath,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+      try {
+        await fileIo.write(file.fd, yaml);
+      } finally {
+        await fileIo.close(file.fd);
+      }
+      await fileIo.rename(tempPath, path);
+      if (candidate) { this.candidateYamlContent = yaml; }
+      else { this.activeYamlContent = yaml; }
+    });
+    this.yamlWriteTail = write.then((): void => {}, (): void => {});
+    await write;
+  }
+
+  /** Candidate was consumed by hot reload; retain only the committed YAML. */
+  private async renameYamlCandidate(candidate: string, active: string): Promise<void> {
+    const rename: Promise<void> = this.yamlWriteTail.then(async (): Promise<void> => {
+      await fileIo.rename(candidate, active);
+      this.activeYamlContent = this.candidateYamlContent;
+      this.candidateYamlContent = '';
+    });
+    this.yamlWriteTail = rename.then((): void => {}, (): void => {});
+    await rename;
   }
 
   /**
@@ -8797,15 +8831,12 @@ export class ProxyManagerImpl implements IProxyManager {
       this.manualProgress.flush();
       this.persistValidatedPool();
       this.clearPostBootPoolReplenish();
-      if (this.postBootWarmupTimerId !== -1) {
-        clearTimeout(this.postBootWarmupTimerId);
-        this.postBootWarmupTimerId = -1;
-        if (this.state === ProxyRuntimeState.RUNNING && !this.poolTasksStopped && !this.shutDown) {
-          this.armPostBootSilentWarmup(this.lifecycleGeneration, 15000);
-        }
-      }
+      this.clearPostBootSilentWarmup();
     } else if (this.state === ProxyRuntimeState.RUNNING && !this.shutDown && !this.poolTasksStopped) {
       this.schedulePostBootPoolReplenish(this.lifecycleGeneration);
+      if (this.mode === ProxyMode.CHAINED || this.mode === ProxyMode.STANDARD) {
+        this.schedulePostBootSilentWarmup(this.lifecycleGeneration);
+      }
     }
     if (!this.stickyHeartbeatActive) {
       return;
@@ -8898,12 +8929,12 @@ export class ProxyManagerImpl implements IProxyManager {
         decision.action === STICKY_ACTION_RECOVERED;
       // Keep the active route health check and emergency failover above.
       // Delay only speculative comparisons while a user sweep owns the pool.
-      if (healthy && !decision.switched && this.manualProbePasses === 0) {
+      if (healthy && !decision.switched && this.appForeground && this.manualProbePasses === 0) {
         proactiveSwitched = await this.patrolLatency(liveLeaf, probeFn,
           (): boolean => this.manualProbePasses === 0 && unchanged());
         if (!current() || (!proactiveSwitched && !unchanged())) { return; }
       }
-      if (healthy && !decision.switched && !proactiveSwitched) {
+      if (healthy && !decision.switched && !proactiveSwitched && this.appForeground) {
         await this.maintainValidatedPool(generation);
         if (generation !== this.lifecycleGeneration || this.state !== ProxyRuntimeState.RUNNING) { return; }
       }
@@ -8913,7 +8944,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // It runs AFTER this tick's active/failover probes (never concurrently)
       // and is skipped on a switch tick so the fresh route can settle; the
       // pass's own floor check makes a healthy full pool a no-op.
-      if (!decision.switched && !proactiveSwitched) {
+      if (!decision.switched && !proactiveSwitched && this.appForeground) {
         await this.maybeRunSilentPoolScreen('sticky-tick');
         if (generation !== this.lifecycleGeneration ||
           this.state !== ProxyRuntimeState.RUNNING) {
@@ -8937,7 +8968,7 @@ export class ProxyManagerImpl implements IProxyManager {
    */
   private async patrolLatency(active: string, probe: StickyProbeFn, current: () => boolean): Promise<boolean> {
     const policy = DEFAULT_MOBILE_STICKY_POLICY;
-    if (!this.autoSwitchEnabled || !this.stickyHealth.isProactiveEnabled() || !active ||
+    if (!this.appForeground || !this.autoSwitchEnabled || !this.stickyHealth.isProactiveEnabled() || !active ||
       this.stickyHealth.elapsedSeconds() < policy.emergencyMinGapSec) { return false; }
     const names: Array<string> = [];
     this.stickyTopologyNames.forEach((name: string): void => {
@@ -9478,8 +9509,7 @@ export class ProxyManagerImpl implements IProxyManager {
     let committed: boolean = false;
     let reloadUnsupportedCode: number = 0;
     try {
-      const f = fileIo.openSync(candidate, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
-      try { fileIo.writeSync(f.fd, cfg.candidateYaml); } finally { fileIo.closeSync(f); }
+      await this.writeYamlAtomically(candidate + '.tmp', candidate, cfg.candidateYaml, true);
       WebEgressGate.beginHandoff();
       this.snapshot.verifiedExitReady = false;
       this.publish(this.state);
@@ -9514,7 +9544,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (leaf.length === 0) { return false; }
       const proof: number = await this.writeRoute(group, leaf, generation, epoch, id);
       if (proof <= 0 || !this.routeCurrent(generation, epoch, id)) { return false; }
-      fileIo.renameSync(candidate, active);
+      await this.renameYamlCandidate(candidate, active);
       committed = true;
       this.configRevision++;
       this.applyChainPolicy(snap.chainAdvanced);
@@ -9588,7 +9618,12 @@ export class ProxyManagerImpl implements IProxyManager {
       } catch (err) {
         if (generation === this.lifecycleGeneration && !this.poolTasksStopped) { this.fail('代理恢复失败，请重试'); }
       } finally {
-        if (!committed) { removeActiveConfigFile(candidate); }
+        if (!committed) {
+          removeActiveConfigFile(candidate);
+          // Cleanup consumes the staged file. Invalidate its content cache so
+          // a later retry cannot skip writing a candidate that no longer exists.
+          this.candidateYamlContent = '';
+        }
         Wave3Telemetry.phase(4, monotonicNowMs() - hotReloadAt);
         this.routeWriting = false;
         this.reconcileNetwork();
@@ -9683,7 +9718,7 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private async maintainValidatedPool(generation: number): Promise<void> {
-    if (this.manualProbePasses > 0) { return; }
+    if (!this.appForeground || this.manualProbePasses > 0) { return; }
     const now: number = Date.now();
     const gap: number = Math.max(this.appForeground ? 60000 : 90000,
       this.autoProbeIntervalSec * 1000);

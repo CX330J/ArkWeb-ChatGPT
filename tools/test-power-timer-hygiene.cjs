@@ -25,6 +25,8 @@ assert.match(manager, /if \(this\.pendingNetworkEvaluation !== null\)/);
 assert.match(manager, /trimMemoryCaches\(\): void/);
 
 assert.match(watcher, /pendingGeneration\+\+/);
+assert.match(manager, /if \(!manual && !this\.appForeground\) \{ return 0; \}/);
+assert.match(manager, /if \(!this\.appForeground \|\| this\.manualProbePasses > 0\) \{ return; \}/);
 assert.match(watcher, /if \(NetworkWatcher\.debounceTimer !== 0\)/);
 
 console.log('Power/timer hygiene: all invariants passed.');

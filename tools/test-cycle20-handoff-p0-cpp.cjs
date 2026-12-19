@@ -85,7 +85,8 @@ async function live() {
   await test('real hot reload preserves leaf streams and cuts changed ingress identity', async () => {
     const m = await live();
     const io = kit['@kit.CoreFileKit'].fileIo;
-    Object.assign(io, { openSync: () => ({ fd: 1 }), closeSync() {}, writeSync() {}, renameSync() {} });
+    Object.assign(io, { openSync: () => ({ fd: 1 }), closeSync() {}, writeSync() {}, renameSync() {},
+    open: async () => ({ fd: 1 }), close: async () => {}, write: async () => {}, rename: async () => {} });
     m.fetchGroupMembersDetailed = async () => ({ ok: true, members: ['A'] });
     m.applyKernelConfig = async () => gate.isWaitingForRoute() && !m.snapshot.verifiedExitReady;
     m.writeRoute = async () => 32;

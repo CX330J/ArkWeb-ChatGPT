@@ -659,6 +659,7 @@ async function fixture(delays, active, chained = false) {
     m.applyChainPolicy = m.applyAutoScheduleValues = m.restoreValidatedPool = () => {};
     let renamed = false;
     Object.assign(io, { openSync: () => ({ fd: 1 }), writeSync() {}, closeSync() {}, unlinkSync() {},
+      open: async () => ({ fd: 1 }), write: async () => {}, close: async () => {}, unlink: async () => {}, rename: async (from, to) => { if (from.endsWith('.candidate')) renamed = true; },
       renameSync() { renamed = true; } });
     try {
       const pending = m.hotReloadConfig({ candidateSettings: { chainAdvanced: {} }, candidateNodes: [],

@@ -93,7 +93,7 @@ async function test(name, body) {
   NetworkWatcher.stop();
   timers.clear();
   environment = { netId: 1, bearer: 1, ssid: 'fixture-wifi' };
-  await body();
+  try { await body(); } catch (error) { console.error('FAIL ' + name); throw error; }
   count++;
   console.log('PASS ' + name);
 }
@@ -582,6 +582,12 @@ function cellular() {
         const m = await managerFixture();
         let renamed = false, applied = 0, proofs = 0;
         Object.assign(io, { openSync: () => ({ fd: 1 }), closeSync() {}, writeSync() {}, unlinkSync() {},
+          open: async () => ({ fd: 1 }), close: async () => {}, write: async () => {}, unlink: async () => {},
+          rename: async (from, to) => {
+            if (!from.endsWith('.candidate')) return;
+            if (failure === 'rename') throw Error('disk');
+            renamed = true;
+          },
           renameSync() { if (failure === 'rename') throw Error('disk'); renamed = true; } });
         m.filesDir = '/fixture';
         m.snapshot.activeGroup = 'G'; m.snapshot.activeNode = 'A';
@@ -899,7 +905,8 @@ function cellular() {
     const oldBegin = WebEgressGate.beginHandoff;
     let handoffs = 0;
     WebEgressGate.beginHandoff = () => { handoffs++; return oldBegin.call(WebEgressGate); };
-    Object.assign(io, { openSync: () => ({ fd: 1 }), closeSync() {}, writeSync() {}, unlinkSync() {}, renameSync() {} });
+    Object.assign(io, { openSync: () => ({ fd: 1 }), closeSync() {}, writeSync() {}, unlinkSync() {}, renameSync() {},
+    open: async () => ({ fd: 1 }), close: async () => {}, write: async () => {}, unlink: async () => {}, rename: async () => {} });
     try {
       const m = await managerFixture();
       m.filesDir = '/fixture';

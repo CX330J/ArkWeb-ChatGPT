@@ -24,7 +24,7 @@ function fixture(initialAlive = 1) {
   manager.state = ProxyRuntimeState.RUNNING;
   manager.autoSilentScreenEnabled = true;
   manager.autoSilentScreenMinAlive = 10;
-  manager.appForeground = false;
+  manager.appForeground = true;
   let alive = initialAlive, calls = 0;
   manager.getLiveAliveNodeCount = () => alive;
   manager.maybeRunSilentPoolScreen = async () => {

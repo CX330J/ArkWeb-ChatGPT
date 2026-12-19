@@ -25,6 +25,12 @@ const { computePoolSignature, computeEffectiveConfigDigest } = load('proxy/core/
 const queue = load('app/ProxyLifecycleQueue');
 const noop = () => {};
 const turn = () => new Promise(resolve => setImmediate(resolve));
+async function drainApply(manager) {
+  for (let i = 0; i < 100; i++) {
+    await turn();
+    if (!manager.timedRefreshRunning && manager.pendingPoolVersion === 0 && !manager.routeWriting) return;
+  }
+}
 function deferred() {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
@@ -42,6 +48,10 @@ const asyncIo = kit['@kit.CoreFileKit'].fileIo;
 for (const op of ['access', 'mkdir', 'close', 'open', 'readText', 'write', 'rename', 'unlink']) {
   asyncIo[op] = async (...args) => asyncIo[op + 'Sync'](...args);
 }
+asyncIo.open = async name => ({ fd: name });
+asyncIo.close = async () => {};
+asyncIo.write = async (fd, data) => disk.set(fd, data);
+asyncIo.rename = async (from, to) => { assert.ok(disk.has(from)); disk.set(to, disk.get(from)); disk.delete(from); };
 asyncIo.fsync = async () => {};
 
 
@@ -274,7 +284,7 @@ process.on('beforeExit', () => {
     m.lastTimedPoolRefreshAt = Date.now();
     m.applyKernelConfig = submit;
     m.maybeStartTimedPoolRefresh(m.lifecycleGeneration);
-    await turn();
+    await drainApply(m);
     assert.equal(fetched, 1);
     assert.equal(puts.length, 1);
     assert.equal(m.pendingPoolVersion, 0);
