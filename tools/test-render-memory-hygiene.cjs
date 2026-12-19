@@ -78,7 +78,10 @@ const {
   VALIDATED_POOL_MAX_JSON_CHARS
 } = require(path.join(root, 'proxy/core/ValidatedPoolCache.ets'));
 const {
-  MemoryPressurePolicy
+  MemoryPressurePolicy,
+  RAM_CACHE_FLUSH_COOLDOWN_MS,
+  planForMemoryLevel,
+  shouldFlushRamCache
 } = require(path.join(root, 'core/performance/MemoryPressurePolicy.ets'));
 
 let passed = 0;
@@ -231,6 +234,20 @@ try {
     policy.reset();
     assert.equal(policy.getLastLevelName(), '');
     assert.equal(policy.getLastAppliedAtMs(), -1);
+  });
+
+  await test('background plans retain live RAM and foreground CRITICAL flush honors 30 s cooldown', () => {
+    const critical = planForMemoryLevel(MemoryLevel.MEMORY_LEVEL_CRITICAL);
+    const backgroundLow = planForMemoryLevel(MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW);
+    assert.equal(RAM_CACHE_FLUSH_COOLDOWN_MS, 30000);
+    assert.equal(critical.clearRamCache, true);
+    assert.equal(shouldFlushRamCache(0, critical, 29999, RAM_CACHE_FLUSH_COOLDOWN_MS), false);
+    assert.equal(shouldFlushRamCache(0, critical, 30000, RAM_CACHE_FLUSH_COOLDOWN_MS), true);
+    assert.equal(backgroundLow.clearRamCache, false, 'background cannot flush live RAM cache');
+    assert.equal(backgroundLow.trimWebBackForwardCache, false, 'background keeps live BFCache');
+    assert.equal(backgroundLow.purgeInactiveWebCaches, true, 'inactive caches remain purgeable');
+    assert.equal(shouldFlushRamCache(0, { ...backgroundLow, clearRamCache: true },
+      29999, RAM_CACHE_FLUSH_COOLDOWN_MS), false, 'background class does not bypass cooldown');
   });
 
   console.log('Render/memory hygiene: ' + passed + ' tests passed.');

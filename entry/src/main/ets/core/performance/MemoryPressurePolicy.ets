@@ -105,7 +105,8 @@ export interface MemoryTrimPlan {
 /** Builds a fully-populated plan; the two keep-invariants are hardcoded. */
 function buildPlan(level: AbilityConstant.MemoryLevel, levelName: string,
   severity: MemoryTrimSeverity, trimUiCaches: boolean, trimFingerprintCache: boolean,
-  trimWebBackForwardCache: boolean, purgeInactiveWebCaches: boolean): MemoryTrimPlan {
+  trimWebBackForwardCache: boolean, purgeInactiveWebCaches: boolean,
+  clearRamCache: boolean = false): MemoryTrimPlan {
   const plan: MemoryTrimPlan = {
     level: level,
     levelName: levelName,
@@ -114,9 +115,8 @@ function buildPlan(level: AbilityConstant.MemoryLevel, levelName: string,
     trimFingerprintCache: trimFingerprintCache,
     trimWebBackForwardCache: trimWebBackForwardCache,
     purgeInactiveWebCaches: purgeInactiveWebCaches,
-    // RAM-only engine cache flush is granted exactly for CRITICAL-class
-    // plans (the same plans allowed to purge inactive web caches).
-    clearRamCache: purgeInactiveWebCaches,
+    // Live RAM-only cache flush is reserved for foreground CRITICAL.
+    clearRamCache: clearRamCache,
     keepActiveSessionCookies: true,
     keepLiveChatGptWebView: true,
     hasWork: trimUiCaches || trimFingerprintCache || trimWebBackForwardCache
@@ -133,7 +133,7 @@ function buildPlan(level: AbilityConstant.MemoryLevel, levelName: string,
 export function planForMemoryLevel(level: AbilityConstant.MemoryLevel): MemoryTrimPlan {
   if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL) {
     return buildPlan(level, 'critical', MemoryTrimSeverity.AGGRESSIVE,
-      true, true, true, true);
+      true, true, true, true, true);
   }
   if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL) {
     return buildPlan(level, 'background-critical', MemoryTrimSeverity.BACKGROUND_CRITICAL,
@@ -145,11 +145,11 @@ export function planForMemoryLevel(level: AbilityConstant.MemoryLevel): MemoryTr
   }
   if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW) {
     return buildPlan(level, 'background-low', MemoryTrimSeverity.AGGRESSIVE,
-      true, true, true, true);
+      true, true, false, true);
   }
   if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_MODERATE) {
     return buildPlan(level, 'background-moderate', MemoryTrimSeverity.STANDARD,
-      true, false, true, false);
+      true, false, false, false);
   }
   if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_UI_HIDDEN) {
     return buildPlan(level, 'ui-hidden', MemoryTrimSeverity.LIGHT,
@@ -206,7 +206,6 @@ export function isBackgroundClassTrim(plan: MemoryTrimPlan): boolean {
  * pressure burst.
  *
  *   - plan does not request the flush        → false
- *   - hidden / background plan               → true  (nothing visible janks)
  *   - first-ever flush                       → true
  *   - wall clock moved backwards             → true  (re-stamp from the new
  *     clock; a clock jump can never lock the flush out permanently)
@@ -221,9 +220,6 @@ export function shouldFlushRamCache(lastRamFlushAtMs: number, plan: MemoryTrimPl
   nowMs: number, cooldownMs: number): boolean {
   if (!plan.clearRamCache) {
     return false;
-  }
-  if (isBackgroundClassTrim(plan)) {
-    return true;
   }
   if (lastRamFlushAtMs < 0) {
     return true;

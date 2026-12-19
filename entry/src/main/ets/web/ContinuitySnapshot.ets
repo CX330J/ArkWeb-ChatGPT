@@ -35,8 +35,8 @@ export class ContinuitySnapshot {
   }
 
   memoryPressure(low: boolean): void {
-    // SDK memory levels have no NORMAL event. Lesser pressure is not recovery.
     if (low) { this.pressureBlocked = true; this.invalidate(); }
+    else { this.pressureBlocked = false; }
   }
 
   matching(profileId: string, routeEpoch: number, now: number): image.PixelMap | undefined {

@@ -6901,6 +6901,9 @@ export class AppCoordinator {
     const repeated: boolean = this.pageVisible && this.lastNetworkResumeAt > 0 && Date.now() - this.lastNetworkResumeAt < 500;
     Wave3Telemetry.resume();
     this.pageVisible = true;
+    // A foreground resume ends the transient snapshot-capture pressure block.
+    // Invalidated pixels stay cleared; only a fresh capture can repopulate it.
+    continuitySnapshot.memoryPressure(false);
     // Background transitions cancel deferred update work; re-arm only while
     // the page is visible and the daily cooldown still allows it.
     if (this.initialized) {

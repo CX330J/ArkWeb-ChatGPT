@@ -301,7 +301,7 @@ function recoveryFixture(target = 'https://chatgpt.com/c/test') {
     } finally { process.off('unhandledRejection', onUnhandled); }
   });
 
-  await test('LOW pressure stays blocked through UI_HIDDEN and MODERATE; no implicit normal-memory reset', async () => {
+  await test('LOW pressure stays blocked until foreground recovery, then permits a fresh capture', async () => {
     const { ContinuitySnapshot } = load('web/ContinuitySnapshot'), cache = new ContinuitySnapshot();
     const MemoryLevel = { MEMORY_LEVEL_MODERATE: 0, MEMORY_LEVEL_LOW: 1, MEMORY_LEVEL_CRITICAL: 2,
       MEMORY_LEVEL_UI_HIDDEN: 3, MEMORY_LEVEL_BACKGROUND_MODERATE: 4,
@@ -319,7 +319,9 @@ function recoveryFixture(target = 'https://chatgpt.com/c/test') {
     }
     cache.memoryPressure(false);
     await cache.capture('a', 1, false, 1, get, () => true);
-    assert.equal(gets, 1); assert.equal(cache.matching('a', 1, 2), undefined);
+    assert.equal(gets, 2);
+    assert.ok(cache.matching('a', 1, 2), 'foreground recovery allows a fresh snapshot');
+    assert.match(method(app, 'onPageShow'), /continuitySnapshot\.memoryPressure\(false\)/);
   });
 
   await test('renderer cover waits for FMP, open gate and next native frame; stale callbacks cannot dismiss it', () => {

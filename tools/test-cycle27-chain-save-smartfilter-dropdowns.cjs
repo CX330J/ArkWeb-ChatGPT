@@ -205,6 +205,11 @@ async function checkSaves() {
 
 function checkRunner() {
   const smart = read('ui/advanced/SmartFilterPanel');
+  const presets = smart.slice(smart.indexOf('ForEach(PREF_PRESETS'), smart.indexOf('\n            }', smart.indexOf('ForEach(PREF_PRESETS')));
+  assert.match(presets, /\(preset: PrefPreset\) => preset\.label\)/,
+    'preset chips use stable identity keys');
+  assert.doesNotMatch(presets, /draftRev|isPrefSelected/,
+    'preset key does not depend on draft or selection state');
   const runner = smart.slice(smart.indexOf('  runnerCard() {'), smart.indexOf('  prefChip('));
   const row = runner.match(/^      Row\([^\n]*\) \{\n        Text\('智能筛选'\)[\s\S]*?^      \}$/m)?.[0];
   assert.ok(row, 'title and action must share a Row');

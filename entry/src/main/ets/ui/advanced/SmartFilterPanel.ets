@@ -25,7 +25,8 @@
  *   `preferredRegions` changed — 美区优先 / 亚太优先 / 不限 looked dead. The
  *   chip builder now receives only static values and reads `draftConfig`
  *   directly inside its body; the chip row is a `ForEach` keyed by
- *   `draftRev`, so the selected chip always repaints on the tap frame.
+ *   stable preset identity, while selected state remains reactive through
+ *   the local draft read inside the chip builder.
  */
 
 import { curves } from '@kit.ArkUI';
@@ -224,7 +225,7 @@ export struct SmartFilterPanel {
    * (a new identity) is what makes ArkUI repaint every chip / toggle.
    */
   @State private draftConfig: NodeFilterConfig = defaultFilterConfig();
-  /** Bumped on every draft publish so chip ForEach keys always refresh. */
+  /** Bumped on every draft publish to force local draft-dependent updates. */
   @State private draftRev: number = 0;
   @State private preferencesExpanded: boolean = false;
   /** Frame-0 mirrors of the optional host toggles. */
@@ -570,14 +571,11 @@ export struct SmartFilterPanel {
               .fontColor(ProxyUiColors.text(this.darkMode))
 
             Row({ space: 8 }) {
-              // draftRev in the key recreates the chips on every draft publish, so
-              // the selected highlight lands on the tap frame even if a builder
-              // argument were ever captured by value.
+              // Keep preset identity stable across draft publishes; the builder
+              // reads selected state from draftConfig so highlights stay reactive.
               ForEach(PREF_PRESETS, (preset: PrefPreset) => {
                 this.prefChip(preset.label, preset.order)
-              }, (preset: PrefPreset) => preset.label
-                + (this.isPrefSelected(preset.order) ? '_1' : '_0')
-                + '_' + this.draftRev.toString())
+              }, (preset: PrefPreset) => preset.label)
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
