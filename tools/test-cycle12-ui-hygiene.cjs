@@ -58,9 +58,10 @@ test('NodeExplorerView recognizes in-place delay/alive and purity input updates'
   assert.match(nodeExplorer, /function purityEntriesFingerprint\(/);
   assert.match(nodeExplorer, /function namesFingerprint\(/);
   const rebuild = methodBody(nodeExplorer, 'private rebuildDataSource(', 'private rebuildFilterKey(');
+  assert.match(rebuild, /if \(!sameNodesReference \|\| this\.nodesFingerprintDirty\)/);
   assert.match(rebuild, /nodeDelayAliveFingerprint\(this\.nodes\)/);
   assert.match(rebuild, /this\.cachedNodesFingerprint !== nodesFingerprint/);
-  assert.match(rebuild, /this\.cachedNodesSource !== this\.nodes/);
+  assert.match(rebuild, /const sameNodesReference: boolean = this\.cachedNodesSource === this\.nodes/);
   assert.match(rebuild, /this\.refreshPurityLookup\(\)/);
   assert.match(rebuild, /this\.refreshChainedEligibleSet\(\)/);
   const purity = methodBody(nodeExplorer, 'private refreshPurityLookup(', 'private animateGuarded(');
@@ -78,9 +79,11 @@ test('NodeExplorerView coalesces filter/data rebuilds with disposal + epoch guar
   assert.match(schedule, /this\.rebuildDataSource\(reset\)/);
   assert.match(nodeExplorer, /private onFilterChanged\(\): void \{\s*this\.scheduleRebuild\(true\);/s);
   assert.match(nodeExplorer, /private scheduleDataRebuild\(\): void \{\s*this\.scheduleRebuild\(false\);/s);
-  assert.match(nodeExplorer, /@Prop @Watch\('scheduleDataRebuild'\) nodes:/);
+  assert.match(nodeExplorer, /@Prop @Watch\('scheduleNodesRebuild'\) nodes:/);
   assert.match(nodeExplorer, /@Prop @Watch\('scheduleDataRebuild'\) activeNodeName:/);
-  assert.match(nodeExplorer, /@Prop @Watch\('scheduleDataRebuild'\) purityEntries:/);
+  assert.match(nodeExplorer, /@Prop @Watch\('schedulePurityRebuild'\) purityEntries:/);
+  assert.match(nodeExplorer, /private scheduleNodesRebuild\(\): void \{\s*this\.nodesFingerprintDirty = true;/s);
+  assert.match(nodeExplorer, /private schedulePurityRebuild\(\): void \{\s*this\.purityFingerprintDirty = true;/s);
   // The filter key participates in the cached rebuild inputs.
   assert.match(nodeExplorer, /private rebuildFilterKey\(\): string/);
   assert.match(nodeExplorer, /const filterChanged: boolean = this\.cachedFilterKey !== filterKey;/);
@@ -88,8 +91,8 @@ test('NodeExplorerView coalesces filter/data rebuilds with disposal + epoch guar
 
 test('NodeExplorerView publishes visible windows only on element-wise key changes', () => {
   const publish = methodBody(nodeExplorer, 'private publishVisibleWindows(', 'private windowRowKeys(');
-  assert.match(publish, /this\.windowRowKeys\(nextPrimary, ''\)/);
-  assert.match(publish, /this\.windowRowKeys\(nextTimedOut, 't_'\)/);
+  assert.match(publish, /this\.windowRowKeys\(nextPrimary, '', nextPrimaryIdentities\)/);
+  assert.match(publish, /this\.windowRowKeys\(nextTimedOut, 't_', nextTimedOutIdentities\)/);
   assert.match(publish, /if \(!this\.windowKeysEqual\(this\.visibleRowsKeys, nextPrimaryKeys\)\)/);
   assert.match(publish, /if \(!this\.windowKeysEqual\(this\.visibleTimedOutRowsKeys, nextTimedOutKeys\)\)/);
   const keysEqual = methodBody(nodeExplorer, 'private windowKeysEqual(', 'private bucketCount(');
@@ -107,6 +110,7 @@ test('NodeExplorerView publishes visible windows only on element-wise key change
 test('NodeExplorerView keeps O(1) chained-pool lookup and cached purity map', () => {
   const chained = methodBody(nodeExplorer, 'private refreshChainedEligibleSet(', 'private isChainedEligible(');
   assert.match(chained, /new Set<string>\(\)/);
+  assert.match(chained, /sameReference && !this\.chainedFingerprintDirty/);
   assert.match(chained, /namesFingerprint\(this\.chainedEligibleNames\)/);
   assert.match(chained, /this\.chainedEligibleFingerprint === fingerprint/);
   const lookup = methodBody(nodeExplorer, 'private isChainedEligible(', 'private poolMarkFor(');

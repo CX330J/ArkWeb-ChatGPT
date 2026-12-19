@@ -81,7 +81,14 @@ import {
   WEIGHT_MEDIUM,
   WEIGHT_SEMI
 } from '../theme/DesignTokens';
-import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
+import {
+  animateAt120Hz,
+  DisplaySync120HzBooster,
+  FRAME_BOOST_SCROLL_COALESCE_MS,
+  FRAME_BOOST_SCROLL_MS,
+  shouldAllowScrollBoost
+} from '../../core/performance/FrameRateHelper';
+import { APP_FOREGROUND_KEY } from '../../core/notifications/NotificationModels';
 /** A stable observable row survives speed-test and selection publications. */
 @Observed
 class NodeExplorerRowModel {
@@ -646,9 +653,9 @@ export struct NodeExplorerView {
   // reset it (a live delay refresh must never yank the user back to row 40).
   // All three feed ONE rebuild: a host publish that flips them together must
   // coalesce into a single microtask rebuild, not up to three synchronous ones.
-  @Prop @Watch('scheduleDataRebuild') nodes: Array<ProxyNode> = [];
+  @Prop @Watch('scheduleNodesRebuild') nodes: Array<ProxyNode> = [];
   @Prop @Watch('scheduleDataRebuild') activeNodeName: string = '';
-  @Prop @Watch('scheduleDataRebuild') purityEntries: Array<NodePurityEntry> = [];
+  @Prop @Watch('schedulePurityRebuild') purityEntries: Array<NodePurityEntry> = [];
   /** Name of the node whose single-node probe is in flight ('' = none). */
   @Prop @Watch('scheduleDataRebuild') pingingNodeName: string = '';
   /**
@@ -656,7 +663,7 @@ export struct NodeExplorerView {
    * `isChainedMode` is true, eligible rows get a `链式池` badge and the rest
    * a subtle `池外` marker. Optional — existing hosts compile unchanged.
    */
-  @Prop @Watch('scheduleDataRebuild') chainedEligibleNames: Array<string> = [];
+  @Prop @Watch('scheduleChainedEligibleRebuild') chainedEligibleNames: Array<string> = [];
   @Prop @Watch('scheduleDataRebuild') isChainedMode: boolean = false;
   /**
    * Resolved landing exit name (chained mode only). Shown beside the mode
@@ -666,6 +673,8 @@ export struct NodeExplorerView {
   /** True while a batch speed test runs (gates the recovery CTA label). */
   @Prop batchTesting: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
+  @StorageProp(APP_FOREGROUND_KEY) @Watch('onAppForegroundChanged')
+  private appForeground: boolean = true;
 
   // ---- callbacks ----------------------------------------------------------
   onSelectNode: (nodeName: string) => void = () => {};
@@ -766,21 +775,32 @@ export struct NodeExplorerView {
   private cachedNodesSource: Array<ProxyNode> | null = null;
   private cachedNodesLength: number = -1;
   private cachedNodesFingerprint: number = -1;
+  private nodesFingerprintDirty: boolean = true;
+  private purityFingerprintDirty: boolean = true;
+  private chainedFingerprintDirty: boolean = true;
   private cachedFilterKey: string = '';
   /** Row-key snapshot of the last published windows (element-wise equality). */
   private visibleRowsKeys: Array<string> = [];
   private rowModels: Map<string, NodeExplorerRowModel> = new Map<string, NodeExplorerRowModel>();
   private visibleTimedOutRowsKeys: Array<string> = [];
+  private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
 
   aboutToAppear(): void {
     this.disposed = false;
     this.lifecycleEpoch++;
     this.rebuildScheduled = false;
     this.pendingWindowReset = false;
+    if (this.scrollBooster.isDisposed()) {
+      this.scrollBooster = new DisplaySync120HzBooster();
+    }
+    this.nodesFingerprintDirty = true;
+    this.purityFingerprintDirty = true;
+    this.chainedFingerprintDirty = true;
     this.rebuildDataSource(true);
   }
 
   aboutToDisappear(): void {
+    this.scrollBooster.dispose();
     this.disposed = true;
     this.lifecycleEpoch++;
     this.rebuildScheduled = false;
@@ -863,6 +883,27 @@ export struct NodeExplorerView {
     this.scheduleRebuild(false);
   }
 
+  private scheduleNodesRebuild(): void {
+    this.nodesFingerprintDirty = true;
+    this.scheduleDataRebuild();
+  }
+
+  private schedulePurityRebuild(): void {
+    this.purityFingerprintDirty = true;
+    this.scheduleDataRebuild();
+  }
+
+  private scheduleChainedEligibleRebuild(): void {
+    this.chainedFingerprintDirty = true;
+    this.scheduleDataRebuild();
+  }
+
+  private onAppForegroundChanged(): void {
+    if (!shouldAllowScrollBoost(this.appForeground, 1)) {
+      this.scrollBooster.stop();
+    }
+  }
+
   private scheduleRebuild(resetWindow: boolean): void {
     if (this.disposed) {
       return;
@@ -908,10 +949,14 @@ export struct NodeExplorerView {
     this.refreshPurityLookup();
     this.refreshChainedEligibleSet();
     const filterKey: string = this.rebuildFilterKey();
-    const nodesFingerprint: number = nodeDelayAliveFingerprint(this.nodes);
-    const nodesChanged: boolean = this.cachedNodesSource !== this.nodes
-      || this.cachedNodesLength !== this.nodes.length
-      || this.cachedNodesFingerprint !== nodesFingerprint;
+    const sameNodesReference: boolean = this.cachedNodesSource === this.nodes;
+    let nodesFingerprint: number = this.cachedNodesFingerprint;
+    let nodesChanged: boolean = !sameNodesReference
+      || this.cachedNodesLength !== this.nodes.length;
+    if (!sameNodesReference || this.nodesFingerprintDirty) {
+      nodesFingerprint = nodeDelayAliveFingerprint(this.nodes);
+      nodesChanged = nodesChanged || this.cachedNodesFingerprint !== nodesFingerprint;
+    }
     const filterChanged: boolean = this.cachedFilterKey !== filterKey;
     if (nodesChanged || filterChanged) {
       if (nodesChanged) {
@@ -968,6 +1013,7 @@ export struct NodeExplorerView {
         this.timedOutVisibleCount = NODE_PAGE_INITIAL;
       }
     }
+    this.nodesFingerprintDirty = false;
     this.publishVisibleWindows();
     if (this.locatePending) { this.revealActiveRow(); }
   }
@@ -997,20 +1043,22 @@ export struct NodeExplorerView {
   /** Update only changed windows. A latency change can also move a row between lists. */
   private publishVisibleWindows(): void {
     const nextPrimary: Array<ProxyNode> = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
-    const nextPrimaryKeys: Array<string> = this.windowRowKeys(nextPrimary, '');
+    const nextPrimaryIdentities: Array<string> = this.windowRowIdentities(nextPrimary, false);
+    const nextPrimaryKeys: Array<string> = this.windowRowKeys(nextPrimary, '', nextPrimaryIdentities);
     let changed: boolean = false;
     if (!this.windowKeysEqual(this.visibleRowsKeys, nextPrimaryKeys)) {
       changed = true;
       this.visibleRowsKeys = nextPrimaryKeys;
-      this.visibleRows = this.updateRowModels(nextPrimary);
+      this.visibleRows = this.updateRowModels(nextPrimary, nextPrimaryIdentities);
     }
     const nextTimedOut: Array<ProxyNode> = sliceVisibleWindow(this.timedOutRows,
       this.timedOutVisibleCount);
-    const nextTimedOutKeys: Array<string> = this.windowRowKeys(nextTimedOut, 't_');
+    const nextTimedOutIdentities: Array<string> = this.windowRowIdentities(nextTimedOut, true);
+    const nextTimedOutKeys: Array<string> = this.windowRowKeys(nextTimedOut, 't_', nextTimedOutIdentities);
     if (!this.windowKeysEqual(this.visibleTimedOutRowsKeys, nextTimedOutKeys)) {
       changed = true;
       this.visibleTimedOutRowsKeys = nextTimedOutKeys;
-      this.visibleTimedOutRows = this.updateRowModels(nextTimedOut, true);
+      this.visibleTimedOutRows = this.updateRowModels(nextTimedOut, nextTimedOutIdentities);
     }
     if (!changed) { return; }
     const retained: Set<string> = new Set<string>();
@@ -1021,12 +1069,12 @@ export struct NodeExplorerView {
     });
   }
 
-  private updateRowModels(rows: Array<ProxyNode>, timedOut: boolean = false): Array<NodeExplorerRowModel> {
+  private updateRowModels(rows: Array<ProxyNode>, identities: Array<string>): Array<NodeExplorerRowModel> {
     const occurrences: Map<string, number> = new Map<string, number>();
     const out: Array<NodeExplorerRowModel> = [];
     for (let i = 0; i < rows.length; i++) {
       const node: ProxyNode = rows[i];
-      const base: string = NodeExplorerRowModel.identity(node, this.duplicateNames, timedOut);
+      const base: string = identities[i];
       const ordinal: number = occurrences.get(base) ?? 0;
       occurrences.set(base, ordinal + 1);
       const key: string = ordinal === 0 ? base : '$#' + ordinal.toString() + ':' + base;
@@ -1036,30 +1084,39 @@ export struct NodeExplorerView {
         this.rowModels.set(key, model);
       }
       const visual: NodeRowVisual = this.rowVisualFor(node);
-      model.nodeName = key;
-      model.sourceName = node.name;
-      model.delayMs = node.delayMs;
-      model.pinging = this.pingingNodeName === node.name;
-      model.flagPrefix = visual.flagPrefix;
-      model.badgeText = visual.badge.text;
-      model.badgePill = visual.badge.pill;
-      model.displayName = visual.displayName;
-      model.subTag = visual.subTag;
-      model.delayText = visual.delayText;
-      model.active = visual.active;
-      model.purity = visual.purity;
-      model.showPoolBadges = visual.showPoolBadges;
-      model.eligible = visual.eligible;
+      if (model.nodeName !== key) { model.nodeName = key; }
+      if (model.sourceName !== node.name) { model.sourceName = node.name; }
+      if (model.delayMs !== node.delayMs) { model.delayMs = node.delayMs; }
+      const pinging: boolean = this.pingingNodeName === node.name;
+      if (model.pinging !== pinging) { model.pinging = pinging; }
+      if (model.flagPrefix !== visual.flagPrefix) { model.flagPrefix = visual.flagPrefix; }
+      if (model.badgeText !== visual.badge.text) { model.badgeText = visual.badge.text; }
+      if (model.badgePill !== visual.badge.pill) { model.badgePill = visual.badge.pill; }
+      if (model.displayName !== visual.displayName) { model.displayName = visual.displayName; }
+      if (model.subTag !== visual.subTag) { model.subTag = visual.subTag; }
+      if (model.delayText !== visual.delayText) { model.delayText = visual.delayText; }
+      if (model.active !== visual.active) { model.active = visual.active; }
+      if (model.purity !== visual.purity) { model.purity = visual.purity; }
+      if (model.showPoolBadges !== visual.showPoolBadges) { model.showPoolBadges = visual.showPoolBadges; }
+      if (model.eligible !== visual.eligible) { model.eligible = visual.eligible; }
       out.push(model);
     }
     return out;
   }
 
-  private windowRowKeys(rows: Array<ProxyNode>, prefix: string): Array<string> {
+  private windowRowIdentities(rows: Array<ProxyNode>, timedOut: boolean): Array<string> {
+    const identities: Array<string> = [];
+    for (let i = 0; i < rows.length; i++) {
+      identities.push(NodeExplorerRowModel.identity(rows[i], this.duplicateNames, timedOut));
+    }
+    return identities;
+  }
+
+  private windowRowKeys(rows: Array<ProxyNode>, prefix: string, identities: Array<string>): Array<string> {
     const keys: Array<string> = [];
     for (let i = 0; i < rows.length; i++) {
       const node: ProxyNode = rows[i];
-      const identity: string = NodeExplorerRowModel.identity(node, this.duplicateNames, prefix.length > 0);
+      const identity: string = identities[i];
       keys.push(prefix + buildNodeRowSnapshotKey(identity, node.delayMs, node.alive,
         this.isRowActive(node.name), this.pingingNodeName === node.name,
         this.purityFor(node.name), this.poolMarkFor(node.name)));
@@ -1203,14 +1260,20 @@ export struct NodeExplorerView {
 
   /** Rebuilds the cached purity lookup when the snapshot changes (incl. in place). */
   private refreshPurityLookup(): void {
+    const sameReference: boolean = this.purityEntriesSource === this.purityEntries;
+    if (sameReference && !this.purityFingerprintDirty) {
+      return;
+    }
     const fingerprint: number = purityEntriesFingerprint(this.purityEntries);
-    if (this.purityEntriesSource === this.purityEntries
+    if (sameReference
       && this.purityEntriesFingerprintValue === fingerprint) {
+      this.purityFingerprintDirty = false;
       return;
     }
     this.purityEntriesSource = this.purityEntries;
     this.purityEntriesFingerprintValue = fingerprint;
     this.purityByName = buildPurityScoreMap(this.purityEntries);
+    this.purityFingerprintDirty = false;
   }
 
   /** Guarded 120 Hz animation helper: stale lanes never mutate state. */
@@ -1359,9 +1422,14 @@ export struct NodeExplorerView {
 
   /** Refreshes the O(1) pool-membership Set when names change (incl. in place). */
   private refreshChainedEligibleSet(): void {
+    const sameReference: boolean = this.chainedEligibleSource === this.chainedEligibleNames;
+    if (sameReference && !this.chainedFingerprintDirty) {
+      return;
+    }
     const fingerprint: number = namesFingerprint(this.chainedEligibleNames);
-    if (this.chainedEligibleSource === this.chainedEligibleNames
+    if (sameReference
       && this.chainedEligibleFingerprint === fingerprint) {
+      this.chainedFingerprintDirty = false;
       return;
     }
     this.chainedEligibleSource = this.chainedEligibleNames;
@@ -1371,6 +1439,7 @@ export struct NodeExplorerView {
       next.add(this.chainedEligibleNames[i]);
     }
     this.chainedEligibleSet = next;
+    this.chainedFingerprintDirty = false;
   }
 
   /** O(1) fast path used during row rendering; rebuilds only on ref change. */
@@ -1764,6 +1833,13 @@ export struct NodeExplorerView {
       // 38vp strip = the pills' minimum touch band, zero layout shift.
       .height(38)
       .width('100%')
+      .onDidScroll(() => {
+        if (shouldAllowScrollBoost(this.appForeground, 1)) {
+          this.scrollBooster.coalescedBoostFor(FRAME_BOOST_SCROLL_MS,
+            FRAME_BOOST_SCROLL_COALESCE_MS);
+        }
+      })
+      .onScrollStop(() => this.scrollBooster.stop())
 
       // Alive rows are latency-first; timed-out rows live in the drawer below.
       // Bound both viewports even inside ProxyTabView's unbounded vertical Scroll.
@@ -1790,6 +1866,13 @@ export struct NodeExplorerView {
             .height(Math.min(420, this.resultCount * 60))
             .cachedCount(10)
             .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+            .onDidScroll(() => {
+              if (shouldAllowScrollBoost(this.appForeground, 1)) {
+                this.scrollBooster.coalescedBoostFor(FRAME_BOOST_SCROLL_MS,
+                  FRAME_BOOST_SCROLL_COALESCE_MS);
+              }
+            })
+            .onScrollStop(() => this.scrollBooster.stop())
           }
 
           if (this.visibleCount < this.resultCount) {
@@ -1854,6 +1937,13 @@ export struct NodeExplorerView {
                 .height(Math.min(360, this.timedOutRows.length * 60))
                 .cachedCount(10)
                 .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+                .onDidScroll(() => {
+                  if (shouldAllowScrollBoost(this.appForeground, 1)) {
+                    this.scrollBooster.coalescedBoostFor(FRAME_BOOST_SCROLL_MS,
+                      FRAME_BOOST_SCROLL_COALESCE_MS);
+                  }
+                })
+                .onScrollStop(() => this.scrollBooster.stop())
 
                 if (this.timedOutVisibleCount < this.timedOutRows.length) {
                   Button('展开更多超时节点 (' + this.timedOutVisibleCount.toString() + ' / '

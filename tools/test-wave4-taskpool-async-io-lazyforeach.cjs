@@ -416,7 +416,7 @@ function checkExplorer() {
     const activeNodeMatchKeys = name => [name];
     const nodeMatchesActiveKeys = (name, keys) => keys.includes(name);
     const isNodeMatchingActive = (a, b) => a === b;
-    export class Explorer { ${method('updateRowModels')}\n${method('revealActiveRow')} }
+    export class Explorer { ${method('updateRowModels')}\n${method('windowRowIdentities')}\n${method('revealActiveRow')} }
   `);
   const { Explorer, NodeExplorerDataSource } = harness.exports;
   const view = new Explorer();
@@ -433,8 +433,10 @@ function checkExplorer() {
     expanded: true, lifecycleEpoch: 2, activeNodeName: 'n4999', getUIContext: () => ({ postFrameCallback(f) { frame = f; } }),
     rowVisualFor: n => ({ badge: {}, displayName: n.name, delayText: String(n.delayMs) }),
     publishVisibleWindows() {
-      this.primarySource.replaceAll(this.updateRowModels(this.primaryRowsAll.slice(0, this.visibleCount)));
-      this.timeoutSource.replaceAll(this.updateRowModels(this.timedOutRows, true));
+      const primary = this.primaryRowsAll.slice(0, this.visibleCount);
+      this.primarySource.replaceAll(this.updateRowModels(primary, this.windowRowIdentities(primary, false)));
+      this.timeoutSource.replaceAll(this.updateRowModels(this.timedOutRows,
+        this.windowRowIdentities(this.timedOutRows, true)));
     }
   });
   const listener = { onDataReloaded: () => events.push('reload'), onDataAdd: i => events.push('+' + i),

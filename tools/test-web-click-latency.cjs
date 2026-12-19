@@ -201,17 +201,17 @@ const modelStart = explorer.indexOf('class NodeExplorerRowModel');
 const modelEnd = explorer.indexOf('\n@Component', modelStart);
 const modelClass = ts.transpileModule(explorer.slice(modelStart, modelEnd), {}).outputText;
 const Model = new Function(modelClass + ';return NodeExplorerRowModel;')();
-const page = harness([method(explorer, 'updateRowModels')], { NodeExplorerRowModel: Model });
-Object.assign(page, { rowModels: new Map(), pingingNodeName: '',
+const page = harness([method(explorer, 'updateRowModels'), method(explorer, 'windowRowIdentities')], { NodeExplorerRowModel: Model });
+Object.assign(page, { rowModels: new Map(), duplicateNames: new Set(), pingingNodeName: '',
   rowVisualFor: node => ({ badge: { text: 'JP', pill: true }, flagPrefix: '', displayName: node.name,
     subTag: 'test', delayText: String(node.delayMs), active: page.active, purity: page.purity,
     showPoolBadges: true, eligible: page.eligible }) });
 const rows = [{ name: 'node-a', delayMs: 100 }];
-const first = page.updateRowModels(rows)[0];
+const first = page.updateRowModels(rows, page.windowRowIdentities(rows, false))[0];
 for (let tick = 0; tick < 100; tick++) {
   rows[0].delayMs = tick; page.active = tick % 2 === 0; page.purity = tick; page.eligible = tick % 2 !== 0;
   page.pingingNodeName = tick % 2 === 0 ? 'node-a' : '';
-  const updated = page.updateRowModels(rows)[0];
+  const updated = page.updateRowModels(rows, page.windowRowIdentities(rows, false))[0];
   assert.equal(updated, first); assert.equal(updated.delayMs, tick); assert.equal(updated.active, page.active);
   assert.equal(updated.purity, tick); assert.equal(updated.eligible, page.eligible);
   assert.equal(updated.pinging, page.pingingNodeName === 'node-a');
@@ -231,7 +231,8 @@ const functions = modelAst.statements.filter(node => ts.isFunctionDeclaration(no
 const pure = new Function(ts.transpileModule('const ACTIVE_NAME_DELIMITER = "|";\n' + functions, {}).outputText +
   ';return {' + functionNames.join(',') + '};')();
 const explorerMethods = ['selectNode', 'isRowActive', 'reconcilePendingActive', 'refreshActiveSegments',
-  'clearPendingActiveTimer', 'publishVisibleWindows', 'windowRowKeys', 'windowKeysEqual', 'updateRowModels', 'releaseCaches'];
+  'clearPendingActiveTimer', 'publishVisibleWindows', 'windowRowIdentities', 'windowRowKeys',
+  'windowKeysEqual', 'updateRowModels', 'releaseCaches'];
 function selectionFixture() {
   const timers = new Map(); let nextTimer = 1;
   const h = harness(explorerMethods.map(name => method(explorer, name)), { ...pure,
