@@ -35,8 +35,8 @@ assert.ok(retryBlockAt > webAt && retryBlockEnd > retryBlockAt,
   'P3-3: retry pill must be an overlay after Web');
 assert.match(retryBlock, /!this\.ui\.proxyGateReady && !this\.benchMode && this\.retainedNetworkDocument &&\s*!this\.hubVisible && this\.ui\.proxyGateError\.length > 0/,
   'P3-3: overlay retry pill must only appear when manual retry is needed');
-assert.match(retryBlock, /\.margin\(\{ bottom: 24 \}\)[\s\S]*\.align\(Alignment\.Bottom\)/,
-  'P3-3: retry pill must float at bottom-center with a 24vp bottom margin');
+assert.match(retryBlock, /FlexAlign\.End[\s\S]*HorizontalAlign\.Center[\s\S]*padding\(\{ bottom: 24 \}\)[\s\S]*hitTestBehavior\(HitTestMode\.Transparent\)/,
+  'P3-3: retry pill must float at bottom-center with transparent hit-testing');
 assert.match(retryBlock, /\.accessibilityText\(this\.ui\.proxyGateError \+ '，点击重试'\)[\s\S]*\.onClick\(\(\): void => \{ this\.coordinator\.retryProxyGate\(\); \}\)/,
   'P3-3: retry pill must preserve accessible error text and retry action');
 assert.match(index,

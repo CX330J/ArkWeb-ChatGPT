@@ -7373,7 +7373,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const sampled: Array<string> = [primary];
     const started: number = Date.now();
     const handoffSoftCutoff: number = bearerChanged ? 1600 : REMEMBERED_BOOT_PROBE_TIMEOUT_MS;
-    const handoffHardCutoff: number = bearerChanged ? 1600 : PIPELINED_SLOT0_MAX_WALL_MS;
+    const handoffHardCutoff: number = PIPELINED_SLOT0_MAX_WALL_MS;
     const deadline: HandoffProofDeadline = new HandoffProofDeadline(started,
       handoffSoftCutoff, handoffHardCutoff);
     // Only this handoff owns these read-only /delay calls. A successful

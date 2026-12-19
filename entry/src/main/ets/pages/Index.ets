@@ -3697,13 +3697,19 @@ struct WebComponent {
 
       if (!this.ui.proxyGateReady && !this.benchMode && this.retainedNetworkDocument &&
         !this.hubVisible && this.ui.proxyGateError.length > 0) {
-        Button('网络暂停 · 重试')
-          .height(36).fontSize(13).fontColor(this.palette().textPrimary)
-          .backgroundColor(this.palette().bgCard)
-          .accessibilityText(this.ui.proxyGateError + '，点击重试')
-          .onClick((): void => { this.coordinator.retryProxyGate(); })
-          .margin({ bottom: 24 })
-          .align(Alignment.Bottom)
+        Column() {
+          Button('网络暂停 · 重试')
+            .height(36).fontSize(13).fontColor(this.palette().textPrimary)
+            .backgroundColor(this.palette().bgCard)
+            .accessibilityText(this.ui.proxyGateError + '，点击重试')
+            .onClick((): void => { this.coordinator.retryProxyGate(); })
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.End)
+        .alignItems(HorizontalAlign.Center)
+        .padding({ bottom: 24 })
+        .hitTestBehavior(HitTestMode.Transparent)
       }
 
       if (this.recoveryCoverVisible) {
