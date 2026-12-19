@@ -1,0 +1,197 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+const ts = require(process.argv[2] || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+
+require.extensions['.ets'] = (module, filename) => {
+  module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+  }).outputText, filename);
+};
+
+let environment = { netId: 17, bearer: 2, ssid: '' };
+const log = { info() {}, debug() {}, warn() {}, error() {}, fatal() {} };
+const connection = {
+  NetBearType: { BEARER_WIFI: 1, BEARER_CELLULAR: 2, BEARER_ETHERNET: 3 },
+  getDefaultNetSync: () => ({ netId: environment.netId }),
+  getNetCapabilitiesSync: () => ({ bearerTypes: [environment.bearer] }),
+  createNetConnection: () => ({ on() {}, register(callback) { callback(null); }, unregister(callback) { callback(null); } })
+};
+const kit = {
+  '@kit.ArkUI': {},
+  '@kit.ArkGraphics2D': {},
+  '@kit.ArkWeb': { webview: { ProxyConfig: class {}, ProxyController: {} } },
+  '@kit.NetworkKit': { connection, http: {
+    RequestMethod: { GET: 'GET', HEAD: 'HEAD', PUT: 'PUT' },
+    HttpDataType: { STRING: 'STRING' }, createHttp: () => ({})
+  } },
+  '@kit.ConnectivityKit': { wifiManager: { getLinkedInfoSync: () => ({ ssid: environment.ssid }) } },
+  '@kit.BasicServicesKit': { systemDateTime: { TimeType: { STARTUP: 0 }, getUptime: () => Date.now() } },
+  '@kit.PerformanceAnalysisKit': { hilog: log },
+  '@kit.CoreFileKit': { fileIo: { OpenMode: {}, unlinkSync() {}, accessSync() { return false; } } },
+  '@kit.ArkTS': { util: { generateRandomUUID: () => 'parallel-remembered-test', TextEncoder, TextDecoder } },
+  'libmihomo.so': { default: {} }
+};
+const originalLoad = Module._load;
+Module._load = function (name, parent, main) {
+  return Object.hasOwn(kit, name) ? kit[name] : originalLoad.call(this, name, parent, main);
+};
+
+const root = path.resolve(__dirname, '../entry/src/main/ets');
+const { ProxyManagerImpl } = require(path.join(root, 'proxy/core/ProxyManager.ets'));
+const { ProxyRuntimeState, ProxyMode } = require(path.join(root, 'contracts/ProxyContracts.ets'));
+let checks = 0;
+
+function check(value, message) {
+  assert.ok(value, message);
+  checks++;
+}
+
+function equal(actual, expected, message) {
+  assert.equal(actual, expected, message);
+  checks++;
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function fixture(options = {}) {
+  environment = { netId: 17, bearer: 2, ssid: '' };
+  const manager = new ProxyManagerImpl(log);
+  manager.state = ProxyRuntimeState.RUNNING;
+  manager.lifecycleGeneration = 7;
+  manager.networkHandoffEpoch = 4;
+  manager.networkObservationSettled = true;
+  manager.poolTasksStopped = false;
+  manager.mode = ProxyMode.STANDARD;
+  manager.autoSwitchEnabled = true;
+  manager.snapshot.state = ProxyRuntimeState.RUNNING;
+  manager.snapshot.mode = ProxyMode.STANDARD;
+  manager.snapshot.activeGroup = 'EXIT';
+  manager.snapshot.activeNode = '';
+  manager.snapshot.networkTransitionPending = true;
+  manager.snapshot.verifiedExitReady = false;
+  manager.lastVerifiedRememberedNetworkKey = options.previousKey || '';
+  manager.bootPlanCache = { targetGroup: 'EXIT', candidates: ['remembered', 'warm-a', 'warm-b'] };
+  manager.stickyHealth.getLastGoodNode = () => 'remembered';
+  manager.stickyHealth.eligible = () => true;
+  manager.stickyHealth.recordChainProbe = () => {};
+  manager.stickyHealth.observeActive = () => {};
+  manager.stickyHealth.recordProbe = () => {};
+  manager.routeCurrent = (generation, epoch, id) => generation === manager.lifecycleGeneration &&
+    epoch === manager.networkHandoffEpoch && id === environment.netId && !manager.poolTasksStopped;
+  manager.applyStickyTopologyIfChanged = () => {};
+  manager.observeRememberedRoute = () => {};
+  manager.preferredBootChainName = manager.preferredBootPlainNode = () => '';
+  manager.raceOrder = candidates => candidates.slice();
+  manager.bestLiveSample = rows => {
+    const valid = rows.filter(row => row.delay > 0).sort((left, right) => left.delay - right.delay);
+    return valid.length > 0 ? valid[0] : null;
+  };
+  manager.tierForName = () => 0;
+  manager.recordMeasuredDelay = () => {};
+  manager.updateActiveSnapshot = name => { manager.snapshot.activeNode = name; };
+  manager.clearSelectionErrors = () => {};
+  manager.publish = (_state, verified) => {
+    if (verified === true) { manager.snapshot.verifiedExitReady = true; }
+  };
+  manager.persistStickyState = () => {};
+  manager.schedulePostBootPoolReplenish = () => {};
+  manager.schedulePostBootSilentWarmup = () => {};
+  manager.schedulePendingLifecycleDrain = () => {};
+  manager.logInfo = () => {};
+  manager.logWarn = () => {};
+  manager.selectVerifiedRoute = async (_group, name, generation, epoch, id) => {
+    if (!manager.routeCurrent(generation, epoch, id)) { return -1; }
+    manager.verifiedRoute = name;
+    return options.proof === undefined || options.proof(name) ? 180 : -1;
+  };
+  return manager;
+}
+
+async function run() {
+  {
+    const manager = fixture();
+    const slowRemembered = deferred();
+    const started = [];
+    manager.probeDelay = name => {
+      started.push(name);
+      if (name === 'remembered') { return slowRemembered.promise; }
+      return Promise.resolve(name === 'warm-a' ? 80 : 120);
+    };
+    const result = manager.tryPipelinedRememberedBoot(7);
+    equal(started.length, 3, 'unknown remembered bearer launches the bounded candidate wave immediately');
+    equal(started[0], 'remembered', 'remembered remains the first bounded race candidate');
+    equal(manager.snapshot.verifiedExitReady, false, 'controller samples alone never open the egress gate');
+    const verified = await Promise.race([result, new Promise(resolve => setTimeout(() => resolve(false), 1500))]);
+    equal(verified, true, 'warm verified candidate wins without waiting for the old bearer');
+    equal(manager.verifiedRoute, 'warm-a', 'the fastest candidate receives the end-to-end proof');
+    equal(manager.snapshot.verifiedExitReady, true, 'gate opens only after the candidate proof succeeds');
+    console.log('PASS cross-bearer/unknown remembered route races immediately and verifies the warm winner');
+  }
+
+  {
+    const manager = fixture({ previousKey: 'cellular' });
+    let handoffCalls = 0;
+    let raced = false;
+    manager.tryHandoffPlan = async () => { handoffCalls++; return true; };
+    manager.runAutoSelectInternal = async () => { raced = true; return true; };
+    equal(await manager.tryPipelinedRememberedBoot(7), true, 'same-bearer handoff retains slot-0 path');
+    equal(handoffCalls, 1, 'same-bearer calls the existing remembered proof path');
+    equal(raced, false, 'same-bearer does not enter the parallel fallback race');
+    console.log('PASS same-bearer boot preserves the existing remembered slot-0 proof');
+  }
+
+  {
+    const manager = fixture();
+    manager.probeDelay = async () => -1;
+    equal(await manager.tryPipelinedRememberedBoot(7), false, 'all failed candidates report no verified route');
+    equal(manager.snapshot.verifiedExitReady, false, 'all failed candidates keep the gate closed');
+    console.log('PASS all-failing candidates remain fail-closed');
+  }
+
+  {
+    const manager = fixture({ previousKey: 'wifi:fixture' });
+    const delayed = deferred();
+    let proofCalls = 0;
+    manager.probeDelay = name => name === 'remembered' ? delayed.promise : Promise.resolve(100);
+    manager.selectVerifiedRoute = async () => { proofCalls++; return 200; };
+    const result = manager.tryPipelinedRememberedBoot(7);
+    equal(manager.lifecycleGeneration, 7, 'race starts under the current lifecycle generation');
+    manager.networkHandoffEpoch++;
+    environment = { netId: 18, bearer: 2, ssid: '' };
+    delayed.resolve(50);
+    equal(await result, false, 'stale bearer epoch/netId cannot complete the cross-bearer race');
+    equal(proofCalls, 0, 'stale candidate samples never reach route verification');
+    equal(manager.snapshot.verifiedExitReady, false, 'stale bearer transition cannot reopen the gate');
+    console.log('PASS stale bearer epoch/netId cannot reopen a newer route');
+  }
+
+  {
+    const manager = fixture();
+    const delayed = deferred();
+    let proofCalls = 0;
+    manager.probeDelay = name => name === 'remembered' ? delayed.promise : Promise.resolve(100);
+    manager.selectVerifiedRoute = async () => { proofCalls++; return 200; };
+    const result = manager.tryPipelinedRememberedBoot(7);
+    manager.lifecycleGeneration++;
+    delayed.resolve(50);
+    equal(await result, false, 'stale lifecycle generation cannot complete the race');
+    equal(proofCalls, 0, 'stale lifecycle samples never reach route verification');
+    equal(manager.snapshot.verifiedExitReady, false, 'stale lifecycle cannot reopen the gate');
+    console.log('PASS stale lifecycle generation remains fail-closed');
+  }
+
+  console.log('PASS ' + checks + ' assertions');
+}
+
+run().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

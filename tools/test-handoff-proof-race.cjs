@@ -41,6 +41,7 @@ function fixture(options = {}) {
   m.lifecycleGeneration = 7;
   m.networkObservationSettled = true;
   m.autoSwitchEnabled = true;
+  m.lastVerifiedRememberedNetworkKey = 'wifi:fixture';
   Object.assign(m.snapshot, { activeGroup: 'G', activeNode: '', networkTransitionPending: true, verifiedExitReady: false });
   m.bootPlanCache = { targetGroup: 'G', candidates: names };
   m.preferredBootChainName = m.preferredBootPlainNode = () => options.preferred || '';

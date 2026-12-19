@@ -2243,6 +2243,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private lastAutomationConfig: NetworkAutomationConfig | null = null;
   private static readonly HANDOFF_RECHECK_MS: number = 600;
   private networkHandoffEpoch: number = 0;
+  private lastVerifiedRememberedNetworkKey: string = '';
   // Only read-only latency requests and web proofs can be discarded on a
   // network cut. Controller writes and their readbacks keep their own locks.
   private pendingNetworkProbes: Set<() => void> = new Set<() => void>();
@@ -7111,6 +7112,10 @@ export class ProxyManagerImpl implements IProxyManager {
       this.stickyHealth.getLastGoodNode(), plan.candidates);
     if (this.snapshot.networkTransitionPending === true && this.autoSwitchEnabled &&
       plan.candidates.length > 1) {
+      const networkKey: string = NetworkWatcher.queryCurrentEnvironment().networkKey;
+      if (this.rememberedRouteBearerChanged(networkKey)) {
+        return this.runAutoSelectInternal(true, generation);
+      }
       return this.tryHandoffPlan(plan, remembered, generation);
     }
     // The kernel answered `/version` above and `webProxyPromise` resolved
@@ -7324,12 +7329,27 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.fastGateOpenAtMs >= 0) {
       return;
     }
+    this.lastVerifiedRememberedNetworkKey = NetworkWatcher.queryCurrentEnvironment().networkKey;
     this.fastGateOpenAtMs = this.bootStartedAtMs > 0
       ? Date.now() - this.bootStartedAtMs : 0;
     // Numeric marker + fixed ASCII source token only — never a node name,
     // URL or secret.
     this.logInfo('fastGateOpen at=' + this.fastGateOpenAtMs.toString() +
       'ms src=' + source);
+  }
+
+  private rememberedRouteBearerChanged(networkKey: string): boolean {
+    if (this.lastVerifiedRememberedNetworkKey.length === 0 || networkKey.length === 0) {
+      return true;
+    }
+    const previousSeparator: number = this.lastVerifiedRememberedNetworkKey.indexOf(':');
+    const currentSeparator: number = networkKey.indexOf(':');
+    const previousBearer: string = previousSeparator >= 0
+      ? this.lastVerifiedRememberedNetworkKey.substring(0, previousSeparator)
+      : this.lastVerifiedRememberedNetworkKey;
+    const currentBearer: string = currentSeparator >= 0
+      ? networkKey.substring(0, currentSeparator) : networkKey;
+    return previousBearer !== currentBearer;
   }
 
   private routeWriting: boolean = false;
