@@ -376,13 +376,41 @@ struct PendingDials {
     }
 };
 
-bool IsFakeIpIpv4(const sockaddr *address, socklen_t length)
+bool IsCoreForbiddenDirectDnsIpv4(uint32_t ip)
 {
-    if (address == nullptr || address->sa_family != AF_INET || length < sizeof(sockaddr_in)) {
+    const uint32_t a = ip >> 24;
+    const uint32_t b = (ip >> 16) & 0xffU;
+    return a == 0 || a == 127 || (a == 169 && b == 254) || (a >= 224 && a <= 239);
+}
+
+bool IsAllowedDirectDnsSockaddr(const sockaddr *address, socklen_t length)
+{
+    if (address == nullptr) {
         return false;
     }
-    const auto *v4 = reinterpret_cast<const sockaddr_in *>(address);
-    return (ntohl(v4->sin_addr.s_addr) & 0xfffe0000U) == 0xc6120000U;
+    if (address->sa_family == AF_INET && length >= sizeof(sockaddr_in)) {
+        const auto *v4 = reinterpret_cast<const sockaddr_in *>(address);
+        return !IsCoreForbiddenDirectDnsIpv4(ntohl(v4->sin_addr.s_addr));
+    }
+    if (address->sa_family == AF_INET6 && length >= sizeof(sockaddr_in6)) {
+        const auto *v6 = reinterpret_cast<const sockaddr_in6 *>(address);
+        const uint8_t *b = v6->sin6_addr.s6_addr;
+        const bool allZero12 = std::all_of(b, b + 12, [](uint8_t x) { return x == 0; });
+        const bool unspecifiedOrLoopback = allZero12 &&
+            b[12] == 0 && b[13] == 0 && b[14] == 0 && (b[15] == 0 || b[15] == 1);
+        const bool mapped = std::all_of(b, b + 10, [](uint8_t x) { return x == 0; }) &&
+            b[10] == 0xff && b[11] == 0xff;
+        if (mapped) {
+            const uint32_t ip = (static_cast<uint32_t>(b[12]) << 24) |
+                (static_cast<uint32_t>(b[13]) << 16) |
+                (static_cast<uint32_t>(b[14]) << 8) | b[15];
+            return !IsCoreForbiddenDirectDnsIpv4(ip);
+        }
+        const bool linkLocal = b[0] == 0xfe && (b[1] & 0xc0) == 0x80;
+        const bool multicast = b[0] == 0xff;
+        return !unspecifiedOrLoopback && !linkLocal && !multicast;
+    }
+    return false;
 }
 
 bool IsDialableSockaddr(const sockaddr *address, socklen_t length, bool allowFakeIp = false);
@@ -719,8 +747,8 @@ bool IsDialableSockaddr(const sockaddr *address, socklen_t length, bool allowFak
             (address->sa_family == AF_INET6 && length >= sizeof(sockaddr_in6));
     }
 #endif
-    if (allowFakeIp && IsFakeIpIpv4(address, length)) {
-        return true;
+    if (allowFakeIp) {
+        return IsAllowedDirectDnsSockaddr(address, length);
     }
     if (address->sa_family == AF_INET && length >= sizeof(sockaddr_in)) {
         const auto *v4 = reinterpret_cast<const sockaddr_in *>(address);
