@@ -194,6 +194,7 @@ function cellular() {
     callbacks.netAvailable({});
     flush();
     assert.deepEqual(events, ['blocked']);
+    assert.equal(timers.get(NetworkWatcher.pendingTimer).delay, 500);
     environment.ssid = 'fixture-second-wifi';
     flush();
     assert.deepEqual(events, ['blocked', 'settled']);
@@ -234,7 +235,7 @@ function cellular() {
     flush();
     assert.equal(timers.size, 1);
     const retry = [...timers.values()][0];
-    assert.equal(retry.delay, 600);
+    assert.equal(retry.delay, 500);
     NetworkWatcher.refreshNow();
     environment.ssid = 'fixture-new';
     retry.callback();

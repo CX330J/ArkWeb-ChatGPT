@@ -128,7 +128,7 @@ try {
     assert.deepEqual(events, []);
   });
 
-  test('unsettled Wi-Fi identity stays blocked until the SSID retry', () => {
+  test('unsettled Wi-Fi identity stays blocked until the 500 ms SSID retry', () => {
     const events = [];
     resetEnvironment({ netId: 1, bearer: 2, ssid: '' });
     start(events);
@@ -140,13 +140,25 @@ try {
     assert.equal(onlyTimer().delay, 80);
     flushOne();
     assert.deepEqual(events, ['blocked']);
-    assert.equal(onlyTimer().delay, 600);
+    assert.equal(onlyTimer().delay, 500);
     environment.ssid = 'fixture-new-wifi';
     flushOne();
     assert.deepEqual(events, ['blocked', 'published']);
   });
 
-  console.log('ChatGPT fast bearer swap: 4 focused tests passed.');
+  test('resolved online Wi-Fi uses the 80 ms debounce', () => {
+    const events = [];
+    resetEnvironment({ netId: 1, bearer: 2, ssid: '' });
+    start(events);
+    environment = { netId: 2, bearer: 1, ssid: 'fixture-new-wifi' };
+    callbacks.netAvailable({ netId: 2 });
+    assert.deepEqual(events, ['blocked']);
+    assert.equal(onlyTimer().delay, 80);
+    flushOne();
+    assert.deepEqual(events, ['blocked', 'published']);
+  });
+
+  console.log('ChatGPT fast bearer swap: 5 focused tests passed.');
 } finally {
   NetworkWatcher.stop();
   Date.now = originalDateNow;

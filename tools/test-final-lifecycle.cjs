@@ -35,7 +35,10 @@ const Manager = build('ProxyManagerImpl', [
   method(managerFile, 'startNetworkWatcher', ''), method(managerFile, 'ensureStandbyProbeKernelReady', 'async '),
   method(managerFile, 'restartIfRunning', 'async '), method(managerFile, 'enableInternal', 'private async '),
   method(managerFile, 'disableInternal', 'private async '),
-  method(managerFile, 'drainPendingLifecycleWork'), method(managerFile, 'startCore', 'private async ')
+  method(managerFile, 'drainPendingLifecycleWork'), method(managerFile, 'startCore', 'private async '),
+  method(managerFile, 'prepareStandbyPromotion', 'private '),
+  method(managerFile, 'promoteMatchingStandbyKernel', 'private async '),
+  method(managerFile, 'standbyPromotionCurrent', 'private ')
 ], {
   MihomoCore: { stop() { events.push('stop'); return { ok: true }; }, status: () => ({ ok: true, running: 0 }) },
   WebEgressGate: { block() { events.push('block'); }, initialize: async () => { events.push('initialize'); } },

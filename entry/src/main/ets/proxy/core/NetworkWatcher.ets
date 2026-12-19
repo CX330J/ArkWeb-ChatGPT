@@ -28,8 +28,8 @@
  *
  * Delayed SSID stabilization: `netAvailable` for Wi-Fi can fire 200-500ms
  * before `getLinkedInfoSync()` reports the real SSID (returning ''). When a
- * debounced evaluation lands on Wi-Fi with an unreadable SSID, ONE bounded
- * retry is scheduled (SSID_RETRY_MS) before `wifi:<unknown>` is published.
+ * resolved Wi-Fi identities use the normal 80 ms online confirmation. An
+ * unresolved identity or pending SSID recheck uses one 500 ms settling read.
  * A replacement handle can also briefly report the last Wi-Fi's SSID.
  *
  * Debounce and SSID stabilization share one timer. A cancelled callback may
@@ -66,9 +66,8 @@ const ONLINE_DEBOUNCE_MS: number = 80;
  * the gap coalesces into `wifi:out world -> cellular` with no OFFLINE blip.
  */
 const OFFLINE_DEBOUNCE_MS: number = 1200;
-
 /** Delay before retrying an unreadable Wi-Fi SSID (once per transition). */
-const SSID_RETRY_MS: number = 600;
+const SSID_RETRY_MS: number = 500;
 /** Short second read for a stale SSID reported during bearer replacement. */
 const WIFI_SETTLE_RECHECK_MS: number = 500;
 
@@ -396,10 +395,10 @@ export class NetworkWatcher {
       // evaluator still owns Wi-Fi SSID settling, so an unreadable SSID cannot
       // publish early.
       NetworkWatcher.cancelPending();
-      NetworkWatcher.scheduleFire(true);
+      NetworkWatcher.scheduleFire(env);
       return;
     }
-    NetworkWatcher.scheduleFire(env.online);
+    NetworkWatcher.scheduleFire(env);
   }
 
   /**
@@ -408,15 +407,15 @@ export class NetworkWatcher {
    * classifyTransitionDebounceMs — so a handoff's offline gap is absorbed
    * while genuine online arrivals are confirmed fast.
    */
-  private static scheduleFire(nextOnline: boolean): void {
+  private static scheduleFire(env: NetworkEnvironmentSnapshot): void {
     const now: number = Date.now();
     if (NetworkWatcher.burstAt === 0) { NetworkWatcher.burstAt = now; }
     const prevOnline: boolean = NetworkWatcher.lastEnv !== null
       ? NetworkWatcher.lastEnv.online : true;
-    const delay: number = classifyTransitionDebounceMs(prevOnline, nextOnline,
+    const delay: number = classifyTransitionDebounceMs(prevOnline, env.online,
       ONLINE_DEBOUNCE_MS, OFFLINE_DEBOUNCE_MS);
     const remaining: number = OFFLINE_DEBOUNCE_MS - (now - NetworkWatcher.burstAt);
-    NetworkWatcher.offlineGracePending = !nextOnline;
+    NetworkWatcher.offlineGracePending = !env.online;
     NetworkWatcher.armTimer(Math.min(delay, Math.max(0, remaining)), false);
   }
 
@@ -428,8 +427,8 @@ export class NetworkWatcher {
       const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
       NetworkWatcher.suspendIfChanged(env, false);
       if (registration !== NetworkWatcher.registration || !NetworkWatcher.started) { return; }
-      // The former SSID can first appear at the 80 ms read, even when the
-      // raw event was anonymous. Only the matching 500 ms read confirms it.
+      // A replaced Wi-Fi handle may still expose the former SSID after its
+      // settling read. Keep that identity behind the bounded recheck.
       if (NetworkWatcher.deferReusedWifi(env, confirmedId)) { return; }
       if (!forced && !retried && env.transport === NetworkTransportType.WIFI) {
         const unknown: boolean = isUnknownWifiSsid(env.ssid);

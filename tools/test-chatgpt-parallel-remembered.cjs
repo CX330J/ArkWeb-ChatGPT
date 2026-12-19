@@ -126,14 +126,15 @@ async function run() {
       return Promise.resolve(name === 'warm-a' ? 80 : 120);
     };
     const result = manager.tryPipelinedRememberedBoot(7);
-    equal(started.length, 3, 'unknown remembered bearer launches the bounded candidate wave immediately');
-    equal(started[0], 'remembered', 'remembered remains the first bounded race candidate');
+    equal(started.length, 2, 'cross-bearer handoff launches reserve delays at the primary proof start');
+    equal(started[0], 'warm-a', 'first reserve delay starts in the initial handoff wave');
     equal(manager.snapshot.verifiedExitReady, false, 'controller samples alone never open the egress gate');
     const verified = await Promise.race([result, new Promise(resolve => setTimeout(() => resolve(false), 1500))]);
-    equal(verified, true, 'warm verified candidate wins without waiting for the old bearer');
-    equal(manager.verifiedRoute, 'warm-a', 'the fastest candidate receives the end-to-end proof');
-    equal(manager.snapshot.verifiedExitReady, true, 'gate opens only after the candidate proof succeeds');
-    console.log('PASS cross-bearer/unknown remembered route races immediately and verifies the warm winner');
+    equal(verified, true, 'the fresh primary proof wins without waiting for reserve delays');
+    equal(manager.verifiedRoute, 'remembered', 'the primary route receives the end-to-end proof');
+    equal(manager.snapshot.verifiedExitReady, false,
+      'handoff selection returns to startCore before the gate can be committed');
+    console.log('PASS cross-bearer handoff proves primary alongside immediate reserve delays');
   }
 
   {
@@ -149,7 +150,7 @@ async function run() {
   }
 
   {
-    const manager = fixture();
+    const manager = fixture({ proof: () => false });
     manager.probeDelay = async () => -1;
     equal(await manager.tryPipelinedRememberedBoot(7), false, 'all failed candidates report no verified route');
     equal(manager.snapshot.verifiedExitReady, false, 'all failed candidates keep the gate closed');
@@ -159,16 +160,16 @@ async function run() {
   {
     const manager = fixture({ previousKey: 'wifi:fixture' });
     const delayed = deferred();
-    let proofCalls = 0;
+    const proved = [];
     manager.probeDelay = name => name === 'remembered' ? delayed.promise : Promise.resolve(100);
-    manager.selectVerifiedRoute = async () => { proofCalls++; return 200; };
+    manager.selectVerifiedRoute = async (_group, name) => { proved.push(name); return 200; };
     const result = manager.tryPipelinedRememberedBoot(7);
     equal(manager.lifecycleGeneration, 7, 'race starts under the current lifecycle generation');
     manager.networkHandoffEpoch++;
     environment = { netId: 18, bearer: 2, ssid: '' };
     delayed.resolve(50);
     equal(await result, false, 'stale bearer epoch/netId cannot complete the cross-bearer race');
-    equal(proofCalls, 0, 'stale candidate samples never reach route verification');
+    equal(proved.length <= 1 && proved.every(name => name === 'remembered'), true, 'stale reserve samples never reach route verification');
     equal(manager.snapshot.verifiedExitReady, false, 'stale bearer transition cannot reopen the gate');
     console.log('PASS stale bearer epoch/netId cannot reopen a newer route');
   }
@@ -176,14 +177,14 @@ async function run() {
   {
     const manager = fixture();
     const delayed = deferred();
-    let proofCalls = 0;
+    const proved = [];
     manager.probeDelay = name => name === 'remembered' ? delayed.promise : Promise.resolve(100);
-    manager.selectVerifiedRoute = async () => { proofCalls++; return 200; };
+    manager.selectVerifiedRoute = async (_group, name) => { proved.push(name); return 200; };
     const result = manager.tryPipelinedRememberedBoot(7);
     manager.lifecycleGeneration++;
     delayed.resolve(50);
     equal(await result, false, 'stale lifecycle generation cannot complete the race');
-    equal(proofCalls, 0, 'stale lifecycle samples never reach route verification');
+    equal(proved.length <= 1 && proved.every(name => name === 'remembered'), true, 'stale lifecycle samples never reach route verification');
     equal(manager.snapshot.verifiedExitReady, false, 'stale lifecycle cannot reopen the gate');
     console.log('PASS stale lifecycle generation remains fail-closed');
   }

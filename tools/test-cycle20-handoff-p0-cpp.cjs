@@ -124,7 +124,7 @@ async function live() {
     callbacks.netAvailable({});
     flush();
     const retry = watcher.pendingTimer;
-    assert.equal(timers.get(retry).delay, 600);
+    assert.equal(timers.get(retry).delay, 500);
     for (let i = 0; i < 20; i++) callbacks.netCapabilitiesChange({});
     assert.equal(watcher.pendingTimer, retry);
     await settle(m);
