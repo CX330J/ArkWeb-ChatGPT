@@ -428,9 +428,12 @@ async function fixture(delays, active, chained = false) {
     const { m } = await fixture({ JP: 450, US: 60 }, '');
     m.stickyHealth.getLastGoodNode = () => 'JP';
     assert.ok(await m.tryPipelinedRememberedBoot(m.lifecycleGeneration));
-    assert.equal(m.snapshot.activeNode, 'US');
-    assert.equal(m.snapshot.activeDelayMs, 60);
+    assert.equal(m.snapshot.activeNode, 'JP', 'gate-ready remembered route returns before the comparison window');
+    assert.equal(m.snapshot.activeDelayMs, 0, 'the web proof is never presented as controller latency');
     assert.equal(m.snapshot.verifiedExitReady, false);
+    await ticks();
+    assert.equal(m.snapshot.activeNode, 'US', 'a faster candidate is applied after its fresh route proof');
+    assert.equal(m.snapshot.activeDelayMs, 60);
   });
   await test('chain batch and replenishment ignore front measurements and stale incumbent RTT', async () => {
     const { m, writes } = await fixture({ JP: 60, US: 450 }, 'JP', true);

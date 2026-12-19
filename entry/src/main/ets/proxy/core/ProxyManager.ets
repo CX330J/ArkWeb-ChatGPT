@@ -7337,6 +7337,7 @@ export class ProxyManagerImpl implements IProxyManager {
         this.recordMeasuredDelay(best.name, best.delay);
         this.updateActiveSnapshot(best.name, best.delay);
         this.stickyTargetGroup = plan.targetGroup;
+        this.lastBootSlot0Hit = false;
         this.persistStickyState(true);
       } else if (best !== null && best.name === remembered && current()) {
         this.stickyHealth.recordProbe(remembered, best.delay);
