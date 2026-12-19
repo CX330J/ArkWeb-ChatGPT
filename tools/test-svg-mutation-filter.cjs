@@ -35,6 +35,24 @@ const checks = async function () {
     if (selector === 'use') fullScans++;
     return originalQuery(selector);
   };
+  const originalElementQuery = Element.prototype.querySelectorAll;
+  let subtreeIconScans = 0;
+  Element.prototype.querySelectorAll = function (selector) {
+    if (selector === 'use') subtreeIconScans++;
+    return originalElementQuery.call(this, selector);
+  };
+  let inAnimationFrame = false;
+  const originalAnimationFrame = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = callback => originalAnimationFrame(time => {
+    inAnimationFrame = true;
+    try { callback(time); } finally { inAnimationFrame = false; }
+  });
+  const originalTreeWalker = document.createTreeWalker.bind(document);
+  const subtreeWalkerFrames = [];
+  document.createTreeWalker = function (root, ...args) {
+    if (root.id === 'large-icon-subtree') subtreeWalkerFrames.push(inAnimationFrame);
+    return originalTreeWalker(root, ...args);
+  };
   const article = document.querySelector('article');
   for (let turn = 0; turn < 5; turn++) {
     const fragment = document.createDocumentFragment();
@@ -52,11 +70,15 @@ const checks = async function () {
   await tick();
   check(fullScans === 0, 'text insertion and removal cause zero document-wide icon scans');
   const holder = document.createElement('section');
+  holder.id = 'large-icon-subtree';
   holder.innerHTML = '<svg><use href="/icons.svg#two"></use></svg>';
   article.appendChild(holder);
   await tick(); await tick();
   const added = holder.querySelector('use');
   check(added.nextElementSibling?.getAttribute('data-ohos-inline') === 'two', 'new nested external icon renders');
+  check(subtreeWalkerFrames.length === 1 && subtreeWalkerFrames[0] === true,
+    'new subtree traversal starts inside the frame-budgeted queue');
+  check(subtreeIconScans === 0, 'mutation callback performs no subtree querySelectorAll("use") scan');
   check(fullScans === 0, 'repairing an added icon never schedules a document scan');
   icon.setAttribute('href', '/icons.svg#two');
   await tick(); await tick();
