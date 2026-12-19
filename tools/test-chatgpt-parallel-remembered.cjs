@@ -158,6 +158,25 @@ async function run() {
   }
 
   {
+    const manager = fixture();
+    manager.snapshot.networkTransitionPending = false;
+    const delayed = deferred();
+    manager.probeDelay = () => delayed.promise;
+    manager.selectVerifiedRoute = async (_group, name) => {
+      await new Promise(resolve => setTimeout(resolve, 2));
+      manager.verifiedRoute = name;
+      return 180;
+    };
+    const result = await Promise.race([manager.tryPipelinedRememberedBoot(7),
+      new Promise(resolve => setTimeout(() => resolve(false), 100))]);
+    equal(result, true, 'fresh remembered proof opens without waiting for the delay comparison');
+    equal(manager.verifiedRoute, 'remembered', 'the remembered slot still receives fresh verification');
+    delayed.resolve(200);
+    await new Promise(resolve => setImmediate(resolve));
+    console.log('PASS remembered boot opens immediately while comparison remains in background');
+  }
+
+  {
     const manager = fixture({ previousKey: 'wifi:fixture' });
     const delayed = deferred();
     const proved = [];

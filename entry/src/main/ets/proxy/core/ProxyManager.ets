@@ -7313,31 +7313,48 @@ export class ProxyManagerImpl implements IProxyManager {
       comparing = false;
       return false;
     }
-    const rows: Array<RouteSample> = await comparison;
-    if (!current()) { return false; }
-    const compared: boolean = rows.some((row: RouteSample): boolean => row.name === remembered &&
-      validLatency(row.delay));
-    const best: RouteSample | null = compared ? this.bestLiveSample(rows, remembered) : null;
-    for (const row of rows) {
-      if (best !== null && row.name !== best.name) {
-        this.recordMeasuredDelay(row.name, row.delay);
-        this.stickyHealth.recordChainProbe(row.name, row.delay);
+    // The remembered slot has already passed a fresh select/readback/HEAD
+    // proof. Never hold gate-open on the slower comparison grace window.
+    // The background result may only suggest a replacement; the replacement
+    // itself must pass the same fresh proof before any active route is changed.
+    comparison.then(async (rows: Array<RouteSample>): Promise<void> => {
+      if (!current()) { return; }
+      const compared: boolean = rows.some((row: RouteSample): boolean => row.name === remembered &&
+        validLatency(row.delay));
+      const best: RouteSample | null = compared ? this.bestLiveSample(rows, remembered) : null;
+      for (const row of rows) {
+        if (best !== null && row.name !== best.name) {
+          this.recordMeasuredDelay(row.name, row.delay);
+          this.stickyHealth.recordChainProbe(row.name, row.delay);
+        }
       }
-    }
-    let selected: string = remembered;
-    if (best !== null && best.name !== remembered) {
-      const verified: number = await this.selectVerifiedRoute(plan.targetGroup, best.name, generation, epoch, netId);
-      if (!current() || verified <= 0) { return false; }
-      selected = best.name;
-    }
-    const measured: number = best !== null ? best.delay : 0;
-    this.stickyHealth.observeActive(selected, this.tierForName(selected));
-    this.stickyHealth.recordProbe(selected, measured > 0 ? measured : STICKY_PROBE_OFFLINE);
-    if (measured > 0) { this.recordMeasuredDelay(selected, measured); }
-    this.updateActiveSnapshot(selected, measured);
+      if (best !== null && best.name !== remembered && current()) {
+        const verified: number = await this.selectVerifiedRoute(plan.targetGroup, best.name,
+          generation, epoch, netId);
+        if (!current() || verified <= 0) { return; }
+        this.stickyHealth.observeActive(best.name, this.tierForName(best.name));
+        this.stickyHealth.recordProbe(best.name, best.delay);
+        this.recordMeasuredDelay(best.name, best.delay);
+        this.updateActiveSnapshot(best.name, best.delay);
+        this.stickyTargetGroup = plan.targetGroup;
+        this.persistStickyState(true);
+      } else if (best !== null && best.name === remembered && current()) {
+        this.stickyHealth.recordProbe(remembered, best.delay);
+        this.recordMeasuredDelay(remembered, best.delay);
+        this.updateActiveSnapshot(remembered, best.delay);
+        this.persistStickyState(true);
+      }
+      comparing = false;
+    }).catch((err: Object): void => {
+      comparing = false;
+      appLogger.warn(TAG, 'remembered boot comparison failed ' + JSON.stringify(err));
+    });
+    this.stickyHealth.observeActive(remembered, this.tierForName(remembered));
+    this.stickyHealth.recordProbe(remembered, STICKY_PROBE_OFFLINE);
+    this.updateActiveSnapshot(remembered, 0);
     this.clearSelectionErrors();
     this.stickyTargetGroup = plan.targetGroup;
-    this.lastBootSlot0Hit = selected === remembered;
+    this.lastBootSlot0Hit = true;
     this.bootPlanCache = null;
     this.persistStickyState(true);
     this.schedulePostBootPoolReplenish(generation);
