@@ -2231,6 +2231,9 @@ export class ProxyManagerImpl implements IProxyManager {
   private hotReloadCooldownUntil: number = 0;
   /** False once embedded mihomo controller reports HTTP 405/501 on PUT /configs. */
   private hotReloadSupported: boolean = true;
+  /** Capability result belongs only to the lifecycle generation that probed it. */
+  private hotReloadCapabilityGeneration: number = -1;
+  private hotReloadCapabilityChecked: boolean = false;
   private lastHotReloadRejectReason: string = '';
   private lastApplyKernelStatusCode: number = 0;
   /** Network automation: last decision + manual override protection. */
@@ -9485,6 +9488,14 @@ export class ProxyManagerImpl implements IProxyManager {
 
   private async hotReloadConfig(cfg: ActiveConfigResult, background: boolean = false): Promise<boolean> {
     const startedAt: number = Date.now();
+    const generation: number = this.lifecycleGeneration;
+    if (this.hotReloadCapabilityGeneration !== generation) {
+      this.hotReloadCapabilityGeneration = generation;
+      this.hotReloadSupported = true;
+      this.hotReloadCapabilityChecked = false;
+      this.lastHotReloadRejectReason = '';
+      this.lastApplyKernelStatusCode = 0;
+    }
     if (!this.hotReloadSupported) {
       if (background && startedAt < this.hotReloadCooldownUntil) {
         return false;
@@ -9502,7 +9513,6 @@ export class ProxyManagerImpl implements IProxyManager {
       ProxyDiagnostics.record('hot_reload_cooldown_skip', true, 0, 0, 'cooldown');
       return false;
     }
-    const generation: number = this.lifecycleGeneration;
     const epoch: number = this.networkHandoffEpoch;
     const id: number = NetworkWatcher.currentNetId();
     const old: string = this.snapshot.activeNode;
@@ -9523,6 +9533,34 @@ export class ProxyManagerImpl implements IProxyManager {
     let committed: boolean = false;
     let reloadUnsupportedCode: number = 0;
     try {
+      // A relative path is guaranteed to be rejected with HTTP 400 by
+      // Mihomo's updateConfigs handler before ParseWithPath/ApplyConfig. In
+      // embed mode PUT is not registered and the router returns 405 instead.
+      // This discovers route capability without touching files, live config,
+      // or the WebEgressGate.
+      if (!this.hotReloadCapabilityChecked) {
+        const capability: ControlResult = await this.control('/configs?force=false', http.RequestMethod.PUT,
+          JSON.stringify({ path: 'codex-hot-reload-capability-probe' }), true);
+        this.lastApplyKernelStatusCode = capability.statusCode !== undefined ? capability.statusCode : 0;
+        if (!this.routeCurrent(generation, epoch, id)) { return false; }
+        if (this.lastApplyKernelStatusCode === 405 || this.lastApplyKernelStatusCode === 501) {
+          this.hotReloadSupported = false;
+          this.lastHotReloadRejectReason = 'unsupported' + this.lastApplyKernelStatusCode.toString();
+          ProxyDiagnostics.record('hot_reload_unsupported', true, this.lastApplyKernelStatusCode, 0,
+            this.lastHotReloadRejectReason);
+          reloadUnsupportedCode = this.lastApplyKernelStatusCode;
+          this.hotReloadCapabilityChecked = true;
+          return false;
+        }
+        if (this.lastApplyKernelStatusCode !== 400) {
+          this.hotReloadCooldownUntil = Date.now() + HOT_RELOAD_FAILURE_COOLDOWN_MS;
+          ProxyDiagnostics.record('hot_reload_capability_probe_fail', false, this.lastApplyKernelStatusCode,
+            Date.now() - startedAt, 'unexpected_probe_status');
+          return false;
+        }
+        this.hotReloadCapabilityChecked = true;
+      }
+      if (!this.routeCurrent(generation, epoch, id)) { return false; }
       await this.writeYamlAtomically(candidate + '.tmp', candidate, cfg.candidateYaml, true);
       WebEgressGate.beginHandoff();
       this.snapshot.verifiedExitReady = false;

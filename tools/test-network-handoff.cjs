@@ -55,7 +55,7 @@ const kit = {
   '@kit.ArkWeb': { webview: { ProxyConfig, ProxyController: {
     applyProxyOverride(config, callback) { applied++; ingressConfig = config; callback(); }
   } } },
-  '@kit.NetworkKit': { connection, http: { RequestMethod: { GET: 'GET' } } },
+  '@kit.NetworkKit': { connection, http: { RequestMethod: { GET: 'GET', PUT: 'PUT' } } },
   '@kit.ConnectivityKit': { wifiManager: {
     getLinkedInfoSync: () => ({ ssid: environment.ssid }),
     on(name, callback) { callbacks[name] = callback; }, off() {}
@@ -105,6 +105,14 @@ async function managerFixture() {
   manager.snapshot.mode = ProxyMode.CHAINED;
   manager.snapshot.verifiedExitReady = true;
   manager.verifiedNetworkEpoch = 0;
+  const controller = manager.control.bind(manager);
+  manager.control = async (requestPath, method, body, probe, readTimeoutMs, pending) => {
+    if (requestPath === '/configs?force=false' && method === 'PUT' &&
+      body === JSON.stringify({ path: 'codex-hot-reload-capability-probe' })) {
+      return { ok: false, body: 'path is not a absolute path', statusCode: 400 };
+    }
+    return controller(requestPath, method, body, probe, readTimeoutMs, pending);
+  };
   manager.evaluateAndApply = async () => ({ action: 'KEEP' });
   manager.verifyAndSelectInitialExit = async () => true;
   manager.startNetworkWatcher();
@@ -924,22 +932,23 @@ function cellular() {
         candidateYaml: 'fixture', candidateRevision: m.selectionRevision,
         controllerPort: 22, mixedPort: 33, exitGroup: 'G', signature: 'new'
       });
-      // First 405: proves existing exit directly, keeps RUNNING + verifiedExitReady, zero rollback PUT retries.
+      // A preflight 405 proves PUT /configs is unavailable before any route cut.
       const ok1 = await m.hotReloadConfig(cfg(), true);
       assert.equal(ok1, false);
-      assert.equal(controlCalls, 1, 'must not retry PUT /configs 3 times after HTTP 405');
-      assert.equal(proofs, 1, 'must still prove original exit before resuming');
+      assert.equal(controlCalls, 1, 'capability rejection requires exactly one probe');
+      assert.equal(proofs, 0, 'a pre-handoff rejection does not need to re-prove the unchanged exit');
       assert.equal(m.state, ProxyRuntimeState.RUNNING);
       assert.equal(m.snapshot.verifiedExitReady, true);
       assert.equal(m.snapshot.lastError, '');
       assert.equal(m.hotReloadSupported, false);
-      assert.equal(handoffs, 1);
+      assert.equal(m.lastHotReloadRejectReason, 'unsupported405');
+      assert.equal(handoffs, 0, 'HTTP 405 must cause zero beginHandoff calls');
 
-      // Second call: fast-skips BEFORE WebEgressGate.beginHandoff() or any controller call.
+      // Subsequent refill skips before another controller call or route cut.
       const ok2 = await m.hotReloadConfig(cfg(), true);
       assert.equal(ok2, false);
       assert.equal(controlCalls, 1, 'subsequent call must skip controller entirely');
-      assert.equal(handoffs, 1, 'subsequent call must not pause WebEgressGate');
+      assert.equal(handoffs, 0, 'subsequent call must not pause WebEgressGate');
       assert.equal(m.state, ProxyRuntimeState.RUNNING);
       m.stopNetworkWatcher();
     } finally {

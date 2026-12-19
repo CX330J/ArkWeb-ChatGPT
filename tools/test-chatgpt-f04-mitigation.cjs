@@ -32,8 +32,12 @@ assert.match(reload, /lastApplyKernelStatusCode === 405 \|\| this\.lastApplyKern
   'both HTTP 405 and 501 must mark hot reload unsupported');
 assert.match(reload, /if \(this\.lastHotReloadRejectReason\.length === 0\)/,
   'the unsupported capability diagnostic must be emitted once');
-assert.doesNotMatch(reload, /lastHotReloadRejectReason\s*=\s*''/,
-  'cooldown and unsupported early returns must not clear the capability reason');
+assert.match(reload, /if \(this\.hotReloadCapabilityGeneration !== generation\)[\s\S]*?this\.lastHotReloadRejectReason = '';/,
+  'a new core lifecycle generation must reset stale capability state');
+assert.match(reload, /const capability: ControlResult = await this\.control\([\s\S]*?codex-hot-reload-capability-probe[\s\S]*?if \(this\.lastApplyKernelStatusCode === 405 \|\| this\.lastApplyKernelStatusCode === 501\)[\s\S]*?return false;[\s\S]*?if \(this\.lastApplyKernelStatusCode !== 400\)/,
+  'the non-mutating route probe must reject unsupported cores before handoff');
+assert.ok(reload.indexOf('if (this.lastApplyKernelStatusCode !== 400)') < reload.indexOf('WebEgressGate.beginHandoff();'),
+  'the route cut must occur only after the safe probe confirms PUT capability');
 assert.match(reload, /if \(submitted && !committed[\s\S]*?let restored: boolean = reloadUnsupportedCode > 0;/,
   '405/501 rollback must prove the untouched route without another config reload');
 
