@@ -53,6 +53,9 @@ export default class MyAbilityStage extends AbilityStage {
     } catch (err) {
       // Non-UI harnesses have no AppStorage; the coordinator falls back.
     }
+    // Start the native kernel load as early as possible. loadAsync receives
+    // filesDir as its safe directory before it begins the native load.
+    this.preloadProxyCore();
     this.initializeCoreServices();
     // Auto-preconnect MUST stay disabled. When enabled, ArkWeb opens direct
     // TCP/TLS connections to chatgpt.com at process startup — BEFORE the
@@ -74,9 +77,8 @@ export default class MyAbilityStage extends AbilityStage {
   private initializeCoreServices(): void {
     try {
       CoreServices.init(this.context).then((): void => {
-        // Only AFTER the async init resolved does the core pre-load run —
-        // the `.then` callback executes on a later microtask, so
-        // AbilityStage.onCreate() and the first frame are never blocked.
+        // Idempotent single-flight fallback in case the early preload could
+        // not start or the native core became unavailable during init.
         this.preloadProxyCore();
       }).catch((err: BusinessError) => {
         appLogger.errorObject(TAG, 'CoreServices.init failed: ' + err.message, err);
