@@ -3831,6 +3831,8 @@ struct WebComponent {
       if (!this.ui.proxyGateReady && !this.benchMode) {
         if (!this.hubVisible && this.ui.proxyGateError.length > 0 && !this.retainedNetworkDocument) {
           Column({ space: 12 }) {
+            Text('代理不可用').fontSize(18).fontWeight(FontWeight.Medium)
+              .fontColor(this.palette().textPrimary).textAlign(TextAlign.Center)
             Text(this.ui.proxyGateError).fontSize(14).fontColor(this.palette().textSecondary)
               .textAlign(TextAlign.Center)
             Row({ space: 12 }) {

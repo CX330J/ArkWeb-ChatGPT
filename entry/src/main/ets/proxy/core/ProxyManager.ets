@@ -6481,7 +6481,15 @@ export class ProxyManagerImpl implements IProxyManager {
     if (load === null || !load.ok) {
       const loadError: string = load !== null && load.error !== undefined
         ? load.error : 'runtime paths not wired';
-      return this.failEnable('kernel load failed: ' + loadError);
+      // Keep the native diagnostic in the redacted system log, but never put
+      // dlopen text on the user-facing gate. The failure path remains closed.
+      appLogger.error(TAG, 'kernel load failed: ' + loadError);
+      const normalizedLoadError: string = loadError.toLowerCase();
+      const userMessage: string = normalizedLoadError.indexOf('libmihomo_core.so') >= 0 ||
+        normalizedLoadError.indexOf('dlopen') >= 0
+        ? '当前设备未提供 mihomo 内核（x86_64 模拟器常见），无法开启代理'
+        : '代理内核加载失败，已阻止联网，请重试';
+      return this.failEnable(userMessage);
     }
     const configStartedAt: number = Date.now();
     const cfg: ActiveConfigResult = await this.buildActiveConfig(true);
