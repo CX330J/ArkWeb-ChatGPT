@@ -175,7 +175,9 @@ export const POST_GATE_CHATGPT_PREWARM_TARGETS: Array<PrewarmTarget> = [
  * connection is already established, so the warm-up no longer competes with
  * it for the proxy exit.
  */
-export const POST_GATE_PREWARM_DEFER_MS: number = 450;
+export const POST_GATE_PREWARM_DEFER_MS: number = 1500;
+/** Idle spacing between individual origin preconnect requests. */
+export const POST_GATE_PREWARM_STAGGER_MS: number = 180;
 
 /** Monotonic gate-open epoch allocator (module-wide). */
 let postGateEpochCounter: number = 0;
@@ -222,31 +224,21 @@ export function shouldRunDeferredPostGatePrewarm(proxyGateReady: boolean,
   return proxyGateReady && currentEpoch === scheduledEpoch;
 }
 
-/**
- * Warm every post-gate ChatGPT origin ONCE per gate-open epoch through the
- * static `prepareForPageLoad(url, true, sockets)` API. Repeated state
- * publishes while the gate stays open are deduplicated here, so ArkWeb never
- * spams preconnect calls. Invalid URLs / socket counts throw BusinessError
- * and are swallowed by design (prewarm is best-effort only).
- *
- * Callers MUST invoke this only from a deferred post-paint timer guarded by
- * `proxyGateReady && gateOpenEpoch === epoch` (see Index.ets), never
- * synchronously at gate open: the initial document owns the freshly verified
- * proxy exit until it paints.
- */
-export function prewarmPostGateChatGptOrigins(epoch: number,
-  nowMs: number = Date.now()): boolean {
-  if (epoch === lastPrewarmedPostGateEpoch) {
+/** Warm one origin after the caller rechecks the gate before each request. */
+export function prewarmPostGateChatGptOrigin(epoch: number, index: number,
+  allowed: boolean): boolean {
+  if (!allowed || index < 0 || index >= POST_GATE_CHATGPT_PREWARM_TARGETS.length) { return false; }
+  if (index === 0) {
+    if (epoch === lastPrewarmedPostGateEpoch) { return false; }
+    lastPrewarmedPostGateEpoch = epoch;
+  } else if (epoch !== lastPrewarmedPostGateEpoch) {
     return false;
   }
-  lastPrewarmedPostGateEpoch = epoch;
-  for (let i = 0; i < POST_GATE_CHATGPT_PREWARM_TARGETS.length; i++) {
-    const target: PrewarmTarget = POST_GATE_CHATGPT_PREWARM_TARGETS[i];
-    try {
-      webview.WebviewController.prepareForPageLoad(target.url, true, target.sockets);
-    } catch (err) {
-      // Invalid URL / socket count or uninitialized engine — best-effort.
-    }
+  const target: PrewarmTarget = POST_GATE_CHATGPT_PREWARM_TARGETS[index];
+  try {
+    webview.WebviewController.prepareForPageLoad(target.url, true, target.sockets);
+  } catch (err) {
+    // Preconnect is best-effort and never affects the verified proxy route.
   }
   return true;
 }

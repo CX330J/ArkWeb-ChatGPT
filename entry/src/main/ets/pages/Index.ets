@@ -74,7 +74,9 @@ import {
   beginPostGatePrewarmEpoch,
   isChatGptOrigin,
   POST_GATE_PREWARM_DEFER_MS,
-  prewarmPostGateChatGptOrigins,
+  POST_GATE_PREWARM_STAGGER_MS,
+  prewarmPostGateChatGptOrigin,
+  POST_GATE_CHATGPT_PREWARM_TARGETS,
   shouldRunDeferredPostGatePrewarm,
   shouldSchedulePostPaintPrewarm
 } from '../app/WebHostBridge';
@@ -711,8 +713,10 @@ struct WebComponent {
   private lastGateReady: boolean = false;
   /** 延迟到首屏绘制后的 post-gate CDN 预连接定时器。 */
   private postGatePrewarmTimerId: number = -1;
+  private postGatePrewarmOriginTimerId: number = -1;
   /** Foreground resume auth preconnect timer; cancelled when the page hides. */
   private warmConnectionsTimerId: number = -1;
+  private warmConnectionsEpoch: number = -1;
   /** 已排程预连接的 gate epoch（每个 epoch 最多一次）。 */
   private postGatePrewarmArmedEpoch: number = -1;
   /** 首屏是否已经绘制（FCP / onPageEnd）——预连接绝早于它。 */
@@ -1007,7 +1011,7 @@ struct WebComponent {
       this.perfMark('gateOpenEpoch', this.gateOpenEpoch.toString());
       // 初始文档可能已在门禁关闭时完成首屏：此时补排一次（仍然是 post-paint）。
       if (!changingProfile) {
-        this.schedulePostPaintPrewarm();
+      this.schedulePostPaintPrewarm(true);
         this.onProxyGateOpened();
       }
     } else {
@@ -1264,6 +1268,10 @@ struct WebComponent {
       clearTimeout(this.postGatePrewarmTimerId);
       this.postGatePrewarmTimerId = -1;
     }
+    if (this.postGatePrewarmOriginTimerId >= 0) {
+      clearTimeout(this.postGatePrewarmOriginTimerId);
+      this.postGatePrewarmOriginTimerId = -1;
+    }
   }
 
   /**
@@ -1274,12 +1282,17 @@ struct WebComponent {
    * 每个 gate-open epoch 最多排程一次；定时器回调再次校验
    * `proxyGateReady && gateOpenEpoch === epoch`，门禁关闭/页面销毁时零 socket。
    */
-  private schedulePostPaintPrewarm(): void {
+  private schedulePostPaintPrewarm(afterPageEnd: boolean = false): void {
     if (this.pageDisposed || !this.pageVisible || !this.firstPaintSeen ||
+      this.benchMode || !this.ui.proxyGateReady || !WebEgressGate.isOpen() ||
       !isHttpOrHttpsUrl(this.currentUrl) || this.selfTestBarVisible()) {
       return;
     }
     const epoch: number = this.gateOpenEpoch;
+    if (afterPageEnd && this.postGatePrewarmArmedEpoch === epoch) {
+      this.clearPostGatePrewarmTimer();
+      this.postGatePrewarmArmedEpoch = -1;
+    }
     if (!shouldSchedulePostPaintPrewarm(this.ui.proxyGateReady, epoch,
       this.postGatePrewarmArmedEpoch)) {
       return;
@@ -1292,14 +1305,30 @@ struct WebComponent {
       if (this.pageDisposed || !this.pageVisible) {
         return;
       }
-      if (!shouldRunDeferredPostGatePrewarm(this.ui.proxyGateReady,
-        this.gateOpenEpoch, epoch)) {
+      if (this.benchMode || !this.ui.proxyGateReady || !WebEgressGate.isOpen() ||
+        !shouldRunDeferredPostGatePrewarm(this.ui.proxyGateReady, this.gateOpenEpoch, epoch)) {
         return;
       }
-      const ran: boolean = prewarmPostGateChatGptOrigins(epoch);
-      this.perfMark('postGatePrewarm', 'epoch=' + epoch.toString()
-        + ' ran=' + (ran ? '1' : '0'));
-    }, POST_GATE_PREWARM_DEFER_MS);
+      this.runPostGatePrewarmOrigin(epoch, 0);
+    }, afterPageEnd ? 0 : POST_GATE_PREWARM_DEFER_MS);
+  }
+
+  private runPostGatePrewarmOrigin(epoch: number, index: number): void {
+    if (this.pageDisposed || !this.pageVisible || this.benchMode ||
+      !this.ui.proxyGateReady || !WebEgressGate.isOpen() ||
+      !shouldRunDeferredPostGatePrewarm(this.ui.proxyGateReady, this.gateOpenEpoch, epoch)) { return; }
+    const ran: boolean = prewarmPostGateChatGptOrigin(epoch, index,
+      this.ui.proxyGateReady && WebEgressGate.isOpen() && !this.benchMode &&
+      epoch === this.gateOpenEpoch);
+    this.perfMark('postGatePrewarm', 'epoch=' + epoch.toString() + ' index=' + index.toString()
+      + ' ran=' + (ran ? '1' : '0'));
+    const next: number = index + 1;
+    if (ran && next < POST_GATE_CHATGPT_PREWARM_TARGETS.length) {
+      this.postGatePrewarmOriginTimerId = setTimeout((): void => {
+        this.postGatePrewarmOriginTimerId = -1;
+        this.runPostGatePrewarmOrigin(epoch, next);
+      }, POST_GATE_PREWARM_STAGGER_MS);
+    }
   }
 
   /**
@@ -2697,11 +2726,14 @@ struct WebComponent {
    * 回到前台是低频事件，这点延迟无感；失败只记日志，预连接本身只是优化。
    */
   private warmConnections(): void {
-    this.clearWarmConnectionsTimer();
-    if (this.pageDisposed || !this.pageVisible) {
+    if (this.pageDisposed || !this.pageVisible || this.benchMode || !this.ui.proxyGateReady ||
+      !WebEgressGate.isOpen()) {
       return;
     }
     const epoch: number = WebEgressGate.generation();
+    if (epoch === this.warmConnectionsEpoch) { return; }
+    this.warmConnectionsEpoch = epoch;
+    this.clearWarmConnectionsTimer();
     try {
       webview.WebviewController.prepareForPageLoad(HOME_ORIGIN, true, 1);
       this.perfMark('warmConnections', HOME_ORIGIN);
@@ -2710,7 +2742,7 @@ struct WebComponent {
     }
     this.warmConnectionsTimerId = setTimeout(() => {
       this.warmConnectionsTimerId = -1;
-      if (this.pageDisposed || !this.pageVisible || !this.ui.proxyGateReady ||
+      if (this.pageDisposed || !this.pageVisible || this.benchMode || !this.ui.proxyGateReady ||
         !WebEgressGate.isOpen() || epoch !== WebEgressGate.generation()) {
         return;
       }
@@ -3186,12 +3218,11 @@ struct WebComponent {
                 this.renderReloadCountForOthers = 0;
               }
               this.markStartupPhase(StartupPhase.PAGE_END);
-              // 首屏绘制完成：本 gate-open epoch 允许排程一次精简 CDN 预连接
-              // （FCP 通常已经排过；predicate 保证每个 epoch 最多一次）。
+              // onPageEnd is the preferred idle warm-up trigger.
               if (!this.firstPaintSeen) {
                 this.firstPaintSeen = true;
               }
-              this.schedulePostPaintPrewarm();
+              this.schedulePostPaintPrewarm(true);
               this.refreshWebLoadState(false, false);
               // 为"未来才打开的页面"预取：首屏已结束，此时预取的网络开销不占关键路径，
               // 而用户点 SSO 登录时能直接命中缓存（见 prefetchNextPage 的实测依据）。
@@ -3213,7 +3244,7 @@ struct WebComponent {
               appLogger.info('Index', 'redacted diagnostic');
               this.perfMark('FCP', 'fcp=' + event.firstContentfulPaintMs + 'ms navTick=' + event.navigationStartTick);
               this.markStartupPhase(StartupPhase.FCP);
-              // 首屏已绘制：主文档连接已建立，允许排程 post-gate 精简预连接。
+              // FCP starts only the bounded fallback; onPageEnd replaces it with idle work.
               if (!this.firstPaintSeen) {
                 this.firstPaintSeen = true;
               }
