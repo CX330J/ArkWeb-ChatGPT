@@ -2231,6 +2231,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private hotReloadCooldownUntil: number = 0;
   /** False once embedded mihomo controller reports HTTP 405/501 on PUT /configs. */
   private hotReloadSupported: boolean = true;
+  private lastHotReloadRejectReason: string = '';
   private lastApplyKernelStatusCode: number = 0;
   /** Network automation: last decision + manual override protection. */
   private lastDecision: AutomationDecision | null = null;
@@ -5164,6 +5165,12 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.CHAINED) {
       return empty;
     }
+    // Embedded mihomo rejects both PUT and PATCH /configs. Once that
+    // capability is disproved, do not rebuild candidates on every heartbeat;
+    // explicit user changes still use their restartIfRunning() fallback.
+    if (!this.hotReloadSupported) {
+      return empty;
+    }
     if (this.manualProbePasses > 0 || this.replenishingPool || this.busy || this.autoSelecting ||
       this.timedRefreshRunning) {
       return empty;
@@ -5259,6 +5266,9 @@ export class ProxyManagerImpl implements IProxyManager {
       this.lastApplyKernelStatusCode = 0;
       const reloaded: boolean = await this.hotReloadConfig(cfg, true);
       if (!reloaded) {
+        if (!this.hotReloadSupported) {
+          return unchanged;
+        }
         const blockedByCooldown: boolean = Date.now() < this.hotReloadCooldownUntil;
         const status: number = this.lastApplyKernelStatusCode;
         this.logWarn('pool replenish: candidate not committed reason=' +
@@ -9480,8 +9490,12 @@ export class ProxyManagerImpl implements IProxyManager {
         return false;
       }
       this.hotReloadCooldownUntil = startedAt + HOT_RELOAD_FAILURE_COOLDOWN_MS;
-      ProxyDiagnostics.record('hot_reload_unsupported', true, 405, 0,
-        background ? 'bg_skip' : 'fg_skip');
+      if (this.lastHotReloadRejectReason.length === 0) {
+        this.lastHotReloadRejectReason = 'unsupported' +
+          this.lastApplyKernelStatusCode.toString();
+        ProxyDiagnostics.record('hot_reload_unsupported', true,
+          this.lastApplyKernelStatusCode, 0, this.lastHotReloadRejectReason);
+      }
       return false;
     }
     if (background && startedAt < this.hotReloadCooldownUntil) {
@@ -9519,6 +9533,9 @@ export class ProxyManagerImpl implements IProxyManager {
       if (!applied) {
         if (this.lastApplyKernelStatusCode === 405 || this.lastApplyKernelStatusCode === 501) {
           this.hotReloadSupported = false;
+          this.lastHotReloadRejectReason = 'unsupported' + this.lastApplyKernelStatusCode.toString();
+          ProxyDiagnostics.record('hot_reload_unsupported', true, this.lastApplyKernelStatusCode, 0,
+            this.lastHotReloadRejectReason);
           reloadUnsupportedCode = this.lastApplyKernelStatusCode;
         }
         return false;
