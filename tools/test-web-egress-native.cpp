@@ -21,6 +21,108 @@
 #include <thread>
 #include <vector>
 
+#ifdef MUSE_WEB_EGRESS_TEST_PRODUCTION_POLICY
+struct NetConn_NetHandle {
+    int32_t netId;
+};
+
+int OH_NetConn_GetDefaultNet(NetConn_NetHandle *network)
+{
+    network->netId = 1;
+    return 0;
+}
+
+int OH_NetConn_BindSocket(int, NetConn_NetHandle *)
+{
+    return 0;
+}
+
+int OH_NetConn_GetAddrInfo(char *host, char *service, const addrinfo *hints,
+    addrinfo **addresses, int32_t)
+{
+    return getaddrinfo(host, service, hints, addresses);
+}
+
+void OH_NetConn_FreeDnsResult(addrinfo *addresses)
+{
+    freeaddrinfo(addresses);
+}
+
+namespace muse::testing {
+bool ConnectForTest(const std::string &host, int port);
+void SetAllowPrivateDestinationsForTest(bool allow);
+}
+
+int main()
+{
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (listener < 0 || bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
+        listen(listener, 8) != 0) {
+        std::cerr << "FAIL production fixture listener" << std::endl;
+        return 1;
+    }
+    socklen_t addressSize = sizeof(address);
+    if (getsockname(listener, reinterpret_cast<sockaddr *>(&address), &addressSize) != 0) {
+        std::cerr << "FAIL production fixture port" << std::endl;
+        return 1;
+    }
+    const int upstreamPort = ntohs(address.sin_port);
+    muse::testing::SetAllowPrivateDestinationsForTest(false);
+    if (muse::EnsureWebEgressGate() <= 0 || !muse::OpenWebEgressGate(upstreamPort, 0) ||
+        !muse::testing::ConnectForTest("127.0.0.1", upstreamPort)) {
+        std::cerr << "FAIL production proxy loopback upstream allowed" << std::endl;
+        return 1;
+    }
+    const int accepted = accept(listener, nullptr, nullptr);
+    if (accepted < 0) {
+        std::cerr << "FAIL production proxy connection accepted" << std::endl;
+        return 1;
+    }
+    close(accepted);
+    std::cout << "PASS production proxy loopback upstream allowed" << std::endl;
+    const int aliasListener = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in aliasAddress{};
+    aliasAddress.sin_family = AF_INET;
+    aliasAddress.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
+    aliasAddress.sin_port = htons(static_cast<uint16_t>(upstreamPort));
+    if (aliasListener < 0 ||
+        bind(aliasListener, reinterpret_cast<sockaddr *>(&aliasAddress), sizeof(aliasAddress)) != 0 ||
+        listen(aliasListener, 1) != 0) {
+        std::cerr << "FAIL production alias loopback fixture" << std::endl;
+        return 1;
+    }
+    if (muse::testing::ConnectForTest("127.0.0.2", upstreamPort)) {
+        std::cerr << "FAIL production non-literal loopback address rejected" << std::endl;
+        return 1;
+    }
+    close(aliasListener);
+    std::cout << "PASS production non-literal loopback address rejected" << std::endl;
+    if (muse::testing::ConnectForTest("127.0.0.1", upstreamPort + 1)) {
+        std::cerr << "FAIL production proxy wrong loopback port rejected" << std::endl;
+        return 1;
+    }
+    std::cout << "PASS production proxy wrong loopback port rejected" << std::endl;
+    if (!muse::OpenWebEgressGate(0, 1)) {
+        std::cerr << "FAIL production direct route opened" << std::endl;
+        return 1;
+    }
+    for (const auto &target : std::vector<std::pair<std::string, int>>{
+        {"127.0.0.1", upstreamPort}, {"169.254.169.254", 80},
+        {"10.0.0.1", 80}, {"::1", upstreamPort}}) {
+        if (muse::testing::ConnectForTest(target.first, target.second)) {
+            std::cerr << "FAIL production direct private target rejected: " << target.first << std::endl;
+            return 1;
+        }
+        std::cout << "PASS production direct private target rejected: " << target.first << std::endl;
+    }
+    close(listener);
+    muse::BlockWebEgressGate();
+    return 0;
+}
+#else
 namespace muse::testing {
 bool WaitForTest(int fd, int timeoutMs);
 bool ConnectForTest(const std::string &host, int port);
@@ -1251,3 +1353,4 @@ int main()
     std::cout << "Native loopback gate tests passed." << std::endl;
     return 0;
 }
+#endif

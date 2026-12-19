@@ -1,5 +1,5 @@
 #include "web_egress_gate.h"
-#ifndef MUSE_OHOS_NETWORK_BINDING
+#if !defined(MUSE_OHOS_NETWORK_BINDING) || defined(MUSE_WEB_EGRESS_TEST_PRODUCTION_POLICY)
 #include "web_egress_gate_test.h"
 #endif
 
@@ -27,9 +27,23 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
-#ifdef MUSE_OHOS_NETWORK_BINDING
+#if defined(MUSE_OHOS_NETWORK_BINDING) && !defined(MUSE_WEB_EGRESS_TEST_OHOS_STUBS)
 #include <hilog/log.h>
 #include <network/netmanager/net_connection.h>
+#endif
+#ifdef MUSE_WEB_EGRESS_TEST_OHOS_STUBS
+#define LOG_APP 0
+#define LOG_INFO 0
+#define LOG_WARN 0
+#define OH_LOG_Print(...) 0
+struct NetConn_NetHandle {
+    std::int32_t netId;
+};
+int OH_NetConn_GetDefaultNet(NetConn_NetHandle *network);
+int OH_NetConn_BindSocket(int fd, NetConn_NetHandle *network);
+int OH_NetConn_GetAddrInfo(char *host, char *service, const addrinfo *hints,
+    addrinfo **addresses, std::int32_t netId);
+void OH_NetConn_FreeDnsResult(addrinfo *addresses);
 #endif
 
 namespace muse {
@@ -392,7 +406,7 @@ struct DialOrder {
     }
 };
 
-int DialAddresses(const addrinfo *addresses, const Route &route)
+int DialAddresses(const addrinfo *addresses, const Route &route, bool internalProxy)
 {
     const int64_t deadline = NowMs() + CONNECT_TIMEOUT_MS;
     DialOrder order(addresses);
@@ -408,7 +422,7 @@ int DialAddresses(const addrinfo *addresses, const Route &route)
             const addrinfo *address = nullptr;
             while (order.next) {
                 const addrinfo *candidate = order.Pop();
-                if (IsDialableSockaddr(candidate->ai_addr, candidate->ai_addrlen)) {
+                if (internalProxy || IsDialableSockaddr(candidate->ai_addr, candidate->ai_addrlen)) {
                     address = candidate;
                     break;
                 }
@@ -533,7 +547,9 @@ int Connect(const std::string &host, int port, const Route &route)
         literal.ai_family = AF_INET;
         literal.ai_addr = reinterpret_cast<sockaddr *>(&v4);
         literal.ai_addrlen = sizeof(v4);
-        return DialAddresses(&literal, route);
+        const bool internalProxy = route.upstreamPort > 0 && host == "127.0.0.1" &&
+            port == route.upstreamPort;
+        return DialAddresses(&literal, route, internalProxy);
     }
     const bool bracketed = host.size() >= 2 && host.front() == '[' && host.back() == ']';
     const std::string unbracketed = bracketed ? host.substr(1, host.size() - 2) : std::string();
@@ -543,7 +559,7 @@ int Connect(const std::string &host, int port, const Route &route)
         literal.ai_family = AF_INET6;
         literal.ai_addr = reinterpret_cast<sockaddr *>(&v6);
         literal.ai_addrlen = sizeof(v6);
-        return DialAddresses(&literal, route);
+        return DialAddresses(&literal, route, false);
     }
 
     addrinfo hints{};
@@ -572,7 +588,7 @@ int Connect(const std::string &host, int port, const Route &route)
         return -1;
     }
     // DNS can outlive its route. Discard stale results before opening any socket.
-    const int connected = Current(route) ? DialAddresses(addresses, route) : -1;
+    const int connected = Current(route) ? DialAddresses(addresses, route, false) : -1;
 #ifdef MUSE_OHOS_NETWORK_BINDING
     if (route.upstreamPort == 0) {
         OH_NetConn_FreeDnsResult(addresses);
@@ -1472,6 +1488,27 @@ bool ConnectForTest(const std::string &host, int port)
     return fd >= 0;
 }
 } // namespace testing
+#endif
+
+#ifdef MUSE_WEB_EGRESS_TEST_PRODUCTION_POLICY
+namespace testing {
+void SetAllowPrivateDestinationsForTest(bool)
+{
+}
+
+bool ConnectForTest(const std::string &host, int port)
+{
+    Gate &gate = State();
+    Route route;
+    {
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        route = gate.route;
+    }
+    const int fd = Connect(host, port, route);
+    CloseSocket(fd);
+    return fd >= 0;
+}
+}
 #endif
 
 int EnsureWebEgressGate()
