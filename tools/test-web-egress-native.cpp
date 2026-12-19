@@ -111,7 +111,7 @@ int main()
     }
     for (const auto &target : std::vector<std::pair<std::string, int>>{
         {"127.0.0.1", upstreamPort}, {"169.254.169.254", 80},
-        {"10.0.0.1", 80}, {"::1", upstreamPort}}) {
+        {"198.18.0.1", 80}, {"10.0.0.1", 80}, {"::1", upstreamPort}}) {
         if (muse::testing::ConnectForTest(target.first, target.second)) {
             std::cerr << "FAIL production direct private target rejected: " << target.first << std::endl;
             return 1;
@@ -512,6 +512,26 @@ int ResolveCandidates(const char *host, const char *service, const addrinfo *hin
     const char *fast = "127.0.0.1";
     std::vector<const char *> order;
     if (name == "evil.test") { order = {fast, "10.0.0.1", "::1"}; }
+    else if (name == "evil-floor.test") { order = {fast, "::1"}; }
+    else if (name.rfind("plan1-allow-", 0) == 0) {
+        const std::vector<const char *> allowMatrix = {
+            "198.18.0.8", "198.20.0.1", "100.64.0.1", "10.0.0.1", "172.16.0.1",
+            "192.168.1.1", "240.0.0.1", "fc00::1"
+        };
+        const size_t index = static_cast<size_t>(std::atoi(name.substr(name.find_last_of('-') + 1).c_str()));
+        if (index >= allowMatrix.size()) { return EAI_NONAME; }
+        order = {allowMatrix[index]};
+    }
+    else if (name.rfind("plan1-block-", 0) == 0) {
+        const std::vector<const char *> blockMatrix = {
+            "0.0.0.0", "127.0.0.1", "127.0.0.2", "169.254.169.254", "224.0.0.1",
+            "::", "::1", "fe80::1", "ff02::1",
+            "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:0.0.0.1"
+        };
+        const size_t index = static_cast<size_t>(std::atoi(name.substr(name.find_last_of('-') + 1).c_str()));
+        if (index >= blockMatrix.size()) { return EAI_NONAME; }
+        order = {blockMatrix[index]};
+    }
     else if (name == "single.invalid") { order = {fast}; }
     else if (name == "race.invalid") { order = {slow, fast}; }
     else if (name == "rotate.invalid") { order = {slow, slow, fast}; }
@@ -961,10 +981,37 @@ void TestNumericAddresses(int gate, int echoPort, int proxyPort)
     muse::testing::SetDefaultNetworkForTest(1);
     Require(muse::OpenWebEgressGate(0, 1), "restore direct after DNS race");
     muse::testing::SetAllowPrivateDestinationsForTest(false);
-    const int socketsBeforePrivateDns = socketsCreated;
-    Require(!muse::testing::ConnectForTest("evil.test", echoPort) && lookups == 4 && freedResults == 4 &&
-        socketsCreated == socketsBeforePrivateDns,
-        "DNS-resolved 127.0.0.1, 10.0.0.1 and ::1 are all rejected before dialing");
+    const std::vector<std::string> directDnsAllowed = {
+        "198.18.0.8", "198.20.0.1", "100.64.0.1", "10.0.0.1", "172.16.0.1",
+        "192.168.1.1", "240.0.0.1", "fc00::1"
+    };
+    for (size_t i = 0; i < directDnsAllowed.size(); ++i) {
+        const int beforeDial = socketsCreated;
+        (void)muse::testing::ConnectForTest("plan1-allow-" + std::to_string(i), echoPort);
+        Require(socketsCreated > beforeDial, "Plan 1 direct DNS allows dialing each allowed matrix entry");
+    }
+    const std::vector<std::string> directDnsBlocked = {
+        "0.0.0.0", "127.0.0.1", "127.0.0.2", "169.254.169.254", "224.0.0.1",
+        "::", "::1", "fe80::1", "ff02::1",
+        "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:0.0.0.1"
+    };
+    for (size_t i = 0; i < directDnsBlocked.size(); ++i) {
+        const int beforeDial = socketsCreated;
+        Require(!muse::testing::ConnectForTest("plan1-block-" + std::to_string(i), echoPort) &&
+            socketsCreated == beforeDial, "Plan 1 direct DNS blocks each floor matrix entry before dialing");
+    }
+    const int socketsBeforeFloorDns = socketsCreated;
+    Require(!muse::testing::ConnectForTest("evil-floor.test", echoPort) &&
+        socketsCreated == socketsBeforeFloorDns, "DNS-resolved loopback-only results are blocked before dialing");
+    const int socketsBeforeMixedDns = socketsCreated;
+    (void)muse::testing::ConnectForTest("evil.test", echoPort);
+    Require(socketsCreated == socketsBeforeMixedDns + 1,
+        "Plan 1 mixed DNS filters loopback and ::1 while permitting 10.0.0.1 dial attempt");
+    for (const char *target : {"127.0.0.1", "198.18.0.1", "10.0.0.1", "[::1]", "169.254.169.254"}) {
+        const int beforeLiteral = socketsCreated;
+        Require(!muse::testing::ConnectForTest(target, echoPort) && socketsCreated == beforeLiteral,
+            "direct literal client destination blocked before dialing");
+    }
     muse::testing::SetAllowPrivateDestinationsForTest(true);
 #endif
 }
