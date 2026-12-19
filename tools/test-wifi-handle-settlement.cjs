@@ -94,7 +94,7 @@ process.on('beforeExit', () => {
     await advance(m, 260);
     assert.deepEqual(opened, [], 'a second handle cannot reuse the first confirmation deadline');
     await advance(m, 400);
-    assert.deepEqual(opened.map(x => x[1]), [3]);
+    assert.deepEqual(opened, [], 'a replacement handle cannot inherit its previous SSID');
     m.stopNetworkWatcher();
   }
   console.log('PASS a replacement handle owns its own confirmation timer');
@@ -107,7 +107,7 @@ process.on('beforeExit', () => {
       callbacks.netCapabilitiesChange({ netHandle: { netId: 8 } });
     }
     await advance(m, 200);
-    assert.deepEqual(opened, [[at + 500, 8]], 'repeated callbacks must not starve a confirmed network');
+    assert.deepEqual(opened, [], 'callback storms cannot turn a replacement handle stale SSID into DIRECT');
     m.stopNetworkWatcher();
   }
   console.log('PASS stable same-name reconnect settles once at 500 ms under callback storm');
@@ -168,7 +168,7 @@ process.on('beforeExit', () => {
     linked = true;
     callbacks.wifiConnectionChange(1);
     await advance(m, 1300);
-    assert.equal(opened.at(-1)?.[1], 1, 'a confirmed link restores the approved rule');
+    assert.equal(opened.at(-1)?.[1], 1, 'the returning original handle confirms through matching reads');
     m.stopNetworkWatcher();
   }
   console.log('PASS a stale disabled handle and an enabled but disconnected radio cannot authorize direct');
@@ -180,7 +180,7 @@ process.on('beforeExit', () => {
     await advance(m, 1100);
     assert.deepEqual(opened, []);
     await advance(m, 1400);
-    assert.equal(opened.at(-1)?.[1], 1, 'canceled shutdown with no follow-up signal must recover');
+    assert.equal(opened.at(-1)?.[1], 1, 'the original handle confirms its stable SSID after shutdown cancellation');
     m.stopNetworkWatcher();
     assert.equal(timers.size, 0, 'no radio watchdog left behind');
     const nextManager = await start();
