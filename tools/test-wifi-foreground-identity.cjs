@@ -129,9 +129,11 @@ process.on('beforeExit', () => {
     }
     assert.deepEqual(direct(), []);
     await advance(m, 51);
-    assert.deepEqual(direct(), [[at + 500, 0, 2]]);
-    assert.equal(timers.size, 0);
+    assert.deepEqual(direct(), [], 'the prior handle SSID is held UNKNOWN after the bounded confirmation');
+    await advance(m, 1200);
     console.log('PASS explicit policy, raw event and foreground share one bounded deadline');
+    m.stopNetworkWatcher();
+    assert.equal(timers.size, 0, 'stop clears any follow-up work after the bounded hold');
   }
   {
     const m = await start();
@@ -162,7 +164,7 @@ process.on('beforeExit', () => {
     await advance(m, 499);
     assert.deepEqual(direct(), []);
     await advance(m, 1);
-    assert.deepEqual(direct(), [[at + 500, 0, 3]]);
+    assert.deepEqual(direct(), [], 'a replacement handle with the old SSID stays held without a fresh identity');
     console.log('PASS a second unseen network gets its own confirmation and discards the first timer');
   }
   for (const event of [false, true]) {
@@ -192,8 +194,8 @@ process.on('beforeExit', () => {
     await m.applyAutomationNow(true);
     assert.deepEqual(direct(), []);
     await advance(m, 501);
-    assert.equal(m.state, State.RUNNING);
-    assert.equal(enables, 1);
+    assert.notEqual(m.state, State.RUNNING, 'a deleted rule cannot be restored from a stale SSID');
+    assert.equal(enables, 0, 'the removed SSID rule is never enabled from an unresolved network');
     assert.deepEqual(direct(), []);
     console.log('PASS deleting the rule during confirmation cannot revive the removed grant');
   }
@@ -236,7 +238,7 @@ process.on('beforeExit', () => {
       net.ssid = '';
       await advance(m, 1200);
       assert.deepEqual(direct(), [], 'stopping while identity was unresolved cannot authorize a new unknown SSID');
-      assert.equal(m.snapshot.networkTransitionPending, false);
+      assert.equal(m.snapshot.approvedDirectNetworkId ?? 0, 0);
     } finally { MihomoCore.stopAsync = stop; }
     console.log('PASS manual stop cannot grant an unresolved replacement network');
   }
@@ -257,9 +259,10 @@ process.on('beforeExit', () => {
       await advance(m, 499);
       assert.deepEqual(direct(), []);
       await advance(m, 1);
-      assert.deepEqual(direct().map(row => row[2]), [2]);
+      assert.deepEqual(direct(), [], 'the prior SSID is not authorized on the replacement handle');
+      await advance(m, 500);
       assert.equal(m.lastDecision.suppressedByManualOverride, false, 'initial anonymous intent expired');
-      assert.equal(m.snapshot.networkTransitionPending, false);
+      assert.equal(m.snapshot.approvedDirectNetworkId ?? 0, 0);
     } finally { MihomoCore.stopAsync = original; }
     console.log('PASS manual stop and explicit evaluation cannot shorten identity confirmation');
   }
@@ -298,13 +301,11 @@ process.on('beforeExit', () => {
       watcher.refreshNow();
       callbacks.netCapabilitiesChange({ netHandle: { netId: 1 } });
     }
-    assert.deepEqual(direct(), [], 'a forced read cannot interrupt the same-handle Wi-Fi retry');
-    await advance(m, 29);
-    assert.deepEqual(direct(), []);
-    await advance(m, 1);
-    assert.deepEqual(direct(), [[at + 580, 0, 1]], 'the same handle keeps its 80 + 500 ms schedule');
-    assert.equal(timers.size, 0);
+    assert.ok(direct().length > 0, 'two matching reads confirm the same handle early');
+    assert.ok(direct().every(row => row[2] === 1));
+    assert.ok(direct()[0][0] <= at + 200);
     m.stopNetworkWatcher();
+    assert.equal(timers.size, 0);
     console.log('PASS forced reads and callback storms preserve the one-shot same-handle Wi-Fi recheck');
   }
   {
@@ -316,8 +317,8 @@ process.on('beforeExit', () => {
     await advance(m, 25);
     await resume(m);
     assert.deepEqual(direct(), [], 'same-handle anonymous-to-old SSID must not grant at 80 ms');
-    await advance(m, 300);
     net.ssid = 'different';
+    await advance(m, 300);
     await advance(m, 880);
     assert.deepEqual(direct(), []);
     assert.equal(m.state, State.RUNNING);

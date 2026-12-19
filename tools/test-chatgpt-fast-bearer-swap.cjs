@@ -128,7 +128,7 @@ try {
     assert.deepEqual(events, []);
   });
 
-  test('unsettled Wi-Fi identity stays blocked until the 500 ms SSID retry', () => {
+  test('unsettled Wi-Fi identity stays blocked until stepped SSID confirmation', () => {
     const events = [];
     resetEnvironment({ netId: 1, bearer: 2, ssid: '' });
     start(events);
@@ -140,8 +140,11 @@ try {
     assert.equal(onlyTimer().delay, 80);
     flushOne();
     assert.deepEqual(events, ['blocked']);
-    assert.equal(onlyTimer().delay, 500);
+    assert.equal(onlyTimer().delay, 80);
     environment.ssid = 'fixture-new-wifi';
+    flushOne();
+    assert.deepEqual(events, ['blocked']);
+    assert.equal(onlyTimer().delay, 120);
     flushOne();
     assert.deepEqual(events, ['blocked', 'published']);
   });

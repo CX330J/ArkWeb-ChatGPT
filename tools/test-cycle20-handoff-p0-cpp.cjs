@@ -124,9 +124,10 @@ async function live() {
     callbacks.netAvailable({});
     flush();
     const retry = watcher.pendingTimer;
-    assert.equal(timers.get(retry).delay, 500);
+    assert.equal(timers.get(retry).delay, 80);
     for (let i = 0; i < 20; i++) callbacks.netCapabilitiesChange({});
     assert.equal(watcher.pendingTimer, retry);
+    for (let i = 0; i < 5; i++) flush();
     await settle(m);
     assert.equal(watcher.transitionPending, false);
     assert.equal(m.networkObservationSettled, true);
@@ -142,8 +143,10 @@ async function live() {
     wifi(3, 'previous');
     callbacks.netAvailable({});
     assert.deepEqual(keys, []);
-    assert.equal(timers.get(watcher.pendingTimer).delay, 500);
+    assert.equal(timers.get(watcher.pendingTimer).delay, 80);
     wifi(3, 'new');
+    flush();
+    flush();
     await settle(m);
     assert.deepEqual(keys, ['wifi:new']);
     assert.equal(m.snapshot.networkTransitionPending, false);
@@ -157,6 +160,7 @@ async function live() {
     blocked(m);
     flush();
     wifi(1, '<unknown ssid>');
+    for (let i = 0; i < 5; i++) flush();
     await settle(m);
     assert.equal(m.approvedNetworkKey, 'wifi:<unknown>');
     assert.equal(m.snapshot.networkTransitionPending, false);

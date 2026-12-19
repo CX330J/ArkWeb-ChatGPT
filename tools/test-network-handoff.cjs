@@ -194,8 +194,10 @@ function cellular() {
     callbacks.netAvailable({});
     flush();
     assert.deepEqual(events, ['blocked']);
-    assert.equal(timers.get(NetworkWatcher.pendingTimer).delay, 500);
+    assert.equal(timers.get(NetworkWatcher.pendingTimer).delay, 80);
     environment.ssid = 'fixture-second-wifi';
+    flush();
+    assert.deepEqual(events, ['blocked']);
     flush();
     assert.deepEqual(events, ['blocked', 'settled']);
   });
@@ -235,10 +237,13 @@ function cellular() {
     flush();
     assert.equal(timers.size, 1);
     const retry = [...timers.values()][0];
-    assert.equal(retry.delay, 500);
+    assert.equal(retry.delay, 80);
     NetworkWatcher.refreshNow();
     environment.ssid = 'fixture-new';
     retry.callback();
+    assert.equal(published, 0, 'refresh cannot bypass the stepped identity confirmation');
+    flush();
+    flush();
     assert.equal(published, 1);
     assert.equal(timers.size, 0);
   });
