@@ -59,6 +59,7 @@ static_assert(RELAY_IDLE_TIMEOUT_MS > 0, "relay idle timeout must be positive");
 std::atomic<int> testDefaultNetwork{1};
 std::atomic<unsigned> testClientLimitTraces{0};
 std::atomic<unsigned> testDefaultNetworkChecks{0};
+std::atomic<bool> testAllowPrivateDestinations{false};
 #endif
 
 struct Route {
@@ -361,6 +362,8 @@ struct PendingDials {
     }
 };
 
+bool IsDialableSockaddr(const sockaddr *address, socklen_t length);
+
 // Alternate IPv4/IPv6 while preserving the resolver's order within each
 // family. Literal addresses take the same path, without heap allocations.
 struct DialOrder {
@@ -402,7 +405,17 @@ int DialAddresses(const addrinfo *addresses, const Route &route)
             if (pending.count == 2) {
                 CloseSocket(pending.Take(0));
             }
-            const addrinfo *address = order.Pop();
+            const addrinfo *address = nullptr;
+            while (order.next) {
+                const addrinfo *candidate = order.Pop();
+                if (IsDialableSockaddr(candidate->ai_addr, candidate->ai_addrlen)) {
+                    address = candidate;
+                    break;
+                }
+            }
+            if (!address) {
+                continue;
+            }
             const int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
             if (fd < 0) {
                 continue;
@@ -637,6 +650,23 @@ bool IsNonPublicIpv6(const in6_addr &address)
         std::memcpy(&mappedAddress.s_addr, bytes + 12, sizeof(mappedAddress.s_addr));
         return IsNonPublicIpv4(mappedAddress);
     }
+    const auto hasPrefix = [](const unsigned char *value, const unsigned char *expected,
+        size_t length) { return std::memcmp(value, expected, length) == 0; };
+    static constexpr unsigned char ipv4CompatiblePrefix[12] = {};
+    static constexpr unsigned char ipv4TranslatedPrefix[12] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0};
+    static constexpr unsigned char nat64Prefix[12] = {
+        0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (hasPrefix(bytes, ipv4CompatiblePrefix, sizeof(ipv4CompatiblePrefix)) ||
+        hasPrefix(bytes, ipv4TranslatedPrefix, sizeof(ipv4TranslatedPrefix)) ||
+        hasPrefix(bytes, nat64Prefix, sizeof(nat64Prefix)) ||
+        (bytes[0] == 0x20 && bytes[1] == 0x02) || // 6to4 2002::/16
+        (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00) || // Teredo
+        (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8) || // documentation
+        (bytes[0] == 0x01 && bytes[1] == 0x00 && bytes[2] == 0x00 && bytes[3] == 0x00 &&
+            std::all_of(bytes + 4, bytes + 8, [](unsigned char byte) { return byte == 0; }))) { // discard 100::/64
+        return true;
+    }
     const bool loopback = std::all_of(bytes, bytes + 15,
         [](unsigned char byte) { return byte == 0; }) && bytes[15] == 1;
     return std::all_of(bytes, bytes + 16, [](unsigned char byte) { return byte == 0; }) ||
@@ -646,13 +676,39 @@ bool IsNonPublicIpv6(const in6_addr &address)
         bytes[0] == 0xffU; // ff00::/8
 }
 
+bool IsDialableSockaddr(const sockaddr *address, socklen_t length)
+{
+    if (address == nullptr) {
+        return false;
+    }
+#ifndef MUSE_OHOS_NETWORK_BINDING
+    if (testAllowPrivateDestinations.load()) {
+        return (address->sa_family == AF_INET && length >= sizeof(sockaddr_in)) ||
+            (address->sa_family == AF_INET6 && length >= sizeof(sockaddr_in6));
+    }
+#endif
+    if (address->sa_family == AF_INET && length >= sizeof(sockaddr_in)) {
+        const auto *v4 = reinterpret_cast<const sockaddr_in *>(address);
+        return !IsNonPublicIpv4(v4->sin_addr);
+    }
+    if (address->sa_family == AF_INET6 && length >= sizeof(sockaddr_in6)) {
+        const auto *v6 = reinterpret_cast<const sockaddr_in6 *>(address);
+        return !IsNonPublicIpv6(v6->sin6_addr);
+    }
+    return false;
+}
+
 AuthorityStatus ClassifyHost(const std::string &rawHost)
 {
     if (rawHost.empty() || rawHost.find('%') != std::string::npos) {
         return AuthorityStatus::INVALID;
     }
     std::string host = rawHost;
-    if (!host.empty() && host.back() == '.') {
+    size_t trailingDots = 0;
+    while (trailingDots < host.size() && host[host.size() - trailingDots - 1] == '.') {
+        ++trailingDots;
+    }
+    while (!host.empty() && host.back() == '.') {
         host.pop_back();
     }
     if (host.empty()) {
@@ -660,8 +716,11 @@ AuthorityStatus ClassifyHost(const std::string &rawHost)
     }
     const std::string lower = Lower(host);
     if (lower == "localhost" ||
-        (lower.size() > 10 && lower.compare(lower.size() - 10, 10, ".localhost") == 0)) {
+        (lower.size() >= 10 && lower.compare(lower.size() - 10, 10, ".localhost") == 0)) {
         return AuthorityStatus::FORBIDDEN;
+    }
+    if (trailingDots > 1) {
+        return AuthorityStatus::INVALID;
     }
 
     in_addr ipv4{};
@@ -1351,6 +1410,11 @@ static Route SnapshotRoute()
 void SetDefaultNetworkForTest(int network)
 {
     testDefaultNetwork = network;
+}
+
+void SetAllowPrivateDestinationsForTest(bool allow)
+{
+    testAllowPrivateDestinations = allow;
 }
 
 bool SendAllForTest(int fd, const char *bytes, size_t length)

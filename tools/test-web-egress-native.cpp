@@ -409,7 +409,8 @@ int ResolveCandidates(const char *host, const char *service, const addrinfo *hin
     const char *closed = "127.0.0.3";
     const char *fast = "127.0.0.1";
     std::vector<const char *> order;
-    if (name == "single.invalid") { order = {fast}; }
+    if (name == "evil.test") { order = {fast, "10.0.0.1", "::1"}; }
+    else if (name == "single.invalid") { order = {fast}; }
     else if (name == "race.invalid") { order = {slow, fast}; }
     else if (name == "rotate.invalid") { order = {slow, slow, fast}; }
     else if (name == "dual.invalid") { order = {slow, slow, "::1"}; }
@@ -599,7 +600,7 @@ void TestWaitDeadline()
 }
 
 const std::vector<std::string> BLOCKED_TARGETS = {
-    "localhost", "LOCALHOST.", "foo.localhost", "Foo.LoCaLhOsT.",
+    "localhost", "LOCALHOST.", "localhost..", "foo.localhost", "Foo.LoCaLhOsT.", "foo.localhost....",
     "0.0.0.0", "0.255.255.255", "10.0.0.1", "10.255.255.255",
     "100.64.0.1", "100.127.255.255", "127.0.0.1", "127.255.255.255",
     "169.254.169.254", "169.254.255.255", "172.16.0.1", "172.31.255.255",
@@ -612,7 +613,9 @@ const std::vector<std::string> BLOCKED_TARGETS = {
     "[::]", "[::1]", "[fc00::1]", "[fdff::1]", "[fe80::1]", "[febf::1]", "[ff02::1]",
     "[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "[::FFFF:c0a8:101]", "[::ffff:a9fe:a9fe]",
     "[::ffff:0.0.0.0]", "[::ffff:10.0.0.1]", "[::ffff:100.64.0.1]", "[::ffff:172.16.0.1]",
-    "[::ffff:192.0.0.1]", "[::ffff:198.18.0.1]", "[::ffff:224.0.0.1]", "[::ffff:240.0.0.1]"
+    "[::ffff:192.0.0.1]", "[::ffff:198.18.0.1]", "[::ffff:224.0.0.1]", "[::ffff:240.0.0.1]",
+    "[::7f00:1]", "[::ffff:0:7f00:1]", "[64:ff9b::7f00:1]", "[2002:7f00:1::]",
+    "[2001:0:7f00:1::]", "[2001:db8::1]", "[100::1]", "[100:0:0:0::1]"
 };
 
 const std::vector<std::string> PUBLIC_TARGETS = {
@@ -820,6 +823,12 @@ void TestNumericAddresses(int gate, int echoPort, int proxyPort)
     Require(muse::testing::ConnectForTest("127.0.0.1", echoPort) &&
         muse::testing::ConnectForTest("::1", port) && muse::testing::ConnectForTest("[::1]", port),
         "numeric IPv4, bare IPv6 and bracketed IPv6 connect directly");
+    muse::testing::SetAllowPrivateDestinationsForTest(false);
+    Require(!muse::testing::ConnectForTest("127.0.0.1", echoPort) &&
+        !muse::testing::ConnectForTest("::1", port) &&
+        !muse::testing::ConnectForTest("[::1]", port),
+        "numeric private fast paths reject non-public destinations by default");
+    muse::testing::SetAllowPrivateDestinationsForTest(true);
     const int direct = Tunnel(gate, "[::1]:" + std::to_string(port));
     Require(direct < 0, "IPv6 loopback client target is rejected");
     close(listener);
@@ -849,12 +858,22 @@ void TestNumericAddresses(int gate, int echoPort, int proxyPort)
         "changed default during DNS prevents connect and frees the result");
     muse::testing::SetDefaultNetworkForTest(1);
     Require(muse::OpenWebEgressGate(0, 1), "restore direct after DNS race");
+    muse::testing::SetAllowPrivateDestinationsForTest(false);
+    const int socketsBeforePrivateDns = socketsCreated;
+    Require(!muse::testing::ConnectForTest("evil.test", echoPort) && lookups == 4 && freedResults == 4 &&
+        socketsCreated == socketsBeforePrivateDns,
+        "DNS-resolved 127.0.0.1, 10.0.0.1 and ::1 are all rejected before dialing");
+    muse::testing::SetAllowPrivateDestinationsForTest(true);
 #endif
 }
 }
 
 int main()
 {
+    // Existing integration fixtures intentionally terminate on loopback. The
+    // production default remains fail-closed; the seam is enabled only for
+    // those fixtures and disabled around the rejection regressions above.
+    muse::testing::SetAllowPrivateDestinationsForTest(true);
     const int optionProbe = socket(AF_INET, SOCK_STREAM, 0);
     Require(optionProbe >= 0 && muse::testing::ConfigureGateSocketForTest(optionProbe),
         "shared gate socket configuration succeeds");

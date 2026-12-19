@@ -7,6 +7,9 @@
 namespace muse {
 namespace testing {
 void SetDefaultNetworkForTest(int network);
+// Test-only opt-in for loopback fixture origins. Production builds have no
+// equivalent seam and always reject non-public resolved destinations.
+void SetAllowPrivateDestinationsForTest(bool allow);
 // Native integration-test seam for the socket configuration shared by every
 // accepted client and dialed upstream socket.
 bool ConfigureGateSocketForTest(int fd);
