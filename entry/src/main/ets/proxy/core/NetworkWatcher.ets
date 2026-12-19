@@ -110,6 +110,8 @@ export class NetworkWatcher {
   private static observation: number = 0;
   private static registration: number = 0;
   private static burstAt: number = 0;
+  /** True only while an online -> offline grace timer is still outstanding. */
+  private static offlineGracePending: boolean = false;
 
   /** Start listening; idempotent, re-invocations only swap the listener. */
   static start(listener: NetworkEnvironmentListener, onTransition?: () => void): void {
@@ -342,10 +344,34 @@ export class NetworkWatcher {
     return true;
   }
 
+  /**
+   * A usable Wi-Fi/cellular bearer that replaces the last confirmed bearer is
+   * enough to end an offline grace period. Unknown/empty capabilities are not
+   * a confirmation: queryCurrentEnvironment() maps those to UNKNOWN, which
+   * must continue through the normal debounce path.
+   */
+  private static isFreshConfirmedWifiCellularSwap(env: NetworkEnvironmentSnapshot,
+    networkId: number): boolean {
+    if (!NetworkWatcher.offlineGracePending || !env.online || networkId <= 0) { return false; }
+    const currentIsWifi: boolean = env.transport === NetworkTransportType.WIFI;
+    const currentIsCellular: boolean = env.transport === NetworkTransportType.CELLULAR;
+    if (!currentIsWifi && !currentIsCellular) { return false; }
+    const previous: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
+    if (previous === null || !previous.online) { return false; }
+    const previousIsWifi: boolean = previous.transport === NetworkTransportType.WIFI;
+    const previousIsCellular: boolean = previous.transport === NetworkTransportType.CELLULAR;
+    if ((!previousIsWifi && !previousIsCellular) ||
+      (previousIsWifi === currentIsWifi && previousIsCellular === currentIsCellular)) {
+      return false;
+    }
+    return previous.networkKey !== env.networkKey || networkId !== NetworkWatcher.lastNetId;
+  }
+
   private static handleSystemEvent(forceBarrier: boolean = false, wifiSignal: boolean = false): void {
     const generation: number = NetworkWatcher.pendingGeneration;
     const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
-    const newHandle: boolean = NetworkWatcher.currentNetId() !== NetworkWatcher.lastNetId;
+    const networkId: number = NetworkWatcher.currentNetId();
+    const newHandle: boolean = networkId !== NetworkWatcher.lastNetId;
     const staleWifi: boolean = (wifiSignal || newHandle || NetworkWatcher.transitionPending) &&
       env.transport === NetworkTransportType.WIFI && env.networkKey === NetworkWatcher.lastWifiKey &&
       !isUnknownWifiSsid(env.ssid);
@@ -363,6 +389,16 @@ export class NetworkWatcher {
     const changedName: boolean = !newHandle && env.transport === NetworkTransportType.WIFI &&
       env.networkKey !== NetworkWatcher.lastWifiKey && NetworkWatcher.lastEnv?.networkKey === NetworkWatcher.lastWifiKey;
     if (staleWifi || changedName) { NetworkWatcher.wifiRecheckPending = true; }
+    if (NetworkWatcher.isFreshConfirmedWifiCellularSwap(env, networkId)) {
+      // The barrier above is deliberately first: fail closed before the old
+      // route is released. Once the new bearer is capability-confirmed, drop
+      // the stale grace/debounce and start a fresh online debounce. The
+      // evaluator still owns Wi-Fi SSID settling, so an unreadable SSID cannot
+      // publish early.
+      NetworkWatcher.cancelPending();
+      NetworkWatcher.scheduleFire(true);
+      return;
+    }
     NetworkWatcher.scheduleFire(env.online);
   }
 
@@ -380,6 +416,7 @@ export class NetworkWatcher {
     const delay: number = classifyTransitionDebounceMs(prevOnline, nextOnline,
       ONLINE_DEBOUNCE_MS, OFFLINE_DEBOUNCE_MS);
     const remaining: number = OFFLINE_DEBOUNCE_MS - (now - NetworkWatcher.burstAt);
+    NetworkWatcher.offlineGracePending = !nextOnline;
     NetworkWatcher.armTimer(Math.min(delay, Math.max(0, remaining)), false);
   }
 
@@ -423,6 +460,7 @@ export class NetworkWatcher {
       NetworkWatcher.pendingTimer = -1;
       NetworkWatcher.debounceTimer = 0;
       NetworkWatcher.retryPending = false;
+      NetworkWatcher.offlineGracePending = false;
       const confirming: number = NetworkWatcher.confirmingWifiId;
       NetworkWatcher.confirmingWifiId = 0;
       if (confirming > 0 && confirming !== NetworkWatcher.currentNetId()) {
@@ -443,6 +481,7 @@ export class NetworkWatcher {
     NetworkWatcher.retryPending = false;
     NetworkWatcher.wifiRecheckPending = false;
     NetworkWatcher.burstAt = 0;
+    NetworkWatcher.offlineGracePending = false;
   }
 
   /** Emit the snapshot to the listener when it represents a real change. */
