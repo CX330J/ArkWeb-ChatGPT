@@ -713,7 +713,7 @@ export struct NodeExplorerView {
   }
 
   private get visibleRows(): Array<NodeExplorerRowModel> {
-    return this.primarySource.snapshot();
+    return this.primarySource?.snapshot() ?? [];
   }
 
   private set visibleTimedOutRows(rows: Array<NodeExplorerRowModel>) {
@@ -721,7 +721,7 @@ export struct NodeExplorerView {
   }
 
   private get visibleTimedOutRows(): Array<NodeExplorerRowModel> {
-    return this.timeoutSource.snapshot();
+    return this.timeoutSource?.snapshot() ?? [];
   }
 
   /** Timed-out drawer expanded? Collapsed by default = calm, short list. */
@@ -1062,8 +1062,10 @@ export struct NodeExplorerView {
     }
     if (!changed) { return; }
     const retained: Set<string> = new Set<string>();
-    for (const row of this.visibleRows) { retained.add(row.nodeName); }
-    for (const row of this.visibleTimedOutRows) { retained.add(row.nodeName); }
+    const visibleRows: Array<NodeExplorerRowModel> = this.visibleRows ?? [];
+    const visibleTimedOutRows: Array<NodeExplorerRowModel> = this.visibleTimedOutRows ?? [];
+    for (const row of visibleRows) { retained.add(row.nodeName); }
+    for (const row of visibleTimedOutRows) { retained.add(row.nodeName); }
     this.rowModels.forEach((_model: NodeExplorerRowModel, name: string): void => {
       if (!retained.has(name)) { this.rowModels.delete(name); }
     });
