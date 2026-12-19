@@ -2919,14 +2919,6 @@ struct WebComponent {
       if (this.selfTestBarVisible()) {
         this.selfTestTopBar()
       }
-      if (!this.ui.proxyGateReady && !this.benchMode && this.retainedNetworkDocument && !this.hubVisible) {
-        Button('网络暂停 · 重试')
-          .height(36).fontSize(13).fontColor(this.palette().textPrimary)
-          .backgroundColor(this.palette().bgCard)
-          .accessibilityText(this.ui.proxyGateError.length > 0 ?
-            this.ui.proxyGateError + '，点击重试' : '网络暂停，点击重试')
-          .onClick((): void => { this.coordinator.retryProxyGate(); })
-      }
       // src 置空：首次导航延后到 onControllerAttached 里设完 UA 再用 loadUrl 发起，
       // 避免"先按默认 UA 加载一遍、再设 UA 刷新一遍"的整页二次加载。
       // renderMode: ASYNC_RENDER —— GPU 合成脱离 ArkUI 主线程（API 12+；
@@ -3702,6 +3694,17 @@ struct WebComponent {
           this.popupController = undefined;
         }
       })
+
+      if (!this.ui.proxyGateReady && !this.benchMode && this.retainedNetworkDocument &&
+        !this.hubVisible && this.ui.proxyGateError.length > 0) {
+        Button('网络暂停 · 重试')
+          .height(36).fontSize(13).fontColor(this.palette().textPrimary)
+          .backgroundColor(this.palette().bgCard)
+          .accessibilityText(this.ui.proxyGateError + '，点击重试')
+          .onClick((): void => { this.coordinator.retryProxyGate(); })
+          .margin({ bottom: 24 })
+          .align(Alignment.Bottom)
+      }
 
       if (this.recoveryCoverVisible) {
         Stack() {

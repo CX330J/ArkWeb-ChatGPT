@@ -21,18 +21,24 @@ assert.match(backupPanel,
   'P3-2: account labels should not prepend a service prefix that is already present');
 
 const index = read('entry/src/main/ets/pages/Index.ets');
-const gateCondition = 'if (!this.ui.proxyGateReady && !this.benchMode && this.retainedNetworkDocument && !this.hubVisible)';
-const gateConditionAt = index.indexOf(gateCondition);
-const gateButtonAt = index.indexOf("Button('网络暂停 · 重试')", gateConditionAt);
 const topBarAt = index.indexOf('this.selfTestTopBar()', index.indexOf('build()'));
 const webAt = index.indexOf("Web({ src: '', controller: this.controller", topBarAt);
-assert.ok(gateConditionAt > topBarAt && gateButtonAt > gateConditionAt && gateButtonAt < webAt,
-  'P3-3: retained-document retry pill must be in Column flow after self-test top bar and before Web');
-const gateButtonBlock = index.slice(gateConditionAt, webAt);
-assert.ok(gateButtonBlock.startsWith(gateCondition),
-  'P3-3: layout-flow retry pill should use the retained-document visibility condition');
-assert.doesNotMatch(gateButtonBlock, /\.position\(/,
-  'P3-3: layout-flow retry pill must not be absolutely positioned');
+const columnOpenAt = index.indexOf('Column() {', index.indexOf('build()'));
+assert.ok(columnOpenAt > 0 && webAt > columnOpenAt,
+  'P3-3: expected the primary Web inside the build Column');
+assert.doesNotMatch(index.slice(columnOpenAt, webAt), /网络暂停 · 重试/,
+  'P3-3: retry pill must not participate in Column layout before Web');
+const retryBlockAt = index.indexOf("Button('网络暂停 · 重试')", webAt);
+const retryBlockEnd = index.indexOf('\n      }', retryBlockAt);
+const retryBlock = index.slice(index.lastIndexOf('if (', retryBlockAt), retryBlockEnd);
+assert.ok(retryBlockAt > webAt && retryBlockEnd > retryBlockAt,
+  'P3-3: retry pill must be an overlay after Web');
+assert.match(retryBlock, /!this\.ui\.proxyGateReady && !this\.benchMode && this\.retainedNetworkDocument &&\s*!this\.hubVisible && this\.ui\.proxyGateError\.length > 0/,
+  'P3-3: overlay retry pill must only appear when manual retry is needed');
+assert.match(retryBlock, /\.margin\(\{ bottom: 24 \}\)[\s\S]*\.align\(Alignment\.Bottom\)/,
+  'P3-3: retry pill must float at bottom-center with a 24vp bottom margin');
+assert.match(retryBlock, /\.accessibilityText\(this\.ui\.proxyGateError \+ '，点击重试'\)[\s\S]*\.onClick\(\(\): void => \{ this\.coordinator\.retryProxyGate\(\); \}\)/,
+  'P3-3: retry pill must preserve accessible error text and retry action');
 assert.match(index,
   /if \(this\.ui\.initialized && !this\.hubVisible && !this\.selfTestBarVisible\(\)\)\s*\{\s*EdgeControlPill\(/,
   'P3-3: EdgeControlPill must be hidden on the self-test page');

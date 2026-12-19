@@ -50,7 +50,11 @@ for (const f of ['web/GeminiWebHost', 'web/MuseWebHost']) {
   if (fs.existsSync(path.join(root, f + '.ets'))) surfaces.push(source(f));
 }
 for (const surface of surfaces) assert.doesNotMatch(surface, /Text\('正在切换网络/);
-assert.match(surfaces.join('\n'), /网络暂停 · 重试/);
+assert.doesNotMatch(page.slice(page.indexOf('Column() {', page.indexOf('build()')),
+  page.indexOf("Web({ src: '', controller: this.controller")), /网络暂停 · 重试/,
+  'transient network handoffs must not add a retry banner to Column layout');
+assert.match(page, /!this\.ui\.proxyGateReady && !this\.benchMode && this\.retainedNetworkDocument &&\s*!this\.hubVisible && this\.ui\.proxyGateError\.length > 0\)\s*\{\s*Button\('网络暂停 · 重试'\)/,
+  'manual retry pill must only be shown for a retained document with a proxy gate error');
 if (fs.existsSync(path.join(root, 'web/GeminiWebHost.ets'))) {
   assert.match(source('web/GeminiWebHost'), /else if \(!this\.proxyGateReady && !this\.benchMode && !this\.retainedNetworkDocument\)/);
 }
