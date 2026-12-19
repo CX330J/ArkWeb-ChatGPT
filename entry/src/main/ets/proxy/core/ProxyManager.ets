@@ -3395,8 +3395,9 @@ export class ProxyManagerImpl implements IProxyManager {
         proxyListeners.confirm(this.listenerPrefs, { mixedPort: cfg.mixedPort, controllerPort: cfg.controllerPort });
       }
       this.standbyProbeConfig = cfg;
-      this.standbyProbeFingerprint = this.standbyFingerprint(targetMode, snap, cfg,
-        cfg.digest, cfg.signature, this.subscriptionRevision(targetMode));
+      this.standbyProbeFingerprint = this.standbyFingerprint(targetMode, snap,
+        cfg.mixedPort, cfg.controllerPort, cfg.digest, cfg.signature,
+        this.subscriptionRevision(targetMode));
       const standbyEnvironment: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
       this.standbyProbeNetworkKey = standbyEnvironment.networkKey;
       this.standbyProbeNetworkId = NetworkWatcher.currentNetId();
