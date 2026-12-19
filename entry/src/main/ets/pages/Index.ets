@@ -736,6 +736,9 @@ struct WebComponent {
   private pendingHandoffHome: boolean = false;
   /** 门禁已关闭但文档被原地保留（不 stop / 不 about:blank / 不重载）。 */
   @State private retainedNetworkDocument: boolean = false;
+  /** Profile owning the currently rendered ChatGPT frame; cleared at session boundaries. */
+  private paintedDocumentProfileId: string = '';
+  private paintedDocumentUrl: string = '';
   /** 门禁关闭时文档不可保留（冷启动 / 未受保护）：重开后需要重新加载。 */
   private needsReloadOnGateOpen: boolean = false;
   /** 被切断、且尚未产生任何可见文档的导航：门禁重开时补发它。 */
@@ -1082,7 +1085,8 @@ struct WebComponent {
       return;
     }
     this.cancelDocumentRetry();
-    const retain: boolean = shouldPreserveDocumentAcrossHandoff(this.handoffNav.hasContent,
+    const paintedSameSession: boolean = this.hasPaintedChatGptDocument(this.currentUrlSafe());
+    const retain: boolean = shouldPreserveDocumentAcrossHandoff(this.handoffNav.hasContent || paintedSameSession,
       WebEgressGate.isProtected());
     if (this.retainedNetworkDocument !== retain) {
       this.retainedNetworkDocument = retain;
@@ -1114,6 +1118,12 @@ struct WebComponent {
       this.dispatchFailed = true;
     }
     appLogger.info('Index', 'redacted diagnostic');
+  }
+
+  private hasPaintedChatGptDocument(targetUrl: string): boolean {
+    return this.firstPaintSeen && this.paintedDocumentProfileId.length > 0 &&
+      this.paintedDocumentProfileId === this.ui.activeProfile.id &&
+      isChatGptOrigin(this.paintedDocumentUrl) && isChatGptOrigin(targetUrl);
   }
 
   /**
@@ -1455,6 +1465,8 @@ struct WebComponent {
     }
     // 账号/指纹切换 = 新的 Web 会话：旧账号的保留文档与待执行的主页命令一律作废。
     this.handoffNav.clear();
+    this.paintedDocumentProfileId = '';
+    this.paintedDocumentUrl = '';
     if (this.documentRetryTimerId >= 0) { this.cancelDocumentRetry(); }
     this.deferredDocumentRetry = false;
     this.failedTarget = '';
@@ -2496,12 +2508,17 @@ struct WebComponent {
     // Publishing state may synchronously deliver a replacement profile/route.
     if (this.pageDisposed || this.handoffNav.revision() !== revision ||
       epoch !== WebEgressGate.generation() || !this.handoffNav.hasFailed()) { return; }
+    const transient: boolean = code === -100 || code === -101 || code === -21 || code === -118 || code === -324;
+    if (transient && this.hasPaintedChatGptDocument(failUrl)) {
+      this.retainedNetworkDocument = true;
+      if (this.pageVisible) { this.showToast('网络中断，已保留当前页面'); }
+      return;
+    }
     this.retireRenderRecoveryCover(true);
     if (this.handoffNav.hasContent) {
       if (this.pageVisible) { this.showToast('新页面加载失败'); }
       return;
     }
-    const transient: boolean = code === -100 || code === -101 || code === -21 || code === -118 || code === -324;
     if (!safeGet || !transient || this.retriedInitialGet) {
       // Native recovery also works if a local HTML error document cannot load.
       // Never send the failed URL or form details to an error page.
@@ -3222,6 +3239,10 @@ struct WebComponent {
               if (!this.firstPaintSeen) {
                 this.firstPaintSeen = true;
               }
+              if (isChatGptOrigin(event.url)) {
+                this.paintedDocumentProfileId = this.ui.activeProfile.id;
+                this.paintedDocumentUrl = event.url;
+              }
               this.schedulePostPaintPrewarm(true);
               this.refreshWebLoadState(false, false);
               // 为"未来才打开的页面"预取：首屏已结束，此时预取的网络开销不占关键路径，
@@ -3247,6 +3268,10 @@ struct WebComponent {
               // FCP starts only the bounded fallback; onPageEnd replaces it with idle work.
               if (!this.firstPaintSeen) {
                 this.firstPaintSeen = true;
+              }
+              if (isChatGptOrigin(currentUrl)) {
+                this.paintedDocumentProfileId = this.ui.activeProfile.id;
+                this.paintedDocumentUrl = currentUrl;
               }
               this.markStartupPhase(StartupPhase.OVERLAY_RETIRED);
               this.markStartupPhase(StartupPhase.INTERACTIVE);

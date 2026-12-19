@@ -42,6 +42,7 @@ const methods = [
   'handleDocumentFailure', 'handleNavCommand', 'onPageShow', 'onPageHide', 'aboutToDisappear',
   'onUiChanged', 'currentUrlSafe', 'onPullRefresh', 'reloadAfterRenderExit', 'onBackPress',
   'retireRenderRecoveryCover', 'clearRenderRecoveryTimer', 'showRenderRecoveryCover'
+  , 'hasPaintedChatGptDocument'
 ].map(method);
 const events = ['onErrorReceive', 'onHttpErrorReceive', 'onPageBegin', 'onPageEnd', 'onFirstContentfulPaint'].map(callback);
 const compiled = compile('class Host {\n' + methods.concat(events).join('\n') + '\n}globalThis.Host = Host;');
@@ -86,11 +87,13 @@ function fixture(target = chat, verb = 'GET') {
     documentRetryTimerId: -1, dispatchFailed: false, firstPaintSeen: false, showingPreview: false,
     recoveryCoverVisible: false, recoveryCoverTimerId: -1, recoveryCoverEpoch: 0, recoveryFrameEpoch: 0,
     handoffNav: new nav.HandoffNavigation(), handoffReloadUrl: '', needsReloadOnGateOpen: false,
+    paintedDocumentProfileId: '',
+    paintedDocumentUrl: '',
     currentUrl: target, retainedNetworkDocument: false, webNetworkSuspended: false, pendingHandoffHome: false,
     webLoadState: { currentUrl: target, title: '', progress: 100, isLoading: false,
       canGoBack: false, canGoForward: false, hasError: false, errorDescription: '' },
     lastGateReady: true, lastRouteTick: 0, lastBlanklessTransitionTick: 0,
-    ui: { activeProfile: { isIncognito: true, lastUrl: next }, webMountKey: 'profile-A',
+    ui: { activeProfile: { id: 'profile-A', isIncognito: true, lastUrl: next }, webMountKey: 'profile-A',
       proxyGateReady: true, proxySnapshot: { pipelinedSwitchTick: 0 }, blanklessTransitionTick: 0 },
     lastWebMountKey: 'profile-A', perfMark: noop, markStartupPhase: noop, ensureDownloadDelegate: noop,
     schedulePostPaintPrewarm: noop, prefetchNextPage: noop, resumeWebNetworkIfSuspended: noop,
@@ -280,6 +283,42 @@ test('normal End-only, FCP-only and already visible chats remain intact through 
     f.cut(); f.open(); f.route(2); f.tick(1000);
     assert.deepEqual(f.loads, []);
   }
+});
+
+test('painted ChatGPT frame survives a transient main-frame navigation failure and gate handoff', () => {
+  const f = fixture();
+  f.end();
+  f.paint();
+  assert.equal(f.h.paintedDocumentProfileId, 'profile-A');
+  f.h.markHandoffLoadStarted(next);
+  assert.equal(f.h.paintedDocumentProfileId, 'profile-A',
+    'same-session host navigation must not erase ownership of the still-painted frame');
+  const destination = f.begin(next);
+  f.h.recoveryCoverVisible = true;
+  f.h.recoveryPixels = {};
+  f.cut();
+  assert.equal(f.h.retainedNetworkDocument, true,
+    'a same-profile ChatGPT frame stays retained when the in-flight route is interrupted');
+  f.fail(destination, -100);
+  assert.equal(f.h.retainedNetworkDocument, true);
+  assert.equal(f.h.recoveryCoverVisible, true, 'transient disconnect does not retire the retained recovery surface');
+  assert.equal(f.h.firstPaintSeen, true);
+  f.open(); f.route(); f.tick(1000);
+  assert.deepEqual(f.loads, [], 'opening the strict gate resumes the visible frame without reloading');
+  assert.equal(f.h.paintedDocumentProfileId, 'profile-A');
+});
+
+test('painted frame ownership is cleared on account replacement and cold boot keeps the error cover', () => {
+  const painted = fixture(); painted.end(); painted.paint();
+  painted.h.ui.webMountKey = 'profile-B';
+  painted.h.ui.activeProfile.id = 'profile-B';
+  painted.h.onUiChanged();
+  assert.equal(painted.h.paintedDocumentProfileId, '');
+  assert.equal(painted.h.paintedDocumentUrl, '');
+  assert.equal(painted.h.retainedNetworkDocument, false);
+  const cold = fixture(); cold.fail(cold.current, -105);
+  assert.equal(cold.h.firstPaintSeen, false);
+  assert.equal(cold.visibleFailure, true, 'offline cold boot exposes the native error surface');
 });
 
 test('an unrelated end/error or a stale request object cannot replace a new navigation', () => {
