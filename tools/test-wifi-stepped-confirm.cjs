@@ -51,6 +51,14 @@ try {
     assert.equal(published.at(-1).ssid, '<unknown ssid>', 'a stale read followed by unresolved identity settles UNKNOWN');
   }
   {
+    const published = begin('old');
+    for (let i = 0; i < 4; i++) tick();
+    net.ssid = 'new';
+    tick();
+    assert.equal(published.at(-1).networkKey, 'unknown', 'a new SSID first seen at 500 ms stays UNKNOWN after one read');
+    assert.equal(published.some(env => env.ssid === 'new'), false, 'a single final-step read cannot approve a new SSID');
+  }
+  {
     const published = begin('<unknown ssid>');
     for (let i = 0; i < 5; i++) tick();
     assert.equal(published.at(-1).networkKey, 'wifi:<unknown>', 'unresolved Wi-Fi never becomes direct');
