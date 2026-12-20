@@ -51,10 +51,11 @@ async function test(name, fn) { await fn(); passed++; console.log('PASS', name);
 const chrome = load('web/WindowChromePolicy');
 const keys = load('core/constants/StorageKeys');
 function recoveryFixture(target = 'https://chatgpt.com/c/test') {
-  const frames = [], timers = new Map(), captures = [], loads = [];
+  const frames = [], timers = new Map(), timerDelays = new Map(), captures = [], loads = [];
   let timerId = 0, open = true;
   const page = host(index, ['showRenderRecoveryCover', 'clearRenderRecoveryTimer',
     'retireRenderRecoveryCover', 'finishRenderRecoveryCover', 'reloadAfterRenderExitChecked',
+    'armRenderRecoveryCoverTimer', 'clearRenderReloadTimer', 'reloadDeferredRenderExit',
     'reloadAfterRenderExit', 'captureContinuityFrame', 'isRetryableDocument', 'currentUrlSafe'], {
     console: { error() {}, info() {}, warn() {} }, RENDER_RECOVERY_COVER_TIMEOUT_MS: 15000,
     monotonicNowMs: () => 100, canonicalHandoffUrl: s => s,
@@ -64,22 +65,25 @@ function recoveryFixture(target = 'https://chatgpt.com/c/test') {
       continuitySnapshot: { cancelCapture() {}, matching() {}, capture(...args) { captures.push(args); return Promise.resolve(true); } },
     ContinuityFrame: class { constructor(fn) { this.onFrame = fn; } },
     RenderExitReason: { ProcessCrashed: 1 },
-    setTimeout(fn, ms) { assert.equal(ms, 15000); timers.set(++timerId, fn); return timerId; },
+    renderReloadBackoffMs: attempt => [300, 600, 1200, 2400, 4000][Math.min(attempt - 1, 4)],
+    setTimeout(fn, ms) { timerDelays.set(++timerId, ms); timers.set(timerId, fn); return timerId; },
     clearTimeout: id => timers.delete(id)
   }, ['onFirstMeaningfulPaint', 'onRenderExited']);
   Object.assign(page, { pageDisposed: false, pageVisible: true, webIsVisible: true, webAttached: true,
     recoveryCoverVisible: false, recoveryLoadStarted: false, recoveryMeaningfulPaint: false,
     recoveryFrameEpoch: 0, recoveryCoverEpoch: 0, recoveryCoverTimerId: -1,
+    renderReloadTimerId: -1, renderReloadTimerEpoch: 0, renderReloadDelayMs: 0,
+    recoveryPageEnded: false,
     continuityRoute: target, continuityRouteEpoch: 1, capturedRouteEpoch: -1,
     dispatchFailed: false, firstPaintSeen: true, showingPreview: false, retainedNetworkDocument: false,
-    currentUrl: target, filePickerActiveCount: 0, renderReloadCountForCrashed: 0,
+    currentUrl: target, needReloadWhenVisible: false, filePickerActiveCount: 0, renderReloadCountForCrashed: 0,
     renderReloadCountForOthers: 0, renderReloadMaxForCrashed: 5, renderReloadMaxForOthers: 10,
     ui: { proxyGateReady: true, activeProfile: { id: 'a', isIncognito: false } },
     uiContext: { postFrameCallback: f => frames.push(f) }, handoffNav: { hasFailed: () => false },
     coordinator: { canCaptureContinuitySnapshot: () => true }, controller: { getUrl: () => target },
     syncStatusBarContrast() {}, noteGatePresentation() {}, perfMark() {},
     dispatchBlanklessLoad: (...args) => loads.push(args) });
-  return { page, frames, timers, captures, loads, gate(value) { open = value; } };
+  return { page, frames, timers, timerDelays, captures, loads, gate(value) { open = value; } };
 }
 
 (async () => {
@@ -327,9 +331,10 @@ function recoveryFixture(target = 'https://chatgpt.com/c/test') {
   await test('renderer cover waits for FMP, open gate and next native frame; stale callbacks cannot dismiss it', () => {
     let open = false; const frames = [];
     const page = host(index, ['finishRenderRecoveryCover', 'retireRenderRecoveryCover',
-      'clearRenderRecoveryTimer', 'reloadAfterRenderExitChecked'], {
+      'clearRenderRecoveryTimer', 'armRenderRecoveryCoverTimer', 'reloadAfterRenderExitChecked'], {
       WebEgressGate: { isOpen: () => open }, Wave3Telemetry: { nativeFrame() {} },
-      ContinuityFrame: class { constructor(fn) { this.onFrame = fn; } }
+      ContinuityFrame: class { constructor(fn) { this.onFrame = fn; } },
+      setTimeout: () => 1, clearTimeout() {}
     });
     Object.assign(page, { recoveryCoverVisible: true, recoveryMeaningfulPaint: false,
       recoveryFrameEpoch: 0, pageVisible: true, webIsVisible: true, webAttached: true,
@@ -441,9 +446,91 @@ function recoveryFixture(target = 'https://chatgpt.com/c/test') {
     assert.equal(page.recoveryCoverVisible, false); assert.equal(page.dispatchFailed, true);
     assert.equal(timers.size, 0); assert.equal(loads.length, 0, 'timeout cannot open the gate or replay a URL');
     page.showRenderRecoveryCover(); page.retireRenderRecoveryCover(); assert.equal(timers.size, 0);
-    assert.match(method(index, 'aboutToDisappear'), /pageDisposed = true;\s*this\.retireRenderRecoveryCover\(\)/);
+    assert.match(method(index, 'aboutToDisappear'), /pageDisposed = true;\s*this\.clearRenderReloadTimer\(\);\s*this\.retireRenderRecoveryCover\(\)/);
     assert.match(method(index, 'handleDocumentFailure'), /retireRenderRecoveryCover\(true\)/);
     assert.match(method(index, 'dispatchBlanklessLoad'), /catch \(error\)[\s\S]*retireRenderRecoveryCover\(true\)/);
+  });
+
+  await test('picker and hidden renderer recovery keep their cover alive until recovery can dispatch', () => {
+    const picker = recoveryFixture();
+    picker.page.filePickerActiveCount = 1;
+    picker.page.onRenderExited({ renderExitReason: 1 });
+    assert.equal(picker.page.recoveryCoverVisible, true);
+    assert.equal(picker.timers.size, 0, 'deferred picker recovery has no failure deadline');
+    assert.equal(picker.page.dispatchFailed, false);
+    assert.equal(picker.page.renderReloadDelayMs, 300);
+    picker.page.filePickerActiveCount = 0;
+    picker.page.reloadDeferredRenderExit();
+    assert.equal(picker.loads.length, 0, 'picker return still observes the first crash backoff');
+    const pickerReloadTimerId = picker.page.renderReloadTimerId;
+    assert.equal(picker.timerDelays.get(pickerReloadTimerId), 300);
+    picker.timers.get(pickerReloadTimerId)();
+    assert.equal(picker.loads.length, 1, 'picker return dispatches the deferred reload');
+    assert.equal(picker.timerDelays.get(picker.page.recoveryCoverTimerId), 15000,
+      'deadline begins with the actual dispatch');
+
+    const hidden = recoveryFixture();
+    hidden.page.webIsVisible = false;
+    hidden.page.onRenderExited({ renderExitReason: 1 });
+    assert.equal(hidden.page.needReloadWhenVisible, true);
+    assert.equal(hidden.page.renderReloadDelayMs, 300);
+    assert.equal(hidden.timers.size, 0, 'hidden recovery has no armed timer');
+    hidden.page.webIsVisible = true;
+    hidden.page.reloadDeferredRenderExit();
+    assert.equal(hidden.loads.length, 0, 'the first crash retry waits for the backoff');
+    const reloadTimerId = hidden.page.renderReloadTimerId;
+    assert.equal(hidden.timerDelays.get(reloadTimerId), 300);
+    hidden.timers.get(reloadTimerId)();
+    assert.equal(hidden.loads.length, 1);
+    assert.equal(hidden.page.dispatchFailed, false);
+    assert.match(index, /this\.showRenderRecoveryCover\(false\)/);
+    assert.match(method(index, 'reloadAfterRenderExitChecked'), /this\.armRenderRecoveryCoverTimer\(\)/);
+  });
+
+  await test('renderer retries use the capped backoff ladder and successful page end clears failure state', () => {
+    const ladder = [300, 600, 1200, 2400, 4000];
+    for (let attempt = 1; attempt <= ladder.length; attempt++) {
+      const fixture = recoveryFixture();
+      fixture.page.renderReloadCountForCrashed = attempt - 1;
+      fixture.page.onRenderExited({ renderExitReason: 1 });
+      const timerId = fixture.page.renderReloadTimerId;
+      assert.equal(fixture.timerDelays.get(timerId), ladder[attempt - 1]);
+      fixture.timers.get(timerId)();
+      assert.equal(fixture.loads.length, 1);
+      assert.equal(fixture.timerDelays.get(fixture.page.recoveryCoverTimerId), 15000);
+    }
+    assert.match(index, /if \(attempt > RENDER_RELOAD_BACKOFF_MS\.length\)[\s\S]*return RENDER_RELOAD_BACKOFF_MS\[RENDER_RELOAD_BACKOFF_MS\.length - 1\]/);
+
+    const timers = new Map([[7, () => {}]]);
+    const page = host(index, ['clearRenderRecoveryTimer'], {
+      StartupPhase: { PAGE_END: 1 }, isHttpOrHttpsUrl: () => false, isChatGptOrigin: () => false,
+      WebEgressGate: { isOpen: () => true }, clearTimeout: id => timers.delete(id)
+    }, ['onPageEnd']);
+    Object.assign(page, { pageDisposed: false, benchMode: true, recoveryLoadStarted: true,
+      dispatchFailed: true, recoveryCoverTimerId: 7, recoveryCoverEpoch: 0, recoveryPageEnded: false,
+      renderReloadCountForCrashed: 1, renderReloadCountForOthers: 0, firstPaintSeen: false,
+      ui: { activeProfile: { id: 'profile-A' } }, perfMark() {}, markStartupPhase() {},
+      schedulePostPaintPrewarm() {}, refreshWebLoadState() {}, prefetchNextPage() {} });
+    page.onPageEnd({ url: 'resource://rawfile/recovered.html' });
+    assert.equal(page.dispatchFailed, false);
+    assert.equal(page.recoveryPageEnded, true, 'successful page end is recorded for the cover timeout');
+    assert.equal(timers.size, 1, 'cover deadline remains as the no-paint fallback');
+    let recoveryTimeout;
+    const coverPage = host(index, ['armRenderRecoveryCoverTimer', 'retireRenderRecoveryCover',
+      'clearRenderRecoveryTimer'], {
+      RENDER_RECOVERY_COVER_TIMEOUT_MS: 15000,
+      setTimeout: fn => { recoveryTimeout = fn; return 9; }, clearTimeout() {},
+      syncStatusBarContrast() {}
+    });
+    Object.assign(coverPage, { recoveryCoverVisible: true, recoveryPageEnded: true,
+      recoveryCoverTimerId: -1, recoveryCoverEpoch: 3, recoveryFrameEpoch: 0,
+      pageDisposed: false, dispatchFailed: false, recoveryPixels: {}, needReloadWhenVisible: false });
+    coverPage.syncStatusBarContrast = () => {};
+    coverPage.armRenderRecoveryCoverTimer(); recoveryTimeout();
+    assert.equal(coverPage.recoveryCoverVisible, false);
+    assert.equal(coverPage.dispatchFailed, false, 'post-page-end timeout only reveals the page');
+    assert.match(method(index, 'markHandoffLoadStarted'), /this\.clearRenderReloadTimer\(\)/,
+      'a user navigation cancels a pending crash retry');
   });
 
   await test('retained resume records the next native frame only for its current gate epoch', () => {

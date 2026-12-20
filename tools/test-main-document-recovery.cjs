@@ -41,7 +41,8 @@ const methods = [
   'allowHandoffNavigation', 'handoffErrorIsCurrent', 'noteHandoffNavigationCut', 'dispatchBlanklessLoad',
   'handleDocumentFailure', 'handleNavCommand', 'onPageShow', 'onPageHide', 'aboutToDisappear',
   'onUiChanged', 'currentUrlSafe', 'onPullRefresh', 'reloadAfterRenderExit', 'onBackPress',
-  'retireRenderRecoveryCover', 'clearRenderRecoveryTimer', 'showRenderRecoveryCover'
+  'retireRenderRecoveryCover', 'clearRenderRecoveryTimer', 'clearRenderReloadTimer',
+  'armRenderRecoveryCoverTimer', 'showRenderRecoveryCover'
   , 'hasPaintedChatGptDocument'
 ].map(method);
 const events = ['onErrorReceive', 'onHttpErrorReceive', 'onPageBegin', 'onPageEnd', 'onFirstContentfulPaint'].map(callback);
@@ -86,6 +87,7 @@ function fixture(target = chat, verb = 'GET') {
     initialNavigationStarted: true, failedTarget: '', retriedInitialGet: false, deferredDocumentRetry: false,
     documentRetryTimerId: -1, dispatchFailed: false, firstPaintSeen: false, showingPreview: false,
     recoveryCoverVisible: false, recoveryCoverTimerId: -1, recoveryCoverEpoch: 0, recoveryFrameEpoch: 0,
+    renderReloadTimerId: -1, renderReloadTimerEpoch: 0, renderReloadDelayMs: 0,
     handoffNav: new nav.HandoffNavigation(), handoffReloadUrl: '', needsReloadOnGateOpen: false,
     paintedDocumentProfileId: '',
     paintedDocumentUrl: '',
