@@ -309,7 +309,7 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
       delays: { A: [4000, -1], B: [4000, -1], C: [4500, -1] } });
     await advance(20000); await f.promise;
     assert.equal(f.result(), false); assert.equal(f.probes.length, 5);
-    assert.equal(f.at(), 7750, 'only the existing bounded retry backoff may follow');
+    assert.equal(f.at(), 8500, 'failed probes remain bounded across startup and the one retry');
     assert.deepEqual(f.failures, []);
     blocked(f);
     console.log('PASS full outage spends one shared budget rather than retrying an identical first wave');

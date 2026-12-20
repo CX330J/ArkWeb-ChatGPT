@@ -41,7 +41,9 @@ Module._load = function (name, parent, main) {
 };
 
 const root = path.resolve(__dirname, '../entry/src/main/ets');
-const { ProxyManagerImpl } = require(path.join(root, 'proxy/core/ProxyManager.ets'));
+const proxyManagerSource = fs.readFileSync(path.join(root, 'proxy/core/ProxyManager.ets'), 'utf8');
+const { ProxyManagerImpl, STARTUP_TOTAL_BUDGET_MS } =
+  require(path.join(root, 'proxy/core/ProxyManager.ets'));
 const { ProxyRuntimeState, ProxyMode } = require(path.join(root, 'contracts/ProxyContracts.ets'));
 let checks = 0;
 
@@ -116,6 +118,32 @@ function fixture(options = {}) {
 }
 
 async function run() {
+  {
+    const manager = fixture({ previousKey: 'wifi:previous' });
+    manager.tryHandoffPlan = async () => false;
+    let coldBootRaces = 0;
+    manager.runAutoSelectInternal = async (initial, generation, concurrency, probeTimeoutMs,
+      targetSuccesses, graceAfterFirstMs, firstWaveSize, totalBudgetMs) => {
+      assert.equal(initial, true);
+      assert.equal(generation, manager.lifecycleGeneration);
+      assert.equal(totalBudgetMs, undefined,
+        'verification leaves the startup budget to runAutoSelectInternal default');
+      coldBootRaces++;
+      return true;
+    };
+    equal(STARTUP_TOTAL_BUDGET_MS, 10000,
+      'the full cold-boot race retains a ten-second shared budget for cellular 2-hop probes');
+    check(/totalBudgetMs: number = initial \? STARTUP_TOTAL_BUDGET_MS : MANUAL_TOTAL_BUDGET_MS/.test(proxyManagerSource),
+      'cold boot uses ten seconds while manual auto-select keeps its seven-and-a-half-second budget');
+    equal(await manager.tryPipelinedRememberedBoot(7), false,
+      'a failed fast handoff remains unverified and returns control to startup orchestration');
+    equal(await manager.verifyAndSelectInitialExit(7), true,
+      'startup orchestration then falls through to cold-boot selection');
+    equal(coldBootRaces, 1,
+      'failed handoff reaches the verified cold-boot race and its bounded retry policy');
+    console.log('PASS failed cross-bearer handoff falls through to the ten-second cold-boot race');
+  }
+
   {
     const manager = fixture();
     const slowRemembered = deferred();
