@@ -1742,7 +1742,7 @@ export class AppCoordinator {
           }
           this.pendingStorageRestoreScript = payload !== null
             ? isolator.buildStorageRestoreScript(payload.storage) : '';
-          this.cookieJarRestoreHealthy = true;
+          this.cookieJarRestoreHealthy = isolator.isLastRestoreHealthy();
         } catch (err) {
           CoreServices.logger.warn(TAG,
             'cold-start session restore failed: ' + this.errText(err));
@@ -3500,7 +3500,7 @@ export class AppCoordinator {
       const payload = await isolator.restoreProfileSession(targetId);
       this.pendingStorageRestoreScript = payload !== null
         ? isolator.buildStorageRestoreScript(payload.storage) : '';
-      this.cookieJarRestoreHealthy = true;
+      this.cookieJarRestoreHealthy = isolator.isLastRestoreHealthy();
       // The TARGET profile has not loaded a Muse document in this process yet.
       this.museLoadCompleted = false;
       // Iter 39 phase 2 is deferred to the first clean Muse page end (see
