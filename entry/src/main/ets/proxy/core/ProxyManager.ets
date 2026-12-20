@@ -451,7 +451,7 @@ const STARTUP_PROBE_CONCURRENCY: number = 8;
  * real cost by ~5x, and a budget near the reported ~300 ms (or the old
  * 1800 ms) 504s healthy chains right as they are about to answer.
  */
-const STARTUP_PROBE_TIMEOUT_MS: number = 3500;
+const STARTUP_PROBE_TIMEOUT_MS: number = 8500;
 /**
  * Collect competing samples during the remembered-route proof, before
  * releasing the first document load through the verified exit.
@@ -525,7 +525,7 @@ const STARTUP_WAVE_SIZE: number = 8;
  * Shared wall-clock cap for the primary and fallback comparisons across
  * both regions. Two-hop probes can take about 2 s of wall-clock time.
  */
-export const STARTUP_TOTAL_BUDGET_MS: number = 10000;
+export const STARTUP_TOTAL_BUDGET_MS: number = 18000;
 /** Manual auto-select retains its own shorter selection deadline. */
 const MANUAL_TOTAL_BUDGET_MS: number = 7500;
 /** User auto-select pre-screens a small shortlist, then confirms its best two. */
@@ -613,7 +613,7 @@ export const COLD_BOOT_VERIFY_RETRY_BACKOFF_MS: number = 250;
  * normal fast-boot budget, while a healthy boot still succeeds on attempt #1
  * with 0 ms added overhead.
  */
-export const COLD_BOOT_VERIFY_RETRY_BUDGET_MS: number = 5500;
+export const COLD_BOOT_VERIFY_RETRY_BUDGET_MS: number = 18000;
 /** On-disk filename of the live kernel config (controller secret inside). */
 const ACTIVE_CONFIG_FILENAME: string = '/mihomo_active.yaml';
 

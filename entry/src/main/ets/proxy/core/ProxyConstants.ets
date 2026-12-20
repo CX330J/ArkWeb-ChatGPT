@@ -24,7 +24,7 @@ export const FAST_PROBE_TIMEOUT_MS: number = 1200;
 export const ONE_HOP_PROBE_ROUND_BUDGET_MS: number = 1800;
 export const TWO_HOP_PROBE_ROUND_BUDGET_MS: number = 2800;
 /** Socket slack over Mihomo's own timeout; kept inside a shared deadline. */
-export const PROBE_READ_TIMEOUT_PAD_MS: number = 150;
+export const PROBE_READ_TIMEOUT_PAD_MS: number = 600;
 
 /** Default local mixed (HTTP + SOCKS5) inbound port of the mihomo core. */
 export const DEFAULT_MIXED_PORT: number = 17892;

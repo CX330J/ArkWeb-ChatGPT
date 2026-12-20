@@ -131,7 +131,7 @@ async function run() {
       coldBootRaces++;
       return true;
     };
-    equal(STARTUP_TOTAL_BUDGET_MS, 10000,
+    equal(STARTUP_TOTAL_BUDGET_MS, 18000,
       'the full cold-boot race retains a ten-second shared budget for cellular 2-hop probes');
     check(/totalBudgetMs: number = initial \? STARTUP_TOTAL_BUDGET_MS : MANUAL_TOTAL_BUDGET_MS/.test(proxyManagerSource),
       'cold boot uses ten seconds while manual auto-select keeps its seven-and-a-half-second budget');
