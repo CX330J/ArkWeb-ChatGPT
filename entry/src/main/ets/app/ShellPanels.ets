@@ -458,7 +458,7 @@ export struct ControlHubModalHost {
 @Component
 export struct FingerprintSheetHost {
   @State private ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
-  @Prop profileId: string = '';
+  @Prop @Watch('profileChanged') profileId: string = '';
   @Prop isDark: boolean = false;
   coordinator: AppCoordinator | null = null;
   onDone: () => void = (): void => {
@@ -467,20 +467,36 @@ export struct FingerprintSheetHost {
   };
 
   private unsub: (() => void) | null = null;
+  private disposed: boolean = true;
+  private lifecycleEpoch: number = 0;
 
   aboutToAppear(): void {
+    this.disposed = false;
+    this.lifecycleEpoch++;
     const coordinator: AppCoordinator | null = this.coordinator;
     if (coordinator !== null) {
       this.unsub = coordinator.subscribe((snap: AppUiSnapshot): void => {
-        this.ui = snap;
+        if (!this.disposed) { this.ui = snap; }
       });
     }
   }
 
   aboutToDisappear(): void {
+    this.disposed = true;
+    this.lifecycleEpoch++;
     if (this.unsub !== null) {
       this.unsub();
       this.unsub = null;
+    }
+  }
+
+  private profileChanged(): void {
+    this.lifecycleEpoch++;
+  }
+
+  private finishEdit(epoch: number, profileId: string): void {
+    if (!this.disposed && epoch === this.lifecycleEpoch && profileId === this.profileId) {
+      this.onDone();
     }
   }
 
@@ -499,34 +515,36 @@ export struct FingerprintSheetHost {
       presets: US_MOBILE_DEVICE_PRESETS,
       isDark: this.isDark,
       onSave: (updated: MobileUsFingerprint): void => {
+        if (this.disposed) { return; }
         const coordinator: AppCoordinator | null = this.coordinator;
         if (coordinator === null) {
           this.onDone();
           return;
         }
-        // P2-6: dismiss only AFTER the host persisted the edit, and always
-        // dismiss on failure so a rejected save can never leave the sheet
-        // stuck open with an unhandled rejection.
-        coordinator.saveEditedFingerprint(this.profileId, updated)
+        const epoch: number = this.lifecycleEpoch;
+        const profileId: string = this.profileId;
+        // Settle this edit only while its original sheet and target are current.
+        coordinator.saveEditedFingerprint(profileId, updated)
           .then((): void => {
-            this.onDone();
-          })
-          .catch((): void => {
-            this.onDone();
+            this.finishEdit(epoch, profileId);
+          }, (): void => {
+            this.finishEdit(epoch, profileId);
           });
       },
       onRandomize: (): void => {
+        if (this.disposed) { return; }
         const coordinator: AppCoordinator | null = this.coordinator;
         if (coordinator === null) {
           this.onDone();
           return;
         }
-        coordinator.regenerateFingerprint(this.profileId)
+        const epoch: number = this.lifecycleEpoch;
+        const profileId: string = this.profileId;
+        coordinator.regenerateFingerprint(profileId)
           .then((): void => {
-            this.onDone();
-          })
-          .catch((): void => {
-            this.onDone();
+            this.finishEdit(epoch, profileId);
+          }, (): void => {
+            this.finishEdit(epoch, profileId);
           });
       },
       onOpenSelfTest: (): void => {
