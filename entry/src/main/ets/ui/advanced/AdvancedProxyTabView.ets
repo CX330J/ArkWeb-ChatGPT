@@ -283,6 +283,7 @@ export struct AdvancedProxyTabView {
       }
       .align(Alignment.Top)
       .scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.None)
       // 120 Hz pump while the tab scrolls (coalesced; idle-relaxed).
       .onDidScroll(() => {
         this.scrollBooster.coalescedBoostFor(120);

@@ -13,8 +13,8 @@ export const PRIMARY_PROBE_URL: string = 'https://www.gstatic.com/generate_204';
 /** Independent empty-response fallback for latency measurements. */
 export const FALLBACK_PROBE_URL: string = 'https://cp.cloudflare.com/generate_204';
 
-/** Website-specific proof stays separate from neutral latency measurement. */
-export const WEB_ROUTE_PROOF_URL: string = 'https://chatgpt.com/favicon.ico';
+/** Fresh native HTTPS proof; never reuses controller delay results or a cached response. */
+export const WEB_ROUTE_PROOF_URL: string = 'https://www.gstatic.com/generate_204';
 
 /** Default bounded controller probe timeout; batch scans use a shared round budget. */
 export const PROBE_TIMEOUT_MS: number = 1800;

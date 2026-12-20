@@ -3923,7 +3923,7 @@ struct WebComponent {
           detentSelection: this.hubSheetSize(),
           onDetentsDidChange: (heightPx: number): void => { this.rememberHubSize(heightPx); },
           preferType: SheetType.BOTTOM,
-          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
+          scrollSizeMode: ScrollSizeMode.FOLLOW_DETENT,
           dragBar: true,
           // ControlHubSheet 自带标题栏 ✕，系统关闭按钮会重复。
           showClose: false,

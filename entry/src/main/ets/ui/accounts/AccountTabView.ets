@@ -820,6 +820,9 @@ export struct AccountTabView {
         }
       }
       .scrollBar(BarState.Off)
+      // Let the half-screen sheet own the downward edge gesture. A spring
+      // here consumes the first pixels and visibly bounces before handoff.
+      .edgeEffect(EdgeEffect.None)
       // Pre-lay out up to 6 cards above/below the viewport during idle
       // frames, so a long account list never paints a blank row mid-fling.
       .cachedCount(6)

@@ -15,7 +15,7 @@ const { PRIMARY_PROBE_URL, FALLBACK_PROBE_URL, WEB_ROUTE_PROOF_URL } =
 assert.equal(PRIMARY_PROBE_URL, 'https://www.gstatic.com/generate_204');
 assert.equal(FALLBACK_PROBE_URL, 'https://cp.cloudflare.com/generate_204');
 assert.ok(WEB_ROUTE_PROOF_URL.startsWith('https://'));
-assert.notEqual(WEB_ROUTE_PROOF_URL, PRIMARY_PROBE_URL);
+assert.equal(WEB_ROUTE_PROOF_URL, PRIMARY_PROBE_URL, 'fresh native proof can share the low-traffic URL, never cached results');
 
 async function checkpointTest() {
   let saved = '';

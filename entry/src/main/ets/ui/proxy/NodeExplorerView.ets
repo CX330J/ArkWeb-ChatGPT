@@ -1867,6 +1867,7 @@ export struct NodeExplorerView {
             .width('100%')
             .height(Math.min(420, this.resultCount * 60))
             .cachedCount(10)
+            .edgeEffect(EdgeEffect.None)
             .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
             .onDidScroll(() => {
               if (shouldAllowScrollBoost(this.appForeground, 1)) {
@@ -1938,6 +1939,7 @@ export struct NodeExplorerView {
                 .width('100%')
                 .height(Math.min(360, this.timedOutRows.length * 60))
                 .cachedCount(10)
+                .edgeEffect(EdgeEffect.None)
                 .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
                 .onDidScroll(() => {
                   if (shouldAllowScrollBoost(this.appForeground, 1)) {

@@ -122,7 +122,7 @@ function fixture(options = {}) {
   const endpoints = [];
   m.probeDelay = async (name, url, remaining, cache) => {
     assert.equal(cache, false);
-    assert.ok(remaining > 0 && remaining <= 3500);
+    assert.ok(remaining > 0 && remaining <= 8500);
     probes.push([name, now - start]);
     endpoints.push(url);
     if (options.recoverAtAlternate && endpoints[0] !== url) {
@@ -300,7 +300,9 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     assert.deepEqual(f.reads, ['A', 'B', 'B']);
     assert.equal(f.probes.length, 5);
     assert.notEqual(f.endpoints[2], f.endpoints[0]);
-    assert.equal(f.at(), 4130);
+    // The 8500 ms startup slice lets this 4500 ms failed reserve settle:
+    // 250 launch + 4500 cohort + 120 alternate + 260 fresh HEAD proof.
+    assert.equal(f.at(), 5130);
     blocked(f);
     console.log('PASS an exhausted cohort changes the delay endpoint and still requires a full web proof');
   }
@@ -309,7 +311,9 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
       delays: { A: [4000, -1], B: [4000, -1], C: [4500, -1] } });
     await advance(20000); await f.promise;
     assert.equal(f.result(), false); assert.equal(f.probes.length, 5);
-    assert.equal(f.at(), 8500, 'failed probes remain bounded across startup and the one retry');
+    // 250 launch + 4500 cohort + 4500 alternate + 250 retry backoff.
+    // The retry's live controller refetch fails; it starts no duplicate probes.
+    assert.equal(f.at(), 9500, 'failed probes remain bounded across startup and the one retry');
     assert.deepEqual(f.failures, []);
     blocked(f);
     console.log('PASS full outage spends one shared budget rather than retrying an identical first wave');
@@ -410,8 +414,9 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     await advance(3700); assert.deepEqual(f.probes, [['B', 1000], ['C', 1000]]);
     await advance(6500); await f.promise;
     assert.equal(f.result(), true); assert.deepEqual(f.web, ['A', 'D']);
-    assert.deepEqual(f.probes.slice(2, 4), [['D', 3750], ['E', 3750]]);
-    assert.ok(f.probes.every(([name, at]) => at < 3750 || !['A', 'B', 'C'].includes(name)));
+    // Hidden reserves launch at 1000 ms and the slowest failure takes 4300.
+    assert.deepEqual(f.probes.slice(2, 4), [['D', 5300], ['E', 5300]]);
+    assert.ok(f.probes.every(([name, at]) => at < 5300 || !['A', 'B', 'C'].includes(name)));
     assert.ok(f.endpoints.every(e => e === f.endpoints[0])); blocked(f);
     console.log('PASS delayed batch retains its original deadline and keeps untested routes eligible');
   }

@@ -5912,8 +5912,11 @@ export class ProxyManagerImpl implements IProxyManager {
     // Idle chained boot: prime the enabled-only pool BEFORE the first UI
     // paint, so getLoadedNodes() already shows exactly the airports the next
     // 开启代理 will use. A running kernel built this cache in startCore().
+    // An active or in-flight standby already owns pool hydration. Promotion
+    // still checks its full configuration fingerprint and a fresh route proof.
     if (snap.chainAdvanced.enabled && this.subs !== null &&
-      this.state !== ProxyRuntimeState.RUNNING) {
+      this.state !== ProxyRuntimeState.RUNNING && !this.standbyProbeActive &&
+      this.standbyProbeStartPromise === null) {
       await this.subs.getEnabledPooledData();
     }
     // Idle Wi-Fi may never start a kernel. Restore matching history before
@@ -10349,6 +10352,9 @@ export class ProxyManagerImpl implements IProxyManager {
       if (this.state === ProxyRuntimeState.IDLE || this.snapshot.verifiedExitReady) {
         this.approvedNetworkKey = env.networkKey;
         this.snapshot.approvedDirectNetworkId = networkId;
+        if (this.state === ProxyRuntimeState.IDLE || this.mode === ProxyMode.DIRECT) {
+          this.lastVerifiedRememberedNetworkKey = '';
+        }
         if (this.pendingPoolChanged || this.pendingPoolVersion !== 0) { this.schedulePendingLifecycleDrain(); }
         this.publish(this.state);
       }
@@ -10398,6 +10404,11 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.networkTransitionPending = false;
     this.approvedNetworkKey = env.networkKey;
     this.snapshot.approvedDirectNetworkId = networkId;
+    // DIRECT approval invalidates the old proxy bearer, including when the
+    // cellular netId is reused after a Wi-Fi stay. Never clear a live proxy.
+    if (this.state === ProxyRuntimeState.IDLE || this.mode === ProxyMode.DIRECT) {
+      this.lastVerifiedRememberedNetworkKey = '';
+    }
     if (this.pendingPoolChanged || this.pendingPoolVersion !== 0) { this.schedulePendingLifecycleDrain(); }
     this.logInfo('handoff approved epoch=' + epoch.toString()
       + ' verified=' + (this.snapshot.verifiedExitReady === true ? '1' : '0'));
@@ -10446,22 +10457,28 @@ export class ProxyManagerImpl implements IProxyManager {
         await this.disableInternal(false);
       }
     } else if (action === NetworkAutoAction.ENABLE_STANDARD) {
-      if (this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.STANDARD) {
+      // IDLE/ERROR automation can let enableInternal() resolve the persisted
+      // mode directly. Calling setModeInternal() first only saves the same
+      // mode and rehydrates the subscription pool, adding avoidable latency
+      // to a Wi-Fi→cellular handoff.
+      if (this.state === ProxyRuntimeState.RUNNING && this.mode !== ProxyMode.STANDARD) {
         await this.setModeInternal(ProxyMode.STANDARD, false);
-        if (this.state !== ProxyRuntimeState.RUNNING) {
-          if (this.automationSaving || revision !== this.automationRevision ||
-            !this.sameNetwork(epoch, networkId, env.networkKey)) { return decision; }
-          await this.enableInternal(false);
-        }
+      }
+      if (this.state !== ProxyRuntimeState.RUNNING) {
+        if (this.automationSaving || revision !== this.automationRevision ||
+          !this.sameNetwork(epoch, networkId, env.networkKey)) { return decision; }
+        await this.enableInternal(false);
       }
     } else if (action === NetworkAutoAction.ENABLE_CHAINED) {
-      if (this.state !== ProxyRuntimeState.RUNNING || this.mode !== ProxyMode.CHAINED) {
+      // Same fast path for the strict chained cellular policy. The persisted
+      // chain setting is already the source of truth after direct Wi-Fi.
+      if (this.state === ProxyRuntimeState.RUNNING && this.mode !== ProxyMode.CHAINED) {
         await this.setModeInternal(ProxyMode.CHAINED, false);
-        if (this.state !== ProxyRuntimeState.RUNNING) {
-          if (this.automationSaving || revision !== this.automationRevision ||
-            !this.sameNetwork(epoch, networkId, env.networkKey)) { return decision; }
-          await this.enableInternal(false);
-        }
+      }
+      if (this.state !== ProxyRuntimeState.RUNNING) {
+        if (this.automationSaving || revision !== this.automationRevision ||
+          !this.sameNetwork(epoch, networkId, env.networkKey)) { return decision; }
+        await this.enableInternal(false);
       }
     }
     // KEEP: nothing to do.

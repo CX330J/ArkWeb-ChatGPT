@@ -887,7 +887,9 @@ export struct ProxyTabView {
       }
       .align(Alignment.Top)
       .scrollBar(BarState.Off)
-      .edgeEffect(EdgeEffect.Spring)
+      // Let the half-screen sheet own the downward edge gesture. A spring
+      // here consumes the first pixels and visibly bounces before handoff.
+      .edgeEffect(EdgeEffect.None)
       // 120 Hz pump while the list scrolls (coalesced; idle-relaxed).
       // The coalesce gap is shorter than the idle window so a continuous
       // scroll extends the deadline instead of letting it expire mid-drag.
