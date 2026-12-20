@@ -538,6 +538,15 @@ const ERR_CACHE_MISS: number = -400;
 /** Dock width of the tablet/2in1 Control Hub panel (vp). */
 const TABLET_HUB_WIDTH_VP: number = 380;
 const RENDER_RECOVERY_COVER_TIMEOUT_MS: number = 15000;
+const RENDER_RELOAD_BACKOFF_MS: Array<number> = [300, 600, 1200, 2400, 4000];
+
+function renderReloadBackoffMs(attempt: number): number {
+  if (attempt <= 0) { return 0; }
+  if (attempt > RENDER_RELOAD_BACKOFF_MS.length) {
+    return RENDER_RELOAD_BACKOFF_MS[RENDER_RELOAD_BACKOFF_MS.length - 1];
+  }
+  return RENDER_RELOAD_BACKOFF_MS[attempt - 1];
+}
 
 function shouldBlockUrlForProxyGate(requestUrl: string, gateReady: boolean): boolean {
   if (gateReady) { return false; }
@@ -566,6 +575,10 @@ struct WebComponent {
   private recoveryFrameEpoch: number = 0;
   private recoveryCoverEpoch: number = 0;
   private recoveryCoverTimerId: number = -1;
+  private renderReloadTimerId: number = -1;
+  private renderReloadTimerEpoch: number = 0;
+  private renderReloadDelayMs: number = 0;
+  private recoveryPageEnded: boolean = false;
   private capturedRouteEpoch: number = -1;
   @State private recoveryCoverVisible: boolean = false;
   @State private recoveryPixels: image.PixelMap | undefined = undefined;
@@ -875,22 +888,30 @@ struct WebComponent {
     if (accepted && epoch === this.continuityRouteEpoch) { this.capturedRouteEpoch = epoch; }
   }
 
-  private showRenderRecoveryCover(): void {
+  private showRenderRecoveryCover(armFailureTimer: boolean = true): void {
     this.clearRenderRecoveryTimer();
     Wave3Telemetry.renderExited();
     continuitySnapshot.cancelCapture();
     this.recoveryFrameEpoch++;
     this.capturedRouteEpoch = -1;
     this.recoveryLoadStarted = false;
+    this.recoveryPageEnded = false;
     this.recoveryMeaningfulPaint = false;
     this.recoveryPixels = continuitySnapshot.matching(this.ui.activeProfile.id,
       this.continuityRouteEpoch, monotonicNowMs());
     this.recoveryCoverVisible = true;
     this.frameBooster?.stop();
+    if (armFailureTimer) {
+      this.armRenderRecoveryCoverTimer();
+    }
+  }
+
+  private armRenderRecoveryCoverTimer(): void {
+    if (!this.recoveryCoverVisible || this.recoveryCoverTimerId >= 0) { return; }
     const epoch: number = this.recoveryCoverEpoch;
     this.recoveryCoverTimerId = setTimeout((): void => {
       if (!this.pageDisposed && epoch === this.recoveryCoverEpoch) {
-        this.retireRenderRecoveryCover(true);
+        this.retireRenderRecoveryCover(!this.recoveryPageEnded);
       }
     }, RENDER_RECOVERY_COVER_TIMEOUT_MS);
   }
@@ -901,6 +922,15 @@ struct WebComponent {
       clearTimeout(this.recoveryCoverTimerId);
       this.recoveryCoverTimerId = -1;
     }
+  }
+
+  private clearRenderReloadTimer(): void {
+    this.renderReloadTimerEpoch++;
+    if (this.renderReloadTimerId >= 0) {
+      clearTimeout(this.renderReloadTimerId);
+      this.renderReloadTimerId = -1;
+    }
+    this.renderReloadDelayMs = 0;
   }
 
   private retireRenderRecoveryCover(failed: boolean = false): void {
@@ -1212,6 +1242,7 @@ struct WebComponent {
    * http(s) 目标按当前 epoch 登记；本地页（resource://）只清空。
    */
   private markHandoffLoadStarted(target: string): void {
+    this.clearRenderReloadTimer();
     if (this.retainedNetworkDocument) {
       this.retainedNetworkDocument = false;
     }
@@ -1934,11 +1965,26 @@ struct WebComponent {
    * visibility gate / render-exit backoff call it from several paths.
    */
   private reloadAfterRenderExitChecked(): void {
-    if (this.pageDisposed || !this.pageVisible || !this.webIsVisible || !this.webAttached ||
+    if (this.pageDisposed || this.filePickerActiveCount > 0 || !this.pageVisible ||
+      !this.webIsVisible || !this.webAttached ||
       (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen()))) {
       this.needReloadWhenVisible = true;
       return;
     }
+    if (this.renderReloadTimerId >= 0) { return; }
+    if (this.renderReloadDelayMs > 0) {
+      const delayMs: number = this.renderReloadDelayMs;
+      this.renderReloadDelayMs = 0;
+      const epoch: number = ++this.renderReloadTimerEpoch;
+      this.renderReloadTimerId = setTimeout((): void => {
+        if (epoch !== this.renderReloadTimerEpoch) { return; }
+        this.renderReloadTimerId = -1;
+        this.reloadAfterRenderExitChecked();
+      }, delayMs);
+      return;
+    }
+    this.needReloadWhenVisible = false;
+    this.armRenderRecoveryCoverTimer();
     if (this.recoveryCoverVisible) {
       this.recoveryMeaningfulPaint = false;
       this.recoveryLoadStarted = false;
@@ -2900,6 +2946,7 @@ struct WebComponent {
   aboutToDisappear(): void {
     this.handoffToast.dispose();
     this.pageDisposed = true;
+    this.clearRenderReloadTimer();
     this.retireRenderRecoveryCover();
     continuitySnapshot.invalidate();
     this.recoveryPixels = undefined;
@@ -3226,6 +3273,10 @@ struct WebComponent {
               if (this.pageDisposed || (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen() ||
                 (httpDocument && !this.handoffNav.present(event.url, WebEgressGate.generation()))))) { return; }
               this.perfMark('pageEnd');
+              if (this.recoveryLoadStarted) {
+                this.dispatchFailed = false;
+                this.recoveryPageEnded = true;
+              }
               // 页面成功加载完成 = 渲染进程已恢复正常，把崩溃重载计数清零。
               // 不清零的话计数只增不减，用久了到达上限后就再也不会自动恢复（永久白屏）。
               if (this.renderReloadCountForCrashed !== 0) {
@@ -3555,10 +3606,14 @@ struct WebComponent {
               }
               try {
                 this.perfMark('renderExited', 'reason=' + event.renderExitReason.toString());
-                this.showRenderRecoveryCover();
+                this.clearRenderReloadTimer();
+                this.showRenderRecoveryCover(false);
                 if (this.filePickerActiveCount > 0) {
                   // A picker may transiently tear down the render surface;
                   // defer recovery until the picker has returned.
+                  const nextAttempt: number = event.renderExitReason === RenderExitReason.ProcessCrashed
+                    ? this.renderReloadCountForCrashed + 1 : this.renderReloadCountForOthers + 1;
+                  this.renderReloadDelayMs = renderReloadBackoffMs(nextAttempt);
                   this.needReloadWhenVisible = true;
                   return;
                 }
@@ -3572,6 +3627,7 @@ struct WebComponent {
                     return;
                   }
                   this.renderReloadCountForCrashed++;
+                  this.renderReloadDelayMs = renderReloadBackoffMs(this.renderReloadCountForCrashed);
                   // 崩溃重载是低频事件，这条日志对排查"页面白屏后是否恢复过"很有用，保留；
                   // 统一用 warn 级别（与相邻的 error 一致），不再用 console.log。
                   appLogger.warn('Index', 'redacted diagnostic');
@@ -3582,6 +3638,7 @@ struct WebComponent {
                     return;
                   }
                   this.renderReloadCountForOthers++;
+                  this.renderReloadDelayMs = renderReloadBackoffMs(this.renderReloadCountForOthers);
                   appLogger.warn('Index', 'redacted diagnostic');
                 }
                 // 页面不可见时 loadUrl 会被内核丢弃：先记账，回到可见再补，避免"回来一片空白"
