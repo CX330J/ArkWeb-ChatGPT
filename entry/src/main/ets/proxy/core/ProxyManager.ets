@@ -83,6 +83,7 @@ import {
   FAST_PROBE_TIMEOUT_MS,
   ONE_HOP_PROBE_ROUND_BUDGET_MS,
   PRIMARY_PROBE_URL,
+  WEB_ROUTE_PROOF_URL,
   PROBE_READ_TIMEOUT_PAD_MS,
   PROBE_TIMEOUT_MS,
   TWO_HOP_PROBE_ROUND_BUDGET_MS
@@ -7566,12 +7567,27 @@ export class ProxyManagerImpl implements IProxyManager {
     const started: number = Date.now();
     try {
       const proxy: connection.HttpProxy = { host: '127.0.0.1', port: port, exclusionList: [] };
-      const response: http.HttpResponse | null = await this.waitForNetworkProbe(request.request(PRIMARY_PROBE_URL, {
-        method: http.RequestMethod.HEAD, usingProxy: proxy, usingCache: false,
+      const response: http.HttpResponse | null = await this.waitForNetworkProbe(request.request(WEB_ROUTE_PROOF_URL, {
+        method: http.RequestMethod.HEAD, usingProxy: proxy, usingCache: false, reuseConnections: false,
         header: { 'Connection': 'close' }, connectTimeout: budget,
         readTimeout: budget
       }), deadline);
       if (response === null) { return -1; }
+      const extra: http.ConnectionExtraInfo | undefined = response.connectionExtraInfo;
+      const timing: http.PerformanceTiming = response.performanceTiming;
+      if (timing !== undefined && timing !== null) {
+        this.logInfo('web proof timing dns=' + timing.dnsTiming.toFixed(0) +
+          'ms tcp=' + timing.tcpTiming.toFixed(0) + 'ms tls=' + timing.tlsTiming.toFixed(0) +
+          'ms firstByte=' + timing.firstReceiveTiming.toFixed(0) +
+          'ms total=' + timing.totalFinishTiming.toFixed(0) + 'ms wall=' +
+          (Date.now() - started).toString() + 'ms reused=' +
+          (extra === undefined ? '-1' : extra.isReusedConnection ? '1' : '0') +
+          ' proxy=' + (extra === undefined ? '-1' : extra.isProxyConnection ? '1' : '0') +
+          ' cached=' + (extra === undefined ? '-1' : extra.isCacheHit ? '1' : '0'));
+      }
+      if (extra !== undefined && (extra.isReusedConnection || !extra.isProxyConnection || extra.isCacheHit)) {
+        return -1;
+      }
       const code: number = response.responseCode;
       return code >= 200 && code < 500 && code !== 407 && code !== 408 && code !== 429
         ? Math.max(1, Date.now() - started) : -1;

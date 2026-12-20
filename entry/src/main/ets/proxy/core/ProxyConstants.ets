@@ -7,27 +7,14 @@
  * apps can run simultaneously on the same phone without a local port clash.
  */
 
-/**
- * Primary connectivity probe: a REAL request to `chatgpt.com`'s edge.
- *
- * `favicon.ico` is a tiny static asset that answers HEAD 200 without a
- * redirect, so probing it through mihomo's `/proxies/<name>/delay?url=...`
- * (called WITHOUT `expected=`; any HTTP response then counts as alive)
- * measures the exact TCP + TLS + HTTP TTFB of the path the app actually
- * browses. Ranking candidates on the real ChatGPT edge avoids the
- * slow-peering nodes that Google/Cloudflare probes cannot see.
- */
-export const PRIMARY_PROBE_URL: string = 'https://chatgpt.com/favicon.ico';
+/** Low-traffic latency measurement using HTTPS HEAD and an empty response. */
+export const PRIMARY_PROBE_URL: string = 'https://www.gstatic.com/generate_204';
 
-/**
- * Fast neutral fallback probe (`generate_204`, no body, globally CDN-fronted).
- *
- * Used whenever the chatgpt.com primary probe fails (edge hiccup, rate limit,
- * blocked route). Keeps auto-select and sticky health ranking fail-closed on
- * an independent endpoint instead of treating an edge wobble as a dead
- * transit node.
- */
-export const FALLBACK_PROBE_URL: string = 'https://www.gstatic.com/generate_204';
+/** Independent empty-response fallback for latency measurements. */
+export const FALLBACK_PROBE_URL: string = 'https://cp.cloudflare.com/generate_204';
+
+/** Website-specific proof stays separate from neutral latency measurement. */
+export const WEB_ROUTE_PROOF_URL: string = 'https://chatgpt.com/favicon.ico';
 
 /** Default bounded controller probe timeout; batch scans use a shared round budget. */
 export const PROBE_TIMEOUT_MS: number = 1800;

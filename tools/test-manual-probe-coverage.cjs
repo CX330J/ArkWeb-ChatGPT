@@ -274,7 +274,7 @@ const fixture=async(chained=false)=>{
     assert.equal(f.events.calls.length,202,'a new explicit tap after completion starts a fresh pass');
   }
   // Checkpoints must also survive an ability restart. In particular, a
-  // controller outage (-2) needs another attempt, a true timeout (-1) does not.
+  // controller outages (-2) and timeouts (-1) both need another attempt.
   const db=new Map();const writes=[];
   const prefs={getString:(k,fallback)=>db.get(k)??fallback,
     async putStringDurable(k,v){writes.push(v);db.set(k,v);},
@@ -283,32 +283,33 @@ const fixture=async(chained=false)=>{
   cold.m.manualProgress.attach(prefs);cold.m.getProbeTargets=async()=>subset;
   cold.m.probeDelay=async n=>n===subset[0]?57:n===subset[1]?-1:PROBE_OFFLINE;
   await cold.ui.batchPingVisibleNodes();await tick();
-  assert.equal(cold.m.manualProbeResumeText(),'已测 2/4');
+  assert.equal(cold.m.manualProbeResumeText(),'已测 1/4');
   assert.ok(writes.length>=1&&writes.length<=2,'coalesce checkpoint writes');
   const saved=writes.at(-1);assert.ok(saved.length>0);
   assert.doesNotMatch(saved,/fixture|reserved|stub-|HK 180|SG 179|JP 100|US 000|wifi|https?:/);
   const restart=await fixture();restart.m.manualProgress.attach(prefs);
-  assert.equal(restart.m.manualProbeResumeText(),'已测 2/4');
+  assert.equal(restart.m.manualProbeResumeText(),'已测 1/4');
   restart.m.getProbeTargets=async()=>subset.slice().reverse();
   restart.m.probeDelay=async n=>{restart.events.calls.push(n);return 60;};
   await restart.ui.batchPingVisibleNodes();await tick();
-  assert.deepEqual(restart.events.calls,[subset[3],subset[2]]);
+  assert.deepEqual(restart.events.calls,[subset[3],subset[2],subset[1]]);
   assert.equal(restart.m.manualProbeResumeText(),'');assert.equal(writes.at(-1),'');
   const smaller=await fixture();smaller.m.manualProgress.attach({getString:()=>saved,putStringDurable:async()=>{}});
   smaller.m.getProbeTargets=async()=>subset.slice(0,2);
   smaller.m.probeDelay=async n=>{smaller.events.calls.push(n);return 13;};
   await smaller.ui.batchPingVisibleNodes();
-  assert.equal(smaller.ui.batchTestStatusText,'本轮新测 0/0 · 累计已测 2/2 · 本次可用 0/0');
-  assert.deepEqual(smaller.events.calls,[]);assert.equal(smaller.m.manualProbeResumeText(),'');
+  assert.equal(smaller.ui.batchTestStatusText,'本轮新测 1/1 · 累计已测 2/2 · 本次可用 1/1');
+  assert.deepEqual(smaller.events.calls,[subset[1]]);assert.equal(smaller.m.manualProbeResumeText(),'');
   const changed=await fixture();changed.m.manualProgress.attach({getString:()=>saved,putStringDurable:async()=>{}});
   changed.m.getProbeTargets=async()=>subset;
   const revised=list.map(row=>row.name===subset[0]?{...row,lines:['  server: rotated.example.test']}:row);
   changed.m.getLoadedNodes=()=>revised;
   changed.m.probeDelay=async n=>{changed.events.calls.push(n);return 77;};
   await changed.ui.batchPingVisibleNodes();
-  assert.deepEqual(changed.events.calls,[subset[0],subset[2],subset[3]],'changed route cannot inherit same-name coverage');
+  assert.deepEqual(changed.events.calls,subset,'changed route cannot inherit same-name coverage');
   const broken=await fixture();
   for(const invalid of ['not json', '{}', '[]', '[null]', saved.replace(/"delay":57/, '"delay":-2'),
+    saved.replace(/"delay":57/, '"delay":-1'), saved.replace(/"delay":57/, '"delay":0'),
     saved.replace(/"updated":\d+/, '"updated":0'),saved.replace(/"total":4/, '"total":1')]){
     broken.m.manualProgress.attach({getString:()=>invalid});assert.equal(broken.m.manualProbeResumeText(),'');
   }
@@ -354,7 +355,7 @@ const fixture=async(chained=false)=>{
   const savedPool=bg.validatedPool.exportJson();
   const beforeList=Array.from(bg.getMeasuredDelays());
   assert.equal(beforeList.length,172);
-  const beforeProgress=bg.manualProbeResumeText();assert.equal(beforeProgress,'已测 172/220');
+  const beforeProgress=bg.manualProbeResumeText();assert.equal(beforeProgress,'已测 171/220');
   for(let round=0;round<3;round++){
     bg.setAppForeground(false);
     if (typeof bg.trimMemoryCaches==='function')bg.trimMemoryCaches();else bg.trimDisposableCaches();
@@ -374,7 +375,7 @@ const fixture=async(chained=false)=>{
     assert.equal(bg.manualProbeResumeText(),beforeProgress);
   }
   const resumedPlan=await bg.prepareManualProbeScan(()=>false);
-  assert.equal(resumedPlan.remaining.length,48);resumedPlan.finish();
+  assert.equal(resumedPlan.remaining.length,49);resumedPlan.finish();
   console.log('PASS 3 background/pressure/return cycles preserve the catalogue, prior results, timeout and remaining work');
   const partial=await fixture();
   partial.m.getProbeTargets=async()=>['HK 180','SG 179','JP 100'];

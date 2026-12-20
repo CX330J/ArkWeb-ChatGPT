@@ -26,6 +26,12 @@ Get-ChildItem -LiteralPath $env:MIHOMO_SOURCE_DIR -Force |
   Copy-Item -Destination $BUILD -Recurse -Force
 Copy-Item (Join-Path $PSScriptRoot 'cshared_main.go') $BUILD
 Copy-Item (Join-Path $PSScriptRoot 'subscription.go') $BUILD
+# Patch the private source copy. Browser forwarding must cover the same
+# cellular chain that succeeds under an 8.5 s controller delay budget.
+& python (Join-Path $PSScriptRoot 'patch_forward_timeout.py') $BUILD
+if ($LASTEXITCODE -ne 0) { throw 'TCP forwarding timeout patch failed.' }
+& python (Join-Path $PSScriptRoot 'patch_chain_timing.py') $BUILD
+if ($LASTEXITCODE -ne 0) { throw 'Chained connection timing patch failed.' }
 
 $sdkRoot = $env:DEVECO_SDK_HOME
 if ([string]::IsNullOrWhiteSpace($sdkRoot)) {
@@ -67,7 +73,7 @@ Write-Output "extldflags: $extld"
 
 # Go 的 -ldflags 参数在 PowerShell 里容易因引号嵌套出错，
 # 这里用数组形式逐个参数传递，避免 shell 解析问题。
-$ldflagsValue = "-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=1.10.0-ohos-musl -extldflags `"$extld`""
+$ldflagsValue = "-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.34-muse-cellular -extldflags `"$extld`""
 
 Write-Output ""
 Write-Output "=== 编译 ==="

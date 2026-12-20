@@ -49,7 +49,7 @@ export class ManualProbeProgress {
         const seen: Set<string> = new Set<string>();
         const valid: boolean = scan.rows.every((row: SavedMeasurement): boolean => {
           if (!row || typeof row.id !== 'string' || !FINGERPRINT.test(row.id) || seen.has(row.id) ||
-            !Number.isSafeInteger(row.delay) || (row.delay !== -1 && row.delay <= 0)) { return false; }
+            !Number.isSafeInteger(row.delay) || row.delay <= 0) { return false; }
           seen.add(row.id);
           return true;
         });
@@ -94,6 +94,9 @@ export class ManualProbeProgress {
 
   // The plan's eligible.delete(name) guard admits each identity only once.
   record(source: string, total: number, id: string, delay: number): void {
+    // A timeout describes this attempt only. Retrying after a radio change or
+    // an ability restart must include every unsuccessful route.
+    if (!Number.isSafeInteger(delay) || delay <= 0) { return; }
     const now: number = Date.now();
     let scan: SavedScan | undefined = this.scans.get(source);
     if (!scan) {
