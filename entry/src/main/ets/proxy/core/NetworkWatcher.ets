@@ -501,8 +501,9 @@ export class NetworkWatcher {
     // At 500 ms, unknown and suspected stale identities remain non-authorizing.
     const staleApprovedName: boolean = env.transport === NetworkTransportType.WIFI &&
       !isUnknownWifiSsid(env.ssid) && env.networkKey === NetworkWatcher.lastWifiKey;
+    const unconfirmedName: boolean = !unknown && NetworkWatcher.wifiStepMatchingReads < 2;
     NetworkWatcher.clearWifiStep();
-    if (staleApprovedName) {
+    if (staleApprovedName || unconfirmedName) {
       const held: NetworkEnvironmentSnapshot = {
         transport: NetworkTransportType.UNKNOWN,
         ssid: '',
