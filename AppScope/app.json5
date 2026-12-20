@@ -1,8 +1,8 @@
-{
+﻿{
   "app": {
     "bundleName": "com.bowen.chatgpt",
     "vendor": "example",
-    "versionCode": 8000071,
+    "versionCode": 8000072,
     "versionName": "8.4.4",
     "icon": "$media:app_layered_image",
     "label": "$string:app_name"
