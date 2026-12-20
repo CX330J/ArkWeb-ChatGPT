@@ -752,6 +752,12 @@ export class SessionIsolator implements ISessionIsolator {
    * the single shared jar. A re-entrant call fails closed instead.
    */
   private sanitizeInFlight: boolean = false;
+  private restoreHealthy: boolean = false;
+
+  /** Partial/decryption failures must never certify a crash-safe clean jar. */
+  isLastRestoreHealthy(): boolean {
+    return this.restoreHealthy;
+  }
 
   constructor(repo: IProfileRepository, logger: ILogger, ops?: WebSandboxOps) {
     this.repo = repo;
@@ -1061,6 +1067,7 @@ export class SessionIsolator implements ISessionIsolator {
   }
 
   async restoreProfileSession(profileId: string): Promise<ProfileVaultPayload | null> {
+    this.restoreHealthy = false;
     let loaded: ProfileVaultPayload | null = null;
     try {
       loaded = await this.repo.loadVault(profileId);
@@ -1077,6 +1084,7 @@ export class SessionIsolator implements ISessionIsolator {
       // already holds the user's ChatGPT login, so return null and leave
       // cookies/localStorage exactly as they are — the live session becomes
       // this profile's active session.
+      this.restoreHealthy = loaded === null;
       this.logger.info(TAG, 'no vault for profile ' + profileId + ' (fresh session)');
       return null;
     }
@@ -1100,8 +1108,10 @@ export class SessionIsolator implements ISessionIsolator {
       }
     }
     // ALWAYS persist whatever was accepted, even after per-cookie failures.
+    let persisted: boolean = false;
     try {
       this.ops.saveCookieSync();
+      persisted = true;
     } catch (err) {
       this.logger.error(TAG, 'cookie save failed after restore');
     }
@@ -1112,6 +1122,7 @@ export class SessionIsolator implements ISessionIsolator {
     }
     this.logger.info(TAG, 'restored profile ' + profileId
       + ' cookies=' + payload.cookies.length.toString());
+    this.restoreHealthy = persisted && failures === 0 && skipped === 0;
     return payload;
   }
 
