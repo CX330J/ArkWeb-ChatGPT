@@ -524,7 +524,9 @@ const STARTUP_WAVE_SIZE: number = 8;
  * Shared wall-clock cap for the primary and fallback comparisons across
  * both regions. Two-hop probes can take about 2 s of wall-clock time.
  */
-export const STARTUP_TOTAL_BUDGET_MS: number = 7500;
+export const STARTUP_TOTAL_BUDGET_MS: number = 10000;
+/** Manual auto-select retains its own shorter selection deadline. */
+const MANUAL_TOTAL_BUDGET_MS: number = 7500;
 /** User auto-select pre-screens a small shortlist, then confirms its best two. */
 const MANUAL_PROBE_CONCURRENCY: number = 8;
 const MANUAL_PROBE_TIMEOUT_MS: number = FAST_PROBE_TIMEOUT_MS;
@@ -7283,7 +7285,12 @@ export class ProxyManagerImpl implements IProxyManager {
       plan.candidates.length > 1) {
       const networkKey: string = NetworkWatcher.queryCurrentEnvironment().networkKey;
       const bearerChanged: boolean = this.rememberedRouteBearerChanged(networkKey);
-      return this.tryHandoffPlan(plan, remembered, generation, bearerChanged);
+      // A failed fast proof returns false to startCore(), which then runs the
+      // full cold-boot race and its bounded retry. Keep that orchestration at
+      // the caller so this helper cannot accidentally certify a partial race.
+      const handoffVerified: boolean = await this.tryHandoffPlan(plan, remembered, generation, bearerChanged);
+      if (handoffVerified) { return true; }
+      return false;
     }
     // The kernel answered `/version` above and `webProxyPromise` resolved
     // before this call, so both hard preconditions are true by construction.
@@ -8455,7 +8462,7 @@ export class ProxyManagerImpl implements IProxyManager {
     targetSuccesses: number = fastBootRaceConfig(initial).targetSuccesses,
     graceAfterFirstMs: number = fastBootRaceConfig(initial).graceAfterFirstMs,
     firstWaveSize: number = fastBootRaceConfig(initial).firstWaveSize,
-    totalBudgetMs: number = STARTUP_TOTAL_BUDGET_MS): Promise<boolean> {
+    totalBudgetMs: number = initial ? STARTUP_TOTAL_BUDGET_MS : MANUAL_TOTAL_BUDGET_MS): Promise<boolean> {
     if (this.state !== ProxyRuntimeState.RUNNING) {
       return false;
     }

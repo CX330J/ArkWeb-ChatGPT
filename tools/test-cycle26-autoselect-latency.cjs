@@ -284,14 +284,14 @@ async function fixture(delays, active, chained = false) {
     assert.equal(routeArgs[8], start + 7500);
   });
   for (const boot of [true, false]) {
-    await test(`${boot ? 'boot' : 'manual'} grace is bounded by 7.5s and a late sample cannot mutate history`, async () => {
+    await test(`${boot ? 'boot' : 'manual'} grace is bounded by ${boot ? '10s' : '7.5s'} and a late sample cannot mutate history`, async () => {
       const late = deferred();
       const { m, writes } = await fixture({ JP: 330, US: 80, KR: () => late.promise }, boot ? '' : 'JP');
       const selecting = m.runAutoSelectInternal(boot, m.lifecycleGeneration);
       await ticks();
       const settleBudget = boot ? 350 : 1200;
       const pending = [...timers.values()];
-      assert.deepEqual(pending.map(t => t.delay), boot ? [7500, settleBudget] : [settleBudget]);
+      assert.deepEqual(pending.map(t => t.delay), boot ? [10000, settleBudget] : [settleBudget]);
       assert.deepEqual(writes, []);
       now += settleBudget;
       pending[boot ? 1 : 0].callback();
@@ -407,7 +407,7 @@ async function fixture(delays, active, chained = false) {
     m.snapshot.verifiedExitReady = false;
     const selecting = m.runAutoSelectInternal(true, m.lifecycleGeneration);
     await ticks();
-    assert.deepEqual([...timers.values()].map(t => t.delay), [7500]);
+    assert.deepEqual([...timers.values()].map(t => t.delay), [10000]);
     active.resolve(68);
     assert.ok(await selecting);
     assert.deepEqual(writes, ['US']);
