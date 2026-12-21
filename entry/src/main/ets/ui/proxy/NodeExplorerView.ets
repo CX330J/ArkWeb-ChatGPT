@@ -385,7 +385,7 @@ function mixHashString(hash: number, value: string): number {
   return next;
 }
 
-/** Fingerprint of node delay/alive state, detecting in-place mutations. */
+/** Fingerprint of node filter/row metadata, detecting in-place mutations. */
 function nodeDelayAliveFingerprint(nodes: Array<ProxyNode>): number {
   let hash: number = 2166136261;
   hash = mixHash32(hash, nodes.length);
@@ -396,6 +396,12 @@ function nodeDelayAliveFingerprint(nodes: Array<ProxyNode>): number {
     hash = mixHashString(hash, node.server);
     hash = mixHashString(hash, node.type);
     hash = mixHash32(hash, node.port);
+    hash = mixHashString(hash, node.regionCode);
+    hash = mixHashString(hash, node.regionLabel);
+    hash = mixHash32(hash, node.regionTier);
+    hash = mixHashString(hash, node.multiplier === undefined ? '' : node.multiplier.toString());
+    hash = mixHashString(hash, node.ispTag === undefined ? '' : node.ispTag);
+    hash = mixHash32(hash, node.isNativeTag ? 1 : 0);
     hash = mixHash32(hash, node.delayMs);
     hash = mixHash32(hash, node.alive ? 1 : 0);
   }
@@ -932,7 +938,8 @@ export struct NodeExplorerView {
    * data source snapshot, refreshes the purity chip lookup and either resets
    * or preserves the paginated window. Inputs are cached so a redundant
    * watch firing skips the O(N log N) pass, while an in-place delay/alive
-   * mutation is still detected by the content fingerprint.
+   * mutation to filter or visible metadata is still detected by the content
+   * fingerprint.
    */
   private rebuildDataSource(resetWindow: boolean): void {
     if (this.disposed) {
@@ -1033,7 +1040,10 @@ export struct NodeExplorerView {
       const right: ProxyNode = b[i];
       if (left.name !== right.name || left.delayMs !== right.delayMs
         || left.alive !== right.alive || left.airport !== right.airport || left.type !== right.type
-        || left.server !== right.server || left.port !== right.port) {
+        || left.server !== right.server || left.port !== right.port
+        || left.regionCode !== right.regionCode || left.regionLabel !== right.regionLabel
+        || left.regionTier !== right.regionTier || left.multiplier !== right.multiplier
+        || left.ispTag !== right.ispTag || left.isNativeTag !== right.isNativeTag) {
         return false;
       }
     }
@@ -1121,7 +1131,9 @@ export struct NodeExplorerView {
       const identity: string = identities[i];
       keys.push(prefix + buildNodeRowSnapshotKey(identity, node.delayMs, node.alive,
         this.isRowActive(node.name), this.pingingNodeName === node.name,
-        this.purityFor(node.name), this.poolMarkFor(node.name)));
+        this.purityFor(node.name), this.poolMarkFor(node.name), node.regionCode, node.type,
+        node.multiplier === undefined ? 0 : node.multiplier,
+        node.ispTag === undefined ? '' : node.ispTag, node.isNativeTag));
     }
     return keys;
   }

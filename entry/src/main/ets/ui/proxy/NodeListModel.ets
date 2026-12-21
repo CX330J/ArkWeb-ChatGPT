@@ -287,13 +287,20 @@ export function compareNodeNames(a: string, b: string): number {
 
 /** Publication fingerprint only; never use as a ForEach identity. */
 export function buildNodeRowSnapshotKey(nodeName: string, delayMs: number, alive: boolean,
-  isActive: boolean, isPinging: boolean, purityScore: number, poolMark: string): string {
+  isActive: boolean, isPinging: boolean, purityScore: number, poolMark: string,
+  regionCode: string = '', type: string = '', multiplier: number = 0,
+  ispTag: string = '', isNativeTag: boolean = false): string {
   return nodeName + '_' + delayMs.toString()
     + '_' + (alive ? '1' : '0')
     + '_' + (isActive ? 'a' : 'i')
     + '_' + (isPinging ? 'p' : 'i')
     + '_' + purityScore.toString()
-    + '_' + poolMark;
+    + '_' + poolMark
+    // These fields feed the mounted row's region badge and subtitle. Include
+    // them in the publication key so an in-place subscription refresh cannot
+    // leave stale metadata on a row whose identity and latency stayed equal.
+    + '_' + regionCode + '_' + type + '_' + multiplier.toString() + '_' + ispTag
+    + '_' + (isNativeTag ? '1' : '0');
 }
 
 /**
