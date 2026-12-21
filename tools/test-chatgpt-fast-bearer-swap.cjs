@@ -27,8 +27,10 @@ global.clearTimeout = id => timers.delete(id);
 const log = { info() {}, debug() {}, warn() {}, error() {}, fatal() {} };
 const connection = {
   NetBearType: { BEARER_WIFI: 1, BEARER_CELLULAR: 2, BEARER_ETHERNET: 3 },
+  NetCap: { NET_CAPABILITY_VALIDATED: 1 },
   getDefaultNetSync: () => ({ netId: environment.netId }),
-  getNetCapabilitiesSync: () => ({ bearerTypes: environment.bearer === null ? [] : [environment.bearer] }),
+  getNetCapabilitiesSync: () => ({ bearerTypes: environment.bearer === null ? [] : [environment.bearer],
+    networkCap: [connection.NetCap.NET_CAPABILITY_VALIDATED] }),
   createNetConnection: () => ({
     on(name, callback) { callbacks[name] = callback; },
     register(callback) { callback(null); },
@@ -99,7 +101,7 @@ try {
     environment = { netId: 2, bearer: 2, ssid: '' };
     callbacks.netAvailable({ netId: 2 });
     assert.deepEqual(events, ['blocked'], 'the barrier must remain first');
-    assert.equal(onlyTimer().delay, 80, 'online bearer must replace grace with the fast debounce');
+    assert.equal(onlyTimer().delay, 500, 'validated cellular must wait through the bounded handoff settle window');
     flushOne();
     assert.deepEqual(events, ['blocked', 'published']);
     assert.equal(timers.size, 0, 'offline grace timer must be canceled immediately');

@@ -38,6 +38,12 @@ export class HandoffProofDeadline {
     this.arm();
   }
 
+  failFast(): void {
+    if (this.closed) { return; }
+    this.expired = true;
+    this.expire();
+  }
+
   finish(): void {
     this.closed = true;
     this.cancels.clear();

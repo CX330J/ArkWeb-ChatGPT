@@ -66,6 +66,7 @@ const ONLINE_DEBOUNCE_MS: number = 80;
  * the gap coalesces into `wifi:out world -> cellular` with no OFFLINE blip.
  */
 const OFFLINE_DEBOUNCE_MS: number = 1200;
+const HANDOFF_SETTLE_MS: number = 500;
 /** Bounded offsets for Wi-Fi identity confirmation, capped at 500 ms. */
 const WIFI_CONFIRM_STEPS: number[] = [80, 160, 280, 400, 500];
 /** Wi-Fi radio shutdown guard remains separate from SSID confirmation. */
@@ -109,6 +110,8 @@ export class NetworkWatcher {
   private static started: boolean = false;
   private static transitionListener: (() => void) | null = null;
   private static transitionPending: boolean = false;
+  private static cellularValidationSettleArmed: boolean = false;
+  private static cellularValidationNetId: number = 0;
   private static lastNetId: number = 0;
   private static observedId: number = 0;
   private static observedKey: string = '';
@@ -140,11 +143,16 @@ export class NetworkWatcher {
       NetworkWatcher.netConnection = net;
       net.on('netAvailable', (handle: connection.NetHandle) => {
         if (registration !== NetworkWatcher.registration || NetworkWatcher.netConnection !== net) { return; }
-        NetworkWatcher.handleSystemEvent();
+        NetworkWatcher.handleSystemEvent(false, false, NetworkWatcher.isPendingLink(handle));
       });
       net.on('netCapabilitiesChange', (info: connection.NetCapabilityInfo) => {
         if (registration !== NetworkWatcher.registration || NetworkWatcher.netConnection !== net) { return; }
         NetworkWatcher.handleSystemEvent();
+      });
+      net.on('netConnectionPropertiesChange', (info: connection.NetConnectionPropertyInfo) => {
+        if (registration !== NetworkWatcher.registration || NetworkWatcher.netConnection !== net) { return; }
+        NetworkWatcher.handleSystemEvent(false, false,
+          info !== undefined && NetworkWatcher.isPendingLink(info.netHandle));
       });
       net.on('netLost', (handle: connection.NetHandle) => {
         if (registration !== NetworkWatcher.registration || NetworkWatcher.netConnection !== net) { return; }
@@ -282,6 +290,23 @@ export class NetworkWatcher {
     }
   }
 
+  private static isPendingLink(handle: connection.NetHandle | undefined): boolean {
+    return handle !== undefined && handle.netId > 0 && handle.netId !== NetworkWatcher.currentNetId();
+  }
+
+  private static isCurrentCellularValidated(): boolean {
+    try {
+      const handle: connection.NetHandle = connection.getDefaultNetSync();
+      if (handle.netId <= 0) { return false; }
+      const capabilities: connection.NetCapabilities = connection.getNetCapabilitiesSync(handle);
+      return capabilities.bearerTypes.indexOf(connection.NetBearType.BEARER_CELLULAR) >= 0 &&
+        capabilities.networkCap !== undefined &&
+        capabilities.networkCap.indexOf(connection.NetCap.NET_CAPABILITY_VALIDATED) >= 0;
+    } catch (err) {
+      return false;
+    }
+  }
+
   /** A -> B -> A can collapse to one notification, but a manual exception
    * must expire on B even when the handle of A is immediately reused. */
   static observeIdentity(id: number, key: string): number {
@@ -392,7 +417,8 @@ export class NetworkWatcher {
     return previous.networkKey !== env.networkKey || networkId !== NetworkWatcher.lastNetId;
   }
 
-  private static handleSystemEvent(forceBarrier: boolean = false, wifiSignal: boolean = false): void {
+  private static handleSystemEvent(forceBarrier: boolean = false, wifiSignal: boolean = false,
+    linkPending: boolean = false): void {
     const generation: number = NetworkWatcher.pendingGeneration;
     const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
     const networkId: number = NetworkWatcher.currentNetId();
@@ -425,10 +451,19 @@ export class NetworkWatcher {
       // evaluator still owns Wi-Fi SSID settling, so an unreadable SSID cannot
       // publish early.
       NetworkWatcher.cancelPending();
-      NetworkWatcher.scheduleFire(env);
+      NetworkWatcher.cellularValidationSettleArmed = env.transport === NetworkTransportType.CELLULAR &&
+        env.online && NetworkWatcher.isCurrentCellularValidated();
+      NetworkWatcher.cellularValidationNetId = networkId;
+      NetworkWatcher.scheduleFire(env, linkPending);
       return;
     }
-    NetworkWatcher.scheduleFire(env);
+    if (env.online && env.transport === NetworkTransportType.CELLULAR && NetworkWatcher.transitionPending) {
+      NetworkWatcher.cellularValidationSettleArmed = NetworkWatcher.isCurrentCellularValidated();
+      NetworkWatcher.cellularValidationNetId = networkId;
+    } else {
+      NetworkWatcher.cellularValidationSettleArmed = false;
+    }
+    NetworkWatcher.scheduleFire(env, linkPending);
   }
 
   /**
@@ -437,16 +472,18 @@ export class NetworkWatcher {
    * classifyTransitionDebounceMs — so a handoff's offline gap is absorbed
    * while genuine online arrivals are confirmed fast.
    */
-  private static scheduleFire(env: NetworkEnvironmentSnapshot): void {
+  private static scheduleFire(env: NetworkEnvironmentSnapshot, linkPending: boolean = false): void {
     const now: number = Date.now();
     if (NetworkWatcher.burstAt === 0) { NetworkWatcher.burstAt = now; }
     const prevOnline: boolean = NetworkWatcher.lastEnv !== null
       ? NetworkWatcher.lastEnv.online : true;
-    const delay: number = classifyTransitionDebounceMs(prevOnline, env.online,
-      ONLINE_DEBOUNCE_MS, OFFLINE_DEBOUNCE_MS);
+    const cellularHandoff: boolean = env.online && env.transport === NetworkTransportType.CELLULAR &&
+      NetworkWatcher.transitionPending;
+    const delay: number = linkPending || cellularHandoff ? HANDOFF_SETTLE_MS :
+      classifyTransitionDebounceMs(prevOnline, env.online, ONLINE_DEBOUNCE_MS, OFFLINE_DEBOUNCE_MS);
     const remaining: number = OFFLINE_DEBOUNCE_MS - (now - NetworkWatcher.burstAt);
     NetworkWatcher.offlineGracePending = !env.online;
-    NetworkWatcher.armTimer(Math.min(delay, Math.max(0, remaining)), false);
+    NetworkWatcher.armTimer(cellularHandoff ? delay : Math.min(delay, Math.max(0, remaining)), false);
   }
 
   /** Begin one shared, bounded confirmation sequence for a reused handle. */
@@ -542,6 +579,21 @@ export class NetworkWatcher {
       // A replaced Wi-Fi handle may still expose the former SSID after its
       // settling read. Keep that identity behind the bounded recheck.
       if (NetworkWatcher.deferReusedWifi(env, confirmedId)) { return; }
+      if (env.online && env.transport === NetworkTransportType.CELLULAR &&
+        NetworkWatcher.transitionPending) {
+        if (!NetworkWatcher.isCurrentCellularValidated()) {
+          NetworkWatcher.cellularValidationSettleArmed = false;
+          NetworkWatcher.armTimer(HANDOFF_SETTLE_MS, true);
+          return;
+        }
+        if (!NetworkWatcher.cellularValidationSettleArmed ||
+          NetworkWatcher.cellularValidationNetId !== NetworkWatcher.currentNetId()) {
+          NetworkWatcher.cellularValidationSettleArmed = true;
+          NetworkWatcher.cellularValidationNetId = NetworkWatcher.currentNetId();
+          NetworkWatcher.armTimer(HANDOFF_SETTLE_MS, true);
+          return;
+        }
+      }
       if (!forced && !retried && env.transport === NetworkTransportType.WIFI) {
         const unknown: boolean = isUnknownWifiSsid(env.ssid);
         if (unknown || (NetworkWatcher.wifiRecheckPending && env.networkKey === NetworkWatcher.lastWifiKey)) {
@@ -597,6 +649,7 @@ export class NetworkWatcher {
     NetworkWatcher.wifiRecheckPending = false;
     NetworkWatcher.burstAt = 0;
     NetworkWatcher.offlineGracePending = false;
+    NetworkWatcher.cellularValidationSettleArmed = false;
   }
 
   /** Emit the snapshot to the listener when it represents a real change. */
@@ -617,6 +670,7 @@ export class NetworkWatcher {
     }
     NetworkWatcher.lastNetId = NetworkWatcher.currentNetId();
     NetworkWatcher.transitionPending = false;
+    NetworkWatcher.cellularValidationSettleArmed = false;
     const listener: NetworkEnvironmentListener | null = NetworkWatcher.listener;
     if (listener === null) {
       return;
