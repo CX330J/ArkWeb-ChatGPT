@@ -22,32 +22,39 @@ function methodBody(source, start, end) {
   return source.slice(from, to);
 }
 
-const hubSizeMethod = methodBody(index, 'private hubSheetSize(): SheetSize {',
-  '\n  private rememberHubSize(')
-  .replace('private hubSheetSize(): SheetSize {', 'function hubSheetSize() {');
+const hubSizeMethod = methodBody(index, 'private hubSheetSize(): SheetSize | undefined {',
+  '\n  private hubKeyboardInset(')
+  .replace('private hubSheetSize(): SheetSize | undefined {', 'function hubSheetSize() {');
 const hubSizeOutput = ts.transpileModule(hubSizeMethod + '\nreturn hubSheetSize;', {
   compilerOptions: { target: ts.ScriptTarget.ES2021 }
 }).outputText;
 const hubSheetSize = Function('SheetSize', hubSizeOutput)({ MEDIUM: 'medium', LARGE: 'large' });
 
-const retainedLarge = hubSheetSize.call({
-  hubVisible: false, hubKeyboardHeight: 0, fpVisible: false, subVisible: false,
-  restingHubSize: 'large'
-});
-assert.equal(retainedLarge, 'large', 'dismiss keeps the user-selected large detent until exit completes');
+for (const state of [
+  { hubVisible: false, hubKeyboardHeight: 320, fpVisible: false, subVisible: false },
+  { hubVisible: true, hubKeyboardHeight: 0, fpVisible: false, subVisible: false },
+  { hubVisible: true, hubKeyboardHeight: 320, fpVisible: true, subVisible: false },
+  { hubVisible: true, hubKeyboardHeight: 320, fpVisible: false, subVisible: true }
+]) {
+  assert.equal(hubSheetSize.call(state), undefined,
+    'dismiss and non-keyboard sheet states leave detent selection uncontrolled');
+}
 const keyboardExpanded = hubSheetSize.call({
   hubVisible: true, hubKeyboardHeight: 320, fpVisible: false, subVisible: false,
-  restingHubSize: 'medium'
 });
 assert.equal(keyboardExpanded, 'large', 'keyboard may still request the large detent');
 
 const visibleChanged = methodBody(index, 'private onHubVisibleChanged(): void {',
   '\n  private nativeChromeCover(');
 assert.match(visibleChanged, /this\.hubSheetDismissing = true/);
-assert.doesNotMatch(visibleChanged, /restingHubSize\s*=\s*SheetSize\.MEDIUM/,
-  'closing the sheet does not reset detent while native dismissal is running');
-assert.match(methodBody(index, 'private rememberHubSize(', '\n  private hubKeyboardInset('),
-  /this\.hubSheetDismissing/);
+assert.doesNotMatch(index, /restingHubSize|rememberHubSize/,
+  'sheet dismissal no longer feeds a stale resting detent back into bindSheet');
+assert.match(index, /detentSelection: this\.hubSheetSize\(\)/);
+const willDismiss = methodBody(index,
+  'onWillDismiss: (action: DismissSheetAction): void => {', '\n          detents:');
+assert.match(willDismiss, /action\.dismiss\(\)/);
+assert.doesNotMatch(willDismiss, /this\.hubVisible\s*=\s*false/,
+  'onWillDismiss leaves visibility to the native dismissal lifecycle');
 assert.match(index, /scrollSizeMode: ScrollSizeMode\.CONTINUOUS/,
   'sheet content no longer follows a changing detent during content expansion');
 assert.match(index, /this\.hubSheetDismissing = false;\s*this\.hubSheetPresented = true/);

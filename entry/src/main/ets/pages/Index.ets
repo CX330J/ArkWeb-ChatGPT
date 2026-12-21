@@ -652,7 +652,6 @@ struct WebComponent {
   /** Control Hub 半模态/侧栏是否可见（手机 <700vp 走 bindSheet）。 */
   // Only the mounted native hub reports its keyboard. Web typing never subscribes the root.
   @State private hubKeyboardHeight: number = 0;
-  private restingHubSize: SheetSize = SheetSize.MEDIUM;
   private hubSheetDismissing: boolean = false;
   @State @Watch('onHubVisibleChanged') hubVisible: boolean = false;
   @State @Watch('syncStatusBarContrast') private hubSheetPresented: boolean = false;
@@ -810,18 +809,9 @@ struct WebComponent {
     this.perfMark('benchModeSwitch', next ? '1' : '0');
   }
 
-  private hubSheetSize(): SheetSize {
-    return this.hubKeyboardHeight > 0 && !this.fpVisible && !this.subVisible ? SheetSize.LARGE : this.restingHubSize;
-  }
-
-  private rememberHubSize(heightPx: number): void {
-    if (!this.hubVisible || this.hubSheetDismissing || this.hubKeyboardHeight > 0 ||
-      !Number.isFinite(heightPx) || heightPx <= 0) { return; }
-    // The detent callback is in physical pixels. Screen height is already in vp.
-    try {
-      const heightVp: number = this.getUIContext().px2vp(heightPx);
-      this.restingHubSize = heightVp >= this.screenHeightVp() * 0.8 ? SheetSize.LARGE : SheetSize.MEDIUM;
-    } catch (_) { /* Keep the last user-selected size during teardown. */ }
+  private hubSheetSize(): SheetSize | undefined {
+    return this.hubVisible && this.hubKeyboardHeight > 0 && !this.fpVisible && !this.subVisible
+      ? SheetSize.LARGE : undefined;
   }
 
   private hubKeyboardInset(): number {
@@ -3925,7 +3915,6 @@ struct WebComponent {
           },
           detents: [SheetSize.MEDIUM, SheetSize.LARGE],
           detentSelection: this.hubSheetSize(),
-          onDetentsDidChange: (heightPx: number): void => { this.rememberHubSize(heightPx); },
           preferType: SheetType.BOTTOM,
           scrollSizeMode: ScrollSizeMode.CONTINUOUS,
           dragBar: true,
