@@ -50,6 +50,8 @@ assert.match(visibleChanged, /this\.hubSheetDismissing = true/);
 assert.doesNotMatch(index, /restingHubSize|rememberHubSize/,
   'sheet dismissal no longer feeds a stale resting detent back into bindSheet');
 assert.match(index, /detentSelection: this\.hubSheetSize\(\)/);
+assert.match(index, /onWillSpringBackWhenDismiss:\s*\(_action: SpringBackAction\): void => \{\}/,
+  'hub dismissal owns the spring-back callback without restarting the detent animation');
 const willDismiss = methodBody(index,
   'onWillDismiss: (action: DismissSheetAction): void => {', '\n          detents:');
 assert.match(willDismiss, /action\.dismiss\(\)/);
@@ -61,9 +63,14 @@ assert.match(index, /this\.hubSheetDismissing = false;\s*this\.hubSheetPresented
 assert.match(index, /this\.hubSheetDismissing = false;\s*this\.hubKeyboardHeight = 0/);
 
 const activeBody = methodBody(hub, 'private activeTabBody() {', '\n  build() {');
-assert.equal((activeBody.match(/\.backgroundColor\(this\.palette\(\)\.bgPage\)/g) || []).length, 3,
-  'each mounted hub tab paints an opaque page background');
-assert.match(activeBody, /\.clip\(true\)/, 'hub tab stack clips outgoing content');
+assert.equal((activeBody.match(/\.backgroundColor\(this\.palette\(\)\.bgPage\)/g) || []).length, 4,
+  'each mounted hub tab and the wrapping stack paints an opaque page background');
+assert.equal((activeBody.match(/\.clip\(true\)/g) || []).length, 4,
+  'each mounted hub tab and the wrapping stack clips outgoing content');
+assert.match(activeBody, /\.height\('100%'\)\s*\.backgroundColor\(this\.palette\(\)\.bgPage\)\s*\.clip\(true\)/,
+  'hub tab panels are opaque and clipped during continuous detent resize');
+assert.match(activeBody, /\.height\('100%'\)[\s\S]*?\.backgroundColor\(this\.palette\(\)\.bgPage\)\s*\.clip\(true\)\s*\n\s*\}/,
+  'hub active-tab stack paints an opaque clipped surface');
 const advancedTabStack = methodBody(advanced, 'Stack({ alignContent: Alignment.TopStart }) {',
   '\n          Blank().height(24)');
 assert.doesNotMatch(advancedTabStack, /\.opacity\(|\.translate\(|\.animation\(/,
@@ -81,8 +88,13 @@ assert.doesNotMatch(scoreExpanded, /dropdownExpandTransition/,
   'score-weight expansion does not cross-fade in a delayed sheet relayout');
 assert.match(hub, /\.layoutWeight\(1\)[\s\S]*?\.alignItems\(HorizontalAlign\.Start\)/,
   'hub body consumes the remaining height below its fixed header');
-assert.match(hub, /\.height\('100%'\)\s*\.layoutWeight\(1\)/,
-  'hub body fills its host and preserves the bottom action bar layout');
+const tabBody = methodBody(hub,
+  '      // ===== 5. Tab body =====',
+  '\n    .width(\'100%\')\n    .height(\'100%\')\n    .backgroundColor(this.palette().bgPage)');
+assert.doesNotMatch(tabBody, /\.height\('100%'\)\s*\.layoutWeight\(1\)/,
+  'hub body does not combine a percentage height with layoutWeight');
+assert.match(tabBody, /\.layoutWeight\(1\)[\s\S]*?\.backgroundColor\(this\.palette\(\)\.bgPage\)\s*\.clip\(true\)/,
+  'hub body paints an opaque clipped surface while consuming remaining height');
 assert.doesNotMatch(smartFilter, /\.transition\(dropdownExpandTransition\(\)\)/,
   'filter expand/collapse no longer cross-fades old and new content');
 assert.match(smartFilter, /\.backgroundColor\(ProxyUiColors\.bg\(this\.darkMode\)\)\s*\.clip\(true\)/,

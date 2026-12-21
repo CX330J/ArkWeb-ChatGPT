@@ -964,6 +964,7 @@ export struct ControlHubSheet {
         .width('100%')
         .height('100%')
         .backgroundColor(this.palette().bgPage)
+        .clip(true)
         .visibility(this.currentTab === HubTab.ACCOUNTS ? Visibility.Visible : Visibility.None)
         .hitTestBehavior(this.currentTab === HubTab.ACCOUNTS
           ? HitTestMode.Default : HitTestMode.None)
@@ -976,6 +977,7 @@ export struct ControlHubSheet {
         .width('100%')
         .height('100%')
         .backgroundColor(this.palette().bgPage)
+        .clip(true)
         .visibility(this.currentTab === HubTab.PROXY ? Visibility.Visible : Visibility.None)
         .hitTestBehavior(this.currentTab === HubTab.PROXY
           ? HitTestMode.Default : HitTestMode.None)
@@ -988,6 +990,7 @@ export struct ControlHubSheet {
         .width('100%')
         .height('100%')
         .backgroundColor(this.palette().bgPage)
+        .clip(true)
         .visibility(this.currentTab === HubTab.ADVANCED ? Visibility.Visible : Visibility.None)
         .hitTestBehavior(this.currentTab === HubTab.ADVANCED
           ? HitTestMode.Default : HitTestMode.None)
@@ -996,6 +999,7 @@ export struct ControlHubSheet {
     .width('100%')
     .height('100%')
     .alignContent(Alignment.TopStart)
+    .backgroundColor(this.palette().bgPage)
     .clip(true)
   }
 
@@ -1132,9 +1136,10 @@ export struct ControlHubSheet {
         this.activeTabBody()
       }
       .width('100%')
-      .height('100%')
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
+      .backgroundColor(this.palette().bgPage)
+      .clip(true)
     }
     .width('100%')
     .height('100%')

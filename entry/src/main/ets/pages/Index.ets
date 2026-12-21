@@ -3913,6 +3913,7 @@ struct WebComponent {
               action.dismiss();
             }
           },
+          onWillSpringBackWhenDismiss: (_action: SpringBackAction): void => {},
           detents: [SheetSize.MEDIUM, SheetSize.LARGE],
           detentSelection: this.hubSheetSize(),
           preferType: SheetType.BOTTOM,
