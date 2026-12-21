@@ -19,6 +19,14 @@ const notifications = load('core/notifications/NotificationModels', { '../consta
 const entryAbility = fs.readFileSync(path.join(__dirname,
   '../entry/src/main/ets/entryability/EntryAbility.ets'), 'utf8');
 const indexSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/Index.ets'), 'utf8');
+const egressGateSource = fs.readFileSync(path.join(__dirname,
+  '../entry/src/main/ets/proxy/core/WebEgressGate.ets'), 'utf8');
+const proxyManagerSource = fs.readFileSync(path.join(__dirname,
+  '../entry/src/main/ets/proxy/core/ProxyManager.ets'), 'utf8');
+const nativeEgressSource = fs.readFileSync(path.join(__dirname,
+  '../entry/src/main/cpp/web_egress_gate.cpp'), 'utf8');
+const oauthSource = fs.readFileSync(path.join(__dirname,
+  '../entry/src/main/ets/component/OAuthSheet.ets'), 'utf8');
 const stageSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/application/MyAbilityStage.ets'), 'utf8');
 const capsuleSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/core/backup/CapsuleBackupCodec.ets'), 'utf8');
 const coordinatorSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/app/AppCoordinator.ets'), 'utf8');
@@ -27,53 +35,57 @@ assert.match(entryAbility, /const host: string = strictHttpsHost\(uri\);/);
 assert.match(entryAbility, /host\.length > 0 && ALLOWED_DEEP_LINK_HOSTS\.includes\(host\)/);
 assert.match(indexSource, /\.fileAccess\(false\)/);
 assert.match(indexSource, /\.mixedMode\(MixedMode\.None\)/);
-const interceptStart = indexSource.indexOf('.onInterceptRequest(() => {');
-assert.ok(interceptStart >= 0, 'subresource interception handler exists');
-const interceptBodyStart = indexSource.indexOf('{', interceptStart) + 1;
-const interceptBodyEnd = indexSource.indexOf('\n            })', interceptBodyStart);
-assert.ok(interceptBodyEnd > interceptBodyStart, 'subresource interception handler closes');
-const interceptBody = indexSource.slice(interceptBodyStart, interceptBodyEnd);
-assert.doesNotMatch(interceptBody, /getRequestUrl\s*\(/,
-  'intercept handler must not read or parse a URL on either fast path or closed-gate path');
-assert.match(interceptBody, /this\.ui\.proxyGateReady\s*&&\s*WebEgressGate\.isOpen\(\)\)\s*\{\s*return null;\s*\}/);
-assert.match(interceptBody, /WebEgressGate\.isWaitingForRoute\(\)\)\s*\{\s*return null;\s*\}/);
-assert.match(interceptBody, /return this\.blockedWebResponse\(\);/);
-assert.match(indexSource, /private blockedWebResponse\(\): WebResourceResponse \{[\s\S]*?response\.setResponseCode\(403\)/,
-  'closed-gate response remains HTTP 403');
-const interceptGate = { open: false, waiting: false, openChecks: 0, waitingChecks: 0,
-  isOpen() { this.openChecks++; return this.open; },
-  isWaitingForRoute() { this.waitingChecks++; return this.waiting; } };
-const interceptFactory = Function('WebEgressGate', 'return () => {' + interceptBody + '\n};');
-let interceptedUrlReads = 0;
-const interceptedEvent = { request: { getRequestUrl() { interceptedUrlReads++; return 'https://example.test/'; } } };
-const blockedResponse = { responseCode: 403 };
-let blockedResponseCalls = 0;
-const interceptContext = { ui: { proxyGateReady: true }, blockedWebResponse() {
-  blockedResponseCalls++;
-  return blockedResponse;
-} };
-const interceptHandler = interceptFactory.call(interceptContext, interceptGate);
-interceptGate.open = true;
-assert.equal(interceptHandler(interceptedEvent), null, 'ready open gate passes through');
-assert.equal(interceptGate.openChecks, 1, 'open fast path checks the gate once');
-assert.equal(interceptGate.waitingChecks, 0, 'open fast path skips waiting-state query');
-assert.equal(interceptedUrlReads, 0, 'open fast path performs zero URL bridge reads');
-assert.equal(blockedResponseCalls, 0, 'open fast path allocates no blocked response');
-interceptGate.open = false;
-interceptGate.waiting = true;
-assert.equal(interceptHandler(interceptedEvent), null, 'protected route-waiting ingress passes through');
-assert.equal(interceptedUrlReads, 0, 'route-waiting fast path performs zero URL bridge reads');
-assert.equal(blockedResponseCalls, 0, 'route-waiting fast path allocates no blocked response');
-interceptGate.waiting = false;
-assert.equal(interceptHandler(), blockedResponse, 'ready but closed gate is blocked');
-assert.equal(blockedResponseCalls, 1, 'closed gate creates one blocked response');
-interceptGate.open = true;
-interceptContext.ui.proxyGateReady = false;
-assert.equal(interceptHandler(), blockedResponse, 'open ingress is blocked until the UI gate is ready');
-assert.equal(interceptHandler(interceptedEvent), blockedResponse, 'closed or unready gate is blocked');
-assert.equal(blockedResponse.responseCode, 403, 'closed gate returns the 403 response');
-assert.equal(interceptedUrlReads, 0, 'closed-gate block does not need a URL read');
-assert.equal(blockedResponseCalls, 3, 'closed or unready gate returns a blocked response each time');
+assert.doesNotMatch(indexSource, /\.onInterceptRequest\s*\(/,
+  'primary Web must not synchronously marshal subresource requests through ArkTS');
+assert.match(indexSource, /\.onLoadIntercept\s*\(/, 'top-level navigation gate remains installed');
+const loadInterceptStart = indexSource.indexOf('.onLoadIntercept((event) => {');
+assert.ok(loadInterceptStart >= 0, 'primary top-level navigation gate exists');
+const loadInterceptEnd = indexSource.indexOf('\n            })', loadInterceptStart);
+assert.ok(loadInterceptEnd > loadInterceptStart, 'top-level navigation gate closes');
+const loadInterceptBody = indexSource.slice(loadInterceptStart, loadInterceptEnd);
+assert.match(loadInterceptBody,
+  /if \(shouldBlockUrlForProxyGate\(requestUrl,\s*this\.ui\.proxyGateReady\s*&&\s*WebEgressGate\.isOpen\(\)\)\) \{\s*return true;/,
+  'HTTP(S) navigation is blocked unless both UI and native proxy gates are open');
+const proxyGatePolicy = indexSource.match(/function shouldBlockUrlForProxyGate\([\s\S]*?\n\}/);
+assert.ok(proxyGatePolicy, 'fail-closed navigation policy exists');
+const compiledGatePolicy = ts.transpileModule(proxyGatePolicy[0] + '\nreturn shouldBlockUrlForProxyGate;', {
+  compilerOptions: { target: ts.ScriptTarget.ES2021 }
+}).outputText;
+const shouldBlockUrlForProxyGate = Function(compiledGatePolicy)();
+assert.equal(shouldBlockUrlForProxyGate('https://chatgpt.com', false), true,
+  'closed gate blocks HTTPS navigation');
+assert.equal(shouldBlockUrlForProxyGate('http://chatgpt.com', false), true,
+  'closed gate blocks HTTP navigation');
+assert.equal(shouldBlockUrlForProxyGate('https://chatgpt.com', true), false,
+  'open gate allows HTTPS navigation');
+assert.equal(shouldBlockUrlForProxyGate('about:blank', false), false,
+  'local non-network documents remain available');
+assert.match(egressGateSource, /config\.clearImplicitRules\(\)/,
+  'ArkWeb implicit proxy bypass rules are cleared');
+assert.match(egressGateSource,
+  /config\.insertProxyRule\('http:\/\/127\.0\.0\.1:' \+ port\.toString\(\)\)/,
+  'ArkWeb installs only the native loopback ingress proxy');
+assert.equal((egressGateSource.match(/\.insertProxyRule\s*\(/g) || []).length, 1,
+  'loopback ingress is the sole proxy rule, with no DIRECT fallback');
+assert.match(egressGateSource, /webview\.ProxyController\.applyProxyOverride\(config,/);
+assert.doesNotMatch(egressGateSource, /\.insertBypassRule\s*\(/,
+  'loopback ingress must not install bypass rules');
+assert.doesNotMatch(egressGateSource + proxyManagerSource, /\.removeProxyOverride\s*\(/,
+  'handoff and kernel failure must never remove the loopback override');
+assert.match(egressGateSource, /if \(!WebEgressGate\.ingressApplied\) \{\s*return false;\s*\}/,
+  'native ingress must be applied before any route opens');
+assert.match(egressGateSource, /if \(proxyRequired && !WebEgressGate\.advancedSecurityReady\) \{\s*WebEgressGate\.block\(\)/,
+  'proxy-required route remains blocked when ArkWeb hardening is unavailable');
+assert.match(nativeEgressSource,
+  /gate\.route\.upstreamPort >= 0 \|\| gate\.waitingForRoute[\s\S]*?if \(!accepted\) \{[\s\S]*?close\(client\);/,
+  'closed native ingress closes accepted clients without a route');
+assert.match(nativeEgressSource,
+  /void BlockLocked\(Gate &gate\)\s*\{[\s\S]*?gate\.route\.upstreamPort = -1;[\s\S]*?shutdown\(fd, SHUT_RDWR\);[\s\S]*?close\(pending\);/,
+  'blocking native ingress closes active sockets and drains queued clients');
+assert.match(oauthSource, /\.onInterceptRequest\s*\(/,
+  'separate OAuth sheet keeps its own protected resource interception');
+assert.match(oauthSource, /isProtected\(\)\s*&&\s*WebEgressGate\.isOpen\(\)/,
+  'OAuth sheet remains gated by protected and open native ingress');
 assert.match(indexSource, /event\.data\.isMainFrame\(\)/);
 assert.match(indexSource, /lastUserGestureAtMs/);
 assert.match(indexSource, /event\.data\.isRequestGesture\(\)/);
@@ -162,4 +174,4 @@ logger.errorObject('tag', 'cycle', cyclic);
 assert.equal(calls.length, 6);
 assert.ok(!JSON.stringify(calls).includes('person@example.test'));
 assert.ok(!JSON.stringify(calls).includes('shortSecret'));
-console.log('PASS intercept gate fast paths, closed-gate 403, strict origin hostile-input matrix, and logger redaction');
+console.log('PASS primary subresource-hop removal, fail-closed navigation and native ingress guards, OAuth protection, strict origin hostile-input matrix, and logger redaction');

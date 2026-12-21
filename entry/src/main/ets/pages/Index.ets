@@ -2940,18 +2940,6 @@ struct WebComponent {
     }
   }
 
-  private blockedWebResponse(): WebResourceResponse {
-    const response: WebResourceResponse = new WebResourceResponse();
-    response.setResponseCode(403);
-    response.setReasonMessage('Forbidden');
-    response.setResponseMimeType('text/plain');
-    response.setResponseEncoding('utf-8');
-    response.setResponseData('');
-    response.setResponseHeader([{ headerKey: 'Cache-Control', headerValue: 'no-store' }]);
-    response.setResponseIsReady(true);
-    return response;
-  }
-
   /**
    * 本次手势是否从左侧栏区域起手。
    *
@@ -3151,11 +3139,6 @@ struct WebComponent {
                 this.dispatchExternalScheme(scheme, requestUrl);
               }
               return true;
-            })
-            .onInterceptRequest(() => {
-              if (this.ui.proxyGateReady && WebEgressGate.isOpen()) { return null; }
-              if (WebEgressGate.isWaitingForRoute()) { return null; }
-              return this.blockedWebResponse();
             })
             // ==================== 处理url scheme跳转外部应用 处理结束 ====================
             .onContextMenuShow((event) => {
