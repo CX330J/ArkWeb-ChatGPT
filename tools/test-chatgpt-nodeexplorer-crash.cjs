@@ -52,7 +52,7 @@ function methodBody(start, end) {
 
 function compilePublish() {
   const method = methodBody('private publishVisibleWindows(): void {',
-    'private updateRowModels(')
+    'private patchRowModelsInPlace(')
     .replace('private publishVisibleWindows(): void {',
       'function publishVisibleWindows() {');
   const output = ts.transpileModule(method + '\nreturn publishVisibleWindows;', {
@@ -69,13 +69,17 @@ function baseView() {
     timedOutRows: [],
     timedOutVisibleCount: 1,
     visibleRowsKeys: [],
+    visibleRowsIdentityKeys: [],
     visibleTimedOutRowsKeys: [],
+    visibleTimedOutRowsIdentityKeys: [],
     visibleRowsState: [],
     visibleTimedOutRowsState: [],
     rowModels: new Map(),
     windowRowIdentities: () => [],
     windowRowKeys: () => [],
+    windowModelKeys: () => [],
     windowKeysEqual: () => false,
+    patchRowModelsInPlace: () => {},
     updateRowModels: () => []
   };
 }
@@ -177,6 +181,38 @@ assert.deepEqual([...duplicateView.rowModels.keys()].sort(), ['$#1:same', 'same'
 
 assert.match(source, /if \(model\.nodeName !== key\) \{ model\.nodeName = key; \}/,
   'row model stores the same identity key used by the retention pass');
+
+assert.match(source, /@Prop @Watch\('onScrollActiveChanged'\) scrollActive: boolean = false;/,
+  'the node view receives the outer vertical Scroll activity');
+assert.match(proxyTab, /@State private nodeExplorerScrollActive: boolean = false;/,
+  'the host owns a single scroll-active state');
+assert.match(proxyTab, /scrollActive: this\.nodeExplorerScrollActive/,
+  'the host forwards scroll activity to NodeExplorerView');
+assert.match(proxyTab, /\.onScrollStart\(\(\) => \{\s*this\.nodeExplorerScrollActive = true;/s,
+  'vertical scroll start arms deferral');
+assert.match(proxyTab, /\.onScrollStop\(\(\) => \{[\s\S]*?this\.nodeExplorerScrollActive = false;/,
+  'vertical scroll stop drains deferral');
+
+{
+  const row = { nodeName: 'n' };
+  const stable = baseView();
+  stable.primaryRowsAll = [{ name: 'n' }];
+  stable.visibleRowsState = [row];
+  stable.visibleRowsIdentityKeys = ['n'];
+  stable.windowRowIdentities = () => ['n'];
+  stable.windowRowKeys = () => ['n:100'];
+  stable.windowModelKeys = () => ['n'];
+  stable.windowKeysEqual = (left, right) => left.length === right.length && left[0] === right[0];
+  let patches = 0;
+  stable.patchRowModelsInPlace = (models) => {
+    patches++;
+    assert.equal(models[0], row, 'the existing observed row object is patched');
+  };
+  const before = stable.visibleRowsState;
+  publishVisibleWindows.call(stable);
+  assert.equal(patches, 1, 'a visual/status-only publish uses the in-place patch path');
+  assert.equal(stable.visibleRowsState, before, 'the primary ForEach array is not replaced');
+}
 
 function extractMethod(text, start, end) {
   const from = text.indexOf(start);

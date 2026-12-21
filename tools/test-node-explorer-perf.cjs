@@ -36,13 +36,32 @@ test('row identity is computed once and shared with keys and model updates', () 
 });
 
 test('@Observed row fields are assigned only after equality checks', () => {
-  const update = body('private updateRowModels(', 'private windowRowIdentities(');
+  const update = body('private updateRowModel(', 'private updateRowModels(');
   const fields = ['nodeName', 'sourceName', 'delayMs', 'pinging', 'flagPrefix', 'badgeText',
     'badgePill', 'displayName', 'subTag', 'delayText', 'active', 'purity',
     'showPoolBadges', 'eligible'];
   for (const field of fields) {
     assert.match(update, new RegExp('if \\(model\\.' + field + ' !== [^\\n]+\\) \\{ model\\.' + field + ' ='));
   }
+});
+
+test('vertical scroll defers structural work and drains once on idle', () => {
+  assert.match(source, /@Prop @Watch\('onScrollActiveChanged'\) scrollActive: boolean = false;/);
+  assert.match(source, /private pendingStructuralRebuild: boolean = false;/);
+  assert.match(source, /private onScrollActiveChanged\(\): void \{[\s\S]*?this\.scheduleRebuild\(false\);/);
+  const rebuild = body('private rebuildDataSource(', 'private rebuildFilterKey(');
+  assert.match(rebuild, /if \(this\.scrollActive && !resetWindow\) \{[\s\S]*?patchVisibleRowModelsFromLatest\(\);[\s\S]*?return;/);
+  assert.match(source, /private patchVisibleRowModelsFromLatest\(\): void/);
+});
+
+test('latency/status updates patch mounted models without replacing the ForEach arrays', () => {
+  const publish = body('private publishVisibleWindows(', 'private patchRowModelsInPlace(');
+  assert.match(publish, /windowModelKeys\('', nextPrimaryIdentities\)/);
+  assert.match(publish, /patchRowModelsInPlace\(this\.visibleRowsState, nextPrimary, nextPrimaryIdentities\)/);
+  assert.match(publish, /patchRowModelsInPlace\(this\.visibleTimedOutRowsState, nextTimedOut, nextTimedOutIdentities\)/);
+  assert.match(source, /private updateRowModel\(model: NodeExplorerRowModel, node: ProxyNode, key: string\): void/);
+  assert.match(source, /this\.visibleRowsState = this\.updateRowModels\(nextPrimary, nextPrimaryIdentities\)/,
+    'structural changes still replace the bounded state window');
 });
 
 test('same-reference rebuilds skip fingerprints unless the watched input changed', () => {

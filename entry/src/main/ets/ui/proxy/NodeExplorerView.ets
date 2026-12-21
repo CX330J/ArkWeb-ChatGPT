@@ -688,6 +688,8 @@ export struct NodeExplorerView {
   @Prop landingDisplayName: string = '';
   /** True while a batch speed test runs (gates the recovery CTA label). */
   @Prop batchTesting: boolean = false;
+  /** True while the host-owned vertical node Scroll is moving. */
+  @Prop @Watch('onScrollActiveChanged') scrollActive: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   @StorageProp(APP_FOREGROUND_KEY) @Watch('onAppForegroundChanged')
   private appForeground: boolean = true;
@@ -779,8 +781,13 @@ export struct NodeExplorerView {
   private cachedFilterKey: string = '';
   /** Row-key snapshot of the last published windows (element-wise equality). */
   private visibleRowsKeys: Array<string> = [];
+  /** Stable row-model identities, separate from live visual/status keys. */
+  private visibleRowsIdentityKeys: Array<string> = [];
   private rowModels: Map<string, NodeExplorerRowModel> = new Map<string, NodeExplorerRowModel>();
   private visibleTimedOutRowsKeys: Array<string> = [];
+  private visibleTimedOutRowsIdentityKeys: Array<string> = [];
+  /** Live node changes wait for scroll idle before changing order/filtering. */
+  private pendingStructuralRebuild: boolean = false;
   private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
 
   aboutToAppear(): void {
@@ -788,6 +795,7 @@ export struct NodeExplorerView {
     this.lifecycleEpoch++;
     this.rebuildScheduled = false;
     this.pendingWindowReset = false;
+    this.pendingStructuralRebuild = false;
     if (this.scrollBooster.isDisposed()) {
       this.scrollBooster = new DisplaySync120HzBooster();
     }
@@ -803,6 +811,7 @@ export struct NodeExplorerView {
     this.lifecycleEpoch++;
     this.rebuildScheduled = false;
     this.pendingWindowReset = false;
+    this.pendingStructuralRebuild = false;
     this.clearSearchDebounce();
     this.clearPendingActiveTimer();
     this.releaseCaches();
@@ -834,7 +843,9 @@ export struct NodeExplorerView {
     this.cachedNodesFingerprint = -1;
     this.cachedFilterKey = '';
     this.visibleRowsKeys = [];
+    this.visibleRowsIdentityKeys = [];
     this.visibleTimedOutRowsKeys = [];
+    this.visibleTimedOutRowsIdentityKeys = [];
   }
 
   private clearSearchDebounce(): void {
@@ -902,6 +913,15 @@ export struct NodeExplorerView {
     }
   }
 
+  /** Drain one deferred structural pass when the host Scroll becomes idle. */
+  private onScrollActiveChanged(): void {
+    if (this.disposed || this.scrollActive || !this.pendingStructuralRebuild) {
+      return;
+    }
+    this.pendingStructuralRebuild = false;
+    this.scheduleRebuild(false);
+  }
+
   private scheduleRebuild(resetWindow: boolean): void {
     if (this.disposed) {
       return;
@@ -960,6 +980,15 @@ export struct NodeExplorerView {
     }
     const filterChanged: boolean = this.cachedFilterKey !== filterKey;
     if (nodesChanged || filterChanged) {
+      if (this.scrollActive && !resetWindow) {
+        // Keep row order and the ForEach array stable under the user's finger.
+        // Only the already-mounted @Observed rows receive fresh status/latency
+        // fields; the filter/sort pass drains once the host Scroll is idle.
+        this.patchVisibleRowModelsFromLatest();
+        this.pendingStructuralRebuild = true;
+        return;
+      }
+      this.pendingStructuralRebuild = false;
       if (nodesChanged) {
         const seen: Set<string> = new Set<string>();
         this.duplicateNames.clear();
@@ -1050,22 +1079,32 @@ export struct NodeExplorerView {
     const nextPrimary: Array<ProxyNode> = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
     const nextPrimaryIdentities: Array<string> = this.windowRowIdentities(nextPrimary, false);
     const nextPrimaryKeys: Array<string> = this.windowRowKeys(nextPrimary, '', nextPrimaryIdentities);
-    let changed: boolean = false;
-    if (!this.windowKeysEqual(this.visibleRowsKeys, nextPrimaryKeys)) {
-      changed = true;
+    const nextPrimaryIdentityKeys: Array<string> = this.windowModelKeys('', nextPrimaryIdentities);
+    let structuralChanged: boolean = false;
+    this.visibleRowsKeys = nextPrimaryKeys;
+    if (!this.windowKeysEqual(this.visibleRowsIdentityKeys, nextPrimaryIdentityKeys)) {
+      structuralChanged = true;
+      this.visibleRowsIdentityKeys = nextPrimaryIdentityKeys;
       this.visibleRowsKeys = nextPrimaryKeys;
       this.visibleRowsState = this.updateRowModels(nextPrimary, nextPrimaryIdentities);
+    } else {
+      this.patchRowModelsInPlace(this.visibleRowsState, nextPrimary, nextPrimaryIdentities);
     }
     const nextTimedOut: Array<ProxyNode> = sliceVisibleWindow(this.timedOutRows,
       this.timedOutVisibleCount);
     const nextTimedOutIdentities: Array<string> = this.windowRowIdentities(nextTimedOut, true);
     const nextTimedOutKeys: Array<string> = this.windowRowKeys(nextTimedOut, 't_', nextTimedOutIdentities);
-    if (!this.windowKeysEqual(this.visibleTimedOutRowsKeys, nextTimedOutKeys)) {
-      changed = true;
+    const nextTimedOutIdentityKeys: Array<string> = this.windowModelKeys('t_', nextTimedOutIdentities);
+    this.visibleTimedOutRowsKeys = nextTimedOutKeys;
+    if (!this.windowKeysEqual(this.visibleTimedOutRowsIdentityKeys, nextTimedOutIdentityKeys)) {
+      structuralChanged = true;
+      this.visibleTimedOutRowsIdentityKeys = nextTimedOutIdentityKeys;
       this.visibleTimedOutRowsKeys = nextTimedOutKeys;
       this.visibleTimedOutRowsState = this.updateRowModels(nextTimedOut, nextTimedOutIdentities);
+    } else {
+      this.patchRowModelsInPlace(this.visibleTimedOutRowsState, nextTimedOut, nextTimedOutIdentities);
     }
-    if (!changed) { return; }
+    if (!structuralChanged) { return; }
     const retained: Set<string> = new Set<string>();
     const visibleRows: Array<NodeExplorerRowModel> = this.visibleRowsState;
     const visibleTimedOutRows: Array<NodeExplorerRowModel> = this.visibleTimedOutRowsState;
@@ -1074,6 +1113,74 @@ export struct NodeExplorerView {
     this.rowModels.forEach((_model: NodeExplorerRowModel, name: string): void => {
       if (!retained.has(name)) { this.rowModels.delete(name); }
     });
+  }
+
+  /** Patch the mounted windows without assigning a new @State array. */
+  private patchRowModelsInPlace(models: Array<NodeExplorerRowModel>,
+    rows: Array<ProxyNode>, identities: Array<string>): void {
+    const count: number = Math.min(models.length, rows.length, identities.length);
+    for (let i = 0; i < count; i++) {
+      this.updateRowModel(models[i], rows[i], models[i].nodeName);
+    }
+  }
+
+  /**
+   * During a vertical fling, refresh only mounted row objects from the newest
+   * node snapshot. The old filtered/sorted windows remain the stable order;
+   * the deferred pass rebuilds them after scroll stop.
+   */
+  private patchVisibleRowModelsFromLatest(): void {
+    const latestByName: Map<string, Array<ProxyNode>> = new Map<string, Array<ProxyNode>>();
+    for (const node of this.nodes) {
+      let matching: Array<ProxyNode> | undefined = latestByName.get(node.name);
+      if (matching === undefined) {
+        matching = [];
+        latestByName.set(node.name, matching);
+      }
+      matching.push(node);
+    }
+    this.patchVisibleRowModelWindow(this.visibleRowsState, this.primaryRowsAll,
+      this.visibleCount, latestByName);
+    this.patchVisibleRowModelWindow(this.visibleTimedOutRowsState, this.timedOutRows,
+      this.timedOutVisibleCount, latestByName);
+  }
+
+  private patchVisibleRowModelWindow(models: Array<NodeExplorerRowModel>,
+    rows: Array<ProxyNode>, visibleCount: number,
+    latestByName: Map<string, Array<ProxyNode>>): void {
+    const visibleRows: Array<ProxyNode> = sliceVisibleWindow(rows, visibleCount);
+    const occurrences: Map<string, number> = new Map<string, number>();
+    const count: number = Math.min(models.length, visibleRows.length);
+    for (let i = 0; i < count; i++) {
+      const previous: ProxyNode = visibleRows[i];
+      const ordinal: number = occurrences.get(previous.name) ?? 0;
+      occurrences.set(previous.name, ordinal + 1);
+      const matching: Array<ProxyNode> | undefined = latestByName.get(previous.name);
+      if (matching === undefined || matching.length === 0) {
+        continue;
+      }
+      const latest: ProxyNode = matching[Math.min(ordinal, matching.length - 1)];
+      this.updateRowModel(models[i], latest, models[i].nodeName);
+    }
+  }
+
+  private updateRowModel(model: NodeExplorerRowModel, node: ProxyNode, key: string): void {
+    const visual: NodeRowVisual = this.rowVisualFor(node);
+    if (model.nodeName !== key) { model.nodeName = key; }
+    if (model.sourceName !== node.name) { model.sourceName = node.name; }
+    if (model.delayMs !== node.delayMs) { model.delayMs = node.delayMs; }
+    const pinging: boolean = this.pingingNodeName === node.name;
+    if (model.pinging !== pinging) { model.pinging = pinging; }
+    if (model.flagPrefix !== visual.flagPrefix) { model.flagPrefix = visual.flagPrefix; }
+    if (model.badgeText !== visual.badge.text) { model.badgeText = visual.badge.text; }
+    if (model.badgePill !== visual.badge.pill) { model.badgePill = visual.badge.pill; }
+    if (model.displayName !== visual.displayName) { model.displayName = visual.displayName; }
+    if (model.subTag !== visual.subTag) { model.subTag = visual.subTag; }
+    if (model.delayText !== visual.delayText) { model.delayText = visual.delayText; }
+    if (model.active !== visual.active) { model.active = visual.active; }
+    if (model.purity !== visual.purity) { model.purity = visual.purity; }
+    if (model.showPoolBadges !== visual.showPoolBadges) { model.showPoolBadges = visual.showPoolBadges; }
+    if (model.eligible !== visual.eligible) { model.eligible = visual.eligible; }
   }
 
   private updateRowModels(rows: Array<ProxyNode>, identities: Array<string>): Array<NodeExplorerRowModel> {
@@ -1090,22 +1197,7 @@ export struct NodeExplorerView {
         model = new NodeExplorerRowModel();
         this.rowModels.set(key, model);
       }
-      const visual: NodeRowVisual = this.rowVisualFor(node);
-      if (model.nodeName !== key) { model.nodeName = key; }
-      if (model.sourceName !== node.name) { model.sourceName = node.name; }
-      if (model.delayMs !== node.delayMs) { model.delayMs = node.delayMs; }
-      const pinging: boolean = this.pingingNodeName === node.name;
-      if (model.pinging !== pinging) { model.pinging = pinging; }
-      if (model.flagPrefix !== visual.flagPrefix) { model.flagPrefix = visual.flagPrefix; }
-      if (model.badgeText !== visual.badge.text) { model.badgeText = visual.badge.text; }
-      if (model.badgePill !== visual.badge.pill) { model.badgePill = visual.badge.pill; }
-      if (model.displayName !== visual.displayName) { model.displayName = visual.displayName; }
-      if (model.subTag !== visual.subTag) { model.subTag = visual.subTag; }
-      if (model.delayText !== visual.delayText) { model.delayText = visual.delayText; }
-      if (model.active !== visual.active) { model.active = visual.active; }
-      if (model.purity !== visual.purity) { model.purity = visual.purity; }
-      if (model.showPoolBadges !== visual.showPoolBadges) { model.showPoolBadges = visual.showPoolBadges; }
-      if (model.eligible !== visual.eligible) { model.eligible = visual.eligible; }
+      this.updateRowModel(model, node, key);
       out.push(model);
     }
     return out;
@@ -1143,6 +1235,18 @@ export struct NodeExplorerView {
       }
     }
     return true;
+  }
+
+  private windowModelKeys(prefix: string, identities: Array<string>): Array<string> {
+    const keys: Array<string> = [];
+    const occurrences: Map<string, number> = new Map<string, number>();
+    for (const identity of identities) {
+      const ordinal: number = occurrences.get(identity) ?? 0;
+      occurrences.set(identity, ordinal + 1);
+      const key: string = ordinal === 0 ? identity : '$#' + ordinal.toString() + ':' + identity;
+      keys.push(prefix + key);
+    }
+    return keys;
   }
 
   /** Safe lookup for a tally that is always seeded but typed optional. */

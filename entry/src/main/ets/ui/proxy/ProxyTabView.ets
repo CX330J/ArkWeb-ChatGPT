@@ -410,6 +410,8 @@ export struct ProxyTabView {
   private appForeground: boolean = true;
   /** Latest visible-area ratio reported by onVisibleAreaChange (0 = hidden). */
   private scrollVisibleRatio: number = 1;
+  /** Propagates the outer vertical Scroll state to the paginated node view. */
+  @State private nodeExplorerScrollActive: boolean = false;
 
   private disposed: boolean = false;
   private lifecycleEpoch: number = 0;
@@ -422,12 +424,14 @@ export struct ProxyTabView {
       this.scrollBooster = new DisplaySync120HzBooster();
     }
     this.scrollVisibleRatio = 1;
+    this.nodeExplorerScrollActive = false;
   }
 
   aboutToDisappear(): void {
     this.scrollBooster.dispose();
     this.disposed = true;
     this.lifecycleEpoch++;
+    this.nodeExplorerScrollActive = false;
   }
 
   /** Backgrounding must drop the 120 Hz request immediately. */
@@ -863,6 +867,7 @@ export struct ProxyTabView {
               isChainedMode: this.isChainedMode,
               landingDisplayName: this.landingDisplayName,
               batchTesting: this.batchTesting,
+              scrollActive: this.nodeExplorerScrollActive,
               // Empty-state recovery: one tap runs the silent pool screen
               // (the host wires the coordinator; the fallback keeps older
               // hosts functional through the batch test).
@@ -891,10 +896,14 @@ export struct ProxyTabView {
       // Let the half-screen sheet own the downward edge gesture. A spring
       // here consumes the first pixels and visibly bounces before handoff.
       .edgeEffect(EdgeEffect.None)
+      .onScrollStart(() => {
+        this.nodeExplorerScrollActive = true;
+      })
       // 120 Hz pump while the list scrolls (coalesced; idle-relaxed).
       // The coalesce gap is shorter than the idle window so a continuous
       // scroll extends the deadline instead of letting it expire mid-drag.
       .onDidScroll(() => {
+        this.nodeExplorerScrollActive = true;
         if (shouldAllowScrollBoost(this.appForeground, this.scrollVisibleRatio)) {
           this.scrollBooster.coalescedBoostFor(FRAME_BOOST_SCROLL_MS,
             FRAME_BOOST_SCROLL_COALESCE_MS);
@@ -903,6 +912,7 @@ export struct ProxyTabView {
       // Release on the exact frame the gesture/fling stops (power saving).
       .onScrollStop(() => {
         this.scrollBooster.stop();
+        this.nodeExplorerScrollActive = false;
       })
       // Official sheet gesture handoff: swipe up expands the sheet to
       // full-screen first, then scrolls the tab content.
