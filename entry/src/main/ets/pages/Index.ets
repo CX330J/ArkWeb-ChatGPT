@@ -3152,16 +3152,10 @@ struct WebComponent {
               }
               return true;
             })
-            .onInterceptRequest((event) => {
-              const gateOpen: boolean = this.ui.proxyGateReady && WebEgressGate.isOpen();
-              if (!this.ui.proxyGateReady || (!WebEgressGate.isOpen() && !WebEgressGate.isWaitingForRoute())) {
-                return this.blockedWebResponse();
-              }
-              const requestUrl: string = event.request.getRequestUrl();
-              if (shouldBlockUrlForProxyGate(requestUrl, gateOpen)) {
-                return this.blockedWebResponse();
-              }
-              return null;
+            .onInterceptRequest(() => {
+              if (this.ui.proxyGateReady && WebEgressGate.isOpen()) { return null; }
+              if (WebEgressGate.isWaitingForRoute()) { return null; }
+              return this.blockedWebResponse();
             })
             // ==================== 处理url scheme跳转外部应用 处理结束 ====================
             .onContextMenuShow((event) => {
