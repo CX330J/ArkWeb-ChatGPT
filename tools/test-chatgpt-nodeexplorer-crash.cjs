@@ -14,7 +14,7 @@ const proxyTab = fs.readFileSync(path.resolve(__dirname,
 
 function compileNodeDataSource() {
   const rowStart = source.indexOf('@Observed\nclass NodeExplorerRowModel {');
-  const rowEnd = source.indexOf('\n@Component\nstruct NodeExplorerRow', rowStart);
+  const rowEnd = source.indexOf('\n@Component\nstruct NodeExplorerLazyRow', rowStart);
   const sourceStart = source.indexOf('export class NodeExplorerDataSource implements IDataSource {');
   const sourceEnd = source.indexOf('\nexport function nodePoolSummary', sourceStart);
   assert.ok(rowStart >= 0 && rowEnd > rowStart, 'observed row model bounds found');
@@ -26,6 +26,21 @@ function compileNodeDataSource() {
     compilerOptions: { target: ts.ScriptTarget.ES2021 }
   }).outputText;
   return Function(output)();
+}
+
+function compileNodePartition() {
+  const modelFile = path.resolve(__dirname,
+    '../entry/src/main/ets/ui/proxy/NodeListModel.ets');
+  const modelSource = fs.readFileSync(modelFile, 'utf8').replace(/\r/g, '');
+  const start = modelSource.indexOf('export function partitionNodeRows(');
+  const end = modelSource.indexOf('\n}', start) + 2;
+  assert.ok(start >= 0 && end > start, 'node partition helper bounds found');
+  const declaration = modelSource.slice(start, end)
+    .replace('export function partitionNodeRows', 'function partitionNodeRows');
+  const output = ts.transpileModule(declaration + '\nreturn partitionNodeRows;', {
+    compilerOptions: { target: ts.ScriptTarget.ES2021 }
+  }).outputText;
+  return Function('compareNodeNames', output)((left, right) => left.localeCompare(right));
 }
 
 function methodBody(start, end) {
@@ -67,6 +82,33 @@ function baseView() {
 
 const publishVisibleWindows = compilePublish();
 const NodeExplorerDataSource = compileNodeDataSource();
+const partitionNodeRows = compileNodePartition();
+
+{
+  const filtered = Array.from({ length: 221 }, (_, index) => ({
+    name: 'node-' + index.toString().padStart(3, '0'), delayMs: -1
+  }));
+  const partition = partitionNodeRows(filtered, false);
+  assert.equal(partition.primaryRows.length, 221, 'filtered primary count remains independent of page size');
+  const firstPage = partition.primaryRows.slice(0, 40).map((node, index) => ({
+    nodeName: node.name,
+    sourceName: node.name,
+    delayText: index.toString() + ' ms',
+    badgeText: 'US',
+    active: false
+  }));
+  const preloaded = new NodeExplorerDataSource();
+  preloaded.replaceAll(firstPage);
+  let lateReloads = 0;
+  preloaded.registerDataChangeListener({
+    onDataReloaded: () => { lateReloads++; },
+    onDataAdd: () => {},
+    onDataDelete: () => {},
+    onDataChange: () => {}
+  });
+  assert.equal(preloaded.totalCount(), 40, 'a source populated before List mount exposes its first page');
+  assert.equal(lateReloads, 0, 'mounting after publication does not rely on a missed reload callback');
+}
 
 {
   const dataSource = new NodeExplorerDataSource();
@@ -92,8 +134,14 @@ const NodeExplorerDataSource = compileNodeDataSource();
   }
   assert.equal(dataSource.getData(999), rows[221], 'late out-of-range request resolves to a populated row');
   assert.equal(dataSource.getData(-1), rows[0], 'negative transient index resolves to a populated row');
-  assert.match(source, /LazyForEach\(this\.primarySource,[\s\S]*?this\.nodeRow\(model\)/,
-    'the primary LazyForEach renders each published row model');
+  assert.match(source, /LazyForEach\(this\.primarySource,[\s\S]*?ListItem\(\)\s*\{\s*NodeExplorerLazyRow\(\{/,
+    'the primary LazyForEach mounts its row component directly under ListItem');
+  assert.doesNotMatch(source, /this\.nodeRow\(model\)/,
+    'the LazyForEach item tree does not route through a parent Builder');
+  assert.match(source, /height\(Math\.min\(420, this\.visibleRows\.length \* 60\)\)/,
+    'the primary List viewport follows the published row window');
+  assert.match(source, /height\(Math\.min\(360, this\.visibleTimedOutRows\.length \* 60\)\)/,
+    'the timed-out List viewport follows its published row window');
   for (const field of ['badgeText', 'displayName', 'delayText', 'active']) {
     assert.match(source, new RegExp('this\\.model\\.' + field),
       'node row renders the ' + field + ' visual field');

@@ -120,7 +120,7 @@ class NodeExplorerRowModel {
 }
 
 @Component
-struct NodeExplorerRow {
+struct NodeExplorerLazyRow {
   @ObjectLink model: NodeExplorerRowModel;
   @Prop darkMode: boolean = false;
   onSelect: () => void = () => {};
@@ -1716,14 +1716,6 @@ export struct NodeExplorerView {
    * Visual hierarchy: node name (14fp) → subtitle badges/tags (11fp) →
    * semantic latency pill (tinted, never a flat gray chip) + compact 测.
    */
-  @Builder
-  nodeRow(model: NodeExplorerRowModel) {
-    NodeExplorerRow({
-      model: model, darkMode: this.darkMode,
-      onSelect: () => this.selectNode(model.sourceName), onPing: () => this.onPingNode(model.sourceName)
-    })
-  }
-
   build() {
     Column({ space: 0 }) {
       Row({ space: 8 }) {
@@ -1946,12 +1938,16 @@ export struct NodeExplorerView {
             List({ scroller: this.primaryScroller, space: 6 }) {
               LazyForEach(this.primarySource, (model: NodeExplorerRowModel) => {
                 ListItem() {
-                  this.nodeRow(model)
+                  NodeExplorerLazyRow({
+                    model: model, darkMode: this.darkMode,
+                    onSelect: () => this.selectNode(model.sourceName),
+                    onPing: () => this.onPingNode(model.sourceName)
+                  })
                 }
               }, (model: NodeExplorerRowModel) => model.nodeName)
             }
             .width('100%')
-            .height(Math.min(420, this.resultCount * 60))
+            .height(Math.min(420, this.visibleRows.length * 60))
             .cachedCount(10)
             .edgeEffect(EdgeEffect.None)
             .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
@@ -2019,12 +2015,16 @@ export struct NodeExplorerView {
                 List({ scroller: this.timeoutScroller, space: 6 }) {
                   LazyForEach(this.timeoutSource, (model: NodeExplorerRowModel) => {
                     ListItem() {
-                      this.nodeRow(model)
+                      NodeExplorerLazyRow({
+                        model: model, darkMode: this.darkMode,
+                        onSelect: () => this.selectNode(model.sourceName),
+                        onPing: () => this.onPingNode(model.sourceName)
+                      })
                     }
                   }, (model: NodeExplorerRowModel) => 't_' + model.nodeName)
                 }
                 .width('100%')
-                .height(Math.min(360, this.timedOutRows.length * 60))
+                .height(Math.min(360, this.visibleTimedOutRows.length * 60))
                 .cachedCount(10)
                 .edgeEffect(EdgeEffect.None)
                 .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
