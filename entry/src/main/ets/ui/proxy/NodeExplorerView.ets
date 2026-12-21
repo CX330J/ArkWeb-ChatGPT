@@ -598,7 +598,16 @@ export class NodeExplorerDataSource implements IDataSource {
   }
 
   getData(index: number): NodeExplorerRowModel {
-    return this.data[index] ?? new NodeExplorerRowModel();
+    if (this.data.length === 0) {
+      return new NodeExplorerRowModel();
+    }
+    let safeIndex: number = Number.isFinite(index) ? Math.floor(index) : 0;
+    if (safeIndex < 0) {
+      safeIndex = 0;
+    } else if (safeIndex >= this.data.length) {
+      safeIndex = this.data.length - 1;
+    }
+    return this.data[safeIndex];
   }
 
   registerDataChangeListener(listener: DataChangeListener): void {
