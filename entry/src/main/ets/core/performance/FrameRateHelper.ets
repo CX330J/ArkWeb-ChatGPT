@@ -400,6 +400,7 @@ export class DisplaySync120HzBooster {
   private running: boolean = false;
   private disposed: boolean = false;
   private frameListener: DisplaySyncFrameListener | null = null;
+  private frameSubscribed: boolean = false;
   private readonly timerHost: FrameBoostTimerHost;
   private readonly pumpFactory: DisplaySyncPumpFactory;
   /** Wall-clock deadline of the current 120 Hz window (0 = none). */
@@ -524,10 +525,13 @@ export class DisplaySync120HzBooster {
     if (pump === null) {
       return;
     }
-    try {
-      pump.offFrame(this.pumpFrameHandler);
-    } catch (err) {
-      // Already detached — nothing to unsubscribe.
+    if (this.frameSubscribed) {
+      this.frameSubscribed = false;
+      try {
+        pump.offFrame(this.pumpFrameHandler);
+      } catch (err) {
+        // Already detached — nothing to unsubscribe.
+      }
     }
     try {
       pump.stop();
@@ -552,22 +556,29 @@ export class DisplaySync120HzBooster {
       return true;
     }
     let created: DisplaySyncPump | null = null;
+    let frameSubscribed: boolean = false;
     try {
       created = this.pumpFactory();
       created.setFrameRateRange(FRAME_RATE_120HZ);
-      created.onFrame(this.pumpFrameHandler);
+      if (this.frameListener !== null) {
+        created.onFrame(this.pumpFrameHandler);
+        frameSubscribed = true;
+      }
       created.start();
       this.pump = created;
+      this.frameSubscribed = frameSubscribed;
       this.running = true;
       return true;
     } catch (err) {
       // displaySync unavailable / rejected the range: stay on the default
       // frame rate instead of throwing into the gesture handler.
       if (created !== null) {
-        try {
-          created.offFrame(this.pumpFrameHandler);
-        } catch (offErr) {
-          // Not subscribed yet.
+        if (frameSubscribed) {
+          try {
+            created.offFrame(this.pumpFrameHandler);
+          } catch (offErr) {
+            // Subscription already detached.
+          }
         }
         try {
           created.stop();
@@ -576,6 +587,7 @@ export class DisplaySync120HzBooster {
         }
       }
       this.pump = null;
+      this.frameSubscribed = false;
       this.running = false;
       return false;
     }

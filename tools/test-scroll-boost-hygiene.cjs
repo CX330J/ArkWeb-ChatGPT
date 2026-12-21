@@ -82,11 +82,12 @@ class FakePump {
     this.startCount = 0;
     this.stopCount = 0;
     this.offCount = 0;
+    this.onCount = 0;
     this.handler = null;
     this.range = null;
   }
   setFrameRateRange(range) { this.range = range; }
-  onFrame(handler) { this.handler = handler; }
+  onFrame(handler) { this.onCount++; this.handler = handler; }
   offFrame(handler) { this.offCount++; if (this.handler === handler) this.handler = null; }
   start() { this.startCount++; }
   stop() { this.stopCount++; }
@@ -108,6 +109,10 @@ function makeBooster(host, factory) {
   return new DisplaySync120HzBooster(undefined, host, () => factory.create());
 }
 
+function makeBoosterWithListener(host, factory) {
+  return new DisplaySync120HzBooster(() => {}, host, () => factory.create());
+}
+
 test('scroll boost constants keep the coalesce gap below the idle window', () => {
   assert.equal(FRAME_BOOST_SCROLL_MS, 120);
   assert.equal(FRAME_BOOST_SCROLL_COALESCE_MS, 100);
@@ -123,6 +128,29 @@ test('shouldAllowScrollBoost requires foreground and a positive visible ratio', 
   assert.equal(shouldAllowScrollBoost(true, Number.POSITIVE_INFINITY), false);
   assert.equal(shouldAllowScrollBoost(false, 1), false);
   assert.equal(shouldAllowScrollBoost(false, 0), false);
+});
+
+test('empty displaySync boost keeps the 120Hz range without a frame callback', () => {
+  const host = new FakeTimerHost();
+  const factory = new FakePumpFactory();
+  const booster = makeBooster(host, factory);
+  booster.boostFor(FRAME_BOOST_SCROLL_MS);
+  assert.equal(factory.last.onCount, 0, 'empty boost does not subscribe a UI-thread frame callback');
+  assert.equal(factory.last.range.expected, 120);
+  assert.equal(factory.last.range.min, 60);
+  assert.equal(factory.last.range.max, 120);
+  booster.stop();
+  assert.equal(factory.last.offCount, 0, 'empty boost does not detach a callback it never subscribed');
+});
+
+test('displaySync boost still subscribes and detaches when a frame listener is supplied', () => {
+  const host = new FakeTimerHost();
+  const factory = new FakePumpFactory();
+  const booster = makeBoosterWithListener(host, factory);
+  booster.boostFor(FRAME_BOOST_SCROLL_MS);
+  assert.equal(factory.last.onCount, 1);
+  booster.stop();
+  assert.equal(factory.last.offCount, 1);
 });
 
 test('stop releases the pump and resets coalescing for the next gesture', () => {
@@ -165,7 +193,8 @@ test('continuous scroll keeps one pump alive and scroll stop releases at once', 
   assert.equal(booster.isRunning(), false);
   assert.equal(host.pendingCount(), 0);
   assert.equal(factory.last.stopCount, 1);
-  assert.equal(factory.last.offCount, 1);
+  assert.equal(factory.last.offCount, 0,
+    'listener-less scroll boost does not detach an empty frame callback');
   booster.dispose();
 });
 
