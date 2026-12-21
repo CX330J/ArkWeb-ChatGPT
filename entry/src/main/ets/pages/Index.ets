@@ -181,7 +181,7 @@ const THEME_JS: string = `(function(){
     attach();
     report();
   }
-  document.addEventListener('visibilitychange', function() {
+  if (document.addEventListener) document.addEventListener('visibilitychange', function() {
     if (document.hidden) detach(); else { attach(); report(); }
   });
   if (document.documentElement) start();
