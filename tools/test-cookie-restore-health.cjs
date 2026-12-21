@@ -77,7 +77,7 @@ function makeIsolator(vault, options = {}) {
   assert.match(coordinator, /await webview\.WebCookieManager\.fetchCookie\('https:\/\/chatgpt\.com'\)/);
   assert.doesNotMatch(coordinator, /fetchCookieSync\(/,
     'cold restore does not synchronously query cookie contents on the UI thread');
-  console.log('Cookie restore health: 6 checks passed.');
+  console.log('Cookie restore health: 10 checks passed.');
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;
