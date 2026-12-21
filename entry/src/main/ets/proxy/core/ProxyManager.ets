@@ -528,6 +528,7 @@ const STARTUP_WAVE_SIZE: number = 8;
 export const STARTUP_TOTAL_BUDGET_MS: number = 10000;
 /** Manual auto-select retains its own shorter selection deadline. */
 const MANUAL_TOTAL_BUDGET_MS: number = 7500;
+const MANUAL_ROUTE_SWITCH_BUDGET_MS: number = 4000;
 /** User auto-select pre-screens a small shortlist, then confirms its best two. */
 const MANUAL_PROBE_CONCURRENCY: number = 8;
 const MANUAL_PROBE_TIMEOUT_MS: number = FAST_PROBE_TIMEOUT_MS;
@@ -3898,13 +3899,13 @@ export class ProxyManagerImpl implements IProxyManager {
           selectedNode = chainedTarget.node;
           selectionGeneration = this.lifecycleGeneration;
           if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
-          preflightDelay = await this.probeDelay(selectedNode);
-          if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
-          if (preflightDelay <= 0) {
-            if (preferredSelection.length > 0) { return this.keepVerifiedChainAfterDeadTap(preferredSelection); }
-            return this.rejectSelection('节点暂不可用，未切换');
+          if (preferredSelection.length > 0) {
+            preflightDelay = await this.probeDelay(selectedNode, PRIMARY_PROBE_URL, PROBE_TIMEOUT_MS,
+              false, undefined, ProbePriority.USER);
+            if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
+            if (preflightDelay <= 0) { return this.keepVerifiedChainAfterDeadTap(preferredSelection); }
           }
-          if (await this.selectVerifiedRoute(selectedGroup, selectedNode, selectionGeneration,
+          if (await this.selectManualVerifiedRoute(selectedGroup, selectedNode, selectionGeneration,
             selectionEpoch, selectionId) <= 0) { return false; }
           if (preferredSelection.length > 0 && this.preferredChainNode === preferredSelection) {
             // P2-09: the pin existed only to rebuild the config for this one
@@ -3928,9 +3929,6 @@ export class ProxyManagerImpl implements IProxyManager {
           // discovering the REAL Selector group that currently lists the node.
           selectionGeneration = this.lifecycleGeneration;
           selectedGroup = group.length > 0 ? group : this.snapshot.activeGroup;
-          preflightDelay = await this.probeDelay(node);
-          if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
-          if (preflightDelay <= 0) { return this.rejectSelection('节点暂不可用，未切换'); }
           const members: Array<string> = await this.fetchGroupMembers(selectedGroup);
           if (members.indexOf(node) < 0) {
             const discovered: ChainedSelectionTarget | null = await this.discoverSelectorForNode(node);
@@ -3938,7 +3936,7 @@ export class ProxyManagerImpl implements IProxyManager {
             selectedGroup = discovered.group;
             selectedNode = discovered.node;
           }
-          if (await this.selectVerifiedRoute(selectedGroup, selectedNode, selectionGeneration,
+          if (await this.selectManualVerifiedRoute(selectedGroup, selectedNode, selectionGeneration,
             selectionEpoch, selectionId) <= 0) { return false; }
         }
         if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
@@ -4003,11 +4001,8 @@ export class ProxyManagerImpl implements IProxyManager {
         // Manual selection must also refresh the live snapshot: the node list
         // and 链路检测 both read these fields.
         if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
-        const delay: number = preflightDelay > 0
-          ? preflightDelay : await this.probeDelay(selectedNode);
-        if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
-        this.recordMeasuredDelay(selectedNode, delay);
-        this.updateActiveSnapshot(selectedNode, delay);
+        if (preflightDelay > 0) { this.recordMeasuredDelay(selectedNode, preflightDelay); }
+        this.updateActiveSnapshot(selectedNode, preflightDelay);
         // Manual selection is a deliberate route change: the sticky controller
         // must observe it (resets fail rounds, starts the switch cooldown).
         // In chained mode the switch target is 自动容灾优选 (the exit group does
@@ -4028,6 +4023,10 @@ export class ProxyManagerImpl implements IProxyManager {
         if (!this.routeCurrent(selectionGeneration, selectionEpoch, selectionId)) { return false; }
         this.clearSelectionErrors();
         this.publish(ProxyRuntimeState.RUNNING, true);
+        if (preflightDelay <= 0) {
+          this.scheduleSelectedRouteMeasurement(selectedNode, selectionGeneration, selectionEpoch,
+            selectionId, this.selectionRevision, tap);
+        }
       } else {
         this.clearSelectionErrors();
       }
@@ -4036,6 +4035,29 @@ export class ProxyManagerImpl implements IProxyManager {
       this.busy = false;
       this.schedulePendingLifecycleDrain();
     }
+  }
+
+  private scheduleSelectedRouteMeasurement(node: string, generation: number, epoch: number, id: number,
+    revision: number, tap: number): void {
+    const current = (): boolean => this.routeCurrent(generation, epoch, id) &&
+      this.selectionRevision === revision && this.manualSelectionRevision === tap &&
+      this.snapshot.activeNode === node && this.snapshot.verifiedExitReady === true &&
+      this.snapshot.networkTransitionPending !== true;
+    this.probeDelay(node, PRIMARY_PROBE_URL, PROBE_TIMEOUT_MS, false, undefined, ProbePriority.USER, current)
+      .then((delay: number): void => {
+        if (!current() || !validLatency(delay)) { return; }
+        this.recordMeasuredDelay(node, delay);
+        this.updateActiveSnapshot(node, delay);
+        this.publish(ProxyRuntimeState.RUNNING);
+      }).catch((_err: Error): void => {});
+  }
+
+  private selectManualVerifiedRoute(group: string, node: string, generation: number,
+    epoch: number, id: number): Promise<number> {
+    const deadlineAt: number = Date.now() + MANUAL_ROUTE_SWITCH_BUDGET_MS;
+    const rollbackDeadlineAt: number = deadlineAt + MANUAL_ROUTE_SWITCH_BUDGET_MS;
+    return this.selectVerifiedRoute(group, node, generation, epoch, id, MANUAL_ROUTE_SWITCH_BUDGET_MS,
+      undefined, deadlineAt, rollbackDeadlineAt);
   }
 
   /**

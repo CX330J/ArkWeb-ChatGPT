@@ -533,10 +533,15 @@ function cellular() {
     flush(); await ticks();
     assert.equal(samples, 1);
     m.snapshot.verifiedExitReady = true;
-    m.probeDelay = async () => -1;
+    m.fetchGroupMembers = async () => ['A', 'B'];
+    let failedProofs = 0;
+    m.selectVerifiedRoute = async () => { failedProofs++; return -1; };
+    m.probeDelay = async () => { throw new Error('manual node switch must not wait for a delay probe'); };
     assert.equal(await m.selectNode('G', 'B'), false);
+    assert.equal(failedProofs, 1, 'the fresh route proof remains the admission check');
     assert.equal(m.snapshot.activeNode, 'A');
     assert.equal(puts, 1);
+    m.probeDelay = async () => -1;
     m.measuredDelays.set('B', 90);
     assert.equal(await m.stickySwitch('B', 'near', 'proactive'), false);
     assert.equal(m.snapshot.activeNode, 'A');
@@ -706,6 +711,42 @@ function cellular() {
       assert.equal(manager.snapshot.lastError, '网络切换中，完成后可重试节点切换');
     } finally {
       ProxyManagerImpl.sleep = sleep;
+      manager.stopNetworkWatcher();
+    }
+  });
+  await test('manual node switch does not wait for a redundant RTT probe after fresh route proof', async () => {
+    const manager = await managerFixture();
+    manager.mode = ProxyMode.STANDARD;
+    manager.snapshot.mode = ProxyMode.STANDARD;
+    manager.snapshot.activeGroup = 'PROXY';
+    manager.snapshot.activeNode = 'old-node';
+    manager.snapshot.activeDelayMs = 110;
+    manager.snapshot.verifiedExitReady = true;
+    manager.fetchGroupMembers = async () => ['new-node'];
+    let resolveProbe;
+    let probeStarted = false;
+    let proofs = 0;
+    let proofArguments = [];
+    manager.probeDelay = () => {
+      probeStarted = true;
+      return new Promise(resolve => { resolveProbe = resolve; });
+    };
+    manager.selectVerifiedRoute = async (...args) => { proofs++; proofArguments = args; return 180; };
+    manager.persistStickyState = () => {};
+    manager.schedulePendingLifecycleDrain = () => {};
+    try {
+      assert.equal(await manager.selectNode('PROXY', 'new-node'), true);
+      assert.equal(proofs, 1, 'the selector change still requires fresh web-route proof');
+      assert.equal(proofArguments[5], 4000, 'manual proof uses a bounded shared candidate budget');
+      assert.equal(proofArguments[8] - proofArguments[7], 4000,
+        'failed proof reserves a separate bounded rollback window');
+      assert.equal(probeStarted, true, 'RTT measurement starts after route admission');
+      assert.equal(manager.snapshot.activeNode, 'new-node');
+      assert.equal(manager.snapshot.activeDelayMs, 0, 'unmeasured latency is not fabricated');
+      resolveProbe(84);
+      await ticks();
+      assert.equal(manager.snapshot.activeDelayMs, 84, 'the background RTT fills the snapshot later');
+    } finally {
       manager.stopNetworkWatcher();
     }
   });
