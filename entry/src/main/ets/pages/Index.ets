@@ -142,7 +142,7 @@ const BENCH_SCRIPT_RULES: Array<string> = ['resource://'];
 const THEME_JS: string = `(function(){
   if (window.top !== window || window.__ohosTh) return;
   window.__ohosTh = 1;
-  var last = '', timer = 0, tries = 0, observer = null, started = false;
+  var last = '', timer = 0, tries = 0, observer = null, observing = false, started = false;
   function report() {
     if (document.hidden) return;
     var root = document.documentElement;
@@ -165,12 +165,14 @@ const THEME_JS: string = `(function(){
   }
   function attach() {
     var root = document.documentElement;
-    if (observer || !root || typeof MutationObserver !== 'function') return;
-    observer = new MutationObserver(report);
+    if (document.hidden || observing || !root || typeof MutationObserver !== 'function') return;
+    if (!observer) observer = new MutationObserver(report);
     observer.observe(root, {attributes:true, attributeFilter:['data-theme']});
+    observing = true;
   }
   function detach() {
-    if (observer) { observer.disconnect(); observer = null; }
+    if (observer) observer.disconnect();
+    observing = false;
     if (timer) { clearTimeout(timer); timer = 0; }
   }
   function start() {
@@ -186,6 +188,7 @@ const THEME_JS: string = `(function(){
   });
   if (document.documentElement) start();
   else document.addEventListener('DOMContentLoaded', start, {once:true});
+  window.addEventListener('pagehide', detach);
   window.addEventListener('pageshow', function(e) {
     if (!document.hidden) attach();
     if (e.persisted || !last) { last = ''; tries = 0; report(); }

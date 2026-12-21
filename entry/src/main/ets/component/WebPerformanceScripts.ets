@@ -167,13 +167,12 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // GENERAL_FULL_INTERVAL 是轻量提示未命中时整文档节点计数的最小间隔。
   + 'var BUDGET=4,GENERAL_MIN_NODES=6000,GENERAL_MIN_BLOCK=160,'
   + 'GENERAL_MIN_TURNS=24,GENERAL_FULL_INTERVAL=20000;'
-  + 'var queue=[],removed=[],resizePending=[],observed=[],scheduled=0,scheduleId=0,'
+  + 'var queue=[],removed=[],resizePending=[],observed=new Set(),scheduled=0,scheduleId=0,'
   + 'scheduleTimeout=false,fullScan=0,budgetStart=0,active=!d.hidden;'
   + 'var general=false,lastGeneralCheck=-1,lastFullCount=-1;'
   + 'function now(){return window.performance&&window.performance.now?window.performance.now():Date.now();}'
-  + 'function observeElement(el){if(observed.indexOf(el)<0){observed.push(el);resize.observe(el);}}'
-  + 'function unobserveElement(el){resize.unobserve(el);var i=observed.indexOf(el);'
-  + 'if(i>=0)observed.splice(i,1);}'
+  + 'function observeElement(el){if(!observed.has(el)){observed.add(el);resize.observe(el);}}'
+  + 'function unobserveElement(el){resize.unobserve(el);observed.delete(el);}'
   // 高度只有在真正变化时才写变量：ResizeObserver 在滚动中也会触发，
   // 无条件写 style 会让每帧都有一次样式失效。
   //
@@ -249,10 +248,11 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'enroll(list[i],isGeneralEl(list[i]));'
   + 'if(now()-budgetStart>=BUDGET){'
   + 'for(var j=i+1;j<list.length;j++)queue.push(list[j]);return;}}}'
-  + 'function forget(root){if(root.nodeType!==1||root.isConnected)return;'
-  + 'function drop(el){unobserveElement(el);sizes.delete(el);'
+  + 'function clearElement(el){sizes.delete(el);'
   + 'el.removeAttribute(mark);el.removeAttribute("data-ohos-general");'
   + 'el.style.removeProperty("--ohos-block-size");}'
+  + 'function forget(root){if(root.nodeType!==1||root.isConnected)return;'
+  + 'function drop(el){unobserveElement(el);clearElement(el);}'
   + 'if(root.hasAttribute(mark))drop(root);'
   + 'var list=root.querySelectorAll("[data-ohos-render-skip]");'
   + 'for(var i=0;i<list.length;i++)drop(list[i]);}'
@@ -385,9 +385,9 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'schedule();});'
   + 'function pause(){if(!active)return;active=false;cancelSchedule();mutations.disconnect();resize.disconnect();'
   + 'queue.length=0;removed.length=0;resizePending.length=0;fullScan=1;}'
-  + 'function resume(){if(active)return;active=true;mutations.observe(d.documentElement,{childList:true,subtree:true});'
-  + 'var live=[];for(var i=0;i<observed.length;i++){if(observed[i].isConnected){live.push(observed[i]);resize.observe(observed[i]);}}'
-  + 'observed=live;fullScan=1;schedule();}'
+  + 'function resume(){if(active||d.hidden)return;active=true;mutations.observe(d.documentElement,{childList:true,subtree:true});'
+  + 'observed.forEach(function(el){if(el.isConnected)resize.observe(el);else{observed.delete(el);clearElement(el);}});'
+  + 'latest=latest.filter(function(el){return el.isConnected;});syncLatest();fullScan=1;schedule();}'
   + 'function visibility(){if(d.hidden)pause();else resume();}'
   + 'd.addEventListener("visibilitychange",visibility);window.addEventListener("pagehide",pause);'
   + 'window.addEventListener("pageshow",function(e){if(e.persisted)resume();});'
@@ -439,9 +439,11 @@ export const OFFSCREEN_MEDIA_JS: string = "(function(){"
   + "function intent(e){var el=e.target&&e.target.closest?e.target.closest(SEL):null;if(!el)return;"
   + "for(var i=0;i<items.length;i++)if(items[i].el===el){restore(items[i]);items[i].paused=false;}"
   + "touched.add(el);schedule();}"
-  + "function pause(){if(!active)return;active=false;if(frame)window.cancelAnimationFrame(frame);frame=0;queue=[];mo.disconnect();io.disconnect();}"
-  + "function resume(){if(active)return;active=true;mo.observe(d.documentElement,{childList:true,subtree:true});"
-  + "for(var i=0;i<items.length;i++)io.observe(items[i].el);for(var j=0;j<items.length;j++)update(items[j]);enqueue(d.documentElement);}"
+  + "function pause(){if(!active)return;active=false;if(frame)window.cancelAnimationFrame(frame);frame=0;queue=[];mo.disconnect();io.disconnect();"
+  + "for(var i=0;i<items.length;i++)update(items[i]);}"
+  + "function resume(){if(active||d.hidden)return;active=true;mo.observe(d.documentElement,{childList:true,subtree:true});"
+  + "for(var i=items.length-1;i>=0;i--){if(!safe(items[i].el)){restore(items[i]);items.splice(i,1);}"
+  + "else{io.observe(items[i].el);update(items[i]);}}enqueue(d.documentElement);}"
   + "function visibility(){if(d.hidden)pause();else resume();}"
   + "function boot(){if(!d.documentElement||d.hidden)return;active=true;"
   + "mo.observe(d.documentElement,{childList:true,subtree:true});enqueue(d.documentElement);}"
@@ -524,7 +526,7 @@ export const HAS_INVALIDATION_GUARD_JS: string = '(function(){'
   + 'if(window.__ohosHasGuard)return;window.__ohosHasGuard=1;'
   + 'var RE=/thread-scroll-layout|l_FOQD8M|thread-focus-mode|'
   + 'composer-question-open|composer-expand|in-progress-fixed-content/;'
-  + 'var processed=new WeakMap(),sheetObserver=null,active=!document.hidden;'
+  + 'var processed=new WeakMap(),pendingLinks=new WeakSet(),sheetObserver=null,active=!document.hidden;'
   + 'function strip(sheet,changed){if(!sheet)return 0;var rules;'
   + 'try{rules=sheet.cssRules;}catch(e){return 0;}if(!rules)return 0;'
   + 'if(!changed&&processed.get(sheet)===rules.length)return 0;var deleted=0;'
@@ -537,13 +539,17 @@ export const HAS_INVALIDATION_GUARD_JS: string = '(function(){'
   + 'function enroll(el){if(!el||el.nodeType!==1)return;'
   + 'if(el.tagName==="STYLE"){strip(el.sheet);}'
   + 'else if(el.tagName==="LINK"&&el.relList&&el.relList.contains("stylesheet")){'
-  + 'el.addEventListener("load",function(){strip(el.sheet);},{once:true});strip(el.sheet);}}'
+  + 'if(!el.sheet&&!pendingLinks.has(el)){pendingLinks.add(el);'
+  + 'el.addEventListener("load",function(){pendingLinks.delete(el);if(active)strip(el.sheet);},{once:true});}'
+  + 'if(active)strip(el.sheet);}}'
   + 'function boot(){var sheets=document.styleSheets,initial=[],i;'
   + 'for(i=0;i<sheets.length;i++)initial.push(sheets[i]);'
   // Only already-mounted sheets are skipped on a large cold document.
   // New chunks are processed individually, without a full-page recount/flush.
   + 'var large=false;try{large=document.getElementsByTagName("*").length>20000;}catch(e){}'
   + 'if(!large)for(i=0;i<initial.length;i++){try{strip(initial[i]);}catch(e){}}'
+  // Remember the large cold sheets without invalidating their rules on resume.
+  + 'else for(i=0;i<initial.length;i++){try{processed.set(initial[i],initial[i].cssRules.length);}catch(e){}}'
   + 'var links=document.querySelectorAll("link[rel~=stylesheet]");'
   + 'for(i=0;i<links.length;i++)if(!links[i].sheet)enroll(links[i]);'
   + 'try{sheetObserver=new MutationObserver(function(recs){if(!active)return;'
@@ -552,13 +558,18 @@ export const HAS_INVALIDATION_GUARD_JS: string = '(function(){'
   + 'for(var j=0;j<ns.length;j++)enroll(ns[j]);}'
   + '});if(active)sheetObserver.observe(document.documentElement,{childList:true});'
   + 'if(active&&document.head)sheetObserver.observe(document.head,{childList:true,subtree:true});'
-  + 'if(window.addEventListener){window.addEventListener("pagehide",function(){sheetObserver.disconnect();});'
-  + 'window.addEventListener("pageshow",function(e){if(!e.persisted)return;active=true;'
+  + 'function pause(){active=false;sheetObserver.disconnect();}'
+  // Reconcile stylesheets, never the streaming conversation DOM. New pending
+  // links also need their one-shot load handler after a disconnected interval.
+  + 'function resume(){if(active||document.hidden)return;active=true;'
+  + 'var sheets=document.styleSheets;for(var i=0;i<sheets.length;i++)strip(sheets[i]);'
+  + 'var links=document.querySelectorAll("link[rel~=stylesheet]");'
+  + 'for(var j=0;j<links.length;j++)if(!links[j].sheet)enroll(links[j]);'
   + 'sheetObserver.observe(document.documentElement,{childList:true});'
-  + 'if(document.head)sheetObserver.observe(document.head,{childList:true,subtree:true});});'
-  + 'document.addEventListener("visibilitychange",function(){if(document.hidden){active=false;sheetObserver.disconnect();}'
-  + 'else{active=true;sheetObserver.observe(document.documentElement,{childList:true});'
-  + 'if(document.head)sheetObserver.observe(document.head,{childList:true,subtree:true});}});}}catch(e){}'
+  + 'if(document.head)sheetObserver.observe(document.head,{childList:true,subtree:true});}'
+  + 'if(window.addEventListener){window.addEventListener("pagehide",pause);'
+  + 'window.addEventListener("pageshow",function(e){if(e.persisted)resume();});'
+  + 'document.addEventListener("visibilitychange",function(){if(document.hidden)pause();else resume();});}}catch(e){}'
   + '}'
   + 'if(document.readyState==="loading"){'
   + 'document.addEventListener("DOMContentLoaded",boot,{once:true});}else{boot();}'
