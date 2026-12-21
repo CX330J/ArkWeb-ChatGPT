@@ -71,6 +71,12 @@ function makeIsolator(vault, options = {}) {
 
   assert.equal((coordinator.match(/cookieJarRestoreHealthy = isolator\.isLastRestoreHealthy\(\);/g) || []).length,
     2, 'cold restore and account switch both consume the isolator health result');
+  assert.match(coordinator, /expectedCookieCount, await this\.hasLiveMuseCookiesSafe\(\)/,
+    'cold restore awaits the live cookie probe before honoring the marker');
+  assert.match(coordinator, /private async hasLiveMuseCookiesSafe\(\): Promise<boolean>/);
+  assert.match(coordinator, /await webview\.WebCookieManager\.fetchCookie\('https:\/\/chatgpt\.com'\)/);
+  assert.doesNotMatch(coordinator, /fetchCookieSync\(/,
+    'cold restore does not synchronously query cookie contents on the UI thread');
   console.log('Cookie restore health: 6 checks passed.');
 })().catch(error => {
   console.error(error);

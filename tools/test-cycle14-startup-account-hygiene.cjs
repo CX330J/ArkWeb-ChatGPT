@@ -528,6 +528,12 @@ test('startup timeline rejects invalid phases/timestamps and overflowing arithme
 test('startup mount and visible-frame milestones are anchored at real Web callbacks', () => {
   const index = read('pages/Index.ets');
   const coordinator = read('app/AppCoordinator.ets');
+  assert.doesNotMatch(coordinator, /getBundleInfoForSelfSync\(/,
+    'startup bundle metadata lookup stays asynchronous');
+  assert.match(coordinator, /private async readInstalledVersionNameAsync\(\): Promise<string>/);
+  assert.match(coordinator, /await bundleManager\.getBundleInfoForSelf\(/);
+  assert.match(coordinator, /installedVersionReady\s*\]/,
+    'installed version lookup overlaps the other cold-start branches');
   const attached = methodBody(index, '.onControllerAttached(() => {', '.onTitleReceive((event) => {');
   const fcp = methodBody(index, '.onFirstContentfulPaint((event) => {', '.onFirstMeaningfulPaint((event) => {');
   assert.match(attached, /markStartupPhase\(StartupPhase\.WEB_MOUNT\)/);
