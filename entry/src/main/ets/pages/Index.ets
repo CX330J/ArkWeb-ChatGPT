@@ -3024,9 +3024,10 @@ struct WebComponent {
       }
       // src 置空：首次导航延后到 onControllerAttached 里设完 UA 再用 loadUrl 发起，
       // 避免"先按默认 UA 加载一遍、再设 UA 刷新一遍"的整页二次加载。
-      // renderMode: ASYNC_RENDER —— GPU 合成脱离 ArkUI 主线程（API 12+；
-      // 手机/平板视口远小于 7680px 上限，无副作用）。
-      Web({ src: '', controller: this.controller, renderMode: RenderMode.ASYNC_RENDER })
+      // renderMode: SYNC_RENDER —— Web Surface 与 ArkUI 输入帧同步提交，
+      // 减少触控和滚动路径上的异步 Surface commit 延迟。OAuth 半模态的
+      // 次级 WebView 保留 OAuthSheet.ets 自己的独立渲染配置。
+      Web({ src: '', controller: this.controller, renderMode: RenderMode.SYNC_RENDER })
             .id('chatgpt-primary-web')
             .layoutWeight(1)
             // 【手势拦截：修复"侧边栏/列表滑动不滚动、像在用鼠标拖拽"】

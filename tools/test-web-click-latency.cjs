@@ -139,6 +139,13 @@ assert.match(index, /methodList: \['onWebTheme', 'onPullRefresh', 'onWebOverlayS
 assert.doesNotMatch(index, /asyncMethodList: \['onWebTheme'/, 'theme bridge must return trust validation synchronously');
 assert.doesNotMatch(index, /\.bypassVsyncCondition\s*\(/);
 assert.match(index, /enableScrollDirectionalLock\(true, ScrollDirectionalLockType\.NESTED_SCROLL\)/);
+assert.match(index, /Web\(\{ src: '', controller: this\.controller, renderMode: RenderMode\.SYNC_RENDER \}\)/,
+  'primary ChatGPT Web uses synchronous surface commits');
+assert.doesNotMatch(index, /renderMode: RenderMode\.ASYNC_RENDER/,
+  'primary page no longer uses the asynchronous render mode');
+assert.match(index, /\.keyboardAvoidMode\(WebKeyboardAvoidMode\.RESIZE_VISUAL\)/,
+  'primary Web keeps its visual-viewport keyboard avoidance');
+assert.match(index, /\.bindSheet\(\$\$this\.oauthVisible,/, 'OAuth sheet remains outside the primary Web node');
 assert.doesNotMatch(method(index, 'startScriptsForWeb') + method(index, 'composedEndScripts'), /setTimeout|this\.\w+\s*=(?!=)/);
 assert.ok(stage.indexOf('setAutoPreconnect(false);') < stage.indexOf('initializeWebEngine();'));
 assert.doesNotMatch(stage, /setWebDestroyMode\(/, 'unvalidated global FAST_MODE is not enabled');
@@ -203,7 +210,7 @@ const modelStart = explorer.indexOf('class NodeExplorerRowModel');
 const modelEnd = explorer.indexOf('\n@Component', modelStart);
 const modelClass = ts.transpileModule(explorer.slice(modelStart, modelEnd), {}).outputText;
 const Model = new Function(modelClass + ';return NodeExplorerRowModel;')();
-const page = harness([method(explorer, 'updateRowModels'), method(explorer, 'windowRowIdentities')], { NodeExplorerRowModel: Model });
+const page = harness([method(explorer, 'updateRowModel'), method(explorer, 'updateRowModels'), method(explorer, 'windowRowIdentities')], { NodeExplorerRowModel: Model });
 Object.assign(page, { rowModels: new Map(), duplicateNames: new Set(), pingingNodeName: '',
   rowVisualFor: node => ({ badge: { text: 'JP', pill: true }, flagPrefix: '', displayName: node.name,
     subTag: 'test', delayText: String(node.delayMs), active: page.active, purity: page.purity,
@@ -234,7 +241,7 @@ const pure = new Function(ts.transpileModule('const ACTIVE_NAME_DELIMITER = "|";
   ';return {' + functionNames.join(',') + '};')();
 const explorerMethods = ['selectNode', 'isRowActive', 'reconcilePendingActive', 'refreshActiveSegments',
   'clearPendingActiveTimer', 'publishVisibleWindows', 'windowRowIdentities', 'windowRowKeys',
-  'windowKeysEqual', 'updateRowModels', 'releaseCaches'];
+  'windowModelKeys', 'windowKeysEqual', 'updateRowModel', 'updateRowModels', 'patchRowModelsInPlace', 'releaseCaches'];
 function selectionFixture() {
   const timers = new Map(); let nextTimer = 1;
   const h = harness(explorerMethods.map(name => method(explorer, name)), { ...pure,
@@ -246,7 +253,8 @@ function selectionFixture() {
     pendingActiveName: '', pendingActiveTimer: -1, activeNodeName: 'old', activeSegments: [], activeSegmentsSource: '',
     primaryRowsAll: [{ name: 'old', delayMs: 10, alive: true }, { name: 'new', delayMs: 20, alive: true }],
     timedOutRows: [{ name: 'timeout', delayMs: 0, alive: false }], visibleCount: 2, timedOutVisibleCount: 1,
-    visibleRowsKeys: [], visibleTimedOutRowsKeys: [], pingingNodeName: '',
+    visibleRowsKeys: [], visibleRowsIdentityKeys: [], visibleRowsState: [],
+    visibleTimedOutRowsKeys: [], visibleTimedOutRowsIdentityKeys: [], visibleTimedOutRowsState: [], pingingNodeName: '',
     purityByName: new Map(), chainedEligibleSet: new Set(), regionMemo: new Map(),
     purityFor: () => -1, poolMarkFor: () => '-',
     rowVisualFor(node) { return { badge: { text: '', pill: false }, flagPrefix: '', displayName: node.name,
