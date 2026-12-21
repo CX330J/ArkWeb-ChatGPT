@@ -208,9 +208,8 @@ export struct AdvancedProxyTabView {
             }
             .width('100%')
 
-            .opacity(this.subTab === AdvancedSubTab.CHAINED ? 1 : 0)
-            .translate({ y: this.subTab === AdvancedSubTab.CHAINED ? 0 : DROPDOWN_SLIDE_Y_VP })
-            .animation(dropdownAnimation())
+            .backgroundColor(ProxyUiColors.bg(this.darkMode))
+            .clip(true)
             .visibility(this.subTab === AdvancedSubTab.CHAINED
               ? Visibility.Visible : Visibility.None)
             .hitTestBehavior(this.subTab === AdvancedSubTab.CHAINED
@@ -264,9 +263,8 @@ export struct AdvancedProxyTabView {
             }
             .width('100%')
 
-            .opacity(this.subTab === AdvancedSubTab.SMART_FILTER ? 1 : 0)
-            .translate({ y: this.subTab === AdvancedSubTab.SMART_FILTER ? 0 : DROPDOWN_SLIDE_Y_VP })
-            .animation(dropdownAnimation())
+            .backgroundColor(ProxyUiColors.bg(this.darkMode))
+            .clip(true)
             .visibility(this.subTab === AdvancedSubTab.SMART_FILTER
               ? Visibility.Visible : Visibility.None)
             .hitTestBehavior(this.subTab === AdvancedSubTab.SMART_FILTER
