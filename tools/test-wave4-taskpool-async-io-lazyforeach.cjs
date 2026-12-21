@@ -40,6 +40,18 @@ const ts = require(process.env.ARKWEB_TYPESCRIPT || 'D:/DevEco Studio/tools/ohpm
 const disk = new Map();
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const events = [];
+const taskpoolStats = { executed: 0 };
+class TestGenericsTask {
+  constructor(worker, ...args) { this.worker = worker; this.args = args; }
+}
+const taskpool = {
+  GenericsTask: TestGenericsTask,
+  Priority: { HIGH: 1 },
+  async execute(task) {
+    taskpoolStats.executed++;
+    return task.worker(...task.args);
+  }
+};
 const io = {
   OpenMode: { READ_WRITE: 1, CREATE: 2, TRUNC: 4 },
   async access(p) { return disk.has(p); },
@@ -53,7 +65,7 @@ const io = {
   async unlink(p) { disk.delete(p); }
 };
 const original = Module._load;
-const ark = { util: { TextEncoder: class extends TextEncoder {
+const ark = { taskpool, util: { TextEncoder: class extends TextEncoder {
   encodeInto(text) { return this.encode(text); }
 }, TextDecoder } };
 let rejectWorkerImport = false;
@@ -91,13 +103,37 @@ async function checkProfiles() {
   await Promise.all([save(1), save(2), save(3)]);
   assert.deepEqual(events.map(e => e.split(' ')[0]), Array(6).fill(['open','write','fsync','close','rename']).flat());
   assert.equal((await repo.loadVault(id)).savedAt, 3);
+  assert.equal(taskpoolStats.executed, 0, 'small profile payloads stay inline');
+  const largeStorage = Array.from({ length: 120 }, (_, i) => ({
+    key: 'key-' + i, value: 'v'.repeat(700)
+  }));
+  const largePayload = {
+    profileId: id, cookies: [], lastUrl: 'https://chatgpt.com/', savedAt: 6,
+    storage: { origin: 'https://chatgpt.com', localStorage: largeStorage,
+      sessionStorage: [], capturedAt: 6 }
+  };
+  const workerCountBefore = taskpoolStats.executed;
+  await repo.saveVault(id, largePayload);
+  assert.equal(taskpoolStats.executed, workerCountBefore + 1,
+    'large profile JSON serialization runs through TaskPool');
+  assert.equal((await repo.loadVault(id)).savedAt, 6);
+  assert.equal(taskpoolStats.executed, workerCountBefore + 2,
+    'large decrypted profile JSON parsing runs through TaskPool');
+  const executeTask = taskpool.execute;
+  taskpool.execute = async () => { throw new Error('worker unavailable'); };
+  largePayload.savedAt = 7;
+  await repo.saveVault(id, largePayload);
+  assert.equal((await repo.loadVault(id)).savedAt, 7,
+    'worker failures fall back to the existing inline JSON behavior');
+  taskpool.execute = executeTask;
   const sync = io.fsync;
   io.fsync = async () => { throw Error('interrupted'); };
   await assert.rejects(save(4));
   io.fsync = sync;
   assert.ok(!disk.has(repo.vaultPath(id) + '.tmp'));
   await repo.init('/sandbox');
-  assert.equal((await repo.loadVault(id)).savedAt, 3);
+  assert.equal((await repo.loadVault(id)).savedAt, 7,
+    're-init retains the successfully offloaded large payload after a failed write');
   await Promise.all([save(5), repo.clearVault(id)]);
   assert.equal(await repo.loadVault(id), null);
   console.log('PASS serialized profile transactions and fsync failure recovery');
