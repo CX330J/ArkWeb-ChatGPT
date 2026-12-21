@@ -3363,8 +3363,8 @@ struct WebComponent {
             // frame-sink replacement, so do not send bypassVsyncCondition.
             .optimizeParserBudget(true)
             .enableFollowSystemFontWeight(true)
-            // 根布局使用 KeyboardAvoidMode.NONE，仅由 ArkWeb 调整布局视口和可视视口。
-            .keyboardAvoidMode(WebKeyboardAvoidMode.RESIZE_CONTENT)
+            // Keep the layout viewport stable; only the visual viewport follows the IME.
+            .keyboardAvoidMode(WebKeyboardAvoidMode.RESIZE_VISUAL)
             // ---- API 26：输入法皮肤跟随深浅色，切换主题不再闪出反色键盘 ----
             .keyboardAppearance(this.webIsDark
               ? WebKeyboardAppearanceMode.DARK_IMMERSIVE

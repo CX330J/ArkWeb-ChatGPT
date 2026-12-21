@@ -411,7 +411,7 @@ test('network image request limits the buffer, preserves proxy routing and relea
 });
 
 test('existing input, drag, ANR and picker-return invariants remain intact', () => {
-  assert.match(indexSource, /\.keyboardAvoidMode\(WebKeyboardAvoidMode\.RESIZE_CONTENT\)/);
+  assert.match(indexSource, /\.keyboardAvoidMode\(WebKeyboardAvoidMode\.RESIZE_VISUAL\)/);
   assert.match(abilitySource, /setKeyboardAvoidMode\(KeyboardAvoidMode\.NONE\)/);
   assert.match(indexSource, /\.enableDrag\(false\)/);
   assert.match(indexSource, /frameBoostStartDistanceVp: number = 8;/);
