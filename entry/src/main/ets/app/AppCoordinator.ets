@@ -211,6 +211,8 @@ import {
   buildFingerprintDocumentStartScript,
   resetFingerprintScriptCache
 } from '../fingerprint/FingerprintScriptBuilder';
+import { resetDocumentStartScriptCache } from '../fingerprint/DocumentStartScriptCache';
+import { MemoryPressureBridge } from '../core/performance/MemoryPressureBridge';
 // Stage 2: the web-host layer (web/**) is owned by the parallel web-host
 // workstream, so the exact helper subset this coordinator consumes lives in
 // app-local bridge modules with identical contracts. Stage 3 can repoint
@@ -406,6 +408,8 @@ export interface AppUiSnapshot {
   profiles: Array<MuseAccountProfile>;
   activeProfile: MuseAccountProfile;
   documentStartScripts: Array<ScriptItem>;
+  /** False while the array contains a one-shot session-storage restore payload. */
+  documentStartScriptsCacheable: boolean;
   auditState: IsolationAuditState;
   switchProgress: ProfileSwitchProgress;
   proxySnapshot: ProxySnapshot;
@@ -674,6 +678,7 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     profiles: [],
     activeProfile: profile,
     documentStartScripts: [],
+    documentStartScriptsCacheable: false,
     auditState: buildAuditState(profile, true),
     switchProgress: buildIdleSwitchProgress(),
     proxySnapshot: buildDefaultProxySnapshot(),
@@ -1157,8 +1162,6 @@ export class AppCoordinator {
   private idlePrefetchDone: boolean = false;
   /** This instance's onMemoryLevel sink (identity-checked on dispose). */
   private ownMemoryLevelSink: ((level: AbilityConstant.MemoryLevel) => void) | null = null;
-  /** Process-wide sink; EntryAbility forwards every onMemoryLevel here. */
-  private static memoryLevelSink: ((level: AbilityConstant.MemoryLevel) => void) | null = null;
 
   private readonly notificationThrottle: NotificationThrottle = new NotificationThrottle();
   /** True once notifications are confirmed enabled (stops re-checking). */
@@ -1482,7 +1485,7 @@ export class AppCoordinator {
     // added an extra event-loop tick to every cold start. The remaining long
     // poles (HUKS restore, settings, core load) are already async and overlap
     // page inflation.
-    // EntryAbility.onMemoryLevel → this coordinator. Registered before the
+    // AbilityStage/UIAbility memory callbacks → this coordinator. Registered before the
     // long async init so a pressure spike during boot is still handled; the
     // policy is pure and every trim helper tolerates a null controller.
     let sink: ((level: AbilityConstant.MemoryLevel) => void) | null = this.ownMemoryLevelSink;
@@ -1492,7 +1495,7 @@ export class AppCoordinator {
       };
       this.ownMemoryLevelSink = sink;
     }
-    AppCoordinator.memoryLevelSink = sink;
+    MemoryPressureBridge.attach(sink);
     this.context = context;
     // `uiContext` may still be null during the preload; Index binds it via
     // bindUiContext() (and its init() call passes it too).
@@ -7017,21 +7020,11 @@ export class AppCoordinator {
   // --------------------------------------------------------------------------
 
   /**
-   * EntryAbility.onMemoryLevel → the live coordinator. The static hop keeps
-   * EntryAbility decoupled from the UI lifecycle: with no live coordinator
-   * (cold start / page rebuild) the event is a safe no-op.
+   * Lifecycle owners → the lightweight pressure bridge → live coordinator.
+   * The bridge supplies a policy-driven fallback while no coordinator exists.
    */
   static dispatchMemoryLevel(level: AbilityConstant.MemoryLevel): void {
-    const sink: ((level: AbilityConstant.MemoryLevel) => void) | null =
-      AppCoordinator.memoryLevelSink;
-    if (sink === null) {
-      return;
-    }
-    try {
-      sink(level);
-    } catch (err) {
-      appLogger.warn(TAG, 'memory-level handler failed');
-    }
+    MemoryPressureBridge.dispatch(level);
   }
 
   /**
@@ -7045,14 +7038,14 @@ export class AppCoordinator {
    * remounted or killed, and the fail-closed proxy gate is never weakened.
    */
   handleMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    if (this.disposed) {
+      return;
+    }
     if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW ||
       level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL ||
       level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW ||
       level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL) {
       continuitySnapshot.memoryPressure(true);
-    }
-    if (this.disposed) {
-      return;
     }
     const plan: MemoryTrimPlan | null = this.memoryPressurePolicy.evaluate(level, Date.now());
     if (plan === null) {
@@ -7061,6 +7054,7 @@ export class AppCoordinator {
     appLogger.info(TAG, 'memory trim ' + plan.levelName);
     if (plan.trimUiCaches) {
       this.proxyManager.trimMemoryCaches();
+      resetDocumentStartScriptCache();
     }
     if (plan.trimFingerprintCache) {
       // Rebuildable LRU of document-start scripts — profiles and UA untouched.
@@ -7131,9 +7125,13 @@ export class AppCoordinator {
     this.clearIdlePrefetch();
     this.idlePrefetchRoutes = [];
     this.idlePrefetchIndex = 0;
-    if (AppCoordinator.memoryLevelSink === this.ownMemoryLevelSink) {
-      AppCoordinator.memoryLevelSink = null;
+    const memorySink: ((level: AbilityConstant.MemoryLevel) => void) | null = this.ownMemoryLevelSink;
+    if (memorySink !== null) {
+      MemoryPressureBridge.detach(memorySink);
+      this.ownMemoryLevelSink = null;
     }
+    resetDocumentStartScriptCache();
+    resetFingerprintScriptCache();
     // Unsubscribe the manager snapshot listener FIRST, so no in-flight
     // transition can re-enter a dead coordinator while teardown runs.
     const unsubscribe: (() => void) | null = this.proxyUnsubscribe;
@@ -7193,6 +7191,7 @@ export class AppCoordinator {
       profiles: this.profiles,
       activeProfile: this.activeProfile,
       documentStartScripts: this.documentStartScripts,
+      documentStartScriptsCacheable: this.pendingStorageRestoreScript.length === 0,
       auditState: this.auditState,
       switchProgress: this.switchProgress,
       proxySnapshot: this.proxySnapshot,

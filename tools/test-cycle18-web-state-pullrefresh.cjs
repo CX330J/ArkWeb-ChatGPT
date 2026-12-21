@@ -16,6 +16,7 @@ require.extensions['.ets'] = (mod, file) => {
 };
 
 const root = path.resolve(__dirname, '../entry/src/main/ets');
+const { getOrBuildDocumentStartScripts } = require(path.join(root, 'fingerprint/DocumentStartScriptCache.ets'));
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 const interaction = require(path.join(root, 'component/WebInteractionScripts.ets'));
 const indexSource = read('pages/Index.ets');
@@ -161,6 +162,7 @@ function webProbe() {
   const page = probe(['syncComposedStartScripts', 'startScriptsForWeb', 'onBenchModeFlagChanged',
     'tryStartInitialNavigation', 'onUiChanged', 'consumeStartScripts'], {
     DOC_START_SCRIPTS: ['host'], BENCH_START_SCRIPTS: ['bench'], BENCH_PAGE_URL: 'local',
+    getOrBuildDocumentStartScripts,
     BenchConsoleModifier: class {}, WebEgressGate: { isOpen: () => true }, url: 'home',
     setTimeout: callback => tasks.push(callback)
   });
@@ -177,18 +179,22 @@ function webProbe() {
   return { page, publish, render, loads, flush: () => tasks.splice(0).forEach(task => task()) };
 }
 
+function webProfile(id, lastUrl = id) {
+  return { id, lastUrl, fingerprint: { fingerprintHash: 'fp-' + id } };
+}
+
 test('ordinary polls keep the array and version stable, each cache key independently invalidates', () => {
   const { page, render } = webProbe();
-  const snapshot = { activeProfile: { id: 'a' }, webMountKey: '1', documentStartScripts: ['fp', 'restore', 'defaults'] };
+  const snapshot = { activeProfile: webProfile('a'), webMountKey: '1', documentStartScripts: ['fp', 'restore', 'defaults'] };
   page.syncComposedStartScripts(snapshot);
   const initial = render();
   assert.deepEqual(initial, ['fp', 'restore', 'defaults', 'host']);
   for (let i = 0; i < 1000; i++) {
-    page.syncComposedStartScripts({ ...snapshot, activeProfile: { id: 'a' }, traffic: i, screeningProgress: { i } });
+    page.syncComposedStartScripts({ ...snapshot, activeProfile: webProfile('a'), traffic: i, screeningProgress: { i } });
   }
   assert.equal(page.webScriptsRevision, 1);
   assert.equal(render(), initial);
-  for (const change of [{ documentStartScripts: ['fp', 'defaults'] }, { activeProfile: { id: 'b' } }, { webMountKey: '2' }]) {
+  for (const change of [{ documentStartScripts: ['fp', 'defaults'] }, { activeProfile: webProfile('b') }, { webMountKey: '2' }]) {
     const revision = page.webScriptsRevision, cache = render();
     page.syncComposedStartScripts(Object.assign(snapshot, change));
     assert.equal(page.webScriptsRevision, revision + 1);
@@ -199,10 +205,10 @@ test('ordinary polls keep the array and version stable, each cache key independe
 
 test('bootstrap, profile changes and bench switches apply the right scripts before navigation', () => {
   const { page, publish, render, loads, flush } = webProbe();
-  publish({ activeProfile: { id: '' }, webMountKey: 'placeholder', documentStartScripts: [] });
+  publish({ activeProfile: webProfile(''), webMountKey: 'placeholder', documentStartScripts: [] });
   render();
   for (const id of ['a', 'b']) {
-    publish({ activeProfile: { id, lastUrl: id }, webMountKey: id, proxyGateReady: true,
+    publish({ activeProfile: webProfile(id), webMountKey: id, proxyGateReady: true,
       documentStartScripts: [`fp-${id}`, `restore-${id}`, 'defaults'] });
     assert.ok(!loads.includes(id));
     assert.deepEqual(render(), [`fp-${id}`, `restore-${id}`, 'defaults', 'host']);
@@ -223,9 +229,9 @@ test('bootstrap, profile changes and bench switches apply the right scripts befo
 
 test('incremental script rerender drains pending navigation without onDidBuild', () => {
   const { page, publish, render, loads, flush } = webProbe();
-  publish({ activeProfile: { id: '' }, webMountKey: 'placeholder', documentStartScripts: [] });
+  publish({ activeProfile: webProfile(''), webMountKey: 'placeholder', documentStartScripts: [] });
   render();
-  publish({ activeProfile: { id: 'a', lastUrl: 'home' }, webMountKey: 'a', proxyGateReady: true,
+  publish({ activeProfile: webProfile('a', 'home'), webMountKey: 'a', proxyGateReady: true,
     documentStartScripts: ['fp-a', 'restore-a'] });
   assert.equal(page.pendingScriptNavigation !== null, true);
   assert.deepEqual(render(), ['fp-a', 'restore-a', 'host']);
@@ -237,7 +243,7 @@ test('incremental script rerender drains pending navigation without onDidBuild',
 
 test('an explicit first target survives bootstrap and obsolete profile loads are dropped', () => {
   const { page, publish, render, loads, flush } = webProbe();
-  const snapshot = id => ({ activeProfile: { id, lastUrl: id }, webMountKey: id,
+  const snapshot = id => ({ activeProfile: webProfile(id), webMountKey: id,
     proxyGateReady: true, documentStartScripts: [`fp-${id}`] });
   publish(snapshot('boot'));
   render();

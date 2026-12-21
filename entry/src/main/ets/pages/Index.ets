@@ -28,6 +28,7 @@ import { HubTab, isFingerprintSelfTestUrl } from '../ui/hub/ControlHubSheet';
 import { shouldShowUpdateBadge } from '../core/update/GitHubUpdateChecker';
 import { EdgeControlPill } from '../ui/shell/EdgeControlPill';
 import { MuseAccountProfile, SwitchProgressStage } from '../contracts/ProfileContracts';
+import { getOrBuildDocumentStartScripts } from '../fingerprint/DocumentStartScriptCache';
 import { ProxyRuntimeState } from '../contracts/ProxyContracts';
 import { WebLoadState, WebNavCommand } from '../contracts/WebContracts';
 import { fingerprintSheetTitle } from '../ui/accounts/FingerprintDetailSheet';
@@ -707,6 +708,9 @@ struct WebComponent {
   private composedStartScriptsCache: Array<ScriptItem> = DOC_START_SCRIPTS;
   private composedStartScriptsSource: Array<ScriptItem> | null = null;
   private composedStartScriptsProfileId: string = '';
+  private composedStartScriptsFingerprintVersion: string = '';
+  private composedStartScriptsThemeFlags: number = -1;
+  private composedStartScriptsCacheable: boolean = false;
   private composedStartScriptsMountKey: string = '';
   private previewController: webview.WebviewController = new webview.WebviewController();
   private popupSequence: number = 0;
@@ -1726,22 +1730,25 @@ struct WebComponent {
   private syncComposedStartScripts(snapshot: AppUiSnapshot): void {
     const source: Array<ScriptItem> = snapshot.documentStartScripts;
     const profileId: string = snapshot.activeProfile.id;
+    const fingerprintVersion: string = snapshot.activeProfile.fingerprint.fingerprintHash;
+    const themeFlags: number = (this.sysIsDark ? 1 : 0) + (this.webIsDark ? 2 : 0) + (this.benchMode ? 4 : 0);
+    const cacheable: boolean = snapshot.documentStartScriptsCacheable;
     const mountKey: string = snapshot.webMountKey;
     if (this.composedStartScriptsSource === source &&
       this.composedStartScriptsProfileId === profileId &&
+      this.composedStartScriptsFingerprintVersion === fingerprintVersion &&
+      this.composedStartScriptsThemeFlags === themeFlags &&
+      this.composedStartScriptsCacheable === cacheable &&
       this.composedStartScriptsMountKey === mountKey) {
       return;
     }
-    const out: Array<ScriptItem> = [];
-    for (let i = 0; i < source.length; i++) {
-      out.push(source[i]);
-    }
-    for (let i = 0; i < DOC_START_SCRIPTS.length; i++) {
-      out.push(DOC_START_SCRIPTS[i]);
-    }
+    this.composedStartScriptsCache = getOrBuildDocumentStartScripts(profileId, fingerprintVersion,
+      themeFlags, source, DOC_START_SCRIPTS, cacheable);
     this.composedStartScriptsSource = source;
-    this.composedStartScriptsCache = out;
     this.composedStartScriptsProfileId = profileId;
+    this.composedStartScriptsFingerprintVersion = fingerprintVersion;
+    this.composedStartScriptsThemeFlags = themeFlags;
+    this.composedStartScriptsCacheable = cacheable;
     this.composedStartScriptsMountKey = mountKey;
     this.webScriptsRevision++;
   }

@@ -16,7 +16,7 @@
  * missing API on an emulator/older device build must never prevent app
  * launch — the engine simply runs with its defaults.
  */
-import { AbilityStage } from '@kit.AbilityKit';
+import { AbilityConstant, AbilityStage } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -29,6 +29,7 @@ import { WebEgressGate } from '../proxy/core/WebEgressGate';
 import { CoreLoadResult } from 'libmihomo.so';
 import appRecovery from '@ohos.app.ability.appRecovery';
 import { Wave3Telemetry, monotonicNowMs } from '../core/performance/Wave3Telemetry';
+import { MemoryPressureBridge } from '../core/performance/MemoryPressureBridge';
 
 const TAG: string = 'WebWarmup';
 
@@ -71,6 +72,11 @@ export default class MyAbilityStage extends AbilityStage {
 
     this.warmUpWebEngine();
     this.applyWebEngineOptimizations();
+  }
+
+  /** Route module-level pressure events into the shared active trim path. */
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    MemoryPressureBridge.dispatch(level);
   }
 
   /** Starts core services (prefs + HUKS vault); failures are non-fatal. */

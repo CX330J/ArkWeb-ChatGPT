@@ -94,6 +94,8 @@ const Coordinator = build('AppCoordinator', [
   PROXY_ENABLE_RECOVERY_RETRY_MS: 150, AppStorage: { get: () => 0 }, STAGE_STARTED_AT_MS: 'stage',
   resolveStartupAnchorMs: () => 1, StartupPhase: {},
   CoreServices: { init: () => coreGate.promise, logger: { warn: noop, error: noop } },
+  MemoryPressureBridge: { attach: noop, detach: noop },
+  resetDocumentStartScriptCache: noop, resetFingerprintScriptCache: noop,
   applyPendingCapsuleRestore: async () => { events.push('capsule-restore'); }
 });
 let coreGate;

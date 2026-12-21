@@ -10,11 +10,7 @@ import { strictHttpsHost } from '../app/WebSecurityPolicy';
 import { STAGE_STARTED_AT_MS, WEB_DARK_MODE, WEB_THEME_EVENT } from '../core/constants/StorageKeys';
 import { APP_FOREGROUND_KEY, NOTIFICATION_ROUTE_KEY, NotificationRoute,
   serializeNotificationRoute } from '../core/notifications/NotificationModels';
-// 内存压力：策略是纯函数模块（无 Kit 调用），桥接层只在 onMemoryLevel 里用。
-// 这两条是"coordinator 尚不存在"时的兜底路径（例如 preload 同步失败）。
-import { MemoryPressurePolicy, MemoryTrimPlan } from '../core/performance/MemoryPressurePolicy';
 import { appLogger } from '../core/logging/SafeLogger';
-import { WebMemoryTrimSink } from '../web/WebMemoryTrim';
 import { SystemBarStyleQueue, resolveChromeDark } from '../web/WindowChromePolicy';
 import { TransientTailTask } from '../web/TransientTailTask';
 import { STATUS_BAR_OVERLAY_COVERS_KEY, STATUS_BAR_OVERLAY_DARK_KEY, STATUS_BAR_OVERLAY_EVENT,
@@ -50,9 +46,6 @@ export default class EntryAbility extends UIAbility {
     this.webTheme = mode;
     this.queueWindowChromeReapply();
   };
-  // 内存压力策略：3s 去抖 + 30s 前台 RAM flush 冷却（见 MemoryPressurePolicy）。
-  // 只做决策，不直接操作控制器；实际下发经 WebMemoryTrimSink 转到当前页面。
-  private readonly memoryPolicy: MemoryPressurePolicy = new MemoryPressurePolicy();
   // 监听回调保存为具名成员：window.off 只有在传入同一个函数引用时才能精确注销，
   // 否则重复进入 UIAbility 时监听器会不断累积（长时间使用后越来越卡的主因之一）。
   private onAvoidAreaChangeCallback: ((data: window.AvoidAreaOptions) => void) | null = null;
@@ -344,36 +337,9 @@ export default class EntryAbility extends UIAbility {
     return AbilityConstant.OnSaveResult.RECOVERY_AGREE;
   }
 
-  /**
-   * 系统内存压力回调。
-   *
-   * 链路：onMemoryLevel -> MemoryPressurePolicy.evaluate（纯函数，3s 去抖 +
-   * 30s 前台 RAM flush 冷却）-> WebMemoryTrimSink.apply -> ArkWeb 引擎。
-   *
-   * 硬性约束（由策略层保证）：
-   *   · 活跃会话 Cookie / localStorage / 磁盘缓存永不清除；
-   *   · 前台页面（chatgpt.com 的活 WebView）永不销毁；
-   *   · removeCache 只清 RAM（clearRom=false），且 30s 内最多一次，
-   *     避免滚动中反复重解码可见图片。
-   */
+  /** UIAbility fallback shares the module-level AbilityStage trim bridge. */
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
-    try {
-      // Stage 3: the shared coordinator owns the live controller and the
-      // fingerprint-script LRU, so it is the primary trim path.
-      if (AppCoordinator.peekShared() !== null) {
-        AppCoordinator.dispatchMemoryLevel(level);
-        return;
-      }
-      // Fallback (no coordinator yet): the Stage 2-B2 page-local sink.
-      const plan: MemoryTrimPlan | null = this.memoryPolicy.evaluate(level, Date.now());
-      if (plan === null) {
-        return;
-      }
-      WebMemoryTrimSink.apply(plan);
-      appLogger.info('EntryAbility', 'redacted diagnostic');
-    } catch (err) {
-      this.logError('onMemoryLevel exception', err as Object);
-    }
+    AppCoordinator.dispatchMemoryLevel(level);
   }
 
   /** Device A/B via aa start --ps highRefreshRequests system-default|adaptive
