@@ -252,6 +252,7 @@ export const PULL_REFRESH_JS: string = '(function(){'
   + 'if(b&&b.onPullRefresh){b.onPullRefresh();}}catch(e){}}'
   + 'function cancel(){tracking=false;armed=false;dy=0;paintNow(0);}'
   + 'if(window.addEventListener)window.addEventListener("pagehide",cancel);'
+  + 'document.addEventListener("visibilitychange",function(){if(document.hidden)cancel();});'
   // 【必须用 touch，不能用 pointer】
   // 真机实测：页面一开始向下滚动，浏览器就把它当作滚动手势接管，
   // pointer 事件立刻收到 pointercancel，此后 pointermove 全部消失 ——

@@ -167,9 +167,13 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // GENERAL_FULL_INTERVAL 是轻量提示未命中时整文档节点计数的最小间隔。
   + 'var BUDGET=4,GENERAL_MIN_NODES=6000,GENERAL_MIN_BLOCK=160,'
   + 'GENERAL_MIN_TURNS=24,GENERAL_FULL_INTERVAL=20000;'
-  + 'var queue=[],removed=[],resizePending=[],scheduled=0,fullScan=0,budgetStart=0;'
+  + 'var queue=[],removed=[],resizePending=[],observed=[],scheduled=0,scheduleId=0,'
+  + 'scheduleTimeout=false,fullScan=0,budgetStart=0,active=!d.hidden;'
   + 'var general=false,lastGeneralCheck=-1,lastFullCount=-1;'
   + 'function now(){return window.performance&&window.performance.now?window.performance.now():Date.now();}'
+  + 'function observeElement(el){if(observed.indexOf(el)<0){observed.push(el);resize.observe(el);}}'
+  + 'function unobserveElement(el){resize.unobserve(el);var i=observed.indexOf(el);'
+  + 'if(i>=0)observed.splice(i,1);}'
   // 高度只有在真正变化时才写变量：ResizeObserver 在滚动中也会触发，
   // 无条件写 style 会让每帧都有一次样式失效。
   //
@@ -188,15 +192,15 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   //   · 第一次量到高度就标 ready，让 content-visibility 规则立即生效；
   //   · 只有"通用大页面小块"与已断开节点才 unobserve。
   // 这样占位高度始终跟着真实高度走，骨架 -> 正文的替换不会再留下错误估高。
-  + 'var resize=new ResizeObserver(function(entries){'
+  + 'var resize=new ResizeObserver(function(entries){if(!active)return;'
   + 'for(var i=0;i<entries.length;i++){var e=entries[i],el=e.target;'
   + 'if(now()<interactionUntil){if(resizePending.indexOf(el)<0)resizePending.push(el);schedule();continue;}'
-  + 'if(!el.isConnected){resize.unobserve(el);sizes.delete(el);el.removeAttribute(mark);continue;}'
+  + 'if(!el.isConnected){unobserveElement(el);sizes.delete(el);el.removeAttribute(mark);continue;}'
   + 'var h=e.contentRect.height;if(h<=0)continue;'
   // 通用模式的小块（按钮行、单行代码、短表格）跳过收益极低，观察一次后直接出列，
   // 避免成百上千个小元素常驻 ResizeObserver。
   + 'if(el.getAttribute("data-ohos-general")==="1"&&h<GENERAL_MIN_BLOCK){'
-  + 'el.setAttribute(mark,"small");resize.unobserve(el);continue;}'
+  + 'el.setAttribute(mark,"small");unobserveElement(el);continue;}'
   + 'var prev=sizes.get(el);'
   // 1px 容差：亚像素抖动不写变量，避免流式输出时反复触发样式失效。
   + 'if(prev!==undefined&&Math.abs(prev-h)<1)continue;'
@@ -218,7 +222,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(!isGeneral)remember(el);'
   + 'if(el.hasAttribute(mark))return;'
   + 'if(isGeneral)el.setAttribute("data-ohos-general","1");'
-  + 'el.setAttribute(mark,"pending");resize.observe(el);}'
+  + 'el.setAttribute(mark,"pending");observeElement(el);}'
   // NodeIterator keeps its position even if the last visited turn is removed
   // between frames. Charge non-matches to the same budget as message rows.
   + 'function resumeScan(cursor){var el;if(!cursor.root.isConnected)return;'
@@ -246,7 +250,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(now()-budgetStart>=BUDGET){'
   + 'for(var j=i+1;j<list.length;j++)queue.push(list[j]);return;}}}'
   + 'function forget(root){if(root.nodeType!==1||root.isConnected)return;'
-  + 'function drop(el){resize.unobserve(el);sizes.delete(el);'
+  + 'function drop(el){unobserveElement(el);sizes.delete(el);'
   + 'el.removeAttribute(mark);el.removeAttribute("data-ohos-general");'
   + 'el.style.removeProperty("--ohos-block-size");}'
   + 'if(root.hasAttribute(mark))drop(root);'
@@ -300,13 +304,13 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 【交互闸门（P0-3 / B.2）】点击 + 打开菜单的那一帧绝不能跑扫描：
   // pointerdown 后 300ms 内直接推迟（队列原样保留，300ms 后补扫）。
   // 没有 CHAT_INPUT_FOCUS_JS 时 __ohosInteractionAt 是 undefined，行为不变。
-  + 'function flush(){scheduled=0;'
+  + 'function flush(){scheduled=0;scheduleId=0;scheduleTimeout=false;if(!active)return;'
   // fullScan 也必须算作"有活要干"：队列超过上限时会清空并只留 fullScan 标记，
   // 若这里只看 queue/removed，全量扫描会被永久跳过。
   + 'if(!queue.length&&!removed.length&&!resizePending.length&&!fullScan){budgetStart=0;return;}'
   + 'var t=now();'
   + 'if(t<busyUntil||t<interactionUntil||window.__ohosInteractionAt&&t-window.__ohosInteractionAt<INTERACT_GATE){'
-  + 'scheduled=1;setTimeout(function(){scheduled=0;schedule();},INTERACT_GATE);return;}'
+  + 'scheduleAfter(INTERACT_GATE);return;}'
   + 'budgetStart=t;'
   + 'if(resizePending.length){var pendingResize=resizePending;resizePending=[];'
   + 'for(var rp=0;rp<pendingResize.length;rp++){var pendingEl=pendingResize[rp];'
@@ -322,8 +326,14 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(queue.length||now()-budgetStart>=BUDGET){'
   + 'if(i+1<batch.length){queue=batch.slice(i+1).concat(queue);}if(queue.length)schedule();return;}}}'
   + 'maybeEnableGeneral();budgetStart=0;}'
-  + 'function schedule(){if(scheduled)return;scheduled=1;'
-  + 'if(window.requestAnimationFrame){window.requestAnimationFrame(flush);}else{setTimeout(flush,16);}}'
+  + 'function cancelSchedule(){if(!scheduleId){scheduled=0;return;}'
+  + 'if(scheduleTimeout)clearTimeout(scheduleId);else if(window.cancelAnimationFrame)window.cancelAnimationFrame(scheduleId);'
+  + 'scheduleId=0;scheduled=0;scheduleTimeout=false;}'
+  + 'function scheduleAfter(delay){if(!active||scheduled)return;scheduled=1;scheduleTimeout=true;'
+  + 'scheduleId=setTimeout(function(){scheduleId=0;scheduleTimeout=false;scheduled=0;schedule();},delay);}'
+  + 'function schedule(){if(!active||scheduled)return;scheduled=1;'
+  + 'if(window.requestAnimationFrame){scheduleTimeout=false;scheduleId=window.requestAnimationFrame(flush);}'
+  + 'else{scheduleTimeout=true;scheduleId=setTimeout(flush,16);}}'
   // 只观察 childList：属性变化（滚动中高频发生）不需要惊动这里。
   //
   // 【按帧批量处理】原实现是"每来一条 mutation 就地对新增子树跑一次 querySelectorAll"。
@@ -339,7 +349,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   //
   // 【队列上限】滚动中队列只进不出，极端页面（无限滚动）可能积到很大。
   // 超过 1500 条就清空并标记一次全量扫描：内存有界，滚动结束后补一次扫描即可。
-  + 'var mutations=new MutationObserver(function(records){'
+  + 'var mutations=new MutationObserver(function(records){if(!active)return;'
   + 'var dirty=0,i,j;'
   + 'for(i=0;i<records.length;i++){var r=records[i],tgt=r.target;'
   + 'if(tgt&&(tgt.isContentEditable||tgt.tagName==="TEXTAREA"||tgt.tagName==="INPUT"))continue;'
@@ -373,15 +383,22 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(removed.length>1500){removed.length=0;}'
   + 'if(queue.length>1500){queue.length=0;fullScan=1;}'
   + 'schedule();});'
-  + 'mutations.observe(d.documentElement,{childList:true,subtree:true});'
+  + 'function pause(){if(!active)return;active=false;cancelSchedule();mutations.disconnect();resize.disconnect();'
+  + 'queue.length=0;removed.length=0;resizePending.length=0;fullScan=1;}'
+  + 'function resume(){if(active)return;active=true;mutations.observe(d.documentElement,{childList:true,subtree:true});'
+  + 'for(var i=0;i<observed.length;i++)resize.observe(observed[i]);fullScan=1;schedule();}'
+  + 'function visibility(){if(d.hidden)pause();else resume();}'
+  + 'd.addEventListener("visibilitychange",visibility);window.addEventListener("pagehide",pause);'
+  + 'window.addEventListener("pageshow",function(e){if(e.persisted)resume();});'
+  + 'if(active){mutations.observe(d.documentElement,{childList:true,subtree:true});'
   + 'budgetStart=now();maybeEnableGeneral();if(!general)scanRoots();'
-  + 'budgetStart=0;if(queue.length)schedule();'
+  + 'budgetStart=0;if(queue.length)schedule();}'
   + '})();';
 
 /** Pause only offscreen decorative media; conversation and user playback stay untouched. */
 export const OFFSCREEN_MEDIA_JS: string = "(function(){"
   + "if(window.__ohosMediaPause||!window.IntersectionObserver||!window.MutationObserver)return;"
-  + "window.__ohosMediaPause=1;var d=document,active=true,frame=0,queue=[],items=[],touched=new WeakSet();var MAX_MEDIA=96,MAX_ROOTS=64,SCAN_STEPS=128,SCAN_MS=4;"
+  + "window.__ohosMediaPause=1;var d=document,active=!d.hidden,frame=0,queue=[],items=[],touched=new WeakSet();var MAX_MEDIA=96,MAX_ROOTS=64,SCAN_STEPS=128,SCAN_MS=4;"
   + "var SEL=\"video,[data-ohos-decorative],img[aria-hidden=true],svg[aria-hidden=true]\";"
   + "var KEEP=\"article,[data-message-id],[data-turn-id],[data-testid^=conversation-turn-],[data-chatgpt-search-unit-key],[data-ohos-live-turn],form,[contenteditable],[data-testid*=composer],[role=dialog]\";"
   + "function safe(el){if(!el.isConnected||touched.has(el)||el.closest(KEEP))return false;"
@@ -421,16 +438,17 @@ export const OFFSCREEN_MEDIA_JS: string = "(function(){"
   + "function intent(e){var el=e.target&&e.target.closest?e.target.closest(SEL):null;if(!el)return;"
   + "for(var i=0;i<items.length;i++)if(items[i].el===el){restore(items[i]);items[i].paused=false;}"
   + "touched.add(el);schedule();}"
-  + "function visibility(){for(var i=0;i<items.length;i++)update(items[i]);}"
-  + "function boot(){if(!d.documentElement)return;active=true;"
+  + "function pause(){if(!active)return;active=false;if(frame)window.cancelAnimationFrame(frame);frame=0;queue=[];mo.disconnect();io.disconnect();}"
+  + "function resume(){if(active)return;active=true;mo.observe(d.documentElement,{childList:true,subtree:true});"
+  + "for(var i=0;i<items.length;i++)io.observe(items[i].el);for(var j=0;j<items.length;j++)update(items[j]);enqueue(d.documentElement);}"
+  + "function visibility(){if(d.hidden)pause();else resume();}"
+  + "function boot(){if(!d.documentElement||d.hidden)return;active=true;"
   + "mo.observe(d.documentElement,{childList:true,subtree:true});enqueue(d.documentElement);}"
-  + "function dispose(){active=false;if(frame)window.cancelAnimationFrame(frame);frame=0;queue=[];"
-  + "mo.disconnect();io.disconnect();for(var i=0;i<items.length;i++)restore(items[i]);items=[];}"
   + "d.addEventListener(\"pointerdown\",intent,{capture:true,passive:true});"
   + "d.addEventListener(\"keydown\",intent,{capture:true,passive:true});"
   + "d.addEventListener(\"visibilitychange\",visibility);"
-  + "window.addEventListener(\"pagehide\",dispose);"
-  + "window.addEventListener(\"pageshow\",function(e){if(e.persisted)boot();});"
+  + "window.addEventListener(\"pagehide\",pause);"
+  + "window.addEventListener(\"pageshow\",function(e){if(e.persisted)resume();});"
   + "boot();})();";
 
 /**
@@ -505,7 +523,7 @@ export const HAS_INVALIDATION_GUARD_JS: string = '(function(){'
   + 'if(window.__ohosHasGuard)return;window.__ohosHasGuard=1;'
   + 'var RE=/thread-scroll-layout|l_FOQD8M|thread-focus-mode|'
   + 'composer-question-open|composer-expand|in-progress-fixed-content/;'
-  + 'var processed=new WeakMap();'
+  + 'var processed=new WeakMap(),sheetObserver=null,active=!document.hidden;'
   + 'function strip(sheet,changed){if(!sheet)return 0;var rules;'
   + 'try{rules=sheet.cssRules;}catch(e){return 0;}if(!rules)return 0;'
   + 'if(!changed&&processed.get(sheet)===rules.length)return 0;var deleted=0;'
@@ -527,16 +545,19 @@ export const HAS_INVALIDATION_GUARD_JS: string = '(function(){'
   + 'if(!large)for(i=0;i<initial.length;i++){try{strip(initial[i]);}catch(e){}}'
   + 'var links=document.querySelectorAll("link[rel~=stylesheet]");'
   + 'for(i=0;i<links.length;i++)if(!links[i].sheet)enroll(links[i]);'
-  + 'try{var sheetObserver=new MutationObserver(function(recs){'
+  + 'try{sheetObserver=new MutationObserver(function(recs){if(!active)return;'
   + 'for(var i=0;i<recs.length;i++){var ns=recs[i].addedNodes;'
   + 'if(recs[i].target.tagName==="STYLE")strip(recs[i].target.sheet,true);'
   + 'for(var j=0;j<ns.length;j++)enroll(ns[j]);}'
-  + '});sheetObserver.observe(document.documentElement,{childList:true});'
-  + 'if(document.head)sheetObserver.observe(document.head,{childList:true,subtree:true});'
+  + '});if(active)sheetObserver.observe(document.documentElement,{childList:true});'
+  + 'if(active&&document.head)sheetObserver.observe(document.head,{childList:true,subtree:true});'
   + 'if(window.addEventListener){window.addEventListener("pagehide",function(){sheetObserver.disconnect();});'
-  + 'window.addEventListener("pageshow",function(e){if(!e.persisted)return;'
+  + 'window.addEventListener("pageshow",function(e){if(!e.persisted)return;active=true;'
   + 'sheetObserver.observe(document.documentElement,{childList:true});'
-  + 'if(document.head)sheetObserver.observe(document.head,{childList:true,subtree:true});});}}catch(e){}'
+  + 'if(document.head)sheetObserver.observe(document.head,{childList:true,subtree:true});});'
+  + 'document.addEventListener("visibilitychange",function(){if(document.hidden){active=false;sheetObserver.disconnect();}'
+  + 'else{active=true;sheetObserver.observe(document.documentElement,{childList:true});'
+  + 'if(document.head)sheetObserver.observe(document.head,{childList:true,subtree:true});}});}}catch(e){}'
   + '}'
   + 'if(document.readyState==="loading"){'
   + 'document.addEventListener("DOMContentLoaded",boot,{once:true});}else{boot();}'

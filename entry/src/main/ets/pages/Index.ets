@@ -142,8 +142,9 @@ const BENCH_SCRIPT_RULES: Array<string> = ['resource://'];
 const THEME_JS: string = `(function(){
   if (window.top !== window || window.__ohosTh) return;
   window.__ohosTh = 1;
-  var last = '', timer = 0, tries = 0;
+  var last = '', timer = 0, tries = 0, observer = null, started = false;
   function report() {
+    if (document.hidden) return;
     var root = document.documentElement;
     var mode = root && root.getAttribute('data-theme');
     if (mode !== 'dark' && mode !== 'light') mode = 'system';
@@ -162,16 +163,31 @@ const THEME_JS: string = `(function(){
       timer = setTimeout(function(){ timer = 0; report(); }, 200);
     }
   }
-  function start() {
+  function attach() {
     var root = document.documentElement;
-    if (root && typeof MutationObserver === 'function') {
-      new MutationObserver(report).observe(root, {attributes:true, attributeFilter:['data-theme']});
-    }
+    if (observer || !root || typeof MutationObserver !== 'function') return;
+    observer = new MutationObserver(report);
+    observer.observe(root, {attributes:true, attributeFilter:['data-theme']});
+  }
+  function detach() {
+    if (observer) { observer.disconnect(); observer = null; }
+    if (timer) { clearTimeout(timer); timer = 0; }
+  }
+  function start() {
+    if (started) return;
+    started = true;
+    var root = document.documentElement;
+    if (!root) return;
+    attach();
     report();
   }
+  document.addEventListener('visibilitychange', function() {
+    if (document.hidden) detach(); else { attach(); report(); }
+  });
   if (document.documentElement) start();
   else document.addEventListener('DOMContentLoaded', start, {once:true});
   window.addEventListener('pageshow', function(e) {
+    if (!document.hidden) attach();
     if (e.persisted || !last) { last = ''; tries = 0; report(); }
   });
 })();`;
