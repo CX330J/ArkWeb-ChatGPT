@@ -277,6 +277,6 @@ selection.h.visibleCount = 1; selection.h.timedOutRows = []; selection.h.publish
 assert.deepEqual([...selection.h.rowModels.keys()], ['old'], 'models outside both windows are pruned');
 selection.h.clearPendingActiveTimer(); selection.h.disposed = true; selection.h.lifecycleEpoch++;
 selection.h.releaseCaches(); staleTimeout();
-assert.equal(selection.h.rowModels.size, 0); assert.deepEqual(selection.h.visibleRows, []);
-assert.deepEqual(selection.h.visibleTimedOutRows, []); assert.equal(selection.h.pendingActiveName, '');
+assert.equal(selection.h.rowModels.size, 0); assert.deepEqual(selection.h.visibleRowsState, []);
+assert.deepEqual(selection.h.visibleTimedOutRowsState, []); assert.equal(selection.h.pendingActiveName, '');
 console.log('PASS optimistic tap before host, 2s fallback, chained confirmation, timed-out rows, pruning and teardown');

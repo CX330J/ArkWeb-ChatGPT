@@ -70,13 +70,13 @@ function baseView() {
     timedOutVisibleCount: 1,
     visibleRowsKeys: [],
     visibleTimedOutRowsKeys: [],
-    visibleRows: undefined,
-    visibleTimedOutRows: undefined,
+    visibleRowsState: [],
+    visibleTimedOutRowsState: [],
     rowModels: new Map(),
     windowRowIdentities: () => [],
     windowRowKeys: () => [],
     windowKeysEqual: () => false,
-    updateRowModels: () => undefined
+    updateRowModels: () => []
   };
 }
 
@@ -106,7 +106,7 @@ const partitionNodeRows = compileNodePartition();
     onDataDelete: () => {},
     onDataChange: () => {}
   });
-  assert.equal(preloaded.totalCount(), 40, 'a source populated before List mount exposes its first page');
+  assert.equal(preloaded.totalCount(), 40, 'the compatibility source still exposes its first page when populated before a view mounts');
   assert.equal(lateReloads, 0, 'mounting after publication does not rely on a missed reload callback');
 }
 
@@ -127,39 +127,38 @@ const partitionNodeRows = compileNodePartition();
     active: index === 0
   }));
   dataSource.replaceAll(rows);
-  assert.equal(dataSource.totalCount(), 222, 'all 222 rows publish into LazyForEach');
-  assert.equal(reloads, 1, 'bulk publication reloads the registered LazyForEach listener');
+  assert.equal(dataSource.totalCount(), 222, 'the compatibility source still retains all 222 rows');
+  assert.equal(reloads, 1, 'bulk publication still notifies registered compatibility listeners');
   for (let index = 0; index < rows.length; index++) {
     assert.equal(dataSource.getData(index), rows[index], 'row ' + index.toString() + ' remains addressable');
   }
   assert.equal(dataSource.getData(999), rows[221], 'late out-of-range request resolves to a populated row');
   assert.equal(dataSource.getData(-1), rows[0], 'negative transient index resolves to a populated row');
-  assert.match(source, /LazyForEach\(this\.primarySource,[\s\S]*?ListItem\(\)\s*\{\s*NodeExplorerLazyRow\(\{/,
-    'the primary LazyForEach mounts its row component directly under ListItem');
-  assert.doesNotMatch(source, /this\.nodeRow\(model\)/,
-    'the LazyForEach item tree does not route through a parent Builder');
-  assert.match(source, /height\(Math\.min\(420, this\.visibleRows\.length \* 60\)\)/,
-    'the primary List viewport follows the published row window');
-  assert.match(source, /height\(Math\.min\(360, this\.visibleTimedOutRows\.length \* 60\)\)/,
-    'the timed-out List viewport follows its published row window');
+  assert.match(source, /@State private visibleRowsState: Array<NodeExplorerRowModel> = \[\];/,
+    'primary rows are stored in a state-backed visible window');
+  assert.match(source, /@State private visibleTimedOutRowsState: Array<NodeExplorerRowModel> = \[\];/,
+    'timed-out rows are stored in a state-backed visible window');
+  assert.match(source, /Column\(\{ space: 6 \}\) \{\s*ForEach\(this\.visibleRowsState,[\s\S]*?NodeExplorerLazyRow\(\{/,
+    'primary rows bind directly to ForEach under a clean Column');
+  assert.match(source, /Column\(\{ space: 6 \}\) \{\s*ForEach\(this\.visibleTimedOutRowsState,[\s\S]*?NodeExplorerLazyRow\(\{/,
+    'timed-out rows bind directly to ForEach under a clean Column');
+  assert.doesNotMatch(source, /List\(\{ scroller: this\.(primary|timeout)Scroller/,
+    'node windows do not nest List inside the host Scroll');
+  assert.doesNotMatch(source, /LazyForEach\(this\.(primary|timeout)Source/,
+    'node windows no longer depend on a LazyForEach data source');
   for (const field of ['badgeText', 'displayName', 'delayText', 'active']) {
     assert.match(source, new RegExp('this\\.model\\.' + field),
       'node row renders the ' + field + ' visual field');
   }
 }
 
-assert.match(source, /return this\.primarySource\?\.snapshot\(\) \?\? \[\]/,
-  'primary source snapshot has an empty-array fallback');
-assert.match(source, /return this\.timeoutSource\?\.snapshot\(\) \?\? \[\]/,
-  'timed-out source snapshot has an empty-array fallback');
-assert.match(source, /const visibleRows: Array<NodeExplorerRowModel> = this\.visibleRows \?\? \[\]/,
-  'publish path guards an undefined primary window');
-assert.match(source,
-  /const visibleTimedOutRows: Array<NodeExplorerRowModel> = this\.visibleTimedOutRows \?\? \[\]/,
-  'publish path guards an undefined timed-out window');
+assert.match(source, /this\.visibleRowsState = this\.updateRowModels\(nextPrimary, nextPrimaryIdentities\)/,
+  'publish path writes the primary state window directly');
+assert.match(source, /this\.visibleTimedOutRowsState = this\.updateRowModels\(nextTimedOut, nextTimedOutIdentities\)/,
+  'publish path writes the timed-out state window directly');
 
 assert.doesNotThrow(() => publishVisibleWindows.call(baseView()),
-  'first publish tolerates undefined visible windows');
+  'first publish tolerates empty state windows');
 
 const duplicateView = baseView();
 duplicateView.primaryRowsAll = [{ name: 'same' }, { name: 'same' }];

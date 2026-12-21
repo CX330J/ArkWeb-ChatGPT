@@ -401,8 +401,12 @@ async function checkParserFailures() {
 function checkExplorer() {
   const ui = source('ets/ui/proxy/NodeExplorerView.ets').replaceAll('\r\n', '\n');
   assert.match(ui, /NODE_LIST_MAX_COUNT: number = 5000/);
-  assert.equal((ui.match(/List\(\{ scroller: this\.\w+Scroller, space: 6 \}\) \{\s+LazyForEach\(/g) || []).length, 2);
-  assert.equal((ui.match(/\.cachedCount\(10\)/g) || []).length, 2);
+  assert.match(ui, /@State private visibleRowsState: Array<NodeExplorerRowModel> = \[\];/);
+  assert.match(ui, /@State private visibleTimedOutRowsState: Array<NodeExplorerRowModel> = \[\];/);
+  assert.match(ui, /ForEach\(this\.visibleRowsState,[\s\S]*?NodeExplorerLazyRow\(\{/);
+  assert.match(ui, /ForEach\(this\.visibleTimedOutRowsState,[\s\S]*?NodeExplorerLazyRow\(\{/);
+  assert.doesNotMatch(ui, /List\(\{ scroller: this\.(primary|timeout)Scroller/);
+  assert.doesNotMatch(ui, /LazyForEach\(this\.(primary|timeout)Source/);
   assert.match(ui, /@Observed\s+class NodeExplorerRowModel/);
   assert.match(ui, /@ObjectLink model: NodeExplorerRowModel/);
   assert.match(ui, /this\.selectNode\(model\.sourceName\)/);
@@ -412,64 +416,42 @@ function checkExplorer() {
   const method = name => ui.match(new RegExp('^  private ' + name + '\\([\\s\\S]*?^  }', 'm'))[0];
   const harness = new Module('wave4-explorer');
   compile(harness, 'explorer.ts', model + '\n' + dataSource + `
-    const ScrollAlign = { CENTER: 'center' };
-    const activeNodeMatchKeys = name => [name];
-    const nodeMatchesActiveKeys = (name, keys) => keys.includes(name);
-    const isNodeMatchingActive = (a, b) => a === b;
-    export class Explorer { ${method('updateRowModels')}\n${method('windowRowIdentities')}\n${method('revealActiveRow')} }
+    export class Explorer { ${method('updateRowModels')}\n${method('windowRowIdentities')} }
   `);
   const { Explorer, NodeExplorerDataSource } = harness.exports;
+  const dataSourceCompat = new NodeExplorerDataSource();
+  const compatibilityRows = Array.from({ length: 40 }, (_, i) => ({
+    nodeName: 'compat-' + i, sourceName: 'compat-' + i, delayText: '未测', badgeText: 'US', active: false
+  }));
+  dataSourceCompat.replaceAll(compatibilityRows);
+  assert.equal(dataSourceCompat.totalCount(), 40, 'compatibility data source remains available to existing imports');
+  assert.equal(dataSourceCompat.getData(1), compatibilityRows[1], 'compatibility source keeps indexed access');
   const view = new Explorer();
-  const rows = Array.from({length: 5000}, (_, i) => ({ name: i < 3 ? 'alias' : 'n' + i,
+  const rows = Array.from({ length: 5000 }, (_, i) => ({ name: i < 3 ? 'alias' : 'n' + i,
     type: 'ss', server: 'fixture.test', port: i === 1 ? 80 : 443, airport: 'A', delayMs: i + 1 }));
-  const calls = [], events = [];
-  let frame;
   Object.assign(view, {
     rowModels: new Map(), duplicateNames: new Set(['alias']), primaryRowsAll: rows,
-    visibleCount: 40, timedOutVisibleCount: 40, timedOutRows: [{ ...rows[0], name: 'late' }],
-    primarySource: new NodeExplorerDataSource(), timeoutSource: new NodeExplorerDataSource(),
-    primaryScroller: { scrollToIndex: (...args) => calls.push(['primary', ...args]) },
-    timeoutScroller: { scrollToIndex: (...args) => calls.push(['timeout', ...args]) },
-    expanded: true, lifecycleEpoch: 2, activeNodeName: 'n4999', getUIContext: () => ({ postFrameCallback(f) { frame = f; } }),
+    visibleCount: 5000, timedOutVisibleCount: 40, timedOutRows: [{ ...rows[0], name: 'late' }],
+    visibleRowsState: [], visibleTimedOutRowsState: [],
     rowVisualFor: n => ({ badge: {}, displayName: n.name, delayText: String(n.delayMs) }),
     publishVisibleWindows() {
       const primary = this.primaryRowsAll.slice(0, this.visibleCount);
-      this.primarySource.replaceAll(this.updateRowModels(primary, this.windowRowIdentities(primary, false)));
-      this.timeoutSource.replaceAll(this.updateRowModels(this.timedOutRows,
-        this.windowRowIdentities(this.timedOutRows, true)));
+      this.visibleRowsState = this.updateRowModels(primary, this.windowRowIdentities(primary, false));
+      this.visibleTimedOutRowsState = this.updateRowModels(this.timedOutRows,
+        this.windowRowIdentities(this.timedOutRows, true));
     }
   });
-  const listener = { onDataReloaded: () => events.push('reload'), onDataAdd: i => events.push('+' + i),
-    onDataDelete: i => events.push('-' + i) };
-  const ds = view.primarySource;
-  ds.registerDataChangeListener(listener);
-  ds.registerDataChangeListener(listener);
-  view.revealActiveRow();
-  frame.onIdle();
-  assert.equal(ds.totalCount(), 5000);
-  assert.equal(new Set(ds.snapshot().map(m => m.nodeName)).size, 5000);
-  assert.equal(ds.getData(1).sourceName, 'alias');
-  const saved = ds.getData(1);
+  view.publishVisibleWindows();
+  assert.equal(view.visibleRowsState.length, 5000);
+  assert.equal(new Set(view.visibleRowsState.map(m => m.nodeName)).size, 5000);
+  assert.equal(view.visibleRowsState[1].sourceName, 'alias');
+  const saved = view.visibleRowsState[1];
   rows[1].delayMs = 19;
   view.publishVisibleWindows();
-  assert.equal(ds.getData(1), saved);
-  assert.equal(saved.delayMs, 19);
-  assert.deepEqual(events, ['reload']);
-  const copy = ds.snapshot().slice();
-  ds.replaceAll(copy.slice(0, -1));
-  ds.replaceAll(copy);
-  ds.replaceAll([copy[1], copy[0], ...copy.slice(2)]);
-  assert.deepEqual(events, ['reload', '-4999', '+4999', 'reload']);
-  ds.unregisterDataChangeListener(listener);
-  view.activeNodeName = 'late';
-  view.revealActiveRow();
-  frame.onIdle();
-  assert.ok(view.showTimedOut);
-  assert.equal(events.length, 4);
-  view.lifecycleEpoch++;
-  frame.onIdle();
-  assert.deepEqual(calls, [['primary', 4999, true, 'center'], ['timeout', 0, true, 'center']]);
-  console.log('PASS 5000 unique keys, duplicate identity, listener diffs and active-row scroll indices');
+  assert.equal(view.visibleRowsState[1], saved, 'state publication retains row identity for an in-window update');
+  assert.equal(saved.delayMs, 19, 'state-backed model updates latency in place');
+  assert.equal(view.visibleTimedOutRowsState.length, 1);
+  console.log('PASS 5000 unique keys, duplicate identity, compatibility source and state-backed row publication');
 }
 
 async function main() {

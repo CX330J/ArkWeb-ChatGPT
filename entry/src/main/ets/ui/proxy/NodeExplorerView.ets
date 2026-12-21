@@ -14,8 +14,8 @@
  *     (100ms debounced search included), never inside a scroll frame.
  *   - `filterAndSortNodes` pre-builds one O(1) purity Map instead of a linear
  *     scan inside every comparator (was O(N² log N)).
- *   - Bounded, nested Lists virtualize the primary and timed-out windows.
- *     Structural changes notify LazyForEach; probes patch observed rows.
+ *   - Bounded, paginated state windows keep the primary and timed-out rows small.
+ *     Structural changes replace the paginated state windows; probes patch observed rows.
  *   - Region pills are keyed by selection state so a tap repaints the two
  *     affected chips instantly; the sort SegmentedBar keeps its own
  *     optimistic highlight.
@@ -581,7 +581,7 @@ export function filterAndSortNodes(
   return result;
 }
 
-/** Limit the published window independently of the number of mounted ListItems. */
+/** Limit the published window independently of the full filtered result set. */
 export function sliceVisibleWindow(all: Array<ProxyNode>, count: number): Array<ProxyNode> {
   if (count <= 0 || all.length === 0) {
     return [];
@@ -715,30 +715,12 @@ export struct NodeExplorerView {
   @State resultCount: number = 0;
   /** Number of primary rows currently rendered (grows by NODE_PAGE_STEP). */
   @State visibleCount: number = NODE_PAGE_INITIAL;
-  private primarySource: NodeExplorerDataSource = new NodeExplorerDataSource();
-  private timeoutSource: NodeExplorerDataSource = new NodeExplorerDataSource();
-  private primaryScroller: Scroller = new Scroller();
-  private timeoutScroller: Scroller = new Scroller();
+  @State private visibleRowsState: Array<NodeExplorerRowModel> = [];
+  @State private visibleTimedOutRowsState: Array<NodeExplorerRowModel> = [];
   private duplicateNames: Set<string> = new Set<string>();
   private locatePending: boolean = false;
   private primaryRowsAll: Array<ProxyNode> = [];
   @State timedOutRows: Array<ProxyNode> = [];
-
-  private set visibleRows(rows: Array<NodeExplorerRowModel>) {
-    this.primarySource.replaceAll(rows);
-  }
-
-  private get visibleRows(): Array<NodeExplorerRowModel> {
-    return this.primarySource?.snapshot() ?? [];
-  }
-
-  private set visibleTimedOutRows(rows: Array<NodeExplorerRowModel>) {
-    this.timeoutSource.replaceAll(rows);
-  }
-
-  private get visibleTimedOutRows(): Array<NodeExplorerRowModel> {
-    return this.timeoutSource?.snapshot() ?? [];
-  }
 
   /** Timed-out drawer expanded? Collapsed by default = calm, short list. */
   @State showTimedOut: boolean = false;
@@ -772,9 +754,6 @@ export struct NodeExplorerView {
   private rebuildScheduled: boolean = false;
   /** True when the queued rebuild was triggered by a filter change. */
   private pendingWindowReset: boolean = false;
-  private primaryListScrolling: boolean = false;
-  private timeoutListScrolling: boolean = false;
-  private deferredScrollRebuild: boolean = false;
   /** Monotonic lifecycle epoch guarding timers / microtasks / animations. */
   private lifecycleEpoch: number = 0;
   /** True after unmount — queued microtasks / timers must not mutate state. */
@@ -809,9 +788,6 @@ export struct NodeExplorerView {
     this.lifecycleEpoch++;
     this.rebuildScheduled = false;
     this.pendingWindowReset = false;
-    this.primaryListScrolling = false;
-    this.timeoutListScrolling = false;
-    this.deferredScrollRebuild = false;
     if (this.scrollBooster.isDisposed()) {
       this.scrollBooster = new DisplaySync120HzBooster();
     }
@@ -827,9 +803,6 @@ export struct NodeExplorerView {
     this.lifecycleEpoch++;
     this.rebuildScheduled = false;
     this.pendingWindowReset = false;
-    this.primaryListScrolling = false;
-    this.timeoutListScrolling = false;
-    this.deferredScrollRebuild = false;
     this.clearSearchDebounce();
     this.clearPendingActiveTimer();
     this.releaseCaches();
@@ -841,8 +814,8 @@ export struct NodeExplorerView {
     this.duplicateNames = new Set<string>();
     this.locatePending = false;
     this.timedOutRows = [];
-    this.visibleRows = [];
-    this.visibleTimedOutRows = [];
+    this.visibleRowsState = [];
+    this.visibleTimedOutRowsState = [];
     this.pendingActiveName = '';
     this.purityByName.clear();
     this.purityEntriesSource = null;
@@ -936,11 +909,7 @@ export struct NodeExplorerView {
     if (resetWindow) {
       this.pendingWindowReset = true;
     }
-    if (this.primaryListScrolling || this.timeoutListScrolling) {
-      this.deferredScrollRebuild = true;
-      this.patchVisibleLatencyDuringScroll();
-      return;
-    }
+
     if (this.rebuildScheduled) {
       return;
     }
@@ -969,12 +938,7 @@ export struct NodeExplorerView {
     if (this.disposed) {
       return;
     }
-    if (this.primaryListScrolling || this.timeoutListScrolling) {
-      this.pendingWindowReset = this.pendingWindowReset || resetWindow;
-      this.deferredScrollRebuild = true;
-      this.patchVisibleLatencyDuringScroll();
-      return;
-    }
+
     // Host echo lands first: retire an optimistic selection it has confirmed.
     this.reconcilePendingActive();
     // Cache the active-name split once for this rebuild so isRowActive (up to
@@ -1055,49 +1019,6 @@ export struct NodeExplorerView {
     if (this.locatePending) { this.revealActiveRow(); }
   }
 
-  private patchVisibleLatencyDuringScroll(): void {
-    const nodesByName: Map<string, ProxyNode> = new Map<string, ProxyNode>();
-    for (const node of this.nodes) {
-      if (!nodesByName.has(node.name)) {
-        nodesByName.set(node.name, node);
-      }
-    }
-    const sources: Array<NodeExplorerDataSource> = [this.primarySource, this.timeoutSource];
-    for (const source of sources) {
-      const rows: Array<NodeExplorerRowModel> = source.snapshot();
-      for (const model of rows) {
-        const node: ProxyNode | undefined = nodesByName.get(model.sourceName);
-        if (node !== undefined && model.delayMs !== node.delayMs) {
-          model.delayMs = node.delayMs;
-          model.delayText = formatDelayText(node.delayMs);
-        }
-      }
-    }
-  }
-
-  private beginNodeListScroll(timedOut: boolean): void {
-    if (timedOut) {
-      this.timeoutListScrolling = true;
-    } else {
-      this.primaryListScrolling = true;
-    }
-  }
-
-  private finishNodeListScroll(timedOut: boolean): void {
-    if (timedOut) {
-      this.timeoutListScrolling = false;
-    } else {
-      this.primaryListScrolling = false;
-    }
-    this.scrollBooster.stop();
-    if (this.primaryListScrolling || this.timeoutListScrolling || !this.deferredScrollRebuild) {
-      return;
-    }
-    this.deferredScrollRebuild = false;
-    const resetWindow: boolean = this.pendingWindowReset;
-    this.pendingWindowReset = false;
-    this.scheduleRebuild(resetWindow);
-  }
 
   private rebuildFilterKey(): string {
     return this.countryKey + FILTER_KEY_SEP + this.debouncedSearch + FILTER_KEY_SEP
@@ -1133,7 +1054,7 @@ export struct NodeExplorerView {
     if (!this.windowKeysEqual(this.visibleRowsKeys, nextPrimaryKeys)) {
       changed = true;
       this.visibleRowsKeys = nextPrimaryKeys;
-      this.visibleRows = this.updateRowModels(nextPrimary, nextPrimaryIdentities);
+      this.visibleRowsState = this.updateRowModels(nextPrimary, nextPrimaryIdentities);
     }
     const nextTimedOut: Array<ProxyNode> = sliceVisibleWindow(this.timedOutRows,
       this.timedOutVisibleCount);
@@ -1142,12 +1063,12 @@ export struct NodeExplorerView {
     if (!this.windowKeysEqual(this.visibleTimedOutRowsKeys, nextTimedOutKeys)) {
       changed = true;
       this.visibleTimedOutRowsKeys = nextTimedOutKeys;
-      this.visibleTimedOutRows = this.updateRowModels(nextTimedOut, nextTimedOutIdentities);
+      this.visibleTimedOutRowsState = this.updateRowModels(nextTimedOut, nextTimedOutIdentities);
     }
     if (!changed) { return; }
     const retained: Set<string> = new Set<string>();
-    const visibleRows: Array<NodeExplorerRowModel> = this.visibleRows ?? [];
-    const visibleTimedOutRows: Array<NodeExplorerRowModel> = this.visibleTimedOutRows ?? [];
+    const visibleRows: Array<NodeExplorerRowModel> = this.visibleRowsState;
+    const visibleTimedOutRows: Array<NodeExplorerRowModel> = this.visibleTimedOutRowsState;
     for (const row of visibleRows) { retained.add(row.nodeName); }
     for (const row of visibleTimedOutRows) { retained.add(row.nodeName); }
     this.rowModels.forEach((_model: NodeExplorerRowModel, name: string): void => {
@@ -1299,19 +1220,11 @@ export struct NodeExplorerView {
     }
     this.publishVisibleWindows();
     const epoch: number = this.lifecycleEpoch;
-    // Let the drawer mount and the new LazyForEach count reach the List first.
-    this.getUIContext().postFrameCallback({
-      onFrame: (): void => {},
-      onIdle: (): void => {
-        if (this.disposed || epoch !== this.lifecycleEpoch || active !== this.activeNodeName || !this.expanded) { return; }
-        const rows: Array<ProxyNode> = timedOut ? this.timedOutRows : this.primaryRowsAll;
-        if (!rows[index] || !isNodeMatchingActive(rows[index].name, active) || (timedOut && !this.showTimedOut)) { return; }
-        const source: NodeExplorerDataSource = timedOut ? this.timeoutSource : this.primarySource;
-        if (index >= source.totalCount()) { return; }
-        const scroller: Scroller = timedOut ? this.timeoutScroller : this.primaryScroller;
-        scroller.scrollToIndex(index, true, ScrollAlign.CENTER);
-      }
-    });
+    const visibleRows: Array<NodeExplorerRowModel> = timedOut
+      ? this.visibleTimedOutRowsState : this.visibleRowsState;
+    if (index >= visibleRows.length || !isNodeMatchingActive(visibleRows[index].sourceName, active)) {
+      return;
+    }
   }
 
   /** Grows the rendered window by NODE_PAGE_STEP rows (capped at resultCount). */
@@ -1922,7 +1835,7 @@ export struct NodeExplorerView {
       .onScrollStop(() => this.scrollBooster.stop())
 
       // Alive rows are latency-first; timed-out rows live in the drawer below.
-      // Bound both viewports even inside ProxyTabView's unbounded vertical Scroll.
+      // Render the paginated windows directly inside the host vertical Scroll.
       if (this.resultCount === 0 && this.timedOutRows.length === 0) {
         // Dead-end captions are gone: the user always gets a way out.
         this.emptyRecovery()
@@ -1935,30 +1848,16 @@ export struct NodeExplorerView {
           }
 
           if (this.resultCount > 0) {
-            List({ scroller: this.primaryScroller, space: 6 }) {
-              LazyForEach(this.primarySource, (model: NodeExplorerRowModel) => {
-                ListItem() {
-                  NodeExplorerLazyRow({
-                    model: model, darkMode: this.darkMode,
-                    onSelect: () => this.selectNode(model.sourceName),
-                    onPing: () => this.onPingNode(model.sourceName)
-                  })
-                }
+            Column({ space: 6 }) {
+              ForEach(this.visibleRowsState, (model: NodeExplorerRowModel) => {
+                NodeExplorerLazyRow({
+                  model: model, darkMode: this.darkMode,
+                  onSelect: () => this.selectNode(model.sourceName),
+                  onPing: () => this.onPingNode(model.sourceName)
+                })
               }, (model: NodeExplorerRowModel) => model.nodeName)
             }
             .width('100%')
-            .height(Math.min(420, this.visibleRows.length * 60))
-            .cachedCount(10)
-            .edgeEffect(EdgeEffect.None)
-            .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
-            .onDidScroll(() => {
-              this.beginNodeListScroll(false);
-              if (shouldAllowScrollBoost(this.appForeground, 1)) {
-                this.scrollBooster.coalescedBoostFor(FRAME_BOOST_SCROLL_MS,
-                  FRAME_BOOST_SCROLL_COALESCE_MS);
-              }
-            })
-            .onScrollStop(() => this.finishNodeListScroll(false))
           }
 
           if (this.visibleCount < this.resultCount) {
@@ -2012,30 +1911,13 @@ export struct NodeExplorerView {
 
             if (this.showTimedOut) {
               Column({ space: 6 }) {
-                List({ scroller: this.timeoutScroller, space: 6 }) {
-                  LazyForEach(this.timeoutSource, (model: NodeExplorerRowModel) => {
-                    ListItem() {
-                      NodeExplorerLazyRow({
-                        model: model, darkMode: this.darkMode,
-                        onSelect: () => this.selectNode(model.sourceName),
-                        onPing: () => this.onPingNode(model.sourceName)
-                      })
-                    }
-                  }, (model: NodeExplorerRowModel) => 't_' + model.nodeName)
-                }
-                .width('100%')
-                .height(Math.min(360, this.visibleTimedOutRows.length * 60))
-                .cachedCount(10)
-                .edgeEffect(EdgeEffect.None)
-                .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
-                .onDidScroll(() => {
-                  this.beginNodeListScroll(true);
-                  if (shouldAllowScrollBoost(this.appForeground, 1)) {
-                    this.scrollBooster.coalescedBoostFor(FRAME_BOOST_SCROLL_MS,
-                      FRAME_BOOST_SCROLL_COALESCE_MS);
-                  }
-                })
-                .onScrollStop(() => this.finishNodeListScroll(true))
+                ForEach(this.visibleTimedOutRowsState, (model: NodeExplorerRowModel) => {
+                  NodeExplorerLazyRow({
+                    model: model, darkMode: this.darkMode,
+                    onSelect: () => this.selectNode(model.sourceName),
+                    onPing: () => this.onPingNode(model.sourceName)
+                  })
+                }, (model: NodeExplorerRowModel) => 't_' + model.nodeName)
 
                 if (this.timedOutVisibleCount < this.timedOutRows.length) {
                   Button('展开更多超时节点 (' + this.timedOutVisibleCount.toString() + ' / '
