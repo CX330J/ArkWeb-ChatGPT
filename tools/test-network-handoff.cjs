@@ -14,7 +14,7 @@ const callbacks = {};
 const timers = new Map();
 let timerSeq = 0, nativeBlocks = 0, applied = 0, lastNativeRoute = -1, lastDirectNetwork = 0;
 let lastPauseFlag = null;
-let environment = { netId: 1, bearer: 1, ssid: 'fixture-wifi' };
+let environment = { netId: 1, bearer: 1, ssid: 'fixture-wifi', validated: true };
 const originalTimeout = global.setTimeout;
 const originalClear = global.clearTimeout;
 global.setTimeout = (callback, delay) => { timers.set(++timerSeq, { callback, delay }); return timerSeq; };
@@ -37,8 +37,10 @@ const native = {
 };
 const connection = {
   NetBearType: { BEARER_WIFI: 1, BEARER_CELLULAR: 2, BEARER_ETHERNET: 3 },
+  NetCap: { NET_CAPABILITY_VALIDATED: 1 },
   getDefaultNetSync: () => ({ netId: environment.netId }),
-  getNetCapabilitiesSync: () => ({ bearerTypes: [environment.bearer] }),
+  getNetCapabilitiesSync: () => ({ bearerTypes: [environment.bearer],
+    networkCap: environment.validated !== false ? [connection.NetCap.NET_CAPABILITY_VALIDATED] : [] }),
   createNetConnection: () => ({
     on(name, callback) { callbacks[name] = callback; },
     register(callback) { callback(null); },
@@ -92,7 +94,7 @@ let count = 0;
 async function test(name, body) {
   NetworkWatcher.stop();
   timers.clear();
-  environment = { netId: 1, bearer: 1, ssid: 'fixture-wifi' };
+  environment = { netId: 1, bearer: 1, ssid: 'fixture-wifi', validated: true };
   try { await body(); } catch (error) { console.error('FAIL ' + name); throw error; }
   count++;
   console.log('PASS ' + name);
@@ -120,7 +122,7 @@ async function managerFixture() {
   return manager;
 }
 function cellular() {
-  environment = { netId: 2, bearer: 2, ssid: '' };
+  environment = { netId: 2, bearer: 2, ssid: '', validated: true };
   callbacks.netAvailable({ netId: 2 });
 }
 (async () => {
@@ -170,6 +172,30 @@ function cellular() {
     assert.deepEqual(events, ['blocked']);
     flush();
     assert.deepEqual(events, ['blocked', 'settled']);
+  });
+  await test('cellular handoff waits for VALIDATED and then settles for the handoff window', () => {
+    const events = [];
+    NetworkWatcher.start(() => events.push('settled'), () => events.push('blocked'));
+    cellular();
+    environment.validated = false;
+    flush();
+    assert.deepEqual(events, ['blocked'], 'unvalidated cellular cannot release the handoff barrier');
+    environment.validated = true;
+    callbacks.netCapabilitiesChange({});
+    flush();
+    assert.deepEqual(events, ['blocked', 'settled'], 'validated cellular settles after the bounded recheck');
+  });
+  await test('silent cellular validation is confirmed for a full settle window', () => {
+    const events = [];
+    NetworkWatcher.start(() => events.push('settled'), () => events.push('blocked'));
+    cellular();
+    environment.validated = false;
+    flush();
+    environment.validated = true;
+    flush();
+    assert.deepEqual(events, ['blocked'], 'first validated observation still arms a settle recheck');
+    flush();
+    assert.deepEqual(events, ['blocked', 'settled'], 'handoff settles only after the full recheck window');
   });
   await test('metadata-only capability event does not interrupt a stable route', () => {
     let cuts = 0, policies = 0;
@@ -434,6 +460,8 @@ function cellular() {
     await ticks();
     assert.equal(m.snapshot.networkTransitionPending, true);
     assert.equal(m.snapshot.verifiedExitReady, false);
+    flush();
+    await ticks();
     resolvers.shift()(true);
     await m.networkEvaluationTail;
     assert.equal(m.snapshot.approvedDirectNetworkId, 3);

@@ -176,10 +176,10 @@ process.on('beforeExit', () => {
     const at = now;
     if (event) callbacks.netAvailable({ netId: 3 });
     else await resume(m);
-    await advance(m, 80);
+    await advance(m, 500);
     assert.equal(enables, 1);
     assert.equal(m.state, State.RUNNING);
-    assert.ok(opened.some(([t, port]) => t <= at + 80 && port === 7891));
+    assert.ok(opened.some(([t, port]) => t <= at + 500 && port === 7891));
     await advance(m, 1200);
     assert.deepEqual(direct(), []);
     assert.equal(m.snapshot.networkTransitionPending, false);

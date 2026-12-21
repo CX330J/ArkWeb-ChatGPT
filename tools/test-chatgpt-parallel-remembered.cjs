@@ -148,23 +148,58 @@ async function run() {
 
   {
     const manager = fixture();
-    const slowRemembered = deferred();
+    manager.bootPlanCache.candidates = ['remembered', 'warm-a', 'warm-b', 'warm-c', 'warm-d'];
+    const pendingPrimary = deferred();
     const started = [];
     manager.probeDelay = name => {
       started.push(name);
-      if (name === 'remembered') { return slowRemembered.promise; }
       return Promise.resolve(name === 'warm-a' ? 80 : 120);
     };
+    manager.selectVerifiedRoute = async (_group, name) => {
+      const result = await pendingPrimary.promise;
+      manager.verifiedRoute = name;
+      return result;
+    };
     const result = manager.tryPipelinedRememberedBoot(7);
-    equal(started.length, 2, 'cross-bearer handoff launches reserve delays at the primary proof start');
+    equal(started.length, 0, 'cross-bearer handoff gives the primary proof a head start');
+    await new Promise(resolve => setTimeout(resolve, 320));
+    equal(started.length, 3, 'cross-bearer reserve probes are capped at three');
     equal(started[0], 'warm-a', 'first reserve delay starts in the initial handoff wave');
     equal(manager.snapshot.verifiedExitReady, false, 'controller samples alone never open the egress gate');
+    pendingPrimary.resolve(180);
     const verified = await Promise.race([result, new Promise(resolve => setTimeout(() => resolve(false), 1500))]);
     equal(verified, true, 'the fresh primary proof wins without waiting for reserve delays');
     equal(manager.verifiedRoute, 'remembered', 'the primary route receives the end-to-end proof');
     equal(manager.snapshot.verifiedExitReady, false,
       'handoff selection returns to startCore before the gate can be committed');
-    console.log('PASS cross-bearer handoff proves primary alongside immediate reserve delays');
+    console.log('PASS cross-bearer handoff delays and caps reserves behind the primary proof');
+  }
+
+  {
+    const manager = fixture();
+    manager.bootPlanCache.candidates = ['remembered', 'warm-a', 'warm-b', 'warm-c', 'warm-d', 'warm-e'];
+    const started = [];
+    let proofCalls = 0;
+    let cancelledAt = 0;
+    let retryAt = 0;
+    manager.probeDelay = async name => { started.push(name); return -1; };
+    manager.selectVerifiedRoute = async (_group, name, _generation, _epoch, _netId, _timeoutMs, deadline) => {
+      proofCalls++;
+      if (proofCalls === 1) {
+        return new Promise(resolve => deadline.attach(() => { cancelledAt = Date.now(); resolve(-1); }));
+      }
+      retryAt = Date.now();
+      manager.verifiedRoute = name;
+      return 180;
+    };
+    const result = manager.tryPipelinedRememberedBoot(7);
+    equal(started.length, 0, 'reserve delays do not launch in the primary start tick');
+    const verified = await Promise.race([result, new Promise(resolve => setTimeout(() => resolve(false), 2000))]);
+    equal(verified, true, 'fast failed reserves cancel and recover the primary after bearer settling');
+    equal(started.length, 3, 'only three failed reserves run during the handoff');
+    equal(proofCalls, 2, 'the remembered primary receives exactly one settled retry');
+    check(retryAt - cancelledAt >= 500, 'retry waits the 500ms handoff settle interval');
+    console.log('PASS fast reserve failures cancel the stalled HEAD and retry once after settling');
   }
 
   {
@@ -207,11 +242,33 @@ async function run() {
     try {
       equal(await manager.tryPipelinedRememberedBoot(7), false,
         'same-bearer proof still rejects a route beyond its health cap');
-      equal(proofBudget, 3200, 'same-bearer proof retains the 3.2-second hard limit');
+      equal(proofBudget, 3200, 'same-bearer handoff retains its 3.2-second total wall limit');
     } finally {
       Date.now = realNow;
     }
     console.log('PASS same-bearer proof retains its strict wall limit');
+  }
+
+  {
+    const manager = fixture({ previousKey: 'cellular' });
+    manager.mode = manager.snapshot.mode = ProxyMode.CHAINED;
+    manager.snapshot.networkTransitionPending = false;
+    const rememberedChain = '落地出口 | fixture | route-a';
+    manager.bootPlanCache = { targetGroup: 'EXIT', candidates: [rememberedChain] };
+    manager.stickyHealth.getLastGoodNode = () => rememberedChain;
+    let comparisons = 0;
+    let proofBudget = 0;
+    manager.probeDelay = async () => { comparisons++; return 100; };
+    manager.selectVerifiedRoute = async (_group, _name, _generation, _epoch, _netId, timeoutMs) => {
+      proofBudget = timeoutMs;
+      await new Promise(resolve => setTimeout(resolve, 1));
+      return 180;
+    };
+    equal(await manager.tryPipelinedRememberedBoot(7), true,
+      'a fresh remembered CHAINED proof completes on cellular cold start');
+    equal(comparisons, 0, 'CHAINED remembered proof owns the bearer without comparison probes');
+    equal(proofBudget, 3500, 'cold-start remembered HEAD gets the 3.5-second proof budget');
+    console.log('PASS CHAINED remembered boot skips parallel delay comparisons');
   }
 
   {
@@ -283,6 +340,46 @@ async function run() {
     equal(proved.length <= 1 && proved.every(name => name === 'remembered'), true, 'stale lifecycle samples never reach route verification');
     equal(manager.snapshot.verifiedExitReady, false, 'stale lifecycle cannot reopen the gate');
     console.log('PASS stale lifecycle generation remains fail-closed');
+  }
+
+  for (const retryResult of [180, -1]) {
+    const manager = fixture();
+    let proofs = 0;
+    manager.probeDelay = async () => -1;
+    manager.selectVerifiedRoute = async (_group, _name, _generation, _epoch, _netId, timeoutMs) => {
+      proofs++;
+      if (proofs === 1) { return -1; }
+      equal(timeoutMs, 3500, 'settled retry has the bounded remembered proof budget');
+      return retryResult;
+    };
+    equal(await manager.tryPipelinedRememberedBoot(7), retryResult > 0,
+      'an early primary failure waits for the reserve outcome before one settled retry');
+    equal(proofs, 2, 'even a failed settled retry is attempted only once');
+    equal(manager.snapshot.verifiedExitReady, false, 'a retry never independently opens the gate');
+  }
+
+  {
+    const manager = fixture();
+    let proofs = 0;
+    manager.probeDelay = async () => -1;
+    manager.selectVerifiedRoute = async () => {
+      proofs++;
+      if (proofs === 1) { return -1; }
+      manager.networkHandoffEpoch++;
+      return 180;
+    };
+    equal(await manager.tryPipelinedRememberedBoot(7), false,
+      'a newer epoch during the settled retry rejects even a successful proof');
+    equal(manager.snapshot.activeNode, '', 'stale retry cannot publish a route');
+  }
+
+  {
+    const manager = fixture();
+    let proofs = 0;
+    manager.probeDelay = async () => -2;
+    manager.selectVerifiedRoute = async () => { proofs++; return -1; };
+    equal(await manager.tryPipelinedRememberedBoot(7), false, 'cancelled reserves stay fail-closed');
+    equal(proofs, 1, 'cancellation is not a fast dial failure and does not trigger a retry');
   }
 
   console.log('PASS ' + checks + ' assertions');

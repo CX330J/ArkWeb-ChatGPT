@@ -125,8 +125,8 @@ process.on('beforeExit', () => {
     };
     Object.assign(environment, { netId: 2, bearer: 2, ssid: '' });
     callbacks.netAvailable({ netId: 2 });
-    await advance(m, 80);
-    assert.equal(m.state, ProxyRuntimeState.ERROR, 'failed cellular route leaves the proxy gate blocked');
+    await advance(m, 500);
+    assert.equal(m.state, ProxyRuntimeState.ERROR, 'validated cellular settles after the handoff window and leaves the gate blocked on failure');
     assert.deepEqual(opened, [], 'failed cellular handoff does not reopen DIRECT');
     Object.assign(environment, { netId: 3, bearer: 1, ssid: 'home' });
     callbacks.netAvailable({ netId: 3 });
@@ -171,10 +171,10 @@ process.on('beforeExit', () => {
     active = linked = false;
     Object.assign(environment, { netId: 2, bearer: 2, ssid: '' });
     callbacks.netAvailable({ netId: 2 });
-    await advance(m, 100);
-    assert.equal(m.networkObservationSettled, true, 'cellular does not wait for the Wi-Fi timeout');
+    await advance(m, 500);
+    assert.equal(m.networkObservationSettled, true, 'validated cellular settles after the handoff window, without Wi-Fi SSID confirmation');
     assert.equal(NetworkWatcher.queryCurrentEnvironment().online, true);
-    assert.equal(now - before, 730);
+    assert.equal(now - before, 1130);
     assert.deepEqual(opened, []);
     m.stopNetworkWatcher();
   }
