@@ -7423,10 +7423,12 @@ export class ProxyManagerImpl implements IProxyManager {
     const reserve: Array<string> = order.slice(1);
     const sampled: Array<string> = [primary];
     const started: number = Date.now();
-    const handoffSoftCutoff: number = bearerChanged ? 1600 : REMEMBERED_BOOT_PROBE_TIMEOUT_MS;
-    const handoffHardCutoff: number = PIPELINED_SLOT0_MAX_WALL_MS;
+    const handoffProbeWindow: number = bearerChanged
+      ? STARTUP_PROBE_TIMEOUT_MS : REMEMBERED_BOOT_PROBE_TIMEOUT_MS;
+    const handoffWallLimit: number = bearerChanged
+      ? STARTUP_PROBE_TIMEOUT_MS : PIPELINED_SLOT0_MAX_WALL_MS;
     const deadline: HandoffProofDeadline = new HandoffProofDeadline(started,
-      handoffSoftCutoff, handoffHardCutoff);
+      REMEMBERED_BOOT_PROBE_TIMEOUT_MS, handoffWallLimit);
     // Only this handoff owns these read-only /delay calls. A successful
     // proof must not leave the other probes competing with the first page.
     const reservesInFlight: Set<() => void> = new Set<() => void>();
@@ -7443,12 +7445,13 @@ export class ProxyManagerImpl implements IProxyManager {
         const reserveDelay: number = bearerChanged ? 0 : HANDOFF_RESERVE_DELAY_MS;
         const budget: number = Math.min(STARTUP_PROBE_TIMEOUT_MS,
           reserveDelay + STARTUP_PROBE_TIMEOUT_MS - elapsed);
-        comparison = compareProbeWindow(group, group.length, budget, PIPELINED_BG_VERIFY_HEADSTART_MS, '',
+        comparison = compareProbeWindow(group, group.length, budget,
+          bearerChanged ? STARTUP_GRACE_AFTER_FIRST_MS : PIPELINED_BG_VERIFY_HEADSTART_MS, '',
           (name: string, remaining: number): Promise<number> => {
             sampled.push(name);
             return this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, reservesInFlight);
           }, current,
-          started + REMEMBERED_BOOT_PROBE_TIMEOUT_MS)
+          started + handoffProbeWindow)
           .then((rows: Array<RouteSample>): Array<RouteSample> => {
             releaseReserves();
             if (current() && rows.some((row: RouteSample): boolean =>
@@ -7484,11 +7487,11 @@ export class ProxyManagerImpl implements IProxyManager {
     let success: boolean = false;
     try {
       const proof: number = await this.selectVerifiedRoute(plan.targetGroup, primary, generation, epoch, netId,
-        PIPELINED_SLOT0_MAX_WALL_MS, deadline);
+        handoffWallLimit, deadline);
       deadline.finish();
       primaryMs = Math.max(0, Date.now() - started);
       if (!current()) { return false; }
-      if (!validLatency(proof) || primaryMs > PIPELINED_SLOT0_MAX_WALL_MS) {
+      if (!validLatency(proof) || primaryMs > handoffWallLimit) {
         if (reserve.length === 0) { return false; }
         const rows: Array<RouteSample> = await startReserve();
         if (!current()) { return false; }

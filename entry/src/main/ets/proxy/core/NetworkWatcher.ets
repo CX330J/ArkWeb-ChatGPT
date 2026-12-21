@@ -483,9 +483,12 @@ export class NetworkWatcher {
       NetworkWatcher.wifiStepLastKey = '';
       NetworkWatcher.wifiStepMatchingReads = 0;
     }
+    const returnedToKnownWifi: boolean = NetworkWatcher.lastEnv !== null &&
+      NetworkWatcher.lastEnv.transport === NetworkTransportType.CELLULAR &&
+      NetworkWatcher.lastWifiKey.length > 0 && env.networkKey === NetworkWatcher.lastWifiKey;
     // The initial sample is not enough: require two reads with a non-zero gap.
     if (!unknown && NetworkWatcher.wifiStepMatchingReads >= 2 &&
-      (env.networkKey !== NetworkWatcher.lastWifiKey || id === NetworkWatcher.lastWifiId) &&
+      (env.networkKey !== NetworkWatcher.lastWifiKey || id === NetworkWatcher.lastWifiId || returnedToKnownWifi) &&
       NetworkWatcher.wifiStepIndex > 0) {
       NetworkWatcher.clearWifiStep();
       NetworkWatcher.evaluateAndNotify(true, true, id);

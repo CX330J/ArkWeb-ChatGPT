@@ -168,6 +168,53 @@ async function run() {
   }
 
   {
+    const manager = fixture();
+    const realNow = Date.now;
+    let elapsed = 0;
+    let proofBudget = 0;
+    Date.now = () => realNow() + elapsed;
+    manager.probeDelay = async () => -1;
+    manager.selectVerifiedRoute = async (_group, name, _generation, _epoch, _netId, timeoutMs) => {
+      proofBudget = timeoutMs;
+      elapsed = 3400;
+      manager.verifiedRoute = name;
+      return 180;
+    };
+    try {
+      equal(await manager.tryPipelinedRememberedBoot(7), true,
+        'a freshly proved remembered cellular route may exceed the same-bearer fast cap');
+      equal(proofBudget, 8500, 'cellular remembered-route proof uses the bounded cross-bearer window');
+      equal(manager.snapshot.verifiedExitReady, false,
+        'the successful proof still leaves final gate approval to startup orchestration');
+    } finally {
+      Date.now = realNow;
+    }
+    console.log('PASS cellular remembered-route proof survives the 3.2-second same-bearer cap');
+  }
+
+  {
+    const manager = fixture({ previousKey: 'cellular' });
+    const realNow = Date.now;
+    let elapsed = 0;
+    let proofBudget = 0;
+    Date.now = () => realNow() + elapsed;
+    manager.probeDelay = async () => -1;
+    manager.selectVerifiedRoute = async (_group, _name, _generation, _epoch, _netId, timeoutMs) => {
+      proofBudget = timeoutMs;
+      elapsed = 3400;
+      return 180;
+    };
+    try {
+      equal(await manager.tryPipelinedRememberedBoot(7), false,
+        'same-bearer proof still rejects a route beyond its health cap');
+      equal(proofBudget, 3200, 'same-bearer proof retains the 3.2-second hard limit');
+    } finally {
+      Date.now = realNow;
+    }
+    console.log('PASS same-bearer proof retains its strict wall limit');
+  }
+
+  {
     const manager = fixture({ previousKey: 'cellular' });
     let handoffCalls = 0;
     let raced = false;

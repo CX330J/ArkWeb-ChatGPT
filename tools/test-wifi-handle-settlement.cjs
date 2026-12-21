@@ -15,6 +15,7 @@ fixture._compile(fs.readFileSync(file, 'utf8').split('(async () => {')[0] +
 const { root, log, native, NetworkWatcher, WebEgressGate, ProxyManagerImpl, environment, callbacks, timers } = fixture.exports;
 const { createDefaultAutomationConfig } = require(path.join(root, 'proxy/core/NetworkAutoRuleEngine.ets'));
 const { computeProxyGateView } = require(path.join(root, 'proxy/core/ProxyRecoveryPolicy.ets'));
+const { ProxyRuntimeState, ProxyMode } = require(path.join(root, 'contracts/ProxyContracts.ets'));
 const config = { ...createDefaultAutomationConfig(), enabled: true,
   ssidRules: [{ enabled: true, pattern: 'home', matchMode: 'exact', action: 'disable_proxy' }] };
 let now = 1000, next = 0;
@@ -111,6 +112,31 @@ process.on('beforeExit', () => {
     m.stopNetworkWatcher();
   }
   console.log('PASS stable same-name reconnect settles once at 500 ms under callback storm');
+  {
+    const m = await start();
+    m.getAutomationConfig = async () => ({ ...config, cellularAction: 'enable_standard' });
+    m.enableInternal = async () => {
+      m.state = m.snapshot.state = ProxyRuntimeState.ERROR;
+      return false;
+    };
+    m.disableInternal = async () => {
+      m.state = m.snapshot.state = ProxyRuntimeState.IDLE;
+      m.mode = m.snapshot.mode = ProxyMode.DIRECT;
+    };
+    Object.assign(environment, { netId: 2, bearer: 2, ssid: '' });
+    callbacks.netAvailable({ netId: 2 });
+    await advance(m, 80);
+    assert.equal(m.state, ProxyRuntimeState.ERROR, 'failed cellular route leaves the proxy gate blocked');
+    assert.deepEqual(opened, [], 'failed cellular handoff does not reopen DIRECT');
+    Object.assign(environment, { netId: 3, bearer: 1, ssid: 'home' });
+    callbacks.netAvailable({ netId: 3 });
+    await advance(m, 160);
+    assert.equal(m.state, ProxyRuntimeState.IDLE, 'known Wi-Fi disable policy recovers from ERROR');
+    assert.deepEqual(opened.map(route => route[1]), [3],
+      'same-SSID Wi-Fi on a new handle opens DIRECT after stable confirmation');
+    m.stopNetworkWatcher();
+  }
+  console.log('PASS failed cellular handoff recovers on same-SSID Wi-Fi with a new handle');
   {
     const m = await start();
     replaceHandle(9);
