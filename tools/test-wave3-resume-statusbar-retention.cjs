@@ -222,6 +222,20 @@ function recoveryFixture(target = 'https://chatgpt.com/c/test') {
     assert.match(index, /const isVisible: boolean = currentRatio > 0/);
   });
 
+  await test('foreground and active WindowStage refresh the system avoid area without leaking listeners', () => {
+    assert.match(method(ability, 'onForeground'), /this\.refreshForegroundAvoidArea\(\)/);
+    const subscribe = method(ability, 'subscribeWindowStageEvents');
+    assert.match(subscribe, /windowStage\.on\('windowStageEvent', callback\)/);
+    assert.match(subscribe, /WindowStageEventType\.ACTIVE/);
+    assert.match(subscribe, /this\.refreshForegroundAvoidArea\(\)/);
+    const refresh = method(ability, 'refreshForegroundAvoidArea');
+    assert.match(refresh, /this\.publishAvoidAreaInsets\(windowClass\)/);
+    const detach = method(ability, 'detachWindowStageListener');
+    assert.match(detach, /stage\.off\('windowStageEvent', callback\)/);
+    assert.match(method(ability, 'onWindowStageDestroy'), /this\.detachWindowStageListener\(\)/);
+    assert.match(method(ability, 'onWindowStageCreate'), /this\.subscribeWindowStageEvents\(windowStage\)/);
+  });
+
   await test('painted page never regains an opaque startup mask during gate checks/errors', () => {
     const policy = load('web/HandoffNavigation').shouldShowStartupLoading;
     for (const ready of [false, true]) for (const failed of [false, true])
