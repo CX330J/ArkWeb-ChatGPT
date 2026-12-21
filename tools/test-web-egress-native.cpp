@@ -1110,8 +1110,8 @@ int main()
         "network change block clears the stale direct network id");
     Require(muse::OpenWebEgressGate(0, 1), "restore direct route after inbound network gate");
     TestDirectNetworkCheckThrottle();
-    Require(muse::testing::RelayThreadStackBytesForTest() >= 512 * 1024,
-        "relay, accept and watchdog threads use at least 512 KiB stacks");
+    Require(muse::testing::RelayThreadStackBytesForTest() == 256 * 1024,
+        "relay workers use 256 KiB stacks after minimum/page alignment");
     TestWaitDeadline();
     TestDirectRequestPolicy();
     TestDestinationPolicy(gate, *echo, *proxy);

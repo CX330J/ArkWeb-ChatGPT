@@ -51,7 +51,9 @@ namespace {
 constexpr size_t MAX_HEADER = 32768;
 constexpr size_t MAX_CLIENTS = 64;
 // Leave room for resolver and C++ helper frames on relay, accept and watchdog threads.
-constexpr size_t RELAY_THREAD_STACK_BYTES = 512 * 1024;
+// Bound per-client relay stack reservation while retaining the resolver and
+// C++ helper headroom validated by the native gate regression suite.
+constexpr size_t RELAY_THREAD_STACK_BYTES = 256 * 1024;
 constexpr size_t RELAY_STACK_PAGE_BYTES = 4096;
 constexpr int IO_SLICE_MS = 1000;
 constexpr int CONNECT_TIMEOUT_MS = 10000;
