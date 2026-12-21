@@ -295,7 +295,7 @@ export function generateUniqueMobileFingerprint(
     canvasNoiseEnabled: true,
     webglNoiseEnabled: true,
     audioNoiseEnabled: true,
-    clientRectsNoiseEnabled: true,
+    clientRectsNoiseEnabled: false,
     webrtcProtectionEnabled: true,
     hideWebViewArtifacts: true
   };
