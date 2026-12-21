@@ -39,9 +39,9 @@ import {
 import { defaultFilterConfig } from '../../proxy/filter/FilterEngine';
 import { normalizeAutoSelectScoreWeights } from '../../proxy/core/AutoSelectScorePolicy';
 import {
-  dropdownExpandTransition,
   DROPDOWN_ANIM_MS,
   dropdownAnimation,
+  DROPDOWN_SLIDE_Y_VP,
   CARD_RADIUS,
   CARD_BORDER,
   CARD_PADDING,
@@ -414,7 +414,7 @@ export struct SmartFilterPanel {
         }
         .width('100%')
         .clip(true)
-        .transition(dropdownExpandTransition())
+        .transition(TransitionEffect.translate({ y: DROPDOWN_SLIDE_Y_VP }).animation(dropdownAnimation()))
       }
 
       // Actionable Top-3 winners: the user can jump straight to a screened
@@ -479,7 +479,7 @@ export struct SmartFilterPanel {
         .backgroundColor(ProxyUiColors.field(this.darkMode))
         .alignItems(HorizontalAlign.Start)
         .clip(true)
-        .transition(dropdownExpandTransition())
+        .transition(TransitionEffect.translate({ y: DROPDOWN_SLIDE_Y_VP }).animation(dropdownAnimation()))
       }
 
       if (this.hasPendingResult && this.topNodes.length === 0) {
@@ -497,7 +497,7 @@ export struct SmartFilterPanel {
           .accessibilityText('应用筛选结果')
           .onClick(() => this.onApplyResult())
           .clip(true)
-          .transition(dropdownExpandTransition())
+          .transition(TransitionEffect.translate({ y: DROPDOWN_SLIDE_Y_VP }).animation(dropdownAnimation()))
       }
     }
     .width('100%')
@@ -643,7 +643,7 @@ export struct SmartFilterPanel {
         .alignItems(HorizontalAlign.Start)
         .enabled(!this.saving)
         .clip(true)
-        .transition(dropdownExpandTransition())
+        .transition(TransitionEffect.translate({ y: DROPDOWN_SLIDE_Y_VP }).animation(dropdownAnimation()))
       }
     }
     .width('100%')
@@ -679,6 +679,8 @@ export struct SmartFilterPanel {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
+    .backgroundColor(ProxyUiColors.bg(this.darkMode))
+    .clip(true)
   }
 }
 

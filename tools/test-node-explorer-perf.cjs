@@ -130,10 +130,51 @@ test('row publication keys invalidate stale region and subtitle metadata', () =>
     'timeout rows must replace stale same-name objects after metadata updates');
 });
 
+test('speed-test updates patch visible rows while structural publication waits for scroll stop', () => {
+  const patchMethod = body('private patchVisibleLatencyDuringScroll(): void {',
+    'private beginNodeListScroll(')
+    .replace('private patchVisibleLatencyDuringScroll(): void {',
+      'function patchVisibleLatencyDuringScroll() {');
+  const output = ts.transpileModule(patchMethod + '\nreturn patchVisibleLatencyDuringScroll;', {
+    compilerOptions: { target: ts.ScriptTarget.ES2021 }
+  }).outputText;
+  const patchVisibleLatencyDuringScroll = Function('formatDelayText', output)(
+    delay => delay.toString() + ' ms');
+  const firstRow = { nodeName: 'stable-a', sourceName: 'A', delayMs: 10, delayText: '10 ms' };
+  const secondRow = { nodeName: 'stable-b', sourceName: 'B', delayMs: 20, delayText: '20 ms' };
+  const timeoutRow = { nodeName: 't_stable-c', sourceName: 'C', delayMs: 0, delayText: '超时' };
+  let sourceReplacements = 0;
+  const view = {
+    nodes: [
+      { name: 'A', delayMs: 55 },
+      { name: 'B', delayMs: 80 },
+      { name: 'C', delayMs: -1 }
+    ],
+    primarySource: { snapshot: () => [firstRow, secondRow] },
+    timeoutSource: { snapshot: () => [timeoutRow] },
+    replaceAll: () => { sourceReplacements++; }
+  };
+  patchVisibleLatencyDuringScroll.call(view);
+  assert.equal(firstRow.nodeName, 'stable-a', 'primary row key remains stable during scroll');
+  assert.equal(secondRow.nodeName, 'stable-b', 'every visible primary row key remains stable');
+  assert.equal(firstRow.delayText, '55 ms', 'primary latency patches immediately');
+  assert.equal(secondRow.delayText, '80 ms', 'all primary latency values patch in place');
+  assert.equal(timeoutRow.delayText, '-1 ms', 'timeout-row latency also updates in place');
+  assert.equal(sourceReplacements, 0, 'latency patch does not structurally replace either source');
+  assert.match(body('private scheduleRebuild(', 'private rebuildDataSource('),
+    /if \(this\.primaryListScrolling \|\| this\.timeoutListScrolling\)[\s\S]*?this\.deferredScrollRebuild = true;[\s\S]*?this\.patchVisibleLatencyDuringScroll\(\);[\s\S]*?return;/);
+  assert.match(source, /private finishNodeListScroll[\s\S]*?this\.scheduleRebuild\(resetWindow\)/);
+  assert.match(source, /\.onScrollStop\(\(\) => this\.finishNodeListScroll\(false\)\)/);
+  assert.match(source, /\.onScrollStop\(\(\) => this\.finishNodeListScroll\(true\)\)/);
+});
+
 test('both inner Lists and region Scroll boost at 120Hz and lifecycle releases the pump', () => {
-  const scrollAttachments = source.match(/\.onDidScroll\(\(\) => \{\s*if \(shouldAllowScrollBoost\(this\.appForeground, 1\)\) \{\s*this\.scrollBooster\.coalescedBoostFor\(FRAME_BOOST_SCROLL_MS,\s*FRAME_BOOST_SCROLL_COALESCE_MS\);\s*\}\s*\}\)\s*\.onScrollStop\(\(\) => this\.scrollBooster\.stop\(\)\)/gs) || [];
-  assert.equal(scrollAttachments.length, 3,
-    'primary List, timed-out List, and horizontal region Scroll each attach both callbacks');
+  const scrollBoosts = source.match(/coalescedBoostFor\(FRAME_BOOST_SCROLL_MS,\s*FRAME_BOOST_SCROLL_COALESCE_MS\)/g) || [];
+  assert.equal(scrollBoosts.length, 3,
+    'primary List, timed-out List, and horizontal region Scroll each attach boost callback');
+  assert.match(source, /\.onScrollStop\(\(\) => this\.finishNodeListScroll\(false\)\)/);
+  assert.match(source, /\.onScrollStop\(\(\) => this\.finishNodeListScroll\(true\)\)/);
+  assert.match(source, /\.onScrollStop\(\(\) => this\.scrollBooster\.stop\(\)\)/);
   const disappear = body('aboutToDisappear(): void {', 'private releaseCaches(');
   assert.match(disappear, /this\.scrollBooster\.dispose\(\)/);
   assert.match(source, /private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster\(\)/);

@@ -653,6 +653,7 @@ struct WebComponent {
   // Only the mounted native hub reports its keyboard. Web typing never subscribes the root.
   @State private hubKeyboardHeight: number = 0;
   private restingHubSize: SheetSize = SheetSize.MEDIUM;
+  private hubSheetDismissing: boolean = false;
   @State @Watch('onHubVisibleChanged') hubVisible: boolean = false;
   @State @Watch('syncStatusBarContrast') private hubSheetPresented: boolean = false;
   @State @Watch('syncStatusBarContrast') private fpSheetPresented: boolean = false;
@@ -810,12 +811,12 @@ struct WebComponent {
   }
 
   private hubSheetSize(): SheetSize {
-    if (!this.hubVisible) { return SheetSize.MEDIUM; }
     return this.hubKeyboardHeight > 0 && !this.fpVisible && !this.subVisible ? SheetSize.LARGE : this.restingHubSize;
   }
 
   private rememberHubSize(heightPx: number): void {
-    if (!this.hubVisible || this.hubKeyboardHeight > 0 || !Number.isFinite(heightPx) || heightPx <= 0) { return; }
+    if (!this.hubVisible || this.hubSheetDismissing || this.hubKeyboardHeight > 0 ||
+      !Number.isFinite(heightPx) || heightPx <= 0) { return; }
     // The detent callback is in physical pixels. Screen height is already in vp.
     try {
       const heightVp: number = this.getUIContext().px2vp(heightPx);
@@ -831,8 +832,7 @@ struct WebComponent {
   /** Hub 打开/关闭：关闭期间 coordinator 跳过纯流量 tick 的 UI 发布。 */
   private onHubVisibleChanged(): void {
     if (!this.hubVisible) {
-      this.restingHubSize = SheetSize.MEDIUM;
-      if (this.hubKeyboardHeight !== 0) { this.hubKeyboardHeight = 0; }
+      this.hubSheetDismissing = true;
     }
     this.coordinator.setHubVisible(this.hubVisible);
     this.syncStatusBarContrast();
@@ -3363,8 +3363,8 @@ struct WebComponent {
             // frame-sink replacement, so do not send bypassVsyncCondition.
             .optimizeParserBudget(true)
             .enableFollowSystemFontWeight(true)
-            // 根布局使用 KeyboardAvoidMode.NONE，仅由 ArkWeb 调整布局视口和可视视口。
-            .keyboardAvoidMode(WebKeyboardAvoidMode.RESIZE_CONTENT)
+            // Keep the layout viewport stable; only the visual viewport follows the IME.
+            .keyboardAvoidMode(WebKeyboardAvoidMode.RESIZE_VISUAL)
             // ---- API 26：输入法皮肤跟随深浅色，切换主题不再闪出反色键盘 ----
             .keyboardAppearance(this.webIsDark
               ? WebKeyboardAppearanceMode.DARK_IMMERSIVE
@@ -3913,9 +3913,13 @@ struct WebComponent {
       Stack() {}
         .width(1).height(1).opacity(0)
         .bindSheet($$this.hubVisible, this.hubModalBuilder, {
-          onAppear: (): void => { this.hubSheetPresented = true; },
+          onAppear: (): void => {
+            this.hubSheetDismissing = false;
+            this.hubSheetPresented = true;
+          },
           onWillDismiss: (action: DismissSheetAction): void => {
             if (action.reason !== DismissReason.PRESS_BACK || !this.dismissCapsuleSettings()) {
+              this.hubSheetDismissing = true;
               action.dismiss();
             }
           },
@@ -3923,7 +3927,7 @@ struct WebComponent {
           detentSelection: this.hubSheetSize(),
           onDetentsDidChange: (heightPx: number): void => { this.rememberHubSize(heightPx); },
           preferType: SheetType.BOTTOM,
-          scrollSizeMode: ScrollSizeMode.FOLLOW_DETENT,
+          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
           dragBar: true,
           // ControlHubSheet 自带标题栏 ✕，系统关闭按钮会重复。
           showClose: false,
@@ -3933,6 +3937,8 @@ struct WebComponent {
           // 不能把 hubVisible 清掉（平板停靠面板接管）；只有手机布局内的真实消失才关闭。
           onDisappear: (): void => {
             this.hubSheetPresented = false;
+            this.hubSheetDismissing = false;
+            this.hubKeyboardHeight = 0;
             if (this.screenWidthVp() < PHONE_BREAKPOINT_VP) {
               this.hubVisible = false;
             }

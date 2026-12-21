@@ -33,6 +33,8 @@ const MAX_SAFE_NONCE: number = 9007199254740991;
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
+  private mainWindowStage: window.WindowStage | null = null;
+  private onWindowStageEventCallback: ((event: window.WindowStageEventType) => void) | null = null;
   private contentReady: boolean = false;
   private webTheme: string = 'system';
   private readonly systemBarWriter: SystemBarStyleQueue = new SystemBarStyleQueue();
@@ -147,7 +149,9 @@ export default class EntryAbility extends UIAbility {
     this.transientTail.cancel();
     this.systemBarWriter.invalidate();
     this.detachWindowListeners();
+    this.detachWindowStageListener();
     this.mainWindow = null;
+    this.mainWindowStage = null;
     this.contentReady = false;
     // 真正的 Ability 退出：销毁进程共享 coordinator（代理管理器监听、流量定时器、
     // emitter 处理器、后台保活任务），并清空单例，使重建的 Ability 重新预载。
@@ -177,6 +181,7 @@ export default class EntryAbility extends UIAbility {
       this.contentReady = false;
       this.webTheme = 'system';
       this.mainWindow = windowClass;
+      this.subscribeWindowStageEvents(windowStage);
       this.backgroundDark = undefined;
       // 纯读取、不产生同步 IPC 的部分（尺寸 / 深浅色 / 安全区）在 loadContent 之前完成；
       // 写系统栏样式等会同步 IPC 的部分延后到 loadContent 回调里，避免拉长首帧关键路径。
@@ -259,8 +264,10 @@ export default class EntryAbility extends UIAbility {
     appLogger.info('EntryAbility', 'redacted diagnostic');
     // 注销全部窗口监听，避免重复进入时监听器累积
     this.detachWindowListeners();
+    this.detachWindowStageListener();
     this.systemBarWriter.invalidate();
     this.mainWindow = null;
+    this.mainWindowStage = null;
     this.contentReady = false;
   }
 
@@ -271,10 +278,51 @@ export default class EntryAbility extends UIAbility {
     // disposeShared），Ability 层不再直接持有 BackgroundKeeper：
     // 页面若在后台被销毁/重建，coordinator 的 onPageShow 仍会无条件释放。
     if (this.contentReady) {
+      this.refreshForegroundAvoidArea();
       this.publishDarkMode();
       this.queueWindowChromeReapply();
     }
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, true);
+  }
+
+  private subscribeWindowStageEvents(windowStage: window.WindowStage): void {
+    this.detachWindowStageListener();
+    const callback: (event: window.WindowStageEventType) => void =
+      (event: window.WindowStageEventType): void => {
+        if (event === window.WindowStageEventType.ACTIVE ||
+          event === window.WindowStageEventType.SHOWN) {
+          this.refreshForegroundAvoidArea();
+        }
+      };
+    try {
+      windowStage.on('windowStageEvent', callback);
+      this.mainWindowStage = windowStage;
+      this.onWindowStageEventCallback = callback;
+    } catch (err) {
+      this.logError('windowStageEvent subscribe exception', err);
+    }
+  }
+
+  private detachWindowStageListener(): void {
+    const stage: window.WindowStage | null = this.mainWindowStage;
+    const callback: ((event: window.WindowStageEventType) => void) | null =
+      this.onWindowStageEventCallback;
+    if (stage !== null && callback !== null) {
+      try {
+        stage.off('windowStageEvent', callback);
+      } catch (err) {
+        this.logError('windowStageEvent unsubscribe exception', err);
+      }
+    }
+    this.mainWindowStage = null;
+    this.onWindowStageEventCallback = null;
+  }
+
+  private refreshForegroundAvoidArea(): void {
+    const windowClass: window.Window | null = this.mainWindow;
+    if (windowClass !== null) {
+      this.publishAvoidAreaInsets(windowClass);
+    }
   }
 
   onBackground(): void {

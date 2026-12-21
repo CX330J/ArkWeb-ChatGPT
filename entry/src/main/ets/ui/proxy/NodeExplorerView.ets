@@ -41,6 +41,7 @@ import {
 import {
   PROXY_UI_DARK_KEY,
   ProxyUiColors,
+  formatDelayText,
   isProxyUiDark
 } from './ProxyUiModels';
 import {
@@ -598,7 +599,16 @@ export class NodeExplorerDataSource implements IDataSource {
   }
 
   getData(index: number): NodeExplorerRowModel {
-    return this.data[index] ?? new NodeExplorerRowModel();
+    if (this.data.length === 0) {
+      return new NodeExplorerRowModel();
+    }
+    let safeIndex: number = Number.isFinite(index) ? Math.floor(index) : 0;
+    if (safeIndex < 0) {
+      safeIndex = 0;
+    } else if (safeIndex >= this.data.length) {
+      safeIndex = this.data.length - 1;
+    }
+    return this.data[safeIndex];
   }
 
   registerDataChangeListener(listener: DataChangeListener): void {
@@ -762,6 +772,9 @@ export struct NodeExplorerView {
   private rebuildScheduled: boolean = false;
   /** True when the queued rebuild was triggered by a filter change. */
   private pendingWindowReset: boolean = false;
+  private primaryListScrolling: boolean = false;
+  private timeoutListScrolling: boolean = false;
+  private deferredScrollRebuild: boolean = false;
   /** Monotonic lifecycle epoch guarding timers / microtasks / animations. */
   private lifecycleEpoch: number = 0;
   /** True after unmount — queued microtasks / timers must not mutate state. */
@@ -796,6 +809,9 @@ export struct NodeExplorerView {
     this.lifecycleEpoch++;
     this.rebuildScheduled = false;
     this.pendingWindowReset = false;
+    this.primaryListScrolling = false;
+    this.timeoutListScrolling = false;
+    this.deferredScrollRebuild = false;
     if (this.scrollBooster.isDisposed()) {
       this.scrollBooster = new DisplaySync120HzBooster();
     }
@@ -811,6 +827,9 @@ export struct NodeExplorerView {
     this.lifecycleEpoch++;
     this.rebuildScheduled = false;
     this.pendingWindowReset = false;
+    this.primaryListScrolling = false;
+    this.timeoutListScrolling = false;
+    this.deferredScrollRebuild = false;
     this.clearSearchDebounce();
     this.clearPendingActiveTimer();
     this.releaseCaches();
@@ -917,6 +936,11 @@ export struct NodeExplorerView {
     if (resetWindow) {
       this.pendingWindowReset = true;
     }
+    if (this.primaryListScrolling || this.timeoutListScrolling) {
+      this.deferredScrollRebuild = true;
+      this.patchVisibleLatencyDuringScroll();
+      return;
+    }
     if (this.rebuildScheduled) {
       return;
     }
@@ -943,6 +967,12 @@ export struct NodeExplorerView {
    */
   private rebuildDataSource(resetWindow: boolean): void {
     if (this.disposed) {
+      return;
+    }
+    if (this.primaryListScrolling || this.timeoutListScrolling) {
+      this.pendingWindowReset = this.pendingWindowReset || resetWindow;
+      this.deferredScrollRebuild = true;
+      this.patchVisibleLatencyDuringScroll();
       return;
     }
     // Host echo lands first: retire an optimistic selection it has confirmed.
@@ -1023,6 +1053,50 @@ export struct NodeExplorerView {
     this.nodesFingerprintDirty = false;
     this.publishVisibleWindows();
     if (this.locatePending) { this.revealActiveRow(); }
+  }
+
+  private patchVisibleLatencyDuringScroll(): void {
+    const nodesByName: Map<string, ProxyNode> = new Map<string, ProxyNode>();
+    for (const node of this.nodes) {
+      if (!nodesByName.has(node.name)) {
+        nodesByName.set(node.name, node);
+      }
+    }
+    const sources: Array<NodeExplorerDataSource> = [this.primarySource, this.timeoutSource];
+    for (const source of sources) {
+      const rows: Array<NodeExplorerRowModel> = source.snapshot();
+      for (const model of rows) {
+        const node: ProxyNode | undefined = nodesByName.get(model.sourceName);
+        if (node !== undefined && model.delayMs !== node.delayMs) {
+          model.delayMs = node.delayMs;
+          model.delayText = formatDelayText(node.delayMs);
+        }
+      }
+    }
+  }
+
+  private beginNodeListScroll(timedOut: boolean): void {
+    if (timedOut) {
+      this.timeoutListScrolling = true;
+    } else {
+      this.primaryListScrolling = true;
+    }
+  }
+
+  private finishNodeListScroll(timedOut: boolean): void {
+    if (timedOut) {
+      this.timeoutListScrolling = false;
+    } else {
+      this.primaryListScrolling = false;
+    }
+    this.scrollBooster.stop();
+    if (this.primaryListScrolling || this.timeoutListScrolling || !this.deferredScrollRebuild) {
+      return;
+    }
+    this.deferredScrollRebuild = false;
+    const resetWindow: boolean = this.pendingWindowReset;
+    this.pendingWindowReset = false;
+    this.scheduleRebuild(resetWindow);
   }
 
   private rebuildFilterKey(): string {
@@ -1882,12 +1956,13 @@ export struct NodeExplorerView {
             .edgeEffect(EdgeEffect.None)
             .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
             .onDidScroll(() => {
+              this.beginNodeListScroll(false);
               if (shouldAllowScrollBoost(this.appForeground, 1)) {
                 this.scrollBooster.coalescedBoostFor(FRAME_BOOST_SCROLL_MS,
                   FRAME_BOOST_SCROLL_COALESCE_MS);
               }
             })
-            .onScrollStop(() => this.scrollBooster.stop())
+            .onScrollStop(() => this.finishNodeListScroll(false))
           }
 
           if (this.visibleCount < this.resultCount) {
@@ -1954,12 +2029,13 @@ export struct NodeExplorerView {
                 .edgeEffect(EdgeEffect.None)
                 .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
                 .onDidScroll(() => {
+                  this.beginNodeListScroll(true);
                   if (shouldAllowScrollBoost(this.appForeground, 1)) {
                     this.scrollBooster.coalescedBoostFor(FRAME_BOOST_SCROLL_MS,
                       FRAME_BOOST_SCROLL_COALESCE_MS);
                   }
                 })
-                .onScrollStop(() => this.scrollBooster.stop())
+                .onScrollStop(() => this.finishNodeListScroll(true))
 
                 if (this.timedOutVisibleCount < this.timedOutRows.length) {
                   Button('展开更多超时节点 (' + this.timedOutVisibleCount.toString() + ' / '

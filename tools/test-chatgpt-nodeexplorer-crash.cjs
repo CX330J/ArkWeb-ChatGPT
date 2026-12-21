@@ -12,6 +12,22 @@ const source = fs.readFileSync(file, 'utf8').replace(/\r/g, '');
 const proxyTab = fs.readFileSync(path.resolve(__dirname,
   '../entry/src/main/ets/ui/proxy/ProxyTabView.ets'), 'utf8').replace(/\r/g, '');
 
+function compileNodeDataSource() {
+  const rowStart = source.indexOf('@Observed\nclass NodeExplorerRowModel {');
+  const rowEnd = source.indexOf('\n@Component\nstruct NodeExplorerRow', rowStart);
+  const sourceStart = source.indexOf('export class NodeExplorerDataSource implements IDataSource {');
+  const sourceEnd = source.indexOf('\nexport function nodePoolSummary', sourceStart);
+  assert.ok(rowStart >= 0 && rowEnd > rowStart, 'observed row model bounds found');
+  assert.ok(sourceStart >= 0 && sourceEnd > sourceStart, 'data source bounds found');
+  const declarations = source.slice(rowStart, rowEnd).replace('@Observed\n', '') + '\n' +
+    source.slice(sourceStart, sourceEnd).replace('export class NodeExplorerDataSource',
+      'class NodeExplorerDataSource');
+  const output = ts.transpileModule(declarations + '\nreturn NodeExplorerDataSource;', {
+    compilerOptions: { target: ts.ScriptTarget.ES2021 }
+  }).outputText;
+  return Function(output)();
+}
+
 function methodBody(start, end) {
   const from = source.indexOf(start);
   const to = source.indexOf(end, from + start.length);
@@ -50,6 +66,39 @@ function baseView() {
 }
 
 const publishVisibleWindows = compilePublish();
+const NodeExplorerDataSource = compileNodeDataSource();
+
+{
+  const dataSource = new NodeExplorerDataSource();
+  let reloads = 0;
+  dataSource.registerDataChangeListener({
+    onDataReloaded: () => { reloads++; },
+    onDataAdd: () => {},
+    onDataDelete: () => {},
+    onDataChange: () => {}
+  });
+  const rows = Array.from({ length: 222 }, (_, index) => ({
+    nodeName: 'node-' + index.toString(),
+    sourceName: 'Region ' + index.toString(),
+    delayText: index.toString() + ' ms',
+    badgeText: 'US',
+    active: index === 0
+  }));
+  dataSource.replaceAll(rows);
+  assert.equal(dataSource.totalCount(), 222, 'all 222 rows publish into LazyForEach');
+  assert.equal(reloads, 1, 'bulk publication reloads the registered LazyForEach listener');
+  for (let index = 0; index < rows.length; index++) {
+    assert.equal(dataSource.getData(index), rows[index], 'row ' + index.toString() + ' remains addressable');
+  }
+  assert.equal(dataSource.getData(999), rows[221], 'late out-of-range request resolves to a populated row');
+  assert.equal(dataSource.getData(-1), rows[0], 'negative transient index resolves to a populated row');
+  assert.match(source, /LazyForEach\(this\.primarySource,[\s\S]*?this\.nodeRow\(model\)/,
+    'the primary LazyForEach renders each published row model');
+  for (const field of ['badgeText', 'displayName', 'delayText', 'active']) {
+    assert.match(source, new RegExp('this\\.model\\.' + field),
+      'node row renders the ' + field + ' visual field');
+  }
+}
 
 assert.match(source, /return this\.primarySource\?\.snapshot\(\) \?\? \[\]/,
   'primary source snapshot has an empty-array fallback');

@@ -30,7 +30,9 @@ const perf = scripts('WebPerformanceScripts.ets');
 assert.deepEqual([...entry.matchAll(/\.setKeyboardAvoidMode\s*\(([^)]+)\)/g)].map(m => m[1].trim()),
   ['KeyboardAvoidMode.NONE']);
 assert.deepEqual([...index.matchAll(/\.keyboardAvoidMode\s*\(([^)]+)\)/g)].map(m => m[1].trim()),
-  ['WebKeyboardAvoidMode.RESIZE_CONTENT']);
+  ['WebKeyboardAvoidMode.RESIZE_VISUAL']);
+assert.match(entry, /setKeyboardAvoidMode\(KeyboardAvoidMode\.NONE\)/);
+assert.match(index, /keep the layout viewport stable; only the visual viewport follows the IME/i);
 assert.match(index, /\.padding\(\{ top: this\.statusBarTopVp\(\) \}\)/);
 assert.doesNotMatch(index, /@Storage(?:Prop|Link)\(['"]ime\.heightPx['"]\)/);
 assert.doesNotMatch(index, /keyboardAvoidMode\s*:\s*SheetKeyboardAvoidMode\.NONE/);
