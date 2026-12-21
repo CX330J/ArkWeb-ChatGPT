@@ -280,8 +280,10 @@ function checkMotion() {
   ];
   for (const [file, fields, minimum] of panels) {
     const source = read('ui/' + file).replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, '');
-    const transitions = source.match(/\.clip\(true\)\s*\.transition\(dropdownExpandTransition\(\)\)/g) || [];
+    const transitions = source.match(/\.clip\(true\)\s*\.transition\((?:dropdownExpandTransition\(\)|TransitionEffect\.translate\(\{ y: DROPDOWN_SLIDE_Y_VP \}\)\.animation\(dropdownAnimation\(\))\)/g) || [];
     assert.ok(transitions.length >= minimum, `${file} clipped reveals`);
+    assert.doesNotMatch(source, /\.transition\(TransitionEffect\.OPACITY/,
+      `${file} must not cross-fade collapsed content`);
     assert.doesNotMatch(source, /[▴▾]|TransitionEffect\.OPACITY\.animation|bypassVsyncCondition/, file);
     assert.match(source, /aboutToDisappear\(\): void \{[^}]*this\.disposed = true;[^}]*this\.lifecycleEpoch\+\+;/, file);
     assert.match(source, /this\.disposed \|\| epoch !== this\.lifecycleEpoch/, file);
@@ -290,6 +292,11 @@ function checkMotion() {
       assert.match(source, new RegExp(`if \\(this\\.${key}\\b`), `${file} ${key} visibility`);
     }
     if (fields.length) assert.match(source, /(?:animateGuarded\(|animateAt120Hz\(this\.getUIContext\(\), )DROPDOWN_ANIM_MS/, file);
+  }
+  for (const file of ['advanced/SmartFilterPanel', 'proxy/ProxyTabView']) {
+    const source = read('ui/' + file).replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, '');
+    assert.doesNotMatch(source, /\.transition\(dropdownExpandTransition\(\)\)/,
+      `${file} must not use an opacity cross-fade`);
   }
   // Execute guarded animations with a callback deferred beyond disposal or reuse.
   for (const [file, methods, field] of [

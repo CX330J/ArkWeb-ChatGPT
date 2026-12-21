@@ -14,6 +14,8 @@ import { DropdownLabel, NumberFieldRow, ErrorBanner } from '../proxy/ProxyUiWidg
 import { PROXY_UI_DARK_KEY, ProxyUiColors, isProxyUiDark } from '../proxy/ProxyUiModels';
 import {
   DROPDOWN_ANIM_MS,
+  dropdownAnimation,
+  DROPDOWN_SLIDE_Y_VP,
   CARD_RADIUS,
   CARD_BORDER,
   CARD_PADDING,
@@ -210,6 +212,7 @@ export struct AutoSelectScoreCard {
         .width('100%')
         .alignItems(HorizontalAlign.Start)
         .clip(true)
+        .transition(TransitionEffect.translate({ y: DROPDOWN_SLIDE_Y_VP }).animation(dropdownAnimation()))
       }
     }
     .width('100%')

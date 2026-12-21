@@ -12,6 +12,8 @@ const index = read('pages/Index.ets');
 const hub = read('ui/hub/ControlHubSheet.ets');
 const advanced = read('ui/advanced/AdvancedProxyTabView.ets');
 const score = read('ui/advanced/AutoSelectScoreCard.ets');
+const smartFilter = read('ui/advanced/SmartFilterPanel.ets');
+const proxyTab = read('ui/proxy/ProxyTabView.ets');
 
 function methodBody(source, start, end) {
   const from = source.indexOf(start);
@@ -66,11 +68,21 @@ assert.ok((advancedTabStack.match(/\.clip\(true\)/g) || []).length >= 2,
 
 const scoreExpanded = methodBody(score, 'if (this.expanded) {', '\n    }\n    .width(\'100%\')');
 assert.match(scoreExpanded, /\.clip\(true\)/);
-assert.doesNotMatch(scoreExpanded, /\.transition\(/,
+assert.match(scoreExpanded, /\.transition\(TransitionEffect\.translate\(/,
+  'score-weight expansion keeps a geometry-only reveal');
+assert.doesNotMatch(scoreExpanded, /dropdownExpandTransition/,
   'score-weight expansion does not cross-fade in a delayed sheet relayout');
 assert.match(hub, /\.layoutWeight\(1\)[\s\S]*?\.alignItems\(HorizontalAlign\.Start\)/,
   'hub body consumes the remaining height below its fixed header');
 assert.match(hub, /\.height\('100%'\)\s*\.layoutWeight\(1\)/,
   'hub body fills its host and preserves the bottom action bar layout');
+assert.doesNotMatch(smartFilter, /\.transition\(dropdownExpandTransition\(\)\)/,
+  'filter expand/collapse no longer cross-fades old and new content');
+assert.match(smartFilter, /\.backgroundColor\(ProxyUiColors\.bg\(this\.darkMode\)\)\s*\.clip\(true\)/,
+  'filter root paints an opaque surface and clips its animated children');
+assert.doesNotMatch(proxyTab, /\.transition\(dropdownExpandTransition\(\)\)/,
+  'proxy auto-schedule panel no longer cross-fades');
+assert.match(proxyTab, /\.backgroundColor\(ProxyUiColors\.bg\(this\.darkMode\)\)\s*\.clip\(true\)/,
+  'proxy root paints an opaque surface and clips its children');
 
 console.log('PASS sheet dismissal detent, score expansion, and tab crossfade regressions');

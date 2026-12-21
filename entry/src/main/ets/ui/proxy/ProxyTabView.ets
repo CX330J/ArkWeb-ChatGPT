@@ -42,7 +42,8 @@ import {
 } from './ProxyUiModels';
 import {
   DROPDOWN_ANIM_MS,
-  dropdownExpandTransition,
+  dropdownAnimation,
+  DROPDOWN_SLIDE_Y_VP,
   SPACE_XS,
   SPACE_SM,
   SPACE_MD,
@@ -797,7 +798,7 @@ export struct ProxyTabView {
         .enabled(!this.autoScheduleSaving)
         .alignItems(HorizontalAlign.Start)
         .clip(true)
-        .transition(dropdownExpandTransition())
+        .transition(TransitionEffect.translate({ y: DROPDOWN_SLIDE_Y_VP }).animation(dropdownAnimation()))
       }
     }
     .width('100%')
@@ -915,6 +916,7 @@ export struct ProxyTabView {
     .width('100%')
     .height('100%')
     .backgroundColor(ProxyUiColors.bg(this.darkMode))
+    .clip(true)
     // Hidden hub tab / dismissed sheet reports visible area 0 → stop boost.
     .onVisibleAreaChange([0.0, 0.5, 1.0], (_isExpanding: boolean, currentRatio: number): void => {
       this.onScrollSurfaceVisibilityChanged(currentRatio);
