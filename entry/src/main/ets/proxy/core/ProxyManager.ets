@@ -69,7 +69,8 @@ import {
   AutomationDecision,
   NetworkAutoAction,
   NetworkAutomationConfig,
-  NetworkEnvironmentSnapshot
+  NetworkEnvironmentSnapshot,
+  NetworkTransportType
 } from '../../contracts/NetworkAutomationContracts';
 import { MihomoCore } from './MihomoCore';
 import { WebEgressGate } from './WebEgressGate';
@@ -2467,6 +2468,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private postBootWarmupPassLimit: number = POST_BOOT_SILENT_WARMUP_MAX_PASSES;
   private yamlWriteTail: Promise<void> = Promise.resolve();
   private activeYamlContent: string = '';
+  /** Digest of the manager-owned active YAML file, when it is present. */
+  private activeYamlDigest: string = '';
   private candidateYamlContent: string = '';
   /** Serialize catalogue reads with selection and config replacement. */
   private probeAdmissionRunning: boolean = false;
@@ -2491,6 +2494,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private standbyProbeFingerprint: string = '';
   private standbyProbeNetworkKey: string = '';
   private standbyProbeNetworkId: number = 0;
+  private standbyProbeTransport: NetworkTransportType = NetworkTransportType.UNKNOWN;
   private standbyPromotionPending: boolean = false;
   /** Target mode the standby kernel was built for (STANDARD or CHAINED). */
   private standbyProbeMode: ProxyMode = ProxyMode.DIRECT;
@@ -2672,6 +2676,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // secret + node credentials) must not survive in the app sandbox.
     removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
     this.activeYamlContent = '';
+    this.activeYamlDigest = '';
   }
 
   // --------------------------------------------------------------------------
@@ -3058,6 +3063,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // not linger at rest in the app sandbox.
       removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
       this.activeYamlContent = '';
+      this.activeYamlDigest = '';
       // Only a confirmed teardown supersedes errors from the previous route.
       this.lastError = '';
       this.snapshot.lastError = '';
@@ -3091,6 +3097,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // to stop, so the on-disk config must not outlive the disable.
       removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
       this.activeYamlContent = '';
+      this.activeYamlDigest = '';
       this.fail(this.errText(err));
     } finally {
       this.busy = false;
@@ -3405,6 +3412,7 @@ export class ProxyManagerImpl implements IProxyManager {
       const standbyEnvironment: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
       this.standbyProbeNetworkKey = standbyEnvironment.networkKey;
       this.standbyProbeNetworkId = NetworkWatcher.currentNetId();
+      this.standbyProbeTransport = standbyEnvironment.transport;
       this.standbyProbeActive = true;
       this.standbyPromotionPending = false;
       this.standbyLastProbeAt = Date.now();
@@ -3474,6 +3482,7 @@ export class ProxyManagerImpl implements IProxyManager {
       // never leave it at rest once the probe kernel is gone.
       removeActiveConfigFile(this.filesDir + ACTIVE_CONFIG_FILENAME);
       this.activeYamlContent = '';
+      this.activeYamlDigest = '';
       this.restoreStandbyPorts();
     }
     // Standby probes never seed a REAL chained runtime; a stale pool would
@@ -3533,9 +3542,21 @@ export class ProxyManagerImpl implements IProxyManager {
       this.stopStandbyProbeKernel();
       return;
     }
+    const currentEnvironment: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+    if (this.isStandbyCrossBearerHandoff(currentEnvironment)) {
+      this.logInfo('standby promotion skipped across ' + this.standbyProbeTransport.toString() +
+        ' -> ' + currentEnvironment.transport.toString() + '; starting a fresh kernel');
+      this.stopStandbyProbeKernel();
+      return;
+    }
     this.clearStandbyIdleTimer();
     this.standbyProbeGeneration++;
     this.standbyPromotionPending = true;
+  }
+
+  private isStandbyCrossBearerHandoff(env: NetworkEnvironmentSnapshot): boolean {
+    return this.standbyProbeActive && this.standbyProbeTransport !== NetworkTransportType.UNKNOWN &&
+      env.transport !== NetworkTransportType.UNKNOWN && this.standbyProbeTransport !== env.transport;
   }
 
   private subscriptionRevision(mode: ProxyMode): string {
@@ -3647,6 +3668,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.standbyProbeFingerprint = '';
       this.standbyProbeNetworkKey = '';
       this.standbyProbeNetworkId = 0;
+      this.standbyProbeTransport = NetworkTransportType.UNKNOWN;
       this.standbyLastProbeAt = 0;
       this.mode = mode;
       this.settingsCacheFresh = false;
@@ -6545,22 +6567,31 @@ export class ProxyManagerImpl implements IProxyManager {
     // Atomic replace: write the sibling .tmp file, close it, then rename over
     // the live config. A crash/freeze mid-write can therefore never leave a
     // truncated mihomo_active.yaml that the next start would parse.
+    const yamlDigest: string = poolFingerprint(yaml);
     if (!candidate) {
-      const tmpPath: string = configPath + '.tmp';
-      const writeStartedAt: number = Date.now();
-      try {
-        await this.writeYamlAtomically(tmpPath, configPath, yaml, false);
-      } catch (err) {
-        // Never leave a partial temp file behind for the next start to trip on.
+      // The active file is manager-owned: activeYamlDigest is cleared whenever
+      // the file is unlinked, so an equal digest safely skips the atomic write.
+      const shouldWrite: boolean = this.activeYamlContent.length === 0 ||
+        this.activeYamlDigest !== yamlDigest;
+      if (shouldWrite) {
+        const tmpPath: string = configPath + '.tmp';
+        const writeStartedAt: number = Date.now();
         try {
-          await fileIo.unlink(tmpPath);
-        } catch (cleanupErr) {
-          // Best effort: the temp file is inert if it cannot be removed.
+          await this.writeYamlAtomically(tmpPath, configPath, yaml, false);
+        } catch (err) {
+          // Never leave a partial temp file behind for the next start to trip on.
+          try {
+            await fileIo.unlink(tmpPath);
+          } catch (cleanupErr) {
+            // Best effort: the temp file is inert if it cannot be removed.
+          }
+          timing.writeMs = Date.now() - writeStartedAt;
+          return fail('config write failed: ' + this.errText(err));
         }
         timing.writeMs = Date.now() - writeStartedAt;
-        return fail('config write failed: ' + this.errText(err));
+      } else {
+        timing.writeMs = 0;
       }
-      timing.writeMs = Date.now() - writeStartedAt;
     }
     // CHAINED fast-boot seed (iter32a): the strict landing chains the composer
     // just baked into `自动容灾优选`, validated all-or-nothing. Empty in
@@ -7182,7 +7213,10 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       await fileIo.rename(tempPath, path);
       if (candidate) { this.candidateYamlContent = yaml; }
-      else { this.activeYamlContent = yaml; }
+      else {
+        this.activeYamlContent = yaml;
+        this.activeYamlDigest = poolFingerprint(yaml);
+      }
     });
     this.yamlWriteTail = write.then((): void => {}, (): void => {});
     await write;
@@ -7193,6 +7227,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const rename: Promise<void> = this.yamlWriteTail.then(async (): Promise<void> => {
       await fileIo.rename(candidate, active);
       this.activeYamlContent = this.candidateYamlContent;
+      this.activeYamlDigest = poolFingerprint(this.activeYamlContent);
       this.candidateYamlContent = '';
     });
     this.yamlWriteTail = rename.then((): void => {}, (): void => {});
@@ -10213,6 +10248,12 @@ export class ProxyManagerImpl implements IProxyManager {
       WebEgressGate.beginHandoff();
     }
     this.networkHandoffEpoch++;
+    const handoffEnvironment: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+    if (this.isStandbyCrossBearerHandoff(handoffEnvironment)) {
+      this.logInfo('standby probe: stopping stale ' + this.standbyProbeTransport.toString() +
+        ' kernel before ' + handoffEnvironment.transport.toString() + ' handoff');
+      this.stopStandbyProbeKernel();
+    }
     this.cancelNetworkProbes();
     this.measuredDelays.clear();
     this.restoredPoolNames.clear();
@@ -10482,11 +10523,9 @@ export class ProxyManagerImpl implements IProxyManager {
         await this.disableInternal(false);
       }
     } else if (action === NetworkAutoAction.ENABLE_STANDARD) {
-      // IDLE/ERROR automation can let enableInternal() resolve the persisted
-      // mode directly. Calling setModeInternal() first only saves the same
-      // mode and rehydrates the subscription pool, adding avoidable latency
-      // to a Wi-Fi→cellular handoff.
-      if (this.state === ProxyRuntimeState.RUNNING && this.mode !== ProxyMode.STANDARD) {
+      // Automation must synchronize the requested mode before an IDLE/ERROR
+      // boot; skip the call only when the runtime already has that mode.
+      if (this.mode !== ProxyMode.STANDARD) {
         await this.setModeInternal(ProxyMode.STANDARD, false);
       }
       if (this.state !== ProxyRuntimeState.RUNNING) {
@@ -10495,9 +10534,9 @@ export class ProxyManagerImpl implements IProxyManager {
         await this.enableInternal(false);
       }
     } else if (action === NetworkAutoAction.ENABLE_CHAINED) {
-      // Same fast path for the strict chained cellular policy. The persisted
-      // chain setting is already the source of truth after direct Wi-Fi.
-      if (this.state === ProxyRuntimeState.RUNNING && this.mode !== ProxyMode.CHAINED) {
+      // Apply the strict chained mode before an IDLE/ERROR boot so the
+      // cellular policy cannot be reduced to a plain one-hop start.
+      if (this.mode !== ProxyMode.CHAINED) {
         await this.setModeInternal(ProxyMode.CHAINED, false);
       }
       if (this.state !== ProxyRuntimeState.RUNNING) {

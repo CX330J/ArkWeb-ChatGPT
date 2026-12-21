@@ -275,6 +275,16 @@ function cellular() {
     assert.equal(manager.snapshot.networkTransitionPending, false);
     manager.stopNetworkWatcher();
   });
+  await test('Wi-Fi standby is stopped before a cellular promotion can reuse its kernel', () => {
+    environment = { netId: 2, bearer: 2, ssid: '' };
+    const manager = new ProxyManagerImpl(log);
+    manager.standbyProbeActive = true;
+    manager.standbyProbeTransport = 'wifi';
+    let stops = 0;
+    manager.stopStandbyProbeKernel = () => { stops++; };
+    manager.prepareStandbyPromotion();
+    assert.equal(stops, 1, 'cross-bearer promotion stops the Wi-Fi standby kernel first');
+  });
   await test('Wi-Fi direct to cellular boot keeps the ingress paused and retains the loaded document', async () => {
     // Wi-Fi with proxy intentionally off: the gate is OPEN in DIRECT mode.
     environment = { netId: 1, bearer: 1, ssid: 'fixture-wifi' };
