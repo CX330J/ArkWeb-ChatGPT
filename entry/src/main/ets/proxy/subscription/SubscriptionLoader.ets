@@ -559,6 +559,8 @@ function splitFlowTopLevel(body: string): Array<string> {
   const out: Array<string> = [];
   let current: string = '';
   const state: FlowSplitState = { inDouble: false, inSingle: false };
+  const nesting: Array<string> = [];
+  let canStartQuote: boolean = true;
   let i: number = 0;
   while (i < body.length) {
     const ch: string = body.charAt(i);
@@ -577,34 +579,70 @@ function splitFlowTopLevel(body: string): Array<string> {
     }
     if (state.inSingle) {
       if (ch === '\'') {
+        if (i + 1 < body.length && body.charAt(i + 1) === '\'') {
+          current += '\'\'';
+          i += 2;
+          continue;
+        }
         state.inSingle = false;
       }
       current += ch;
       i++;
       continue;
     }
-    if (ch === '"' && current.trim().length === 0) {
+    if (ch === '"' && canStartQuote) {
       state.inDouble = true;
+      canStartQuote = false;
       current += ch;
       i++;
       continue;
     }
-    if (ch === '\'' && current.trim().length === 0) {
+    if (ch === '\'' && canStartQuote) {
       state.inSingle = true;
+      canStartQuote = false;
       current += ch;
       i++;
       continue;
     }
-    if (ch === ',') {
-      out.push(current.trim());
-      current = '';
-      i++;
-      continue;
+    if (ch === '[' || ch === '{') {
+      nesting.push(ch);
+      canStartQuote = true;
+    } else if (ch === ']' || ch === '}') {
+      const expected: string = ch === ']' ? '[' : '{';
+      if (nesting.length === 0 || nesting[nesting.length - 1] !== expected) {
+        return [];
+      }
+      nesting.pop();
+      canStartQuote = false;
+    } else if (ch === ',') {
+      if (nesting.length === 0) {
+        const entry: string = current.trim();
+        if (entry.length === 0) {
+          return [];
+        }
+        out.push(entry);
+        current = '';
+        canStartQuote = true;
+        i++;
+        continue;
+      }
+      canStartQuote = true;
+    } else if (ch === ':') {
+      const next: string = body.charAt(i + 1);
+      canStartQuote = next === '' || next === ' ' || next === '\t' ||
+        next === '"' || next === '\'' || next === '[' || next === '{';
+    } else if (ch !== ' ' && ch !== '\t') {
+      canStartQuote = false;
     }
     current += ch;
     i++;
   }
-  out.push(current.trim());
+  if (state.inDouble || state.inSingle || nesting.length > 0) {
+    return [];
+  }
+  if (current.trim().length > 0) {
+    out.push(current.trim());
+  }
   return out;
 }
 
@@ -658,17 +696,14 @@ function flowMappingToBlock(line: string): Array<string> | null {
   const out: Array<string> = [];
   for (let i = 0; i < entries.length; i++) {
     const entry: string = entries[i];
-    if (entry.length === 0) {
-      continue;
-    }
     const colon: number = findFlowColon(entry);
     if (colon <= 0) {
-      continue;
+      return null;
     }
     const key: string = entry.substring(0, colon).trim();
     const value: string = entry.substring(colon + 1).trim();
-    if (key.length === 0 || value.length === 0) {
-      continue;
+    if (key.length === 0) {
+      return null;
     }
     out.push((out.length === 0 ? '- ' : '  ') + key + ': ' + value);
   }

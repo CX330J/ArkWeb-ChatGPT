@@ -324,7 +324,7 @@ function isHttpUrl(value: string): boolean {
 // --------------------------------------------------------------------------
 
 /** Bump when the envelope or ParsedSubscriptionData shape changes. */
-export const PARSED_CACHE_SCHEMA_VERSION: number = 1;
+export const PARSED_CACHE_SCHEMA_VERSION: number = 2;
 
 /**
  * Fast deterministic fingerprint of the raw (normalized) YAML cache:
