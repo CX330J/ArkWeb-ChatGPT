@@ -2891,6 +2891,9 @@ struct WebComponent {
    * 触点起始与轻微抖动不创建 displaySync 泵；达到阈值后按现有节流策略续期。
    */
   private onWebTouch(event: TouchEvent): void {
+    if (this.pageDisposed || this.pageVisible === false || this.webIsVisible === false) {
+      return;
+    }
     const kind: number = event.type;
     if (kind === TOUCH_KIND_DOWN) {
       this.lastUserGestureAtMs = Date.now();
@@ -3348,8 +3351,6 @@ struct WebComponent {
             .onPermissionRequest((event) => {
               if (event) {
                 appLogger.info('Index', 'redacted diagnostic');
-                const resources = event.request.getAccessibleResource();
-                appLogger.info('Index', 'redacted diagnostic');
                 // Every request is origin-checked and resource-filtered by the
                 // process-shared coordinator; never use a global grant flag.
                 this.coordinator.handlePermissionRequest(event);
@@ -3591,6 +3592,9 @@ struct WebComponent {
             })
             .onVisibleAreaChange([0, 1.0], (isExpanding: boolean, currentRatio: number) => {
               const isVisible: boolean = currentRatio > 0;
+              if (this.webIsVisible === isVisible) {
+                return;
+              }
               this.webIsVisible = isVisible;
               // 滚出可视区域/页面被遮挡后不需要 120Hz：立即停泵。
               if (!isVisible) {
