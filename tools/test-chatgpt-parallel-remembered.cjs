@@ -42,7 +42,7 @@ Module._load = function (name, parent, main) {
 
 const root = path.resolve(__dirname, '../entry/src/main/ets');
 const proxyManagerSource = fs.readFileSync(path.join(root, 'proxy/core/ProxyManager.ets'), 'utf8');
-const { ProxyManagerImpl, STARTUP_TOTAL_BUDGET_MS } =
+const { ProxyManagerImpl, STARTUP_TOTAL_BUDGET_MS, COLD_BOOT_VERIFY_RETRY_BUDGET_MS } =
   require(path.join(root, 'proxy/core/ProxyManager.ets'));
 const { ProxyRuntimeState, ProxyMode } = require(path.join(root, 'contracts/ProxyContracts.ets'));
 let checks = 0;
@@ -131,8 +131,10 @@ async function run() {
       coldBootRaces++;
       return true;
     };
-    equal(STARTUP_TOTAL_BUDGET_MS, 18000,
+    equal(STARTUP_TOTAL_BUDGET_MS, 10000,
       'the full cold-boot race retains a ten-second shared budget for cellular 2-hop probes');
+    equal(COLD_BOOT_VERIFY_RETRY_BUDGET_MS, 5500,
+      'the single cold-boot retry stays within its 5.5-second proof budget');
     check(/totalBudgetMs: number = initial \? STARTUP_TOTAL_BUDGET_MS : MANUAL_TOTAL_BUDGET_MS/.test(proxyManagerSource),
       'cold boot uses ten seconds while manual auto-select keeps its seven-and-a-half-second budget');
     equal(await manager.tryPipelinedRememberedBoot(7), false,
