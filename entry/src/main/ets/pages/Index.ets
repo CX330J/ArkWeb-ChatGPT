@@ -388,8 +388,8 @@ const BF_CACHE_TTL_SECONDS: number = 600;
 // 多让只有顶部少量留白，少让则会让网页顶栏压住时间/电量（真机上已经出现过）。
 const FALLBACK_STATUS_BAR_VP: number = 40;
 
-// SSO 登录域：首屏稳定后预取它（用户点"用 Google/Microsoft 登录"时会跳到该域）。
-// 这是 prefetchPage 的正确用法——预取"稍后才打开"的页面，而不是马上要加载的当前页。
+// SSO 登录域：回到前台时由 warmConnections 做轻量连接预热（用户点
+// "用 Google/Microsoft 登录"时会跳到该域）；不在 homepage onPageEnd 创建 renderer。
 const AUTH_ORIGIN: string = 'https://auth.openai.com';
 // 主站 origin：回到前台时预连接用（与 AbilityStage 冷启动预连接的目标保持一致）。
 const HOME_ORIGIN: string = 'https://chatgpt.com';
