@@ -430,8 +430,9 @@ test('existing input, drag, ANR and picker-return invariants remain intact', () 
   assert.match(indexSource, /\.keyboardAvoidMode\(WebKeyboardAvoidMode\.RESIZE_VISUAL\)/);
   assert.match(abilitySource, /setKeyboardAvoidMode\(KeyboardAvoidMode\.NONE\)/);
   assert.match(indexSource, /\.enableDrag\(false\)/);
-  assert.match(indexSource, /frameBoostStartDistanceVp: number = 8;/);
-  assert.match(indexSource, /deltaX < this\.frameBoostStartDistanceVp && deltaY < this\.frameBoostStartDistanceVp/);
+  assert.match(indexSource, /private onWebTouch\(event: TouchEvent\): void[\s\S]*?kind === TOUCH_KIND_DOWN[\s\S]*?this\.armFrameRateBoost\(kind\)/);
+  assert.match(indexSource, /if \(kind === TOUCH_KIND_MOVE\) \{\s*if \(!this\.frameBoostGestureActive\) \{\s*return;\s*\}\s*this\.armFrameRateBoost\(kind\)/);
+  assert.match(read('core/performance/FrameRateHelper.ets'), /touchKind === TOUCH_KIND_DOWN \|\| isFrameBoostReleaseTouch\(touchKind\)/);
   assert.match(read('web/RenderAnrPolicy.ets'), /ANR_GRACE_PERIOD_MS: number = 15000/);
   assert.match(indexSource, /if \(this\.filePickerLifecycleSkipped\)/);
   assert.doesNotMatch(indexSource + abilitySource, /\.bypassVsyncCondition\s*\(/);

@@ -39,7 +39,7 @@ const fingerprint = {
 
 const script = buildFingerprintDocumentStartScript(fingerprint);
 const byteCount = Buffer.byteLength(script, 'utf8');
-assert.equal(byteCount, 35464, 'all-enabled audited script stays at the measured compact size');
+assert.equal(byteCount, 37469, 'all-enabled audited script stays at the measured compact size');
 const generatedFingerprint = generateUniqueMobileFingerprint([], 'pixel_9_pro');
 assert.equal(generatedFingerprint.clientRectsNoiseEnabled, false,
   'new fingerprints do not wrap high-frequency layout measurement APIs');

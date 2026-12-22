@@ -1,7 +1,16 @@
 /** 网页输入框只接受用户主动聚焦，覆盖聊天、设置搜索和网页弹窗。 */
 export const CHAT_INPUT_FOCUS_JS: string = '(function(){'
   + 'if(window.__ohosInputFocus)return;window.__ohosInputFocus=1;'
-  + 'var intent=0,intentField=null,tabIntent=0,amnesty=0;'
+  + 'var intent=0,intentField=null,tabIntent=0,amnesty=0,typedAt=0,typedField=null;'
+  // 【登录域不设闸（P1-4）】SCRIPT_RULES 也命中 auth.openai.com：
+  // 邮箱 -> 密码页切换、验证码页加载都靠页面 autofocus / 网络往返后的 focus()，
+  // 经常超过 800ms 特赦窗口而被拦截或被 focusin 立刻 blur。防跳键盘只针对聊天页，
+  // 登录域（auth.* / auth0.*）交还原生聚焦；pointerdown 时间戳照常写，
+  // MEASURED_RENDER_JS 的交互门控在所有页面保持不变。
+  // iframe 不放开：聊天页内嵌的 *.chatgpt.com 子框架同样会 autofocus 弹键盘，
+  // 每个框架各自运行一份本脚本，框架内的点击 / 打字特赦照常生效。
+  + 'var gated=true;'
+  + 'try{var loc=window.location,host=loc&&loc.hostname;if(host&&/^auth\\d*\\./i.test(String(host)))gated=false;}catch(e){}'
   + 'function editable(el){if(!el||!el.closest)return null;'
   + 'var field=el.closest("input,textarea,[contenteditable]:not([contenteditable=false])");'
   + 'if(field&&field.tagName==="INPUT"&&/^(button|submit|reset|checkbox|radio|range|color|file|image|hidden)$/i.test(field.type))return null;return field;}'
@@ -27,13 +36,26 @@ export const CHAT_INPUT_FOCUS_JS: string = '(function(){'
   // 给渲染减负脚本（MEASURED_RENDER_JS）用的“刚刚发生过交互”时间戳：
   // 每次 pointerdown 只写一个属性，不做任何 DOM 查询。
   + 'function markInteraction(){try{window.__ohosInteractionAt=nowMs();}catch(e){}}'
+  // 【同组输入特赦（P1-4）】验证码 / 2FA 分格输入框在 input 事件里把焦点移到下一格，
+  // 退格时移回上一格；粘贴整串后跳到最后一格。旧版只认“刚点过的那个框”，
+  // 下一格的 focus() 被丢弃、select() 引起的 focusin 被 blur。现在：刚在某个输入框里
+  // 打字（keydown / input / compositionend，1200ms 内），同一 form / fieldset / [role=group] /
+  // 对话框、或 3 层祖先以内的另一个输入框也可以接收焦点。键盘本来就是弹起状态，
+  // 不会出现“键盘自己跳出来”。点空白、点别处（pointerdown）会清掉这份特赦。
+  + 'var GROUP="form,fieldset,[role=group],[role=dialog],[role=alertdialog]";'
+  + 'function sameGroup(a,b){if(!a||!b)return false;if(a===b)return true;'
+  + 'try{var ga=a.closest(GROUP);if(ga&&ga===b.closest(GROUP))return true;'
+  + 'var root=document.body,p=a.parentElement;'
+  + 'for(var i=0;p&&i<3&&p!==root&&p!==document.documentElement;i++,p=p.parentElement){'
+  + 'if(p.contains&&p.contains(b))return true;}}catch(e){}return false;}'
   // 聚焦特赦：点过操作控件后的 800ms 内，页面脚本主动 focus() 不被拦截
   // （例如“编辑消息”先挂载编辑器再 textarea.focus()）。没有手势的自动 focus 仍被拦截。
   + 'function allowed(field){var t=Date.now();'
-  + 'return (field===intentField&&t-intent<1200)||t-tabIntent<1200||t-amnesty<800;}'
+  + 'return (field===intentField&&t-intent<1200)||t-tabIntent<1200||t-amnesty<800'
+  + '||(t-typedAt<1200&&sameGroup(typedField,field));}'
   + 'document.addEventListener("pointerdown",function(e){'
-  + 'if(!e.isTrusted)return;markInteraction();'
-  + 'var t=e.target;intentField=editable(t);intent=intentField?Date.now():0;tabIntent=0;'
+  + 'if(!e.isTrusted)return;markInteraction();if(!gated)return;'
+  + 'var t=e.target;intentField=editable(t);intent=intentField?Date.now():0;tabIntent=0;typedAt=0;typedField=null;'
   // 重复点击输入框时省去第二次 closest；焦点在可编辑子树内时仍按所属输入框判断。
   + 'var focused=document.activeElement;'
   + 'if(!focused||focused===intentField)return;'
@@ -41,9 +63,16 @@ export const CHAT_INPUT_FOCUS_JS: string = '(function(){'
   + 'if(!active||active===intentField)return;'
   + 'if(inAction(t)||inOverlay(t)){amnesty=Date.now();return;}'
   + 'active.blur();},{capture:true,passive:true});'
+  // 不设闸的文档（登录域 / iframe）只保留上面的交互时间戳，不改写 focus、不 blur。
+  + 'if(!gated)return;'
+  // 软键盘输入常常没有可识别的 keydown（key 为 Unidentified 或干脆不派发），
+  // 所以 input 与 compositionend 同样算“正在这个框里打字”。
+  + 'function typed(e){if(!e.isTrusted)return;var f=editable(e.target);if(!f)return;'
+  + 'intentField=typedField=f;intent=typedAt=Date.now();}'
   + 'document.addEventListener("keydown",function(e){if(!e.isTrusted)return;'
-  + 'if(e.key==="Tab")tabIntent=Date.now();'
-  + 'else if(editable(e.target)){intentField=editable(e.target);intent=Date.now();}},true);'
+  + 'if(e.key==="Tab"){tabIntent=Date.now();return;}typed(e);},true);'
+  + 'document.addEventListener("input",typed,{capture:true,passive:true});'
+  + 'document.addEventListener("compositionend",typed,{capture:true,passive:true});'
   + 'var original=HTMLElement.prototype.focus;'
   + 'HTMLElement.prototype.focus=function(){var field=editable(this);'
   + 'if(field&&!allowed(field))return;return original.apply(this,arguments);};'

@@ -130,7 +130,7 @@ for (const event of ['window.addEventListener("focusin"', 'window.addEventListen
 assert.match(perf.MEASURED_RENDER_JS, /t<interactionUntil/);
 assert.doesNotMatch([index, ...Object.values(interaction), ...Object.values(perf)].join('\n'),
   /contain\s*:\s*layout\b/i);
-assert.match(index, /frameBoostStartDistanceVp: number = 8/);
+assert.match(index, /private onWebTouch\(event: TouchEvent\): void[\s\S]*?kind === TOUCH_KIND_DOWN[\s\S]*?this\.armFrameRateBoost\(kind\)/);
 assert.match(pill, /@StorageProp\('ime\.heightPx'\) @Watch\('onImeHeightChanged'\)/);
 assert.match(pill, /visible !== this\.imeWasVisible[\s\S]*?new DisplaySync120HzBooster\(\)[\s\S]*?boostFor\(450\)/);
 assert.match(anr, /ANR_GRACE_PERIOD_MS: number = 15000/);
