@@ -118,6 +118,7 @@ function makeIndexHost() {
     handoffNav: { present: () => true, hasFailed: () => false },
     perfMark: noop,
     markStartupPhase: noop,
+    installWebTimerActivityMonitor: noop,
     schedulePostPaintPrewarm: noop,
     refreshWebLoadState: noop,
     showRenderRecoveryCover() {

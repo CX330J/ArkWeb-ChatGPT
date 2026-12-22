@@ -4,6 +4,8 @@ import { Wave3Telemetry, monotonicNowMs } from '../core/performance/Wave3Telemet
 import { APP_FOREGROUND_KEY, NOTIFICATION_ROUTE_KEY } from '../core/notifications/NotificationModels';
 import { STATUS_BAR_OVERLAY_COVERS_KEY, STATUS_BAR_OVERLAY_DARK_KEY, STATUS_BAR_OVERLAY_EVENT,
   DEFER_INACTIVE_BACKGROUND_KEY, CONTINUITY_SNAPSHOT_REVISION_KEY } from '../core/constants/StorageKeys';
+import { WEB_TIMER_ACTIVITY_MONITOR_JS, WEB_TIMER_ACTIVITY_STATE_KEY, WEB_TIMER_BACKGROUND_BUSY_KEY,
+  WEB_TIMER_PICKER_ACTIVE_KEY, WebTimerActivityState } from '../app/WebLifecycle';
 import { systemToastOptions } from '../ui/shell/SystemToast';
 import { StartupLoadingView } from '../ui/shell/StartupLoadingView';
 import { NetworkHandoffToast } from '../ui/shell/NetworkHandoffToast';
@@ -471,6 +473,7 @@ class OhosBridge {
    */
   onPullRefreshRequest: () => void = () => {};
   onWebOverlayChanged: (open: boolean) => void = (_open: boolean): void => {};
+  onWebTimerActivityChanged: (busy: boolean) => void = (_busy: boolean): void => {};
   constructor(context: common.UIAbilityContext, controller: webview.WebviewController) {
     this.appContext = context;
     this.webController = controller;
@@ -526,6 +529,14 @@ class OhosBridge {
       return;
     }
     this.onWebOverlayChanged(open);
+  }
+
+  onWebTimerActivity(busy: boolean): void {
+    if (!this.isTrustedPage()) {
+      this.onWebTimerActivityChanged(true);
+      return;
+    }
+    this.onWebTimerActivityChanged(busy);
   }
 
 }
@@ -734,6 +745,7 @@ struct WebComponent {
   /** System camera/photo/document pickers keep the Web surface warm. */
   private filePickerActiveCount: number = 0;
   private filePickerSafetyTimerId: number = -1;
+  private webTimerActivityState: WebTimerActivityState = 'unknown';
   private filePickerLifecycleSkipped: boolean = false;
   private filePickerNetworkKey: string = '';
   private readonly filePickerSafetyTimeoutMs: number = 120000;
@@ -1496,6 +1508,7 @@ struct WebComponent {
     // 门禁开合等快照变化并不一定改变 webMountKey。
     this.syncStatusBarContrast();
     this.syncDownloadDialog();
+    this.syncWebTimerBackgroundBusy(this.ui);
     const key: string = this.ui.webMountKey;
     // A single snapshot may reopen the route and replace the profile. Do
     // not dispatch the outgoing profile's failed URL using the new session.
@@ -1788,7 +1801,7 @@ struct WebComponent {
   private jsProxyConfig: JavaScriptProxy = {
     object: this.jsBridge,
     name: 'ohosBridge',
-    methodList: ['onWebTheme', 'onPullRefresh', 'onWebOverlayState'],
+    methodList: ['onWebTheme', 'onPullRefresh', 'onWebOverlayState', 'onWebTimerActivity'],
     controller: this.controller,
     permission: buildChatGptBridgePermission()
   };
@@ -2066,12 +2079,16 @@ struct WebComponent {
       this.filePickerNetworkKey = this.coordinator.getCurrentNetworkKey();
     }
     this.filePickerActiveCount++;
+    AppStorage.setOrCreate(WEB_TIMER_PICKER_ACTIVE_KEY, true);
+    this.syncWebTimerBackgroundBusy(this.ui);
     if (this.filePickerSafetyTimerId >= 0) {
       clearTimeout(this.filePickerSafetyTimerId);
     }
     this.filePickerSafetyTimerId = setTimeout((): void => {
       this.filePickerSafetyTimerId = -1;
       this.filePickerActiveCount = 0;
+      AppStorage.setOrCreate(WEB_TIMER_PICKER_ACTIVE_KEY, true);
+      this.syncWebTimerBackgroundBusy(this.ui);
       this.filePickerNetworkKey = '';
       const lifecycleWasSkipped: boolean = this.filePickerLifecycleSkipped;
       this.filePickerLifecycleSkipped = false;
@@ -2093,6 +2110,8 @@ struct WebComponent {
       clearTimeout(this.filePickerSafetyTimerId);
       this.filePickerSafetyTimerId = -1;
     }
+    AppStorage.setOrCreate(WEB_TIMER_PICKER_ACTIVE_KEY, this.filePickerActiveCount > 0);
+    this.syncWebTimerBackgroundBusy(this.ui);
     if (this.filePickerActiveCount === 0) {
       if (this.pageVisible || !this.filePickerLifecycleSkipped) {
         this.filePickerNetworkKey = '';
@@ -2641,6 +2660,11 @@ struct WebComponent {
 
   aboutToAppear(): void {
     this.pageDisposed = false;
+    this.setWebTimerActivityState('unknown');
+    if (AppStorage.get<boolean>(WEB_TIMER_PICKER_ACTIVE_KEY) !== true) {
+      AppStorage.setOrCreate(WEB_TIMER_PICKER_ACTIVE_KEY, false);
+    }
+    this.syncWebTimerBackgroundBusy(this.ui);
     const pendingNotificationRoute: string | undefined = AppStorage.get<string>(NOTIFICATION_ROUTE_KEY);
     if (pendingNotificationRoute !== undefined && pendingNotificationRoute.length > 0) {
       AppStorage.setOrCreate(NOTIFICATION_ROUTE_KEY, '');
@@ -2668,6 +2692,11 @@ struct WebComponent {
         this.webOverlayOpen = open;
       }
     };
+    this.jsBridge.onWebTimerActivityChanged = (busy: boolean): void => {
+      if (!this.pageDisposed) {
+        this.setWebTimerActivityState(busy ? 'busy' : 'idle');
+      }
+    };
     // ===== Stage 3: bind the process-shared coordinator =====
     // EntryAbility.onCreate 已经启动引导；这里只绑 UIContext、订阅快照
     // （subscribe 会立即回放最新快照，不会丢状态），再 join 同一个 init promise。
@@ -2675,6 +2704,7 @@ struct WebComponent {
     this.coordinatorUnsub = this.coordinator.subscribe((snap: AppUiSnapshot): void => {
       this.syncComposedStartScripts(snap);
       this.ui = snap;
+      this.syncWebTimerBackgroundBusy(snap);
       this.handoffToast.update(this.uiContext, snap.proxyGateReady,
         snap.proxySnapshot.networkTransitionPending === true, snap.proxyGateError.length > 0);
     });
@@ -2837,6 +2867,34 @@ struct WebComponent {
     this.coordinator.onPageHide();
   }
 
+  private setWebTimerActivityState(state: WebTimerActivityState): void {
+    this.webTimerActivityState = state;
+    AppStorage.setOrCreate(WEB_TIMER_ACTIVITY_STATE_KEY, state);
+    this.syncWebTimerBackgroundBusy(this.ui);
+  }
+
+  private syncWebTimerBackgroundBusy(snapshot: AppUiSnapshot): void {
+    const pickerState: boolean | undefined = AppStorage.get<boolean>(WEB_TIMER_PICKER_ACTIVE_KEY);
+    const retentionState: boolean | undefined = AppStorage.get<boolean>(DEFER_INACTIVE_BACKGROUND_KEY);
+    const transferBusy: boolean = snapshot.downloadState.visible || snapshot.downloadState.isDownloading;
+    const busy: boolean = this.webTimerActivityState !== 'idle' || this.filePickerActiveCount > 0 ||
+      pickerState !== false || transferBusy || retentionState !== false;
+    AppStorage.setOrCreate(WEB_TIMER_BACKGROUND_BUSY_KEY, busy);
+  }
+
+  private installWebTimerActivityMonitor(): void {
+    this.setWebTimerActivityState('unknown');
+    try {
+      this.controller.runJavaScript(WEB_TIMER_ACTIVITY_MONITOR_JS, (error: BusinessError, result: string): void => {
+        if (error) {
+          this.setWebTimerActivityState('unknown');
+        }
+      });
+    } catch (error) {
+      this.setWebTimerActivityState('unknown');
+    }
+  }
+
   /**
    * 预连接主站与登录域。
    *
@@ -2984,6 +3042,8 @@ struct WebComponent {
 
   aboutToDisappear(): void {
     this.handoffToast.dispose();
+    this.setWebTimerActivityState('unknown');
+    AppStorage.setOrCreate(WEB_TIMER_PICKER_ACTIVE_KEY, true);
     this.pageDisposed = true;
     this.clearRenderReloadTimer();
     this.retireRenderRecoveryCover();
@@ -3001,6 +3061,7 @@ struct WebComponent {
     this.webOverlayOpen = false;
     this.jsBridge.active = false;
     this.jsBridge.onWebOverlayChanged = (_open: boolean): void => {};
+    this.jsBridge.onWebTimerActivityChanged = (_busy: boolean): void => {};
     // 冷启动加速：销毁后绝不能再打开预连接 socket；迟到的 Blankless commit
     // 也必须在 generation 上失效（不需要清全局缓存——销毁不是隐私边界）。
     this.clearPostGatePrewarmTimer();
@@ -3258,6 +3319,7 @@ struct WebComponent {
               // The coordinator delegate is already attached before navigation starts.
             })
             .onPageBegin((event) => {
+              this.setWebTimerActivityState('unknown');
               this.webOverlayOpen = false;
               // about:blank（账号切换时由 coordinator 下发）不是会话文档：直接忽略。
               if (event.url === 'about:blank') {
@@ -3302,6 +3364,9 @@ struct WebComponent {
               if (this.pageDisposed || (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen() ||
                 (httpDocument && !this.handoffNav.present(event.url, WebEgressGate.generation()))))) { return; }
               this.perfMark('pageEnd');
+              if (isChatGptOrigin(event.url)) {
+                this.installWebTimerActivityMonitor();
+              }
               if (this.recoveryLoadStarted) {
                 this.dispatchFailed = false;
                 this.recoveryPageEnded = true;
