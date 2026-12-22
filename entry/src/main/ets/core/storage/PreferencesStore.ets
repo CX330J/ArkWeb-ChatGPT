@@ -21,8 +21,8 @@ const TAG: string = 'PrefsStore';
 /** Preferences file name (appears as `arkweb_chatgpt_prefs` under app data). */
 export const PREFS_FILE_NAME: string = 'arkweb_chatgpt_prefs';
 
-interface DurableStringWrite {
-  previous: string | null;
+interface DurablePreferenceWrite {
+  previous: preferences.ValueType | null;
   flushed: Promise<number>;
 }
 
@@ -42,7 +42,7 @@ export class PreferencesStore implements IPreferencesStore {
    */
   private flushInFlight: Promise<number> | null = null;
   private writeRevision: number = 0;
-  private readonly durableWrites: Map<string, DurableStringWrite> = new Map();
+  private readonly durableWrites: Map<string, DurablePreferenceWrite> = new Map();
 
   /**
    * Idempotent async init. Accepts the broad `common.Context` contract type
@@ -79,26 +79,24 @@ export class PreferencesStore implements IPreferencesStore {
 
   /** Durable writes report initialization, write and flush failures. */
   async putStringDurable(key: string, value: string): Promise<void> {
+    await this.putDurableValue(key, value);
+  }
+
+  private async putDurableValue(key: string, value: string | number | boolean): Promise<void> {
     const store: preferences.Preferences | null = this.store;
     if (store === null) { throw new Error('存储尚未就绪，已中止操作，请重试'); }
-    let pending: DurableStringWrite | undefined = this.durableWrites.get(key);
+    let pending: DurablePreferenceWrite | undefined = this.durableWrites.get(key);
     while (pending !== undefined) {
       await pending.flushed;
       pending = this.durableWrites.get(key);
     }
     try {
-      // ArkData returns the fallback when its type differs from the stored
-      // value. Keep an explicitly saved empty string distinct from a miss.
-      const prior: preferences.ValueType | undefined = store.getSync?.(key, '');
-      const previous: string | null = typeof prior === 'string' &&
-        (prior.length > 0 || store.hasSync?.(key) === true) ? prior : null;
+      const previous: preferences.ValueType | null = this.readPreviousValue(store, key, value);
       store.putSync(key, value);
-      const write: DurableStringWrite = { previous: previous, flushed: this.scheduleFlush() };
+      const write: DurablePreferenceWrite = { previous: previous, flushed: this.scheduleFlush() };
       const revision: number = this.writeRevision;
       this.durableWrites.set(key, write);
       if ((await write.flushed) < revision) {
-        // ArkData retains failed writes in memory. A later unrelated flush
-        // must not silently commit the rejected draft.
         if (previous === null) {
           store.deleteSync(key);
         } else {
@@ -107,17 +105,55 @@ export class PreferencesStore implements IPreferencesStore {
         throw new Error('Preferences flush failed');
       }
     } catch (err) {
-      appLogger.error(TAG, 'durable string write failed; key=' + key);
+      appLogger.error(TAG, 'durable preference write failed; key=' + key);
       throw new Error('关键状态保存失败，已中止操作，请重试');
     } finally {
       this.durableWrites.delete(key);
     }
   }
 
+  private readPreviousValue(store: preferences.Preferences, key: string,
+    value: string | number | boolean): preferences.ValueType | null {
+    let exists: boolean;
+    try {
+      exists = store.hasSync?.(key) === true;
+    } catch (err) {
+      appLogger.errorObject(TAG, 'preference existence read failed for ' + key, err as Object);
+      throw new Error('偏好状态读取失败，已中止操作，请重试');
+    }
+    if (!exists) { return null; }
+    let firstProbe: preferences.ValueType;
+    let secondProbe: preferences.ValueType;
+    if (typeof value === 'string') {
+      firstProbe = '__prefs_string_probe_a__';
+      secondProbe = '__prefs_string_probe_b__';
+    } else if (typeof value === 'number') {
+      firstProbe = Number.MAX_VALUE;
+      secondProbe = -Number.MAX_VALUE;
+    } else {
+      firstProbe = true;
+      secondProbe = false;
+    }
+    let previous: preferences.ValueType | undefined;
+    let confirmed: preferences.ValueType | undefined;
+    try {
+      previous = store.getSync?.(key, firstProbe);
+      confirmed = store.getSync?.(key, secondProbe);
+    } catch (err) {
+      appLogger.errorObject(TAG, 'preference value read failed for ' + key, err as Object);
+      throw new Error('偏好状态读取失败，已中止操作，请重试');
+    }
+    if (previous === undefined || confirmed === undefined ||
+      typeof previous !== typeof value || typeof confirmed !== typeof value || previous !== confirmed) {
+      throw new Error('Preferences value type mismatch');
+    }
+    return previous;
+  }
+
   getString(key: string, fallback: string): string {
-    const pending: DurableStringWrite | undefined = this.durableWrites.get(key);
+    const pending: DurablePreferenceWrite | undefined = this.durableWrites.get(key);
     if (pending !== undefined) {
-      return pending.previous !== null ? pending.previous : fallback;
+      return typeof pending.previous === 'string' ? pending.previous : fallback;
     }
     const store: preferences.Preferences | null = this.store;
     if (store === null) {
@@ -138,16 +174,14 @@ export class PreferencesStore implements IPreferencesStore {
       this.warnNotReady('putString', key);
       return;
     }
-    try {
-      store.putSync(key, value);
-    } catch (err) {
-      appLogger.errorObject(TAG, 'putString failed for ' + key, err as Object);
-      return;
-    }
-    await this.scheduleFlush();
+    await this.putStringDurable(key, value);
   }
 
   getNumber(key: string, fallback: number): number {
+    const pending: DurablePreferenceWrite | undefined = this.durableWrites.get(key);
+    if (pending !== undefined) {
+      return typeof pending.previous === 'number' ? pending.previous : fallback;
+    }
     const store: preferences.Preferences | null = this.store;
     if (store === null) {
       this.warnNotReady('getNumber', key);
@@ -167,16 +201,14 @@ export class PreferencesStore implements IPreferencesStore {
       this.warnNotReady('putNumber', key);
       return;
     }
-    try {
-      store.putSync(key, value);
-    } catch (err) {
-      appLogger.errorObject(TAG, 'putNumber failed for ' + key, err as Object);
-      return;
-    }
-    await this.scheduleFlush();
+    await this.putDurableValue(key, value);
   }
 
   getBoolean(key: string, fallback: boolean): boolean {
+    const pending: DurablePreferenceWrite | undefined = this.durableWrites.get(key);
+    if (pending !== undefined) {
+      return typeof pending.previous === 'boolean' ? pending.previous : fallback;
+    }
     const store: preferences.Preferences | null = this.store;
     if (store === null) {
       this.warnNotReady('getBoolean', key);
@@ -196,13 +228,7 @@ export class PreferencesStore implements IPreferencesStore {
       this.warnNotReady('putBoolean', key);
       return;
     }
-    try {
-      store.putSync(key, value);
-    } catch (err) {
-      appLogger.errorObject(TAG, 'putBoolean failed for ' + key, err as Object);
-      return;
-    }
-    await this.scheduleFlush();
+    await this.putDurableValue(key, value);
   }
 
   async remove(key: string): Promise<void> {
