@@ -6,15 +6,18 @@
  * partitions on API 26 — see _refs/analysis-arkweb-sdk26.md §0/§6), so
  * per-account isolation is built as a logical switch:
  *   capture  — fetchAllCookies(false) full dump + JS storage snapshot
- *   sanitize — [optional JS] CacheStorage + IndexedDB purge, then
+ *   sanitize — [optional JS] CacheStorage + IndexedDB purge (must be confirmed
+ *              on a ChatGPT document), WebStorage.getOrigins, then
  *              clearAllCookiesSync + clearSessionCookieSync +
  *              WebStorage.deleteAllData + WebDataBase.deleteHttpAuthCredentials
- *              + cache wipe + saveCookieSync
+ *              + WebStorage.deleteOrigin per first-party origin
+ *              + cache wipe + saveCookieSync. Any unconfirmed step fails closed.
  *   restore  — configCookieSync per cookie (with HttpOnly) + storage replay
  *              script injected on document start
  */
 
 import { webview } from '@kit.ArkWeb';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { isAllowedChatGptHost } from '../core/constants/AppConfig';
 import { ILogger } from '../contracts/CoreContracts';
 import { escapeJsStringLiteral } from '../fingerprint/FingerprintScriptBuilder';
@@ -62,7 +65,18 @@ export interface WebSandboxOps {
   deleteHttpAuthCredentials(): void;
   /** True while any cookie remains (residual check). */
   existCookie(incognito: boolean): boolean;
+  /**
+   * Origins that currently hold web storage (`WebStorage.getOrigins`). An
+   * empty jar resolves `[]`; any other failure rejects so the wipe can fail
+   * closed.
+   */
+  listStorageOrigins(): Promise<Array<string>>;
+  /** Delete every store ArkWeb keeps for one origin (`WebStorage.deleteOrigin`). */
+  deleteOriginStorage(origin: string): void;
 }
+
+/** `WebStorage.getOrigins` rejects with this code when no origin holds storage. */
+const NO_STORAGE_ORIGINS_CODE: number = 17100012;
 
 /**
  * Production `WebSandboxOps`: forwards 1:1 to `@kit.ArkWeb`. Never used by
@@ -70,6 +84,37 @@ export interface WebSandboxOps {
  * live app's jar.
  */
 export class ArkWebSandboxOps implements WebSandboxOps {
+  async listStorageOrigins(): Promise<Array<string>> {
+    let entries: Array<webview.WebStorageOrigin> = [];
+    try {
+      entries = await webview.WebStorage.getOrigins();
+    } catch (err) {
+      if ((err as BusinessError).code === NO_STORAGE_ORIGINS_CODE) {
+        return [];
+      }
+      throw new Error('Storage origin list unavailable');
+    }
+    if (!Array.isArray(entries)) {
+      throw new Error('Storage origin list malformed');
+    }
+    const out: Array<string> = [];
+    for (const entry of entries) {
+      if (entry !== null && entry !== undefined && typeof entry.origin === 'string' && entry.origin.length > 0) {
+        out.push(entry.origin);
+      }
+    }
+    return out;
+  }
+
+  deleteOriginStorage(origin: string): void {
+    try {
+      webview.WebStorage.deleteOrigin(origin);
+    } catch (err) {
+      // arkts-limited-throw: rethrow a typed Error so the backstop fails closed.
+      throw new Error('Origin storage delete failed');
+    }
+  }
+
   fetchAllCookies(incognito: boolean): Promise<Array<webview.WebHttpCookie>> {
     return webview.WebCookieManager.fetchAllCookies(incognito);
   }
@@ -553,17 +598,33 @@ export function buildStorageRestoreScript(snapshot: StorageSnapshot): string {
 
 /** Poll cadence for the page-context purge completion flag (P1-APP-1). */
 export const PURGE_POLL_INTERVAL_MS: number = 80;
-/** Hard cap for awaiting the purge; the switch continues on timeout. */
+/**
+ * Hard cap for awaiting the purge on a ChatGPT document. P1-1: a timeout
+ * fails the wipe closed (the switch is aborted); it never certifies a clean
+ * jar.
+ */
 export const PURGE_POLL_TIMEOUT_MS: number = 2500;
 /**
  * Page-context watchdog for the injected purge script. It deliberately
- * exceeds `PURGE_POLL_TIMEOUT_MS` (2500 ms): the sentinel must flip to
- * `'done'` on its own BEFORE the native poll gives up, otherwise the poll
- * would report a timeout on every switch and possibly remount while a slow
- * `deleteDatabase()` is still settling. The extra 1.5 s is margin for a
- * blocked IndexedDB delete.
+ * exceeds `PURGE_POLL_TIMEOUT_MS` (2500 ms) so a store that hangs is reported
+ * by the native poll timing out. When the watchdog fires it publishes
+ * `'timeout'`, never `'done'`, so a slow poll that only observes the
+ * sentinel after 4 s still fails closed.
  */
 export const PURGE_JS_WATCHDOG_MS: number = 4000;
+/**
+ * Cap for `WebStorage.getOrigins`, so a listing that never settles cannot
+ * stall an account switch. A timeout fails the wipe closed.
+ */
+export const NATIVE_ORIGIN_LIST_TIMEOUT_MS: number = 2000;
+/**
+ * First-party origins the native backstop also deletes when
+ * `WebStorage.getOrigins` does not list them. ArkWeb does not document that
+ * an origin holding only IndexedDB or CacheStorage is listed, so these
+ * deletions are best effort. A listed first-party origin that cannot be
+ * deleted always fails the wipe closed.
+ */
+export const CHATGPT_STORAGE_ORIGINS: Array<string> = ['https://chatgpt.com', 'https://auth.openai.com'];
 
 /** Default token source when the caller does not supply one. */
 function newPurgeToken(): string {
@@ -577,20 +638,20 @@ function newPurgeToken(): string {
  *
  * The script resolves (never rejects, never throws) with a small JSON count
  * report: `{"caches":N,"dbs":N,"localStorage":bool,"sessionStorage":bool,
- * "origin":"<location.origin>"}`. The `origin` field lets the native side
- * prove WHICH document the purge ran on (P1-4): a purge executed on a
- * non-ChatGPT / non-blank origin means the page-context half of the wipe may
- * not have covered the account's storage. A 4 s watchdog resolves with
- * partial counts if a store hangs, so an account switch can never deadlock
- * on a blocked IndexedDB delete.
+ * "origin":"<location.origin>"}`. ArkWeb's `runJavaScript` does not await
+ * that Promise (it can hand back `'{}'`), so the native side never trusts the
+ * report. The document origin is checked synchronously by
+ * `buildGuardedPurgeScript` instead.
  *
- * P1-APP-1: `runJavaScript` does NOT await a returned Promise, so the native
- * side cannot know when the deletes actually finished. The script publishes
- * a unique completion key (`window['__musePurge_<token>']`) that flips from
- * `'pending'` to `'done'` once `indexedDB.databases()` + `caches.keys()` have
- * settled (or the watchdog fires). `sanitizeWebSandbox()` polls that key
- * before remounting the renderer, so pending deletes are not aborted by the
- * mount-key change.
+ * P1-APP-1: the script publishes a unique completion key
+ * (`window['__musePurge_<token>']`) that starts as `'pending'` and flips to
+ * `'done'` once `indexedDB.databases()` + `caches.keys()` have settled.
+ * `sanitizeWebSandbox()` polls that key before remounting the renderer, so
+ * pending deletes are not aborted by the mount-key change.
+ *
+ * P1-1: a 4 s watchdog settles the Promise if a store hangs, but publishes
+ * `'timeout'`, and a script that cannot start publishes `'failed'`. Neither
+ * state is `'done'`, so an incomplete purge always fails the wipe closed.
  *
  * Note: `indexedDB.databases()` is Chromium-only (ArkWeb is Chromium based);
  * when unavailable the database enumeration is skipped and reported as 0.
@@ -608,16 +669,17 @@ export function buildIndexedDbAndCachePurgeScript(token?: string): string {
     // in its own try/catch so an opaque origin can never break the wipe.
     + 'var ORIGIN="";try{ORIGIN=String(window.location.origin||"");}catch(e){ORIGIN="";}'
     + 'var timer=null;'
-    + 'function finish(){'
+    + 'function finish(timedOut){'
     + 'if(DONE){return;}DONE=true;'
     + 'try{if(timer!==null){clearTimeout(timer);}}catch(e){}'
-    + 'try{window[KEY]="done";}catch(e){}'
+    // P1-1: only a fully settled purge may report "done".
+    + 'try{window[KEY]=timedOut?"timeout":"done";}catch(e){}'
     + 'try{resolve(JSON.stringify({caches:CACHES,dbs:DBS,localStorage:LS,sessionStorage:SS,origin:ORIGIN}));}'
     + 'catch(e){resolve("{}");}'
     + '}'
     + 'var pending=1;'
-    + 'function step(){pending--;if(pending<=0){finish();}}'
-    + 'try{timer=setTimeout(finish,' + PURGE_JS_WATCHDOG_MS.toString() + ');}catch(e){timer=null;}'
+    + 'function step(){pending--;if(pending<=0){finish(false);}}'
+    + 'try{timer=setTimeout(function(){finish(true);},' + PURGE_JS_WATCHDOG_MS.toString() + ');}catch(e){timer=null;}'
     // CacheStorage: delete every named cache.
     + 'try{'
     + 'if(window.caches&&typeof window.caches.keys==="function"){'
@@ -659,65 +721,43 @@ export function buildIndexedDbAndCachePurgeScript(token?: string): string {
     + 'step();'
     + '});'
     + '}catch(e){'
-    + 'try{window[KEY]="done";}catch(e2){}'
+    + 'try{window[KEY]="failed";}catch(e2){}'
     + 'return JSON.stringify({caches:0,dbs:0,localStorage:false,sessionStorage:false,origin:""});'
     + '}'
     + '})();';
 }
 
-/** Parsed page-context purge report (P1-4). */
-export interface PurgeReport {
-  /** `location.origin` of the document the purge ran on ('' when unknown). */
-  origin: string;
-  caches: number;
-  dbs: number;
-}
-
 /**
- * Pure helper: parses the JSON purge report (quoted or not) into a typed
- * PurgeReport. Malformed / empty reports degrade to `origin: ''` so the
- * caller can never be fooled into claiming a verified purge.
+ * Pure helper: synchronous probe of the current document's
+ * `location.origin`. Unlike the purge Promise, a plain string result is
+ * returned reliably by `runJavaScript`.
  */
-export function parsePurgeReport(raw: string): PurgeReport {
-  const empty: PurgeReport = { origin: '', caches: 0, dbs: 0 };
-  if (raw === null || raw === undefined || raw.length === 0) {
-    return empty;
-  }
-  let text: string = raw.trim();
-  if (text.length >= 2 && text.charAt(0) === '"' && text.charAt(text.length - 1) === '"') {
-    try {
-      text = JSON.parse(text) as string;
-    } catch (err) {
-      return empty;
-    }
-  }
-  if (text.length === 0 || text.charAt(0) !== '{') {
-    return empty;
-  }
-  try {
-    const parsed: PurgeReport = JSON.parse(text) as PurgeReport;
-    const origin: string = typeof parsed.origin === 'string' ? parsed.origin : '';
-    const caches: number = typeof parsed.caches === 'number' && parsed.caches > 0
-      ? Math.floor(parsed.caches) : 0;
-    const dbs: number = typeof parsed.dbs === 'number' && parsed.dbs > 0
-      ? Math.floor(parsed.dbs) : 0;
-    const report: PurgeReport = { origin: origin, caches: caches, dbs: dbs };
-    return report;
-  } catch (err) {
-    return empty;
-  }
+export function buildDocumentOriginProbeScript(): string {
+  return '(function(){try{return String(window.location.origin||"");}catch(e){return "";}})();';
 }
 
 /**
- * True when the purge ran on a document whose storage the wipe is expected to
- * cover: a ChatGPT origin, or an opaque/blank page (`about:blank` reports
- * `'null'`, a torn-down renderer reports `''`). A real third-party origin
- * means the account's IndexedDB/CacheStorage may NOT have been purged.
+ * Pure helper: starts the purge only if the document is still on `origin`.
+ * The check and the purge start run in the same JS task, so a navigation
+ * between the origin probe and this script cannot redirect the purge to
+ * another document. Returns `"started"` or `"wrong-origin"` synchronously.
+ */
+export function buildGuardedPurgeScript(origin: string, token: string): string {
+  return '(function(){'
+    + 'try{if(String(window.location.origin)!==' + JSON.stringify(origin) + '){return "wrong-origin";}}'
+    + 'catch(e){return "wrong-origin";};'
+    + buildIndexedDbAndCachePurgeScript(token)
+    + 'return "started";'
+    + '})();';
+}
+
+/**
+ * True only when the purge runs on a ChatGPT document, the only place where
+ * page JS can reach the account's IndexedDB/CacheStorage. P1-1: about:blank
+ * (`'null'`), a torn-down renderer or a missing controller (`''`), and
+ * third-party origins are NOT covered, and the wipe fails closed.
  */
 export function isPurgeOriginCovered(origin: string): boolean {
-  if (origin.length === 0 || origin === 'null' || origin === 'about:blank') {
-    return true;
-  }
   return isAllowedChatGptHost(origin);
 }
 
@@ -883,7 +923,15 @@ export class SessionIsolator implements ISessionIsolator {
    * `runJavaScript` does not await the returned Promise, the purge publishes
    * a completion sentinel that is polled here (80 ms cadence, 2.5 s cap) so
    * the remount that follows cannot abort deletes that are still pending
-   * (P1-APP-1). A timeout is logged and the native wipe continues.
+   * (P1-APP-1).
+   *
+   * P1-1 fail closed: with `runJs`, the purge must start on a ChatGPT
+   * document and report `'done'`. about:blank, an opaque or third-party
+   * origin, a missing page, a start failure or a timeout returns `false`
+   * BEFORE any cookie is touched, so the outgoing account keeps its session
+   * and the switch is aborted. The native backstop
+   * (`WebStorage.deleteOrigin` for first-party origins) then runs on every
+   * path, and a failure there also returns `false`.
    *
    * `onBeforeWipe` is an optional Iter 44B hook: the production coordinator
    * uses it to persist the clean-jar marker as `clean:false` the instant the
@@ -920,32 +968,21 @@ export class SessionIsolator implements ISessionIsolator {
         this.logger.warn(TAG, 'pre-wipe dirty callback failed');
       }
     }
-    if (runJs !== null && runJs !== undefined) {
-      const token: string = newPurgeToken();
-      try {
-        const report: string = await runJs(buildIndexedDbAndCachePurgeScript(token));
-        // P1-4: report WHICH origin the page-context purge ran on. The native
-        // cookie / WebStorage / cache wipe below runs UNCONDITIONALLY — a
-        // non-ChatGPT origin means the page half may have missed the account's
-        // IndexedDB/CacheStorage, so it is logged loudly instead of being
-        // silently assumed clean. about:blank / opaque origins are expected
-        // when a valid account switch happens behind a closed gate.
-        const parsed: PurgeReport = parsePurgeReport(report);
-        if (!isPurgeOriginCovered(parsed.origin)) {
-          this.logger.warn(TAG, 'storage purge ran on a non-ChatGPT origin ('
-            + this.describeOrigin(parsed.origin) + '); page-context caches='
-            + parsed.caches.toString() + ' dbs=' + parsed.dbs.toString());
-        } else {
-          this.logger.info(TAG, 'storage purge report: origin=' + this.describeOrigin(parsed.origin)
-            + ' caches=' + parsed.caches.toString() + ' dbs=' + parsed.dbs.toString());
-        }
-        await this.awaitPurgeCompletion(runJs, token);
-      } catch (err) {
-        // A hostile/broken page must never block the cookie/WebStorage wipe.
-        this.logger.warn(TAG, 'storage purge failed: ' + JSON.stringify(err));
-      }
+    if (runJs !== null && runJs !== undefined && !await this.purgePageStorage(runJs)) {
+      return false;
+    }
+    // P1-1 native backstop: list the origins before any deletion so a listed
+    // first-party origin can be verified, then delete them ahead of
+    // deleteAllData (which could otherwise remove the entry first).
+    const storedOrigins: Array<string> | null = await this.listStorageOriginsBounded();
+    if (storedOrigins === null) {
+      this.logger.error(TAG, 'sanitize rejected stage=native_origin_list reason=unavailable');
+      return false;
     }
     try {
+      if (!this.deleteFirstPartyOrigins(storedOrigins)) {
+        return false;
+      }
       this.ops.clearAllCookiesSync(false);
       this.ops.clearSessionCookieSync();
       this.ops.deleteAllStorageData(false);
@@ -997,8 +1034,99 @@ export class SessionIsolator implements ISessionIsolator {
   }
 
   /**
+   * P1-1: runs the IndexedDB/CacheStorage purge on the live document and
+   * returns true only when it started on a ChatGPT origin and reported
+   * `'done'`. Never throws; every other outcome returns false.
+   */
+  private async purgePageStorage(runJs: (script: string) => Promise<string>): Promise<boolean> {
+    try {
+      const origin: string = SessionIsolator.normalizePollResult(
+        await runJs(buildDocumentOriginProbeScript()));
+      if (!isPurgeOriginCovered(origin)) {
+        this.logger.warn(TAG, 'sanitize rejected stage=page_context_purge reason=uncovered_origin origin='
+          + this.describeOrigin(origin));
+        return false;
+      }
+      const token: string = newPurgeToken();
+      const started: string = SessionIsolator.normalizePollResult(
+        await runJs(buildGuardedPurgeScript(origin, token)));
+      if (started !== 'started') {
+        this.logger.warn(TAG, 'sanitize rejected stage=page_context_purge reason=not_started');
+        return false;
+      }
+      if (!await this.awaitPurgeCompletion(runJs, token)) {
+        this.logger.warn(TAG, 'sanitize rejected stage=page_context_purge_completion reason=not_confirmed');
+        return false;
+      }
+      this.logger.info(TAG, 'storage purge confirmed origin=' + this.describeOrigin(origin));
+      return true;
+    } catch (err) {
+      this.logger.warn(TAG, 'sanitize rejected stage=page_context_purge reason=script_failed');
+      return false;
+    }
+  }
+
+  /**
+   * `WebStorage.getOrigins` bounded by `NATIVE_ORIGIN_LIST_TIMEOUT_MS`.
+   * Returns null on failure or timeout so the caller fails closed.
+   */
+  private async listStorageOriginsBounded(): Promise<Array<string> | null> {
+    let timer: number = -1;
+    const timeout: Promise<Array<string> | null> = new Promise<Array<string> | null>(
+      (resolve: (value: Array<string> | null) => void): void => {
+        timer = setTimeout((): void => {
+          resolve(null);
+        }, NATIVE_ORIGIN_LIST_TIMEOUT_MS);
+      });
+    try {
+      const listing: Promise<Array<string> | null> = this.ops.listStorageOrigins();
+      const racers: Array<Promise<Array<string> | null>> = [listing, timeout];
+      const listed: Array<string> | null = await Promise.race(racers);
+      return Array.isArray(listed) ? listed : null;
+    } catch (err) {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Deletes every listed first-party origin; any failure returns false. The
+   * known ChatGPT origins that are not listed are deleted best effort,
+   * because an origin with nothing stored may be rejected as invalid.
+   */
+  private deleteFirstPartyOrigins(listed: Array<string>): boolean {
+    const deleted: Array<string> = [];
+    for (const origin of listed) {
+      if (typeof origin !== 'string' || !isAllowedChatGptHost(origin) || deleted.indexOf(origin) >= 0) {
+        continue;
+      }
+      try {
+        this.ops.deleteOriginStorage(origin);
+      } catch (err) {
+        this.logger.error(TAG, 'sanitize rejected stage=native_origin_delete reason=delete_failed origin='
+          + this.describeOrigin(origin));
+        return false;
+      }
+      deleted.push(origin);
+    }
+    for (const known of CHATGPT_STORAGE_ORIGINS) {
+      if (deleted.indexOf(known) >= 0 || deleted.indexOf(known + '/') >= 0) {
+        continue;
+      }
+      try {
+        this.ops.deleteOriginStorage(known);
+      } catch (err) {
+        // Unlisted origin: nothing stored there, or ArkWeb rejects it as invalid.
+      }
+    }
+    return true;
+  }
+
+  /**
    * Polls the page-context purge completion sentinel until it flips to
-   * `'done'` or the timeout expires. Never throws and never blocks forever.
+   * `'done'` or the timeout expires. A `'timeout'` or `'failed'` sentinel
+   * returns false at once. Never throws and never blocks forever.
    */
   private async awaitPurgeCompletion(runJs: (script: string) => Promise<string>,
     token: string): Promise<boolean> {
@@ -1015,9 +1143,12 @@ export class SessionIsolator implements ISessionIsolator {
       if (normalized === 'done') {
         return true;
       }
+      if (normalized === 'timeout' || normalized === 'failed') {
+        return false;
+      }
       await SessionIsolator.sleep(PURGE_POLL_INTERVAL_MS);
     }
-    this.logger.warn(TAG, 'storage purge completion timed out; continuing');
+    this.logger.warn(TAG, 'storage purge completion timed out; aborting sanitize');
     return false;
   }
 
