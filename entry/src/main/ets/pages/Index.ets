@@ -704,6 +704,8 @@ struct WebComponent {
   private pageDisposed: boolean = false;
   // 仅供同步 onBackPress 判定，不参与 ArkUI 组件状态更新。
   private webOverlayOpen: boolean = false;
+  private webOverlayBackRequestId: number = 0;
+  private webOverlayBackTimerId: number = -1;
   // Web 只订阅脚本版本。数组保持为普通字段，避免订阅整份 ui 快照。
   @State private webScriptsRevision: number = 0;
   private renderedScriptsRevision: number = 0;
@@ -1534,6 +1536,7 @@ struct WebComponent {
       this.oauthVisible = false;
     }
     this.popupController = undefined;
+    this.cancelWebOverlayBackRequest();
     this.webOverlayOpen = false;
     this.hideMenu();
     if (!this.webAttached || this.pageDisposed || this.benchMode) {
@@ -2527,22 +2530,72 @@ struct WebComponent {
     if (!this.webOverlayOpen || !this.webAttached || this.pageDisposed) {
       return false;
     }
+    if (this.webOverlayBackTimerId >= 0) {
+      return true;
+    }
+    const requestId: number = ++this.webOverlayBackRequestId;
+    this.webOverlayBackTimerId = setTimeout((): void => {
+      if (requestId !== this.webOverlayBackRequestId) {
+        return;
+      }
+      this.webOverlayBackTimerId = -1;
+      this.finishWebOverlayBackRequest(requestId, false);
+    }, 500);
     try {
       this.controller.runJavaScript(DISMISS_WEB_OVERLAY_JS, (err: BusinessError, result: string): void => {
-        if (this.pageDisposed || !this.webAttached) {
-          return;
-        }
-        // The page bridge owns visibility; false only means no control was hit.
         if (err) {
           appLogger.warn('Index', 'redacted diagnostic');
         }
+        this.finishWebOverlayBackRequest(requestId, !err && result === 'true');
       });
       return true;
     } catch (err) {
-      // Keep Back armed for retry instead of navigating beneath an open overlay.
       appLogger.warn('Index', 'redacted diagnostic');
+      this.finishWebOverlayBackRequest(requestId, false);
       return true;
     }
+  }
+
+  private finishWebOverlayBackRequest(requestId: number, handled: boolean): void {
+    if (requestId !== this.webOverlayBackRequestId) {
+      return;
+    }
+    if (this.webOverlayBackTimerId >= 0) {
+      clearTimeout(this.webOverlayBackTimerId);
+      this.webOverlayBackTimerId = -1;
+    }
+    this.webOverlayBackRequestId += 1;
+    if (this.pageDisposed || !this.webAttached || handled) {
+      return;
+    }
+    this.webOverlayOpen = false;
+    this.fallbackWebOverlayBack();
+  }
+
+  private cancelWebOverlayBackRequest(): void {
+    this.webOverlayBackRequestId += 1;
+    if (this.webOverlayBackTimerId >= 0) {
+      clearTimeout(this.webOverlayBackTimerId);
+      this.webOverlayBackTimerId = -1;
+    }
+  }
+
+  private fallbackWebOverlayBack(): boolean {
+    if (this.webAttached && !this.pageDisposed) {
+      try {
+        if (this.controller.accessStep(-1)) {
+          this.controller.backward();
+          return true;
+        }
+      } catch (err) {
+        appLogger.error('Index', 'redacted diagnostic');
+      }
+    }
+    if (this.selfTestBarVisible()) {
+      this.handleNavCommand(WebNavCommand.HOME);
+      return true;
+    }
+    return false;
   }
 
   onBackPress() {
@@ -2573,21 +2626,7 @@ struct WebComponent {
     }
     if (this.showMenu) { this.hideMenu(); return true; }
     if (this.dismissWebOverlay()) { return true; }
-    if (this.webAttached) {
-      try {
-        if (this.controller.accessStep(-1)) {
-          this.controller.backward();
-          return true
-        }
-      } catch (err) {
-        appLogger.error('Index', 'redacted diagnostic');
-      }
-    }
-    if (this.selfTestBarVisible()) {
-      this.handleNavCommand(WebNavCommand.HOME);
-      return true;
-    }
-    return false
+    return this.fallbackWebOverlayBack();
   }
 
   // Main-document errors can be followed by a normal-looking pageEnd/FCP.
@@ -2648,6 +2687,7 @@ struct WebComponent {
         appLogger.error('Index', 'redacted diagnostic');
       });
     }
+    this.cancelWebOverlayBackRequest();
     this.webOverlayOpen = false;
     // 网络切换状态从干净状态开始（页面重建 = 新的 Web 会话）。
     this.handoffNav.clear();
@@ -2665,6 +2705,9 @@ struct WebComponent {
     this.jsBridge.onPullRefreshRequest = () => { this.onPullRefresh(); };
     this.jsBridge.onWebOverlayChanged = (open: boolean): void => {
       if (!this.pageDisposed && this.webAttached) {
+        if (!open) {
+          this.cancelWebOverlayBackRequest();
+        }
         this.webOverlayOpen = open;
       }
     };
@@ -2998,6 +3041,7 @@ struct WebComponent {
       clearTimeout(this.scriptNavigationTimerId);
       this.scriptNavigationTimerId = -1;
     }
+    this.cancelWebOverlayBackRequest();
     this.webOverlayOpen = false;
     this.jsBridge.active = false;
     this.jsBridge.onWebOverlayChanged = (_open: boolean): void => {};
@@ -3258,6 +3302,7 @@ struct WebComponent {
               // The coordinator delegate is already attached before navigation starts.
             })
             .onPageBegin((event) => {
+              this.cancelWebOverlayBackRequest();
               this.webOverlayOpen = false;
               // about:blank（账号切换时由 coordinator 下发）不是会话文档：直接忽略。
               if (event.url === 'about:blank') {
@@ -3914,40 +3959,42 @@ struct WebComponent {
       }
 
       // 手机：Control Hub 半模态（半屏起步，可上滑到全屏）。
-      Stack() {}
-        .width(1).height(1).opacity(0)
-        .bindSheet($$this.hubVisible, this.hubModalBuilder, {
-          onAppear: (): void => {
-            this.hubSheetDismissing = false;
-            this.hubSheetPresented = true;
-          },
-          onWillDismiss: (action: DismissSheetAction): void => {
-            if (action.reason !== DismissReason.PRESS_BACK || !this.dismissCapsuleSettings()) {
-              this.hubSheetDismissing = true;
-              action.dismiss();
+      if (this.screenWidthVp() < PHONE_BREAKPOINT_VP) {
+        Stack() {}
+          .width(1).height(1).opacity(0)
+          .bindSheet($$this.hubVisible, this.hubModalBuilder, {
+            onAppear: (): void => {
+              this.hubSheetDismissing = false;
+              this.hubSheetPresented = true;
+            },
+            onWillDismiss: (action: DismissSheetAction): void => {
+              if (action.reason !== DismissReason.PRESS_BACK || !this.dismissCapsuleSettings()) {
+                this.hubSheetDismissing = true;
+                action.dismiss();
+              }
+            },
+            onWillSpringBackWhenDismiss: (_action: SpringBackAction): void => {},
+            detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+            detentSelection: this.hubSheetSize(),
+            preferType: SheetType.BOTTOM,
+            scrollSizeMode: ScrollSizeMode.CONTINUOUS,
+            dragBar: true,
+            // ControlHubSheet 自带标题栏 ✕，系统关闭按钮会重复。
+            showClose: false,
+            enableOutsideInteractive: false,
+            backgroundColor: this.palette().bgPage,
+            // 跨过 700vp 断点时手机 sheet 被销毁会触发 onDisappear，
+            // 不能把 hubVisible 清掉（平板停靠面板接管）；只有手机布局内的真实消失才关闭。
+            onDisappear: (): void => {
+              this.hubSheetPresented = false;
+              this.hubSheetDismissing = false;
+              this.hubKeyboardHeight = 0;
+              if (this.screenWidthVp() < PHONE_BREAKPOINT_VP) {
+                this.hubVisible = false;
+              }
             }
-          },
-          onWillSpringBackWhenDismiss: (_action: SpringBackAction): void => {},
-          detents: [SheetSize.MEDIUM, SheetSize.LARGE],
-          detentSelection: this.hubSheetSize(),
-          preferType: SheetType.BOTTOM,
-          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
-          dragBar: true,
-          // ControlHubSheet 自带标题栏 ✕，系统关闭按钮会重复。
-          showClose: false,
-          enableOutsideInteractive: false,
-          backgroundColor: this.palette().bgPage,
-          // 跨过 700vp 断点时手机 sheet 被销毁会触发 onDisappear，
-          // 不能把 hubVisible 清掉（平板停靠面板接管）；只有手机布局内的真实消失才关闭。
-          onDisappear: (): void => {
-            this.hubSheetPresented = false;
-            this.hubSheetDismissing = false;
-            this.hubKeyboardHeight = 0;
-            if (this.screenWidthVp() < PHONE_BREAKPOINT_VP) {
-              this.hubVisible = false;
-            }
-          }
-        })
+          })
+      }
 
       // 指纹详情半模态。
       Stack() {}

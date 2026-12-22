@@ -39,7 +39,7 @@ const methods = [
   'onProxyGateOpened', 'onProxyGateClosed', 'syncBlanklessBoundaries', 'cancelDocumentRetry',
   'isRetryableDocument', 'retryUnpaintedDocument', 'noteHandoffNavigation', 'markHandoffLoadStarted',
   'allowHandoffNavigation', 'handoffErrorIsCurrent', 'noteHandoffNavigationCut', 'dispatchBlanklessLoad',
-  'handleDocumentFailure', 'handleNavCommand', 'onPageShow', 'onPageHide', 'aboutToDisappear',
+  'handleDocumentFailure', 'handleNavCommand', 'fallbackWebOverlayBack', 'onPageShow', 'onPageHide', 'aboutToDisappear',
   'onUiChanged', 'currentUrlSafe', 'onPullRefresh', 'reloadAfterRenderExit', 'onBackPress',
   'retireRenderRecoveryCover', 'clearRenderRecoveryTimer', 'clearRenderReloadTimer',
   'armRenderRecoveryCoverTimer', 'showRenderRecoveryCover', 'noteRenderPageEnd'
@@ -102,6 +102,7 @@ function fixture(target = chat, verb = 'GET') {
     publishWebNetwork: noop, clearPostGatePrewarmTimer: noop, invalidateBlankless: noop, warmConnections: noop,
     clearWarmConnectionsTimer: noop, setWebActive: noop, reloadDeferredRenderExit: noop, hideMenu: noop,
     dismissCapsuleSettings: () => false, dismissWebOverlay: () => false,
+    cancelWebOverlayBackRequest: noop,
     selfTestBarVisible: () => target === 'resource://rawfile/fp_selftest.html',
     fpVisible: false, subVisible: false, hubVisible: false, oauthVisible: false, showMenu: false,
     filePickerActiveCount: 0, jsBridge: { onNavigation: noop }, coordinatorUnsub: null, coordinator: { onPageShow: noop, onPageHide: noop },

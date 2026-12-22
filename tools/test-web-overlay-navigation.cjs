@@ -25,7 +25,9 @@ function method(name, visibility = 'private ') {
   return parsed.statements[0].members[0].getText(parsed);
 }
 const compiled = ts.transpileModule('class Harness {\n' +
-  [method('dismissWebOverlay'), method('onBackPress', '')].join('\n') + '\n}', {
+  [method('dismissWebOverlay'), method('finishWebOverlayBackRequest'),
+    method('cancelWebOverlayBackRequest'), method('fallbackWebOverlayBack'),
+    method('onBackPress', '')].join('\n') + '\n}', {
   compilerOptions: { target: ts.ScriptTarget.ES2021 }
 }).outputText;
 const Harness = new Function('DISMISS_WEB_OVERLAY_JS', 'appLogger', compiled + '\nreturn Harness;')(
@@ -34,6 +36,7 @@ function pageFixture() {
   const page = new Harness();
   Object.assign(page, {
     webAttached: true, pageDisposed: false, webOverlayOpen: false,
+    webOverlayBackRequestId: 0, webOverlayBackTimerId: -1,
     showMenu: false, calls: [],
     dismissCapsuleSettings: () => false,
     selfTestBarVisible: () => false,
@@ -65,13 +68,20 @@ page = pageFixture(); page.showMenu = true; page.webOverlayOpen = true;
 assert.equal(page.onBackPress(), true); assert.deepEqual(page.calls, ['native-menu']);
 page = pageFixture(); page.webOverlayOpen = true;
 page.controller.runJavaScript = (_, callback) => callback(null, 'false');
-assert.equal(page.onBackPress(), true); assert.equal(page.webOverlayOpen, true, 'failed hit retains bridge visibility for retry');
-assert.equal(page.onBackPress(), true); assert.deepEqual(page.calls, [], 'retry never falls through to history');
+assert.equal(page.onBackPress(), true); assert.equal(page.webOverlayOpen, false, 'failed hit clears stale bridge visibility');
+assert.equal(page.onBackPress(), false); assert.deepEqual(page.calls, [],
+  'failed hit allows the next Back to reach normal exit handling');
+page = pageFixture(); page.webOverlayOpen = true;
+page.controller.runJavaScript = (_, callback) => callback(null, 'false');
+page.controller.accessStep = () => true;
+assert.equal(page.onBackPress(), true);
+assert.deepEqual(page.calls, ['backward'], 'failed hit falls through to web history on the same press');
 page = pageFixture(); page.webOverlayOpen = true;
 page.controller.runJavaScript = () => { throw Error('detached'); };
 page.controller.accessStep = () => true;
-assert.equal(page.onBackPress(), true); assert.deepEqual(page.calls, [], 'IPC failure does not navigate below overlay');
-assert.equal(page.webOverlayOpen, true);
+assert.equal(page.onBackPress(), true); assert.deepEqual(page.calls, ['backward'],
+  'IPC failure falls through to web history');
+assert.equal(page.webOverlayOpen, false);
 page = pageFixture(); page.controller.accessStep = () => true;
 assert.equal(page.onBackPress(), true); assert.deepEqual(page.calls, ['backward']);
 page = pageFixture(); page.webOverlayOpen = true; page.pageDisposed = true;
@@ -224,13 +234,13 @@ const checks = async function () {
   composerCover.style.cssText = 'position:fixed;left:20px;bottom:20px;width:48px;height:48px;z-index:50;background:white';
   document.body.appendChild(composerCover); window.dispatchEvent(new Event('resize')); await tick();
   const coveredHistory = window.nativeHistorySteps, coveredReports = window.reports.length;
-  check(window.nativePage.onBackPress() === true && window.nativePage.webOverlayOpen === true && composerClicks === 1 &&
-    window.nativeHistorySteps === coveredHistory && window.reports.length === coveredReports,
-    'covered Back retains native/JS latch agreement without duplicate reports or history navigation');
+  check(window.nativePage.onBackPress() === true && window.nativePage.webOverlayOpen === false && composerClicks === 1 &&
+    window.nativeHistorySteps === coveredHistory + 1 && window.reports.length === coveredReports,
+    'covered Back clears stale overlay state and falls through to webpage history');
   composerCover.remove(); window.dispatchEvent(new Event('resize')); await tick();
-  check(window.reports.at(-1) === true && window.nativePage.onBackPress() === true && composerClicks === 2 &&
-    window.nativeHistorySteps === coveredHistory && window.nativePage.webOverlayOpen === false,
-    'removing cover lets the next native Back close composer and synchronizes both latches');
+  check(window.reports.at(-1) === true && window.nativePage.onBackPress() === true && composerClicks === 1 &&
+    window.nativeHistorySteps === coveredHistory + 2 && window.nativePage.webOverlayOpen === false,
+    'after a failed close, subsequent Back continues through webpage history until overlay state resynchronizes');
   await tick();
   setComposer('true', 'open'); await tick();
   document.body.setAttribute('aria-hidden', 'true'); await tick();
@@ -250,19 +260,19 @@ const checks = async function () {
   backdrop.classList.add('open'); setComposer('true', 'open'); await tick();
   attachment.showPopover(); await tick();
   check(window.__ohosDismissWebOverlay() === true && !attachment.matches(':popover-open') &&
-    composerClicks === 2 && window.sidebarClicks === sidebarBeforeComposer,
+    composerClicks === 1 && window.sidebarClicks === sidebarBeforeComposer,
     'HTML popover dismisses before both the signed-in composer menu and sidebar');
   await tick();
-  check(window.nativePage.onBackPress() === true && composerClicks === 3 && backdrop.classList.contains('open') &&
+  check(window.nativePage.onBackPress() === true && composerClicks === 2 && backdrop.classList.contains('open') &&
     window.sidebarClicks === sidebarBeforeComposer,
     'signed-in composer dismisses before the underlying sidebar');
   await tick();
-  check(window.reports.at(-1) === true && window.nativeHistorySteps === attachmentHistory,
+  check(window.reports.at(-1) === true && window.nativeHistorySteps === attachmentHistory + 2,
     'remaining sidebar keeps overlay state without webpage history navigation');
   check(window.nativePage.onBackPress() === true && window.sidebarClicks === sidebarBeforeComposer + 1,
     'next native Back closes the sidebar after the composer');
   await tick();
-  check(window.reports.at(-1) === false && window.nativeHistorySteps === attachmentHistory,
+  check(window.reports.at(-1) === false && window.nativeHistorySteps === attachmentHistory + 2,
     'full attachment-sidebar dismissal restores closed state without webpage history');
   const composerScanStart = fullScans;
   const streamed = document.createDocumentFragment();
@@ -286,7 +296,8 @@ window.NativeHarness = new Function('DISMISS_WEB_OVERLAY_JS', ${JSON.stringify(c
 window.nativeHistorySteps = 0;
 window.nativePage = new window.NativeHarness();
 Object.assign(window.nativePage, {
-  webAttached: true, pageDisposed: false, webOverlayOpen: false, showMenu: false,
+  webAttached: true, pageDisposed: false, webOverlayOpen: false,
+  webOverlayBackRequestId: 0, webOverlayBackTimerId: -1, showMenu: false,
   dismissCapsuleSettings: () => false,
   controller: {
     accessStep: () => true,
