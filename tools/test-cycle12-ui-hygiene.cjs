@@ -93,8 +93,15 @@ test('NodeExplorerView publishes visible windows only on element-wise key change
   const publish = methodBody(nodeExplorer, 'private publishVisibleWindows(', 'private windowRowKeys(');
   assert.match(publish, /this\.windowRowKeys\(nextPrimary, '', nextPrimaryIdentities\)/);
   assert.match(publish, /this\.windowRowKeys\(nextTimedOut, 't_', nextTimedOutIdentities\)/);
-  assert.match(publish, /if \(!this\.windowKeysEqual\(this\.visibleRowsKeys, nextPrimaryKeys\)\)/);
-  assert.match(publish, /if \(!this\.windowKeysEqual\(this\.visibleTimedOutRowsKeys, nextTimedOutKeys\)\)/);
+  // Structural @State replacement is gated on element-wise identity keys; live
+  // visual/status changes patch the mounted row models in place instead.
+  assert.match(publish, /this\.windowModelKeys\('', nextPrimaryIdentities\)/);
+  assert.match(publish, /this\.windowModelKeys\('t_', nextTimedOutIdentities\)/);
+  assert.match(publish, /if \(!this\.windowKeysEqual\(this\.visibleRowsIdentityKeys, nextPrimaryIdentityKeys\)\) \{[\s\S]*?this\.visibleRowsState = this\.updateRowModels\(nextPrimary, nextPrimaryIdentities\);\s*\} else \{\s*this\.patchRowModelsInPlace\(this\.visibleRowsState, nextPrimary, nextPrimaryIdentities\);/);
+  assert.match(publish, /if \(!this\.windowKeysEqual\(this\.visibleTimedOutRowsIdentityKeys, nextTimedOutIdentityKeys\)\) \{[\s\S]*?this\.visibleTimedOutRowsState = this\.updateRowModels\(nextTimedOut, nextTimedOutIdentities\);\s*\} else \{\s*this\.patchRowModelsInPlace\(this\.visibleTimedOutRowsState, nextTimedOut, nextTimedOutIdentities\);/);
+  assert.match(publish, /if \(!structuralChanged\) \{ return; \}/);
+  assert.equal(countMatches(publish, /this\.visibleRowsState =/g), 1);
+  assert.equal(countMatches(publish, /this\.visibleTimedOutRowsState =/g), 1);
   const keysEqual = methodBody(nodeExplorer, 'private windowKeysEqual(', 'private bucketCount(');
   assert.match(keysEqual, /a\.length !== b\.length/);
   assert.match(keysEqual, /a\[i\] !== b\[i\]/);
