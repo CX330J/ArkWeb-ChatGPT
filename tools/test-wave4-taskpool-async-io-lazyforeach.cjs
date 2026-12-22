@@ -98,7 +98,8 @@ async function checkProfiles() {
   const repo = new ProfileRepository(vault, log);
   await repo.init('/sandbox');
   const id = repo.getActiveProfile().id;
-  const save = savedAt => repo.saveVault(id, { profileId: id, cookies: [], storage: {}, lastUrl: '', savedAt });
+  const save = savedAt => repo.saveVault(id, { profileId: id, cookies: [],
+    storage: { origin: '', localStorage: [], sessionStorage: [], capturedAt: 0 }, lastUrl: '', savedAt });
   events.length = 0;
   await Promise.all([save(1), save(2), save(3)]);
   assert.deepEqual(events.map(e => e.split(' ')[0]), Array(6).fill(['open','write','fsync','close','rename']).flat());

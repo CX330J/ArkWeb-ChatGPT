@@ -1080,49 +1080,7 @@ export class ProfileRepository implements IProfileRepository {
   }
 
   async loadVault(profileId: string): Promise<ProfileVaultPayload | null> {
-    return this.serialize(() => this.loadVaultLocked(profileId));
-  }
-
-  private async loadVaultLocked(profileId: string): Promise<ProfileVaultPayload | null> {
-    this.assertInitialized();
-    const path: string = this.vaultPath(profileId);
-    try {
-      if (!await fileIo.access(path)) {
-        return null;
-      }
-      const cipher: string = await fileIo.readText(path);
-      if (cipher.length === 0) {
-        return null;
-      }
-      const plain: string = await this.vault.decryptString(cipher);
-      // Iter 51: a decrypted blob that is not a JSON object (truncated write,
-      // wrong key, hostile file) must degrade to "no vault" — never a raw
-      // cast whose `.cookies` the caller would dereference.
-      const parsed: ProfileVaultPayload | null = await this.parseVaultJson(plain);
-      if (parsed === null || parsed === undefined || typeof parsed !== 'object') {
-        this.logger.warn(TAG, 'loadVault: payload shape invalid for ' + profileId);
-        return null;
-      }
-      if (!Array.isArray(parsed.cookies)) {
-        this.logger.warn(TAG, 'loadVault: cookie array missing for ' + profileId);
-        const storageFallback: StorageSnapshot = {
-          origin: '', localStorage: [], sessionStorage: [], capturedAt: 0
-        };
-        const emptyCookies: ProfileVaultPayload = {
-          profileId: parsed.profileId !== undefined ? parsed.profileId : profileId,
-          cookies: [],
-          storage: parsed.storage !== undefined && parsed.storage !== null
-            ? parsed.storage : storageFallback,
-          lastUrl: parsed.lastUrl !== undefined ? parsed.lastUrl : '',
-          savedAt: parsed.savedAt !== undefined ? parsed.savedAt : 0
-        };
-        return emptyCookies;
-      }
-      return parsed;
-    } catch (err) {
-      this.logger.error(TAG, 'loadVault failed for ' + profileId + ': ' + JSON.stringify(err));
-      return null;
-    }
+    return this.serialize(() => this.loadVaultStrictLocked(profileId));
   }
 
   async clearVault(profileId: string): Promise<void> {
