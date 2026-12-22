@@ -41,6 +41,7 @@ const coreVersion = "ohos-mihomo-socks"
 
 var (
 	mu                sync.Mutex
+	lifecycleMu       sync.Mutex
 	running           bool
 	lastError         string
 	curConfig         *config.Config
@@ -102,6 +103,8 @@ func MihomoInit(cfgPath *C.char) (ret C.int) {
 //
 //export MihomoStart
 func MihomoStart() (ret C.int) {
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
 	defer func() {
 		if r := recover(); r != nil {
 			setErr(fmt.Errorf("panic in Start: %v", r))
@@ -125,15 +128,14 @@ func MihomoStart() (ret C.int) {
 	// executor.ApplyConfig 会真正建立 listeners（含 mixed-port 的 socks+http）。
 	// 它内部是异步启动各 listener，返回即代表已下发。
 	executor.ApplyConfig(cfg, true)
-	// 控制器在进程内复用，避免快速重启时异步监听的关闭/创建相互覆盖。
-	if !controllerStarted {
-		route.SetEmbedMode(true)
-		route.ReCreateServer(&route.Config{
-			Addr:   cfg.Controller.ExternalController,
-			Secret: cfg.Controller.Secret,
-		})
-		controllerStarted = true
-	}
+	// Recreate the controller for every start so standby teardown cannot leave
+	// `/delay` pointed at a closed server or a controller using stale YAML.
+	route.SetEmbedMode(true)
+	route.ReCreateServer(&route.Config{
+		Addr:   cfg.Controller.ExternalController,
+		Secret: cfg.Controller.Secret,
+	})
+	controllerStarted = true
 
 	mu.Lock()
 	running = true
@@ -148,6 +150,8 @@ func MihomoStart() (ret C.int) {
 //
 //export MihomoStop
 func MihomoStop() (ret C.int) {
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
 	defer func() {
 		if r := recover(); r != nil {
 			setErr(fmt.Errorf("panic in Stop: %v", r))
@@ -160,6 +164,10 @@ func MihomoStop() (ret C.int) {
 	running = false
 	mu.Unlock()
 
+	if controllerStarted {
+		route.StopEmbedServer()
+		controllerStarted = false
+	}
 	if !wasRunning {
 		return 0
 	}
