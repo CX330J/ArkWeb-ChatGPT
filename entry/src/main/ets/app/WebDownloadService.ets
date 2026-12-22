@@ -28,6 +28,7 @@ import { emitter } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { DownloadTaskUiState } from '../contracts/WebContracts';
 import { CoreServices } from '../core/CoreServices';
+import { systemToastOptions } from '../ui/shell/SystemToast';
 import { describeCatchError } from './WebErrorText';
 import { WebEgressGate } from '../proxy/core/WebEgressGate';
 
@@ -60,6 +61,14 @@ export interface DownloadSuggestedNamePayload {
 /** cacheDir subdirectory for in-flight downloads. */
 const DOWNLOAD_SUBDIR: string = 'web_download';
 
+/** Unique cache names prevent a new transfer overwriting a pending save. */
+let nextDownloadSequence: number = 1;
+
+/** Bound the paths retained while overlapping save pickers are open. */
+const MAX_TRACKED_SAVE_PATHS: number = 8;
+
+const MAX_DOWNLOAD_NAME_LENGTH: number = 120;
+
 /** Emitter ids (one pair per coordinator instance, seeded from a counter). */
 let nextEmitterBaseId: number = 77000;
 
@@ -74,6 +83,42 @@ let nextEmitterBaseId: number = 77000;
 export function buildSafeDownloadPath(cacheDir: string, suggestedName: string, fallbackExt?: string): string {
   const safeName: string = sanitizeDownloadFileName(suggestedName, fallbackExt);
   return cacheDir + '/' + DOWNLOAD_SUBDIR + '/' + safeName;
+}
+
+/** Build a collision-resistant cache path while keeping the picker name separate. */
+export function buildUniqueDownloadPath(cacheDir: string, suggestedName: string, fallbackExt?: string): string {
+  const safeName: string = sanitizeDownloadFileName(suggestedName, fallbackExt);
+  const sequence: number = nextDownloadSequence;
+  nextDownloadSequence += 1;
+  return cacheDir + '/' + DOWNLOAD_SUBDIR + '/' + Date.now().toString() + '_' +
+    sequence.toString() + '_' + safeName;
+}
+
+function truncateUtf16(value: string, maxLength: number): string {
+  let cut: number = Math.min(value.length, maxLength);
+  if (cut > 0) {
+    const previous: number = value.charCodeAt(cut - 1);
+    if (previous >= 0xD800 && previous <= 0xDBFF) {
+      cut -= 1;
+    }
+  }
+  return value.substring(0, cut);
+}
+
+export function fileSuffixFor(mimeType: string, fileName: string): string {
+  const dotIndex: number = fileName.lastIndexOf('.');
+  if (dotIndex > 0 && dotIndex < fileName.length - 1) {
+    return fileName.substring(dotIndex + 1);
+  }
+  const normalizedMime: string = mimeType.toLowerCase();
+  if (normalizedMime === 'application/pdf') { return 'pdf'; }
+  if (normalizedMime === 'text/plain') { return 'txt'; }
+  if (normalizedMime === 'text/csv') { return 'csv'; }
+  if (normalizedMime === 'application/zip') { return 'zip'; }
+  if (normalizedMime === 'image/png') { return 'png'; }
+  if (normalizedMime === 'image/jpeg') { return 'jpg'; }
+  if (normalizedMime === 'image/gif') { return 'gif'; }
+  return '';
 }
 
 /** Sanitize only (shared by the save-file picker naming step). */
@@ -102,10 +147,20 @@ export function sanitizeDownloadFileName(suggestedName: string, fallbackExt?: st
     name = '';
   }
   if (name.length === 0) {
-    const extPart: string = (fallbackExt === undefined || fallbackExt === null) ? '' : fallbackExt.trim();
+    const extPart: string = (fallbackExt === undefined || fallbackExt === null) ? '' :
+      fallbackExt.replace(/[^a-zA-Z0-9]/g, '').substring(0, 16).toLowerCase();
     return 'download_' + Date.now() + (extPart.length === 0 ? '.bin' : '.' + extPart);
   }
-  if (name.length <= 120) {
+  const safeFallbackExt: string = (fallbackExt === undefined || fallbackExt === null) ? '' :
+    fallbackExt.replace(/[^a-zA-Z0-9]/g, '').substring(0, 16).toLowerCase();
+  const existingDot: number = name.lastIndexOf('.');
+  if (safeFallbackExt.length > 0 && (existingDot <= 0 || existingDot === name.length - 1)) {
+    if (name.charAt(name.length - 1) === '.') {
+      name = name.substring(0, name.length - 1);
+    }
+    name += '.' + safeFallbackExt;
+  }
+  if (name.length <= MAX_DOWNLOAD_NAME_LENGTH) {
     return name;
   }
   // Cap at 120 chars, preserving the extension when one exists.
@@ -113,11 +168,11 @@ export function sanitizeDownloadFileName(suggestedName: string, fallbackExt?: st
   if (dotIndex > 0 && dotIndex < name.length - 1) {
     const ext: string = name.substring(dotIndex + 1);
     const extLen: number = ext.length + 1;
-    if (extLen < 120) {
-      return name.substring(0, 120 - extLen) + '.' + ext;
+    if (extLen < MAX_DOWNLOAD_NAME_LENGTH) {
+      return truncateUtf16(name.substring(0, dotIndex), MAX_DOWNLOAD_NAME_LENGTH - extLen) + '.' + ext;
     }
   }
-  return name.substring(0, 120);
+  return truncateUtf16(name, MAX_DOWNLOAD_NAME_LENGTH);
 }
 
 /**
@@ -499,19 +554,26 @@ export class WebDownloadCoordinator {
   private readonly cacheDir: string;
   private readonly proxyRequired: () => boolean;
   private readonly proxyGateReady: () => boolean;
+  private readonly abilityContext: common.UIAbilityContext | null;
 
   private currentItem: webview.WebDownloadItem | null = null;
+  private currentGuid: string = '';
   private currentTempPath: string = '';
+  private currentSuggestedName: string = '';
+  private readonly activeSavePaths: Set<string> = new Set<string>();
+  private readonly activeSaveOrder: Array<string> = [];
   private percent: number = 0;
   private callbacksBound: boolean = false;
   private attached: boolean = false;
 
   constructor(controller: webview.WebviewController, cacheDir: string,
-    proxyRequired: () => boolean = () => true, proxyGateReady: () => boolean = () => true) {
+    proxyRequired: () => boolean = () => true, proxyGateReady: () => boolean = () => true,
+    abilityContext: common.UIAbilityContext | null = null) {
     this.controller = controller;
     this.cacheDir = cacheDir;
     this.proxyRequired = proxyRequired;
     this.proxyGateReady = proxyGateReady;
+    this.abilityContext = abilityContext;
     this.emitterBaseId = nextEmitterBaseId;
     nextEmitterBaseId += 2;
   }
@@ -550,12 +612,23 @@ export class WebDownloadCoordinator {
   private bindDelegateCallbacks(): void {
     this.delegate.onBeforeDownload((item: webview.WebDownloadItem) => {
       try {
-        // P2-19: a new download supersedes any previous session. Cancel the
-        // stale item and drop its temp file BEFORE it can replace this
-        // coordinator's state, so the old transfer never keeps running (or
-        // reports into the new session's progress/state UI).
+        const requestUrl: string = this.safeDownloadUrl(item);
+        const accepted: boolean = requestUrl.length > 0 && WebEgressGate.isOpen() &&
+          (!this.proxyRequired() || this.proxyGateReady());
+        if (!accepted) {
+          this.refuseDownload(item, requestUrl.length === 0 ? 'unsupported URL scheme' : 'egress gate closed');
+          return;
+        }
+        const guid: string = this.safeDownloadGuid(item);
+        if (guid.length === 0) {
+          this.refuseDownload(item, 'missing download GUID');
+          return;
+        }
+        if (this.currentGuid.length > 0 && this.currentGuid === guid) {
+          return;
+        }
         const stale: webview.WebDownloadItem | null = this.currentItem;
-        if (stale !== null && stale !== item) {
+        if (stale !== null) {
           try {
             stale.cancel();
           } catch (err) {
@@ -564,25 +637,19 @@ export class WebDownloadCoordinator {
           this.deleteTempQuietly();
         }
         this.currentItem = item;
+        this.currentGuid = guid;
         this.percent = 0;
         const suggested: string = this.safeSuggestedName(item);
         const cacheDir: string = this.resolveCacheDir();
         ensureDownloadDir(cacheDir);
-        const safeName: string = sanitizeDownloadFileName(suggested);
-        this.currentTempPath = buildSafeDownloadPath(cacheDir, suggested);
+        const mimeType: string = this.safeMimeType(item);
+        const fallbackExt: string = fileSuffixFor(mimeType, suggested);
+        const safeName: string = sanitizeDownloadFileName(suggested, fallbackExt);
+        this.currentSuggestedName = safeName;
+        this.currentTempPath = buildUniqueDownloadPath(cacheDir, suggested, fallbackExt);
         // P2-20: publish the SANITIZED suggested name before the transfer
         // starts so the dialog can render the real file name immediately.
         this.postDownloadName(safeName);
-        const requestUrl: string = this.safeDownloadUrl(item);
-        if (requestUrl.length === 0 || !WebEgressGate.isOpen() ||
-          (this.proxyRequired() && !this.proxyGateReady())) {
-          try { item.cancel(); } catch (err) {
-            CoreServices.logger.warn(TAG, 'refused download cancel failed');
-          }
-          this.clearSession();
-          this.postState(DOWNLOAD_STATE_FAILED);
-          return;
-        }
         // Start immediately into the cache dir; the save picker runs on finish.
         item.start(this.currentTempPath);
         this.postState(DOWNLOAD_STATE_DOWNLOADING);
@@ -594,7 +661,7 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadUpdated((item: webview.WebDownloadItem) => {
       // P2-19: stale-item events from a superseded/cancelled transfer must
       // never advance the CURRENT session's progress bar.
-      if (this.currentItem === null || item !== this.currentItem) {
+      if (!this.matchesCurrent(item)) {
         return;
       }
       try {
@@ -610,7 +677,7 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadFailed((item: webview.WebDownloadItem) => {
       // P2-19: a stale failure (e.g. the item replaced above was cancelled)
       // must not tear down the live session or flash 下载失败 for it.
-      if (this.currentItem === null || item !== this.currentItem) {
+      if (!this.matchesCurrent(item)) {
         return;
       }
       try {
@@ -623,7 +690,7 @@ export class WebDownloadCoordinator {
     this.delegate.onDownloadFinish((item: webview.WebDownloadItem) => {
       // P2-19: a stale finish (previous session) must not mark the current
       // transfer as completed.
-      if (this.currentItem === null || item !== this.currentItem) {
+      if (!this.matchesCurrent(item)) {
         return;
       }
       this.postState(DOWNLOAD_STATE_SUCCESS);
@@ -660,10 +727,68 @@ export class WebDownloadCoordinator {
     return value;
   }
 
+  private safeDownloadGuid(item: webview.WebDownloadItem): string {
+    try {
+      const guid: string = item.getGuid();
+      return guid === null || guid === undefined ? '' : guid;
+    } catch (err) {
+      return '';
+    }
+  }
+
+  private matchesCurrent(item: webview.WebDownloadItem): boolean {
+    if (this.currentItem === null || this.currentGuid.length === 0) {
+      return false;
+    }
+    const guid: string = this.safeDownloadGuid(item);
+    return guid.length > 0 && guid === this.currentGuid;
+  }
+
+  private refuseDownload(item: webview.WebDownloadItem, reason: string): void {
+    try {
+      item.cancel();
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'refused download cancel failed: ' + describeCatchError(err));
+    }
+    CoreServices.logger.warn(TAG, 'download refused: ' + reason);
+    const message: string = reason === 'unsupported URL scheme'
+      ? '暂不支持 blob/data 下载，请尝试直接下载文件'
+      : reason === 'egress gate closed'
+        ? '网络保护尚未就绪，下载已阻止'
+        : '下载请求无法识别，请重试';
+    this.showRefusalFeedback(message);
+    if (this.currentItem === null) {
+      this.postState(DOWNLOAD_STATE_FAILED);
+    }
+  }
+
+  private showRefusalFeedback(message: string): void {
+    if (this.abilityContext === null) {
+      return;
+    }
+    try {
+      const uiContext = this.abilityContext.windowStage.getMainWindowSync().getUIContext();
+      uiContext.getPromptAction().showToast(systemToastOptions(message, 2000));
+    } catch (err) {
+      CoreServices.logger.warn(TAG, 'download refusal feedback failed: ' + describeCatchError(err));
+    }
+  }
+
   private clearSession(): void {
     this.currentItem = null;
+    this.currentGuid = '';
     this.currentTempPath = '';
+    this.currentSuggestedName = '';
     this.percent = 0;
+  }
+
+  private safeMimeType(item: webview.WebDownloadItem): string {
+    try {
+      const mimeType: string = item.getMimeType();
+      return mimeType === null || mimeType === undefined ? '' : mimeType;
+    } catch (err) {
+      return '';
+    }
   }
 
   private safeSuggestedName(item: webview.WebDownloadItem): string {
@@ -690,11 +815,16 @@ export class WebDownloadCoordinator {
     if (tempPath.length === 0) {
       return { saved: false, cancelled: false, errorText: '下载文件不存在，请重试' };
     }
+    if (this.activeSavePaths.has(tempPath)) {
+      return { saved: false, cancelled: false, errorText: '保存正在进行，请稍候' };
+    }
+    const suggestedName: string = this.currentSuggestedName;
+    this.trackActiveSavePath(tempPath);
     let result: SaveCompletedFileResult = {
       saved: false, cancelled: false, errorText: '保存失败，请重试'
     };
     try {
-      const rawName: string = extractFileName(tempPath);
+      const rawName: string = suggestedName.length > 0 ? suggestedName : extractFileName(tempPath);
       const saveOptions = new picker.DocumentSaveOptions();
       saveOptions.newFileNames = [rawName];
       const picker2 = new picker.DocumentViewPicker(context);
@@ -711,10 +841,11 @@ export class WebDownloadCoordinator {
       result = { saved: false, cancelled: false, errorText: '保存失败，请重试' };
       return result;
     } finally {
-      // A picker cancel or copy failure remains retriable. Only the owner of a
-      // successfully copied session may remove its completed temp file.
-      if (result.saved && this.currentTempPath === tempPath) {
+      this.untrackActiveSavePath(tempPath);
+      if (result.saved || this.currentTempPath !== tempPath) {
         deleteQuietly(tempPath);
+      }
+      if (result.saved && this.currentTempPath === tempPath) {
         this.clearSession();
       }
     }
@@ -735,8 +866,29 @@ export class WebDownloadCoordinator {
   }
 
   private deleteTempQuietly(): void {
-    if (this.currentTempPath.length > 0) {
+    if (this.currentTempPath.length > 0 && !this.activeSavePaths.has(this.currentTempPath)) {
       deleteQuietly(this.currentTempPath);
+    }
+  }
+
+  private trackActiveSavePath(path: string): void {
+    if (path.length === 0 || this.activeSavePaths.has(path)) {
+      return;
+    }
+    if (this.activeSaveOrder.length >= MAX_TRACKED_SAVE_PATHS) {
+      const oldest: string = this.activeSaveOrder[0];
+      this.activeSaveOrder.splice(0, 1);
+      this.activeSavePaths.delete(oldest);
+    }
+    this.activeSaveOrder.push(path);
+    this.activeSavePaths.add(path);
+  }
+
+  private untrackActiveSavePath(path: string): void {
+    this.activeSavePaths.delete(path);
+    const index: number = this.activeSaveOrder.indexOf(path);
+    if (index >= 0) {
+      this.activeSaveOrder.splice(index, 1);
     }
   }
 
@@ -774,5 +926,5 @@ export class WebDownloadCoordinator {
 export function createWebDownloadCoordinator(controller: webview.WebviewController,
   context: common.UIAbilityContext, proxyRequired: () => boolean = () => true,
   proxyGateReady: () => boolean = () => true): WebDownloadCoordinator {
-  return new WebDownloadCoordinator(controller, context.cacheDir, proxyRequired, proxyGateReady);
+  return new WebDownloadCoordinator(controller, context.cacheDir, proxyRequired, proxyGateReady, context);
 }
