@@ -14,7 +14,9 @@
  *   4.  US timezone + Intl + Date virtualization (DST aware for NY/LA/
  *       Chicago/Denver, none for Phoenix/Honolulu). EVERY local-time getter
  *       (getFullYear/getMonth/getDate/getDay/getHours/...) is virtualized and
- *       NaN-safe, so getHours() can never reveal the device wall clock.
+ *       NaN-safe, so getHours() can never reveal the device wall clock; the
+ *       local-time setters (setHours/setDate/setMonth/setFullYear/...) write
+ *       in the same persona zone, so `setHours(0,0,0,0)` is persona midnight.
  *   5.  Canvas 2D + OffscreenCanvas deterministic ±1 LSB noise, bounded to
  *       a 64×64 probe window on the returned pixels or an export copy.
  *   6.  WebGL / WebGL2 vendor+renderer spoofing + readPixels noise.
@@ -344,6 +346,7 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'var NativeDate=Date;'
     + 'var NativeDateUTC=NativeDate.UTC;'
     + 'var NativeGetTime=NativeDate.prototype.getTime;'
+    + 'var NativeSetTime=NativeDate.prototype.setTime;'
     + 'var NativeGetUTCFullYear=NativeDate.prototype.getUTCFullYear;'
     + 'var NativeGetUTCDay=NativeDate.prototype.getUTCDay;'
     // Closure-captured Math intrinsics: the per-pixel / per-rect / per-date
@@ -742,27 +745,50 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     + 'var LOCALE_DT_DEFAULTS={year:"numeric",month:"numeric",day:"numeric",hour:"numeric",minute:"numeric",second:"numeric"};'
     + 'var LOCALE_DATE_DEFAULTS={year:"numeric",month:"numeric",day:"numeric"};'
     + 'var LOCALE_TIME_DEFAULTS={hour:"numeric",minute:"numeric",second:"numeric"};'
+    // P1-3: ECMA-402 ToDateTimeOptions. Defaults are added ONLY when the caller
+    // requested no component of the required kind (date: weekday/year/month/
+    // day; time: dayPeriod/hour/minute/second/fractionalSecondDigits; any:
+    // both) and no dateStyle/timeStyle. `era`/`timeZoneName` never count. The
+    // old code forced every missing date (or time) field, so
+    // `{hour:"2-digit",minute:"2-digit"}` grew seconds, `{weekday:"long"}`
+    // became a full date, and `{dateStyle}` + injected `year` threw into the
+    // US-string fallback. Options that already name a component are passed
+    // through untouched (fmtFor/PatchedDTF read them with Get, so inherited
+    // options survive and nothing is allocated); otherwise a fresh copy gets
+    // the defaults, so the caller's object is never mutated.
+    // `kind`: 0 = toLocaleString ("any"/"all"), 1 = date, 2 = time.
+    + 'var LOCALE_DATE_KEYS=["weekday","year","month","day"];'
+    + 'var LOCALE_TIME_KEYS=["dayPeriod","hour","minute","second","fractionalSecondDigits"];'
+    + 'function hasLocaleKey(o,keys){for(var i=0;i<keys.length;i++){if(o[keys[i]]!==undefined){return true;}}return false;}'
+    + 'function localeOptions(o,kind,defaults){'
+    + 'if(!o||(typeof o!=="object"&&typeof o!=="function")){return defaults;}'
+    + 'if(o.dateStyle!==undefined||o.timeStyle!==undefined){return o;}'
+    + 'if(kind!==2&&hasLocaleKey(o,LOCALE_DATE_KEYS)){return o;}'
+    + 'if(kind!==1&&hasLocaleKey(o,LOCALE_TIME_KEYS)){return o;}'
+    + 'var opt=Object.create(null);'
+    + 'for(var i=0;i<DTF_OPT_NAMES.length;i++){var v=o[DTF_OPT_NAMES[i]];if(v!==undefined){opt[DTF_OPT_NAMES[i]]=v;}}'
+    + 'if(kind!==2){opt.year="numeric";opt.month="numeric";opt.day="numeric";}'
+    + 'if(kind!==1){opt.hour="numeric";opt.minute="numeric";opt.second="numeric";}'
+    + 'return opt;'
+    + '}'
     + 'Date.prototype.toLocaleString=function(l,o){'
     + 'var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}'
-    + 'try{'
-    + 'var opt=o&&typeof o==="object"?Object.assign({},o):LOCALE_DT_DEFAULTS;'
-    + 'if(opt.weekday===undefined&&opt.era===undefined&&opt.year===undefined&&opt.month===undefined&&opt.day===undefined&&opt.dayPeriod===undefined&&opt.hour===undefined&&opt.minute===undefined&&opt.second===undefined&&opt.fractionalSecondDigits===undefined&&opt.timeZoneName===undefined&&opt.dateStyle===undefined&&opt.timeStyle===undefined){'
-    + 'opt.year="numeric";opt.month="numeric";opt.day="numeric";opt.hour="numeric";opt.minute="numeric";opt.second="numeric";'
-    + '}'
-    + 'return fmtFor(l,opt).fmt(this);}catch(_e){return toStrPrefix(t)+usTimeString(t);}};'
+    + 'try{return fmtFor(l,localeOptions(o,0,LOCALE_DT_DEFAULTS)).fmt(this);}catch(_e){return toStrPrefix(t)+usTimeString(t);}};'
     + 'markNative(Date.prototype.toLocaleString);'
     // P2-11: ECMA-402 native defaults are month/day `numeric` and hour/
     // minute/second `numeric` (NOT `long` / `2-digit`). `2-digit` would emit
     // `09:05:07 AM` where V8 emits `9:05:07 AM` — a one-glance parity leak.
+    // A style of the other kind is a native TypeError (after the NaN check),
+    // raised outside the fallback try so pages see the engine behaviour.
     + 'Date.prototype.toLocaleDateString=function(l,o){'
     + 'var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}'
-    + 'try{var opt=o?Object.assign({},o):LOCALE_DATE_DEFAULTS;if(o){opt.year=opt.year||"numeric";opt.month=opt.month||"numeric";opt.day=opt.day||"numeric";}'
-    + 'return fmtFor(l,opt).fmt(this);}catch(_e){return usDateString(t);}};'
+    + 'if(o&&o.timeStyle!==undefined){throw new TypeError("Invalid option : timeStyle");}'
+    + 'try{return fmtFor(l,localeOptions(o,1,LOCALE_DATE_DEFAULTS)).fmt(this);}catch(_e){return usDateString(t);}};'
     + 'markNative(Date.prototype.toLocaleDateString);'
     + 'Date.prototype.toLocaleTimeString=function(l,o){'
     + 'var t=NativeGetTime.call(this);if(isNaN(t)){return "Invalid Date";}'
-    + 'try{var opt=o?Object.assign({},o):LOCALE_TIME_DEFAULTS;if(o){opt.hour=opt.hour||"numeric";opt.minute=opt.minute||"numeric";opt.second=opt.second||"numeric";}'
-    + 'return fmtFor(l,opt).fmt(this);}catch(_e){return usTimeString(t).split(" ")[0];}};'
+    + 'if(o&&o.dateStyle!==undefined){throw new TypeError("Invalid option : dateStyle");}'
+    + 'try{return fmtFor(l,localeOptions(o,2,LOCALE_TIME_DEFAULTS)).fmt(this);}catch(_e){return usTimeString(t).split(" ")[0];}};'
     + 'markNative(Date.prototype.toLocaleTimeString);'
 
     // ===== 4c. Date constructor + Date.parse virtualization =====
@@ -782,13 +808,61 @@ function buildFingerprintDocumentStartScriptUncached(fp: MobileUsFingerprint): s
     // the pre-transition `off1` for the non-existent spring-forward hour (the
     // candidate does not exist, so no "correct" answer exists) and therefore
     // never oscillates between two offsets.
+    // The re-derived candidate is only taken when it is self-consistent (its
+    // own offset is off2). In the spring-forward gap (e.g. 02:30 on the March
+    // transition day) neither offset round-trips; the old code still took
+    // off2 and produced 01:30 standard time, while engines (ECMA-262 UTC())
+    // keep the pre-transition offset and produce 03:30 daylight time.
     + 'function localToUtcMs(asUtc){'
     + 'var off1=tzOffsetFor(asUtc);'
     + 'var cand=asUtc+off1*60000;'
     + 'var off2=tzOffsetFor(cand);'
-    + 'if(off2!==off1){cand=asUtc+off2*60000;}'
+    + 'if(off2!==off1){var cand2=asUtc+off2*60000;if(tzOffsetFor(cand2)===off2){cand=cand2;}}'
     + 'return cand;'
     + '}'
+    // P1-2: local-time SETTERS. With only the getters virtualized,
+    // `d.setHours(0,0,0,0)` ran in the HOST zone while getHours() reported the
+    // persona zone (start-of-day became 11:00 for Shanghai host / US persona).
+    // ECMA-262 defines setX(args) as "setUTCX(args) applied to LocalTime(t),
+    // then UTC()". So the persona local value goes into a scratch native Date,
+    // the native setUTC* twin consumes the caller's ARGUMENTS VERBATIM (same
+    // ToNumber order, present-vs-absent semantics, no 0–99 year mapping,
+    // setFullYear's NaN → +0 rule), and the result goes back to UTC through
+    // localToUtcMs (DST aware). The receiver is checked by NativeGetTime first,
+    // so non-Date receivers still throw the native TypeError.
+    + 'function patchLocalSetter(name){'
+    + 'try{'
+    + 'var proto=OrigDate.prototype,orig=proto[name],utcSet=proto["setUTC"+name.substring(3)];'
+    + 'if(typeof orig!=="function"||typeof utcSet!=="function"){return;}'
+    + 'var fn=function(){'
+    + 'var t=NativeGetTime.call(this);'
+    + 'var scratch=new NativeDate(t===t?t-tzOffsetFor(t)*60000:NaN);'
+    + 'var local=utcSet.apply(scratch,arguments);'
+    + 'return NativeSetTime.call(this,local===local?localToUtcMs(local):NaN);'
+    + '};'
+    + 'try{Object.defineProperty(fn,"name",{value:name,configurable:true});Object.defineProperty(fn,"length",{value:orig.length,configurable:true});}catch(_e){}'
+    + 'proto[name]=markNative(fn);'
+    + '}catch(_e){}'
+    + '}'
+    + 'var LOCAL_SETTERS=["setMilliseconds","setSeconds","setMinutes","setHours","setDate","setMonth","setFullYear"];'
+    + 'for(var lsi=0;lsi<LOCAL_SETTERS.length;lsi++){patchLocalSetter(LOCAL_SETTERS[lsi]);}'
+    // Annex B setYear has no setUTC twin: MakeFullYear (0–99 → 1900+), then
+    // the same path as setFullYear(year) (month/date/time kept, NaN → +0).
+    + 'try{'
+    + 'if(typeof OrigDate.prototype.setYear==="function"){'
+    + 'var origSetYear=OrigDate.prototype.setYear,utcSetFullYear=OrigDate.prototype.setUTCFullYear;'
+    + 'var patchedSetYear=function(year){'
+    + 'var t=NativeGetTime.call(this);'
+    + 'var y=+year;'
+    + 'if(y===y){var yi=y<0?-mfloor(-y):mfloor(y);if(yi>=0&&yi<=99){y=1900+yi;}}'
+    + 'var scratch=new NativeDate(t===t?t-tzOffsetFor(t)*60000:NaN);'
+    + 'var local=utcSetFullYear.call(scratch,y);'
+    + 'return NativeSetTime.call(this,local===local?localToUtcMs(local):NaN);'
+    + '};'
+    + 'try{Object.defineProperty(patchedSetYear,"name",{value:"setYear",configurable:true});Object.defineProperty(patchedSetYear,"length",{value:origSetYear.length,configurable:true});}catch(_e){}'
+    + 'OrigDate.prototype.setYear=markNative(patchedSetYear);'
+    + '}'
+    + '}catch(_e){}'
     + 'function isoLocalToUtcMs(str){'
     + 'try{'
     + 'var m=ISO_LOCAL_RE.exec(str);'
@@ -1421,7 +1495,9 @@ function buildIframePropagationJs(): string {
     // EVERY virtualized Date member is copied — including the local-time
     // getters. A child iframe that only gets getTimezoneOffset/toString still
     // leaks the device wall clock through getHours()/getDate()/getFullYear().
-    + 'var dateNames=["getTimezoneOffset","getFullYear","getYear","getMonth","getDate","getDay","getHours","getMinutes","getSeconds","getMilliseconds","toDateString","toString","toTimeString","toLocaleString","toLocaleDateString","toLocaleTimeString"];'
+    // The local-time setters are copied too: a child realm that reads
+    // persona-zone getters but writes host-zone setters reproduces P1-2.
+    + 'var dateNames=["getTimezoneOffset","getFullYear","getYear","getMonth","getDate","getDay","getHours","getMinutes","getSeconds","getMilliseconds","setMilliseconds","setSeconds","setMinutes","setHours","setDate","setMonth","setFullYear","setYear","toDateString","toString","toTimeString","toLocaleString","toLocaleDateString","toLocaleTimeString"];'
     + 'for(var di=0;di<dateNames.length;di++){try{win.Date.prototype[dateNames[di]]=Date.prototype[dateNames[di]];}catch(_e){}}'
     + '}'
     + '}catch(_e){}'
