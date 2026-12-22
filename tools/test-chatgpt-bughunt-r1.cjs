@@ -78,7 +78,8 @@ function subject() {
   assert.equal(cleared, 1);
 
   const coordinator = read('app/AppCoordinator.ets');
-  const resolveStart = coordinator.indexOf('async resolveDownloadDialog(): Promise<void>');
+  const resolveStart = coordinator.indexOf('async resolveDownloadDialog(save: boolean): Promise<void>');
+  assert.ok(resolveStart >= 0, 'resolveDownloadDialog takes an explicit save intent');
   const resolve = coordinator.substring(resolveStart, coordinator.indexOf('/** Clamp the persisted', resolveStart));
   assert.match(resolve, /this\.downloadState = buildHiddenDownloadState\(\);\s*this\.publish\(\);/,
     'save picker starts with the old dialog hidden');

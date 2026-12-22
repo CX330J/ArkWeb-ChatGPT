@@ -128,12 +128,16 @@ export function sanitizeDownloadFileName(suggestedName: string, fallbackExt?: st
  * API 26 `@ohos.file.fs`: open/read/write/close all return Promises), so the
  * copy of a 50–100 MB media/artifact download never blocks the UI/JS thread.
  * Both descriptors are always closed in `finally`, even on error paths.
+ * A destination close failure rejects the copy (P2-7): document providers can
+ * report a deferred write error only on close, and treating it as success
+ * would delete the temp file behind a truncated save.
  */
 export async function streamCopyFile(srcPath: string, dstUri: string): Promise<void> {
   let srcFd: number = -1;
   let dstFd: number = -1;
   let srcFile: fileIo.File | null = null;
   let dstFile: fileIo.File | null = null;
+  let dstCloseError: Error | null = null;
   try {
     srcFile = await fileIo.open(srcPath, fileIo.OpenMode.READ_ONLY);
     srcFd = srcFile.fd;
@@ -179,9 +183,16 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
       try {
         await fileIo.close(dstFile);
       } catch (err) {
-        CoreServices.logger.warn(TAG, 'close dst failed: ' + describeCatchError(err));
+        const detail: string = describeCatchError(err);
+        CoreServices.logger.warn(TAG, 'close dst failed: ' + detail);
+        dstCloseError = new Error('close download destination failed: ' + detail);
       }
     }
+  }
+  // Raised after `finally` so an earlier copy error is never masked; this
+  // line is reached only when every read and write succeeded.
+  if (dstCloseError !== null) {
+    throw dstCloseError;
   }
 }
 
@@ -260,7 +271,14 @@ export struct DownloadConfirmDialog {
   dialogController: CustomDialogController;
   /** Called when the user taps 保存: coordinator starts the download. */
   onStartRequested: () => boolean = (): boolean => false;
-  /** Called on 取消下载 (both states). */
+  /** Called on 保存 for a completed download: coordinator runs the save picker. */
+  onSaveRequested: () => void = (): void => {
+  };
+  /**
+   * Called on 取消下载 / 丢弃 (and by the host on back-press). The coordinator
+   * cancels any in-flight transfer, deletes the staged temp file and hides the
+   * dialog state; it never opens the save picker.
+   */
   onCancelRequested: () => void = (): void => {
   };
 
@@ -350,8 +368,12 @@ export struct DownloadConfirmDialog {
       this.completed = false;
       this.errorText = '';
     } else {
+      // Nothing left to start (the session failed or was replaced). Resolve
+      // through the coordinator so its visible state and the host's open flag
+      // are reset; closing only the controller would orphan both.
       this.isDownloading = false;
       this.errorText = '无法开始下载';
+      this.onCancelRequested();
       this.dialogController.close();
     }
   }
@@ -375,13 +397,24 @@ export struct DownloadConfirmDialog {
               .fontColor('#D93025')
               .margin({ top: 6 })
           }
-          Button('保存')
-            .width(148)
-            .height(40)
-            .margin({ top: 16 })
-            .onClick(() => {
-              this.onSaveCompleted();
-            })
+          // P1-2: a finished file must be discardable without the save picker.
+          Row({ space: 12 }) {
+            Button('丢弃')
+              .width(132)
+              .height(40)
+              .backgroundColor('#1A182431')
+              .onClick(() => {
+                this.handleCancel();
+              })
+            Button('保存')
+              .width(132)
+              .height(40)
+              .backgroundColor('#007DFF')
+              .onClick(() => {
+                this.onSaveCompleted();
+              })
+          }
+          .margin({ top: 16 })
         } else if (this.isDownloading) {
           Text('下载中 ' + this.percent + '%')
             .fontSize(16)
@@ -441,8 +474,8 @@ export struct DownloadConfirmDialog {
   }
 
   /** Save the completed temp file through the system save picker. */
-  private async onSaveCompleted(): Promise<void> {
-    this.onCancelRequested(); // closes dialog; coordinator performs the save
+  private onSaveCompleted(): void {
+    this.onSaveRequested(); // coordinator hides the dialog and performs the save
     this.dialogController.close();
   }
 }
