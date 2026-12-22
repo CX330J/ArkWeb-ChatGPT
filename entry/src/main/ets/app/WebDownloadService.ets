@@ -133,10 +133,10 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
     dstFile = await fileIo.open(dstUri,
       fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
     dstFd = dstFile.fd;
-    // One 64 KB buffer reused for the whole copy: the final partial chunk is
-    // written with an explicit `length` instead of slicing a fresh ArrayBuffer
-    // per read, so large downloads create zero per-chunk garbage.
+    // One 64 KB buffer is reused for reads. Each write receives a source slice
+    // so the file offset and the payload offset advance together on short IO.
     const buffer: ArrayBuffer = new ArrayBuffer(COPY_CHUNK_SIZE);
+    let fileOffset: number = 0;
     while (true) {
       const readLen: number = await fileIo.read(srcFd, buffer);
       if (readLen === 0) {
@@ -144,13 +144,17 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
       }
       let written: number = 0;
       while (written < readLen) {
-        const writeLen: number = await fileIo.write(dstFd, buffer,
-          { offset: written, length: readLen - written });
+        // `offset` is the destination file position. Slice the source buffer
+        // for every retry so a short write never duplicates bytes from index 0.
+        const source: ArrayBuffer = buffer.slice(written, readLen);
+        const writeLen: number = await fileIo.write(dstFd, source,
+          { offset: fileOffset + written, length: source.byteLength });
         if (writeLen <= 0) {
           throw new Error('fileIo.write made no progress');
         }
         written += writeLen;
       }
+      fileOffset += readLen;
     }
   } catch (err) {
     // Rethrow unchanged: the caller reports 保存失败, and the finally below
