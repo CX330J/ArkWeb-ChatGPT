@@ -54,6 +54,23 @@ test('vertical scroll defers structural work and drains once on idle', () => {
   assert.match(source, /private patchVisibleRowModelsFromLatest\(\): void/);
 });
 
+test('first-open rebuild is deferred and probe progress patches mounted rows only', () => {
+  const appear = body('aboutToAppear(): void {', 'aboutToDisappear(): void {');
+  assert.match(appear, /this\.scheduleRebuild\(true\)/);
+  assert.doesNotMatch(appear, /this\.rebuildDataSource\(/);
+  const schedule = body('private scheduleRebuild(', 'private rebuildDataSource(');
+  assert.match(schedule, /setTimeout\(/);
+  assert.match(schedule, /NODE_REBUILD_DEBOUNCE_MS/);
+  assert.match(schedule, /epoch !== this\.lifecycleEpoch/);
+  const rebuild = body('private rebuildDataSource(', 'private rebuildFilterKey(');
+  const probeFastPath = rebuild.slice(0, rebuild.indexOf('// Host echo lands first'));
+  assert.match(probeFastPath, /this\.batchTesting \|\| this\.pingingNodeName\.length > 0/);
+  assert.match(probeFastPath, /this\.patchVisibleRowModelsFromLatest\(\)/);
+  assert.doesNotMatch(probeFastPath, /filterAndSortNodes\(/);
+  assert.match(source, /@Prop @Watch\('scheduleDataRebuild'\) batchTesting: boolean = false/);
+  assert.match(source, /\.scrollBar\(BarState\.Off\)/);
+});
+
 test('latency/status updates patch mounted models without replacing the ForEach arrays', () => {
   const publish = body('private publishVisibleWindows(', 'private patchRowModelsInPlace(');
   assert.match(publish, /windowModelKeys\('', nextPrimaryIdentities\)/);

@@ -27,7 +27,7 @@
  *     reused (not torn down) on a filter tap; observable row fields keep
  *     链式池 / 池外 badges accurate.
  *   - `nodes` / `activeNodeName` / `purityEntries` updates coalesce into one
- *     microtask rebuild; the active ` | ` label is split once per change and
+ *     deferred rebuild; the active ` | ` label is split once per change and
  *     the region badge is computed once per row.
  *   - Tapping a row paints the green selection optimistically on the tap
  *     frame, then yields to the host echo (2s safety revert).
@@ -351,6 +351,8 @@ export function toNodeSortMode(value: string): NodeSortMode {
 /** Match the subscription parser cap, including nodes beyond the first page. */
 export const NODE_LIST_MAX_COUNT: number = 5000;
 
+const NODE_REBUILD_DEBOUNCE_MS: number = 16;
+
 export const NODE_PAGE_INITIAL: number = 40;
 
 /** Rows appended per "展开更多节点" tap. */
@@ -668,7 +670,7 @@ export struct NodeExplorerView {
   // Data updates preserve the current paginated window; only filter changes
   // reset it (a live delay refresh must never yank the user back to row 40).
   // All three feed ONE rebuild: a host publish that flips them together must
-  // coalesce into a single microtask rebuild, not up to three synchronous ones.
+  // coalesce into one deferred rebuild, not up to three synchronous passes.
   @Prop @Watch('scheduleNodesRebuild') nodes: Array<ProxyNode> = [];
   @Prop @Watch('scheduleDataRebuild') activeNodeName: string = '';
   @Prop @Watch('schedulePurityRebuild') purityEntries: Array<NodePurityEntry> = [];
@@ -687,7 +689,7 @@ export struct NodeExplorerView {
    */
   @Prop landingDisplayName: string = '';
   /** True while a batch speed test runs (gates the recovery CTA label). */
-  @Prop batchTesting: boolean = false;
+  @Prop @Watch('scheduleDataRebuild') batchTesting: boolean = false;
   /** True while the host-owned vertical node Scroll is moving. */
   @Prop @Watch('onScrollActiveChanged') scrollActive: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
@@ -715,6 +717,7 @@ export struct NodeExplorerView {
   private summaryChained: boolean = false;
   private summaryValue: string = '';
   @State resultCount: number = 0;
+  @State private dataReady: boolean = false;
   /** Number of primary rows currently rendered (grows by NODE_PAGE_STEP). */
   @State visibleCount: number = NODE_PAGE_INITIAL;
   @State private visibleRowsState: Array<NodeExplorerRowModel> = [];
@@ -752,7 +755,8 @@ export struct NodeExplorerView {
   /** Content fingerprint of the chained-pool name list (in-place edits). */
   private chainedEligibleFingerprint: number = -1;
   private searchDebounceTimer: number = -1;
-  /** True while a coalesced rebuild is already queued for this microtask. */
+  private rebuildTimer: number = -1;
+  /** True while a coalesced rebuild timer is pending. */
   private rebuildScheduled: boolean = false;
   /** True when the queued rebuild was triggered by a filter change. */
   private pendingWindowReset: boolean = false;
@@ -802,7 +806,8 @@ export struct NodeExplorerView {
     this.nodesFingerprintDirty = true;
     this.purityFingerprintDirty = true;
     this.chainedFingerprintDirty = true;
-    this.rebuildDataSource(true);
+    this.dataReady = false;
+    this.scheduleRebuild(true);
   }
 
   aboutToDisappear(): void {
@@ -810,6 +815,7 @@ export struct NodeExplorerView {
     this.disposed = true;
     this.lifecycleEpoch++;
     this.rebuildScheduled = false;
+    this.clearRebuildTimer();
     this.pendingWindowReset = false;
     this.pendingStructuralRebuild = false;
     this.clearSearchDebounce();
@@ -823,6 +829,7 @@ export struct NodeExplorerView {
     this.duplicateNames = new Set<string>();
     this.locatePending = false;
     this.timedOutRows = [];
+    this.dataReady = false;
     this.visibleRowsState = [];
     this.visibleTimedOutRowsState = [];
     this.pendingActiveName = '';
@@ -855,6 +862,13 @@ export struct NodeExplorerView {
     }
   }
 
+  private clearRebuildTimer(): void {
+    if (this.rebuildTimer !== -1) {
+      clearTimeout(this.rebuildTimer);
+      this.rebuildTimer = -1;
+    }
+  }
+
   private scheduleSearchDebounce(value: string): void {
     this.clearSearchDebounce();
     if (this.disposed) {
@@ -882,7 +896,7 @@ export struct NodeExplorerView {
    * user's expanded window (clamped only when the result set shrank below
    * it), so live delay refreshes never collapse the list under the finger.
    *
-   * Coalesced through ONE microtask: a single host publish typically flips
+   * Coalesced through ONE deferred task: a single host publish typically flips
    * `nodes`, `activeNodeName` and `purityEntries` together, and @Watch runs
    * per prop — queueing the rebuild collapses that burst into one pass
    * instead of up to three. Filter changes share the same queue so a burst
@@ -935,15 +949,16 @@ export struct NodeExplorerView {
     }
     this.rebuildScheduled = true;
     const epoch: number = this.lifecycleEpoch;
-    Promise.resolve().then((): void => {
+    this.rebuildTimer = setTimeout((): void => {
       if (this.disposed || epoch !== this.lifecycleEpoch) {
         return;
       }
+      this.rebuildTimer = -1;
       this.rebuildScheduled = false;
       const reset: boolean = this.pendingWindowReset;
       this.pendingWindowReset = false;
       this.rebuildDataSource(reset);
-    });
+    }, NODE_REBUILD_DEBOUNCE_MS);
   }
 
   /**
@@ -956,6 +971,16 @@ export struct NodeExplorerView {
    */
   private rebuildDataSource(resetWindow: boolean): void {
     if (this.disposed) {
+      return;
+    }
+
+    if (this.cachedNodesSource !== null && (this.batchTesting || this.pingingNodeName.length > 0)) {
+      this.refreshActiveSegments();
+      this.refreshPurityLookup();
+      this.refreshChainedEligibleSet();
+      this.patchVisibleRowModelsFromLatest();
+      this.pendingStructuralRebuild = true;
+      this.pendingWindowReset = this.pendingWindowReset || resetWindow;
       return;
     }
 
@@ -1045,6 +1070,7 @@ export struct NodeExplorerView {
     }
     this.nodesFingerprintDirty = false;
     this.publishVisibleWindows();
+    this.dataReady = true;
     if (this.locatePending) { this.revealActiveRow(); }
   }
 
@@ -1940,7 +1966,13 @@ export struct NodeExplorerView {
 
       // Alive rows are latency-first; timed-out rows live in the drawer below.
       // Render the paginated windows directly inside the host vertical Scroll.
-      if (this.resultCount === 0 && this.timedOutRows.length === 0) {
+      if (!this.dataReady) {
+        Text('正在加载节点…')
+          .width('100%')
+          .height(48)
+          .textAlign(TextAlign.Center)
+          .fontColor(ProxyUiColors.textSecondary(this.darkMode))
+      } else if (this.resultCount === 0 && this.timedOutRows.length === 0) {
         // Dead-end captions are gone: the user always gets a way out.
         this.emptyRecovery()
       } else {

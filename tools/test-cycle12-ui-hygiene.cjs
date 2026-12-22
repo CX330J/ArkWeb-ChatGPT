@@ -72,11 +72,19 @@ test('NodeExplorerView recognizes in-place delay/alive and purity input updates'
 
 test('NodeExplorerView coalesces filter/data rebuilds with disposal + epoch guards', () => {
   const schedule = methodBody(nodeExplorer, 'private scheduleRebuild(', 'private rebuildDataSource(');
-  assert.match(schedule, /Promise\.resolve\(\)\.then/);
+  assert.match(schedule, /setTimeout\(/);
+  assert.match(schedule, /NODE_REBUILD_DEBOUNCE_MS/);
   assert.match(schedule, /this\.disposed/);
   assert.match(schedule, /epoch !== this\.lifecycleEpoch/);
   assert.match(schedule, /this\.pendingWindowReset/);
   assert.match(schedule, /this\.rebuildDataSource\(reset\)/);
+  const appear = methodBody(nodeExplorer, 'aboutToAppear(): void {', 'aboutToDisappear(): void {');
+  assert.match(appear, /this\.scheduleRebuild\(true\)/);
+  assert.doesNotMatch(appear, /this\.rebuildDataSource\(/);
+  const rebuild = methodBody(nodeExplorer, 'private rebuildDataSource(', 'private rebuildFilterKey(');
+  assert.match(rebuild, /this\.batchTesting \|\| this\.pingingNodeName\.length > 0/);
+  assert.match(rebuild, /this\.patchVisibleRowModelsFromLatest\(\)/);
+  assert.match(rebuild, /this\.pendingStructuralRebuild = true/);
   assert.match(nodeExplorer, /private onFilterChanged\(\): void \{\s*this\.scheduleRebuild\(true\);/s);
   assert.match(nodeExplorer, /private scheduleDataRebuild\(\): void \{\s*this\.scheduleRebuild\(false\);/s);
   assert.match(nodeExplorer, /@Prop @Watch\('scheduleNodesRebuild'\) nodes:/);
