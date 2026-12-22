@@ -338,7 +338,8 @@ export struct ProxyTabView {
   @Prop autoSelecting: boolean = false;
   /** Name of the node whose single-node probe is in flight ('' = none). */
   @Prop pingingNodeName: string = '';
-  @Prop nodes: Array<ProxyNode> = [];
+  /** Read-only node-list projection; keep the host array identity intact. */
+  @ObjectLink nodes: Array<ProxyNode>;
   @Prop purityEntries: Array<NodePurityEntry> = [];
   @Prop automationState: UiNetworkAutomationState = defaultAutomationState();
   @Prop networkEnv: UiNetworkEnv = defaultNetworkEnv();
