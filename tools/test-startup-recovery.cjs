@@ -1,0 +1,279 @@
+'use strict';
+
+// Cold-start recovery regressions. Each section below drives one startup path
+// through its production source with platform stubs.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const Module = require('node:module');
+const ts = require(process.env.TYPESCRIPT_MODULE ||
+  'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+
+const root = path.resolve(__dirname, '../entry/src/main/ets');
+const read = (relative) => fs.readFileSync(path.join(root, relative), 'utf8');
+const transpile = (text) => ts.transpileModule(text, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
+}).outputText;
+const flush = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
+let passed = 0;
+async function test(name, body) { await body(); passed++; console.log('PASS', name); }
+
+function compileModule(relative, imports) {
+  const source = transpile(read(relative).replace(/import lazy /g, 'import '));
+  const module = { exports: {} };
+  vm.runInThisContext('(function(require, exports, module) {' + source + '\n})', { filename: relative })(
+    (id) => {
+      if (!Object.hasOwn(imports, id)) throw new Error('unexpected dependency ' + id + ' in ' + relative);
+      return imports[id];
+    }, module.exports, module);
+  return module.exports;
+}
+
+function stringConstants(relative) {
+  return Object.fromEntries(Array.from(read(relative).matchAll(/export const ([A-Z_]+): string = '([^']+)';/g),
+    ([, symbol, value]) => [symbol, value]));
+}
+
+/** Class members (methods and arrow-function fields) by name, as source text. */
+function classMembers(relative, className, names) {
+  const file = ts.createSourceFile(relative, read(relative), ts.ScriptTarget.Latest, true);
+  const owner = file.statements.find((node) => ts.isClassDeclaration(node) && node.name.getText(file) === className);
+  assert.ok(owner, className);
+  const found = owner.members.filter((member) => member.name && names.includes(member.name.getText(file)));
+  assert.deepEqual(found.map((member) => member.name.getText(file)).sort(), [...names].sort(), 'members of ' + className);
+  return found.map((member) => member.getText(file)).join('\n');
+}
+
+/** Value of a module-level `const NAME: type = <literal>;` so tests follow the shipped tuning. */
+function moduleLiteral(relative, name) {
+  const match = read(relative).match(new RegExp('^const ' + name + ': [^=]+= (.+);$', 'm'));
+  assert.ok(match, name);
+  return JSON.parse(match[1].replace(/'/g, '"'));
+}
+
+// ---------------------------------------------------------------------------
+// Capsule restore journal: one that cannot be applied is set aside instead of
+// failing every launch and every 重试.
+// ---------------------------------------------------------------------------
+
+const encoding = {
+  TextEncoder: class { encodeInto(value) { return new TextEncoder().encode(value); } },
+  TextDecoder: { create: (...params) => {
+    const decoder = new TextDecoder(...params);
+    return { decodeToString: (bytes) => decoder.decode(bytes) };
+  } },
+  Base64Helper: class {}
+};
+
+function memoryFiles(files) {
+  return {
+    OpenMode: { READ_ONLY: 0, WRITE_ONLY: 1, CREATE: 2, TRUNC: 4 },
+    open: async (name, mode) => {
+      if (mode !== 0) files.set(name, Buffer.alloc(0));
+      if (!files.has(name)) throw new Error('missing file');
+      return { fd: { name, offset: 0 } };
+    },
+    close: async () => {},
+    stat: async ({ name }) => ({ size: files.get(name).byteLength }),
+    read: async (descriptor, bytes, { length }) => {
+      const data = files.get(descriptor.name).subarray(descriptor.offset, descriptor.offset + length);
+      new Uint8Array(bytes).set(data);
+      descriptor.offset += data.byteLength;
+      return data.byteLength;
+    },
+    write: async ({ name }, bytes, { length }) => {
+      files.set(name, Buffer.concat([files.get(name), Buffer.from(bytes).subarray(0, length)]));
+      return length;
+    },
+    fsync: async () => {},
+    rename: async (from, to) => {
+      if (!files.has(from)) throw new Error('missing file');
+      files.set(to, files.get(from)); files.delete(from);
+    },
+    unlink: async (name) => {
+      if (!files.has(name)) throw new Error('missing file');
+      files.delete(name);
+    },
+    access: async (name) => files.has(name),
+    mkdir: async (name) => { files.set(name, Buffer.alloc(0)); }
+  };
+}
+
+function capsuleApp() {
+  const sub = stringConstants('proxy/subscription/Subscriptions.ets');
+  const keys = stringConstants('core/constants/StorageKeys.ets');
+  const proxyConstants = { DEFAULT_MIXED_PORT: 17892, DEFAULT_CONTROLLER_PORT: 19092,
+    DEFAULT_CANDIDATE_POOL_SIZE: 60, DEFAULT_MAX_SLOTS_PER_HOST: 4,
+    LEGACY_CANDIDATE_POOL_SIZE: 5, LEGACY_MAX_SLOTS_PER_HOST: 2 };
+  const proxyImports = {
+    '../../core/logging/SafeLogger': { appLogger: {} }, '../../contracts/ProxyContracts': {},
+    '../../contracts/CoreContracts': {}, '../../contracts/NetworkAutomationContracts': {},
+    './NetworkAutoRuleEngine': {}, './ProxyConstants': proxyConstants
+  };
+  if (/from '\.\/AutoSwitchPolicy'/.test(read('proxy/core/ProxySettings.ets'))) {
+    proxyImports['./AutoSwitchPolicy'] = compileModule('proxy/core/AutoSwitchPolicy.ets', {});
+  }
+  const proxy = compileModule('proxy/core/ProxySettings.ets', proxyImports);
+  const codec = compileModule('core/backup/CapsuleBackupCodec.ets', {
+    '../constants/StorageKeys': keys, '../../proxy/core/ProxySettings': proxy, '@kit.ArkTS': { util: encoding }
+  });
+  const files = new Map();
+  const io = memoryFiles(files);
+  const prefs = new Map();
+  const store = {
+    hasSync: (key) => prefs.has(key),
+    getSync: (key, fallback) => prefs.has(key) ? prefs.get(key) : fallback,
+    putSync: (key, value) => { prefs.set(key, value); },
+    deleteSync: (key) => { prefs.delete(key); },
+    flush: async () => {}
+  };
+  const warnings = [];
+  const events = [];
+  const context = { filesDir: '/chat', eventHub: { emit: (name) => events.push(name) } };
+  const backup = (name, deps = {}) => compileModule('core/backup/' + name + '.ets', deps);
+  const policy = backup('CapsuleAppPolicy');
+  const service = compileModule('core/backup/CapsuleBackupService.ets', {
+    '@kit.AbilityKit': { bundleManager: { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 },
+      getBundleInfoForSelfSync: () => ({ name: 'com.bowen.chatgpt' }) } },
+    '@kit.ArkData': { preferences: { getPreferencesSync: () => store } },
+    '@kit.ArkTS': { util: encoding },
+    '@kit.CryptoArchitectureKit': { cryptoFramework: {} },
+    '@kit.CoreFileKit': { fileIo: io, picker: {} },
+    '../CoreServices': { CoreServices: { isInitialized: true, vault: {},
+      logger: { warn: (tag, message) => warnings.push(message) } } },
+    '../security/HuksVault': { HUKS_PAYLOAD_PREFIX: 'huks1:' },
+    '../storage/PreferencesStore': { PREFS_FILE_NAME: 'fixture' },
+    '../../proxy/subscription/Subscriptions': { ...sub, redactUrlSecrets: (url) => url },
+    '../../proxy/core/ProxySettings': proxy,
+    '../../proxy/core/ProxyConstants': proxyConstants,
+    './CapsuleBackupCodec': codec,
+    './CapsuleMergePolicy': {}, './PortableCapsule': {}, './PortableAccounts': {},
+    './CapsuleAppPolicy': policy
+  });
+  const journal = context.filesDir + '/arkweb-capsule-restore-v1.json';
+  return { service, codec, proxy, sub, files, io, prefs, store, warnings, events, context, journal };
+}
+
+function journalSnapshot(app) {
+  const values = { mode: 'rule', enabled: true, mixedPort: 12001, controllerPort: 12002 };
+  return {
+    settings: app.codec.CAPSULE_FIELDS.map((field) => ({ id: field.id, value: Object.hasOwn(values, field.id)
+      ? values[field.id] : field.type === 'string' ? '' : field.type === 'number' ? 0 : false })),
+    subscriptions: [{ record: { id: 'restored-1', name: 'restored', url: 'https://example.test/sub',
+      urlEncrypted: 'huks1:fixture', updatedAt: 1, nodeCount: 2, updateIntervalHours: 24, active: true },
+    yaml: 'proxies: []\n' }],
+    activeSubscription: 'restored-1'
+  };
+}
+
+function seedLivePrefs(app) {
+  app.prefs.set(app.proxy.KEY_PROXY_ENABLED, false);
+  app.prefs.set(app.proxy.KEY_MIXED_PORT, 13000);
+  app.prefs.set(app.sub.KEY_REGISTRY, '[]');
+  app.prefs.set(app.sub.KEY_ACTIVE_ID, '');
+  assert.ok(!app.prefs.has(app.proxy.KEY_PROXY_MODE), 'the restore adds a key the rollback must delete again');
+  return new Map(app.prefs);
+}
+
+async function capsuleTests() {
+  await test('unreadable pending restores are set aside once and boot continues', async () => {
+    const wellFormed = capsuleApp();
+    const skewed = journalSnapshot(wellFormed);
+    skewed.settings.pop();
+    const variants = {
+      'non-JSON': Buffer.from('{"settings":[', 'utf8'),
+      empty: Buffer.alloc(0),
+      'invalid UTF-8': Buffer.from([0x7b, 0xff, 0xfe, 0x7d]),
+      'wrong shape': Buffer.from('{"settings":{}}', 'utf8'),
+      'field set from another app version': Buffer.from(JSON.stringify(skewed), 'utf8')
+    };
+    for (const [name, bytes] of Object.entries(variants)) {
+      const app = capsuleApp();
+      const live = seedLivePrefs(app);
+      app.files.set(app.journal, bytes);
+      await app.service.applyPendingCapsuleRestore(app.context);
+      assert.ok(!app.files.has(app.journal), name + ': journal leaves the boot path');
+      assert.deepEqual(app.files.get(app.journal + '.rejected'), bytes, name + ': original bytes kept aside');
+      assert.deepEqual(app.prefs, live, name + ': live settings untouched');
+      assert.deepEqual(app.events, [app.service.CAPSULE_RESTORE_REJECTED_EVENT], name + ': one notice');
+      await app.service.applyPendingCapsuleRestore(app.context);
+      assert.equal(app.events.length, 1, name + ': the next launch is a clean no-op');
+    }
+  });
+
+  await test('a failed journal probe stays a retryable init failure', async () => {
+    const app = capsuleApp();
+    app.files.set(app.journal, Buffer.from('{', 'utf8'));
+    app.io.access = async () => { throw new Error('probe I/O'); };
+    await assert.rejects(app.service.applyPendingCapsuleRestore(app.context), /probe I\/O/);
+    assert.ok(app.files.has(app.journal) && !app.files.has(app.journal + '.rejected'));
+    assert.deepEqual(app.events, []);
+  });
+
+  await test('an apply failure rolls settings back, retries once, then sets the journal aside', async () => {
+    const app = capsuleApp();
+    const live = seedLivePrefs(app);
+    const bytes = Buffer.from(JSON.stringify(journalSnapshot(app)), 'utf8');
+    app.files.set(app.journal, bytes);
+    app.store.flush = async () => { throw new Error('flush failed'); };
+    await assert.rejects(app.service.applyPendingCapsuleRestore(app.context), /flush failed/);
+    assert.deepEqual(app.prefs, live, 'half-applied in-memory values are undone');
+    assert.ok(app.files.has(app.journal), 'the first failure keeps the journal for 重试');
+    assert.deepEqual(app.events, []);
+    await app.service.applyPendingCapsuleRestore(app.context);
+    assert.deepEqual(app.prefs, live);
+    assert.ok(!app.files.has(app.journal));
+    assert.deepEqual(app.files.get(app.journal + '.rejected'), bytes);
+    assert.deepEqual(app.events, [app.service.CAPSULE_RESTORE_REJECTED_EVENT]);
+    assert.ok(app.warnings.includes('pending restore set aside: apply failed'));
+  });
+
+  await test('a transient apply failure succeeds on retry and resets the failure budget', async () => {
+    const app = capsuleApp();
+    seedLivePrefs(app);
+    app.files.set(app.journal, Buffer.from(JSON.stringify(journalSnapshot(app)), 'utf8'));
+    let failures = 1;
+    app.store.flush = async () => { if (failures-- > 0) throw new Error('flush failed'); };
+    await assert.rejects(app.service.applyPendingCapsuleRestore(app.context), /flush failed/);
+    await app.service.applyPendingCapsuleRestore(app.context);
+    assert.ok(!app.files.has(app.journal) && !app.files.has(app.journal + '.rejected'));
+    assert.equal(app.prefs.get(app.proxy.KEY_PROXY_ENABLED), true);
+    assert.equal(app.prefs.get(app.proxy.KEY_PROXY_MODE), 'rule');
+    assert.equal(app.prefs.get(app.sub.KEY_ACTIVE_ID), 'restored-1');
+    assert.equal(JSON.parse(app.prefs.get(app.sub.KEY_REGISTRY))[0].id, 'restored-1');
+    assert.equal(app.files.get('/chat/' + app.sub.SUB_DIR + '/restored-1.yaml').toString(), 'proxies: []\n');
+    assert.deepEqual(app.events, []);
+    app.files.set(app.journal, Buffer.from(JSON.stringify(journalSnapshot(app)), 'utf8'));
+    failures = 1;
+    await assert.rejects(app.service.applyPendingCapsuleRestore(app.context), /flush failed/,
+      'success cleared the budget, so the next failure is retried instead of set aside');
+    assert.ok(app.files.has(app.journal));
+  });
+
+  await test('setting a journal aside falls back to deletion and never blocks boot', async () => {
+    const renameFails = capsuleApp();
+    renameFails.files.set(renameFails.journal, Buffer.from('{', 'utf8'));
+    renameFails.io.rename = async () => { throw new Error('rename failed'); };
+    await renameFails.service.applyPendingCapsuleRestore(renameFails.context);
+    assert.ok(!renameFails.files.has(renameFails.journal) && !renameFails.files.has(renameFails.journal + '.rejected'));
+    assert.equal(renameFails.events.length, 1);
+
+    const stuck = capsuleApp();
+    stuck.files.set(stuck.journal, Buffer.from('{', 'utf8'));
+    stuck.io.rename = async () => { throw new Error('rename failed'); };
+    stuck.io.unlink = async () => { throw new Error('unlink failed'); };
+    delete stuck.context.eventHub;
+    await stuck.service.applyPendingCapsuleRestore(stuck.context);
+    assert.ok(stuck.files.has(stuck.journal), 'the file is stuck, but init still resolves');
+    assert.ok(stuck.warnings.includes('pending restore could not be moved or removed'));
+  });
+}
+
+(async () => {
+  await capsuleTests();
+  console.log('Startup recovery: ' + passed + ' tests passed.');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
