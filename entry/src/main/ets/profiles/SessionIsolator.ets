@@ -843,10 +843,26 @@ export class SessionIsolator implements ISessionIsolator {
     // session with an empty/aborted capture. The stored payload is loaded
     // here so the count is authoritative (the index count can lag).
     let existing: ProfileVaultPayload | null = null;
+    let vaultReadFailed: boolean = false;
     try {
       existing = await this.repo.loadVault(profileId);
     } catch (err) {
+      vaultReadFailed = true;
       this.logger.warn(TAG, 'vault read failed before capture guard');
+    }
+    const payload: ProfileVaultPayload = {
+      profileId: profileId,
+      cookies: cookies,
+      storage: sanitizeStorageSnapshot(snapshot),
+      lastUrl: activeUrl,
+      savedAt: Date.now()
+    };
+    if (vaultReadFailed && (!hasCompletedGptLoad || cookies.length < AUTHENTICATED_VAULT_COOKIE_THRESHOLD)) {
+      this.logger.warn(TAG, 'vault overwrite blocked after read failure profile=' + profileId
+        + ' captured=' + cookies.length.toString()
+        + ' gptLoaded=' + (hasCompletedGptLoad ? '1' : '0'));
+      if (requireDurable) { throw new Error('无法完整保存所选账号的会话'); }
+      return payload;
     }
     // Runtime-shape guard: a corrupt vault must never crash the count read.
     const storedCount: number = (existing !== null && Array.isArray(existing.cookies))
@@ -860,13 +876,6 @@ export class SessionIsolator implements ISessionIsolator {
         + ' gptLoaded=' + (hasCompletedGptLoad ? '1' : '0'));
       return existing;
     }
-    const payload: ProfileVaultPayload = {
-      profileId: profileId,
-      cookies: cookies,
-      storage: sanitizeStorageSnapshot(snapshot),
-      lastUrl: activeUrl,
-      savedAt: Date.now()
-    };
     // Iter 51: persisting the vault is best-effort at the CAPTURE boundary.
     // A HUKS / disk failure here must never abort an account switch with an
     // uncaught rejection — the sandbox wipe that follows is still correct.
