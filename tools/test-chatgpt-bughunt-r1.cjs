@@ -86,5 +86,14 @@ function subject() {
     'save failure keeps a completed retry dialog with visible feedback');
   assert.match(resolve, /return;[\s\S]*?this\.downloadCompleted = false/,
     'successful save is the only completion path that clears the session');
+
+  const ability = read('entryability/EntryAbility.ets');
+  const stageStart = ability.indexOf('onWindowStageCreate(windowStage: window.WindowStage): void');
+  const stage = ability.substring(stageStart, ability.indexOf('onConfigurationUpdate(', stageStart));
+  const detachIndex = stage.indexOf('this.detachWindowListeners();');
+  const assignIndex = stage.indexOf('this.mainWindow = windowClass;');
+  assert.ok(detachIndex >= 0 && detachIndex < assignIndex,
+    'old window listeners are detached before mainWindow is replaced');
+  assert.match(stage, /this\.detachWindowListeners\(\);[\s\S]*?this\.mainWindow = windowClass;/);
   console.log('PASS completed-download cancel/failure preservation and retry feedback');
 })().catch(error => { console.error(error); process.exitCode = 1; });
