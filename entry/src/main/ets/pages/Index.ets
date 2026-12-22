@@ -14,7 +14,7 @@ import { CAPSULE_SETTINGS_OPEN_KEY } from '../ui/hub/CapsuleBackupPanel';
 import { webview } from '@kit.ArkWeb';
 import { BusinessError, pasteboard, deviceInfo } from '@kit.BasicServicesKit';
 import { WEB_DARK_MODE, WEB_THEME_EVENT } from '../core/constants/StorageKeys';
-import { common, Want } from '@kit.AbilityKit';
+import { AbilityConstant, common, Want } from '@kit.AbilityKit';
 import { resourceManager } from '@kit.LocalizationKit';
 import { OAuthSheet } from '../component/OAuthSheet'
 // ===== Stage 3: ArkWeb-Muse 1:1 shell =====
@@ -559,6 +559,8 @@ const ERR_CACHE_MISS: number = -400;
 const TABLET_HUB_WIDTH_VP: number = 380;
 const RENDER_RECOVERY_COVER_TIMEOUT_MS: number = 15000;
 const RENDER_RELOAD_BACKOFF_MS: Array<number> = [300, 600, 1200, 2400, 4000];
+const RENDER_RELOAD_STABLE_WINDOW_MS: number = 60000;
+const RENDER_OOM_HOME_FALLBACK_COUNT: number = 2;
 
 function renderReloadBackoffMs(attempt: number): number {
   if (attempt <= 0) { return 0; }
@@ -598,6 +600,8 @@ struct WebComponent {
   private renderReloadTimerId: number = -1;
   private renderReloadTimerEpoch: number = 0;
   private renderReloadDelayMs: number = 0;
+  private lastRenderPageEndAtMs: number = -1;
+  private renderOomReloadCount: number = 0;
   private recoveryPageEnded: boolean = false;
   private capturedRouteEpoch: number = -1;
   @State private recoveryCoverVisible: boolean = false;
@@ -1938,12 +1942,47 @@ struct WebComponent {
     }
     this.perfMark('renderReload');
     try {
-      this.dispatchBlanklessLoad(this.currentUrl, true);
+      this.dispatchBlanklessLoad(this.renderRecoveryTarget(), true);
     } catch (error) {
       appLogger.error('Index', 'redacted diagnostic');
       // loadUrl 失败（如 controller 未绑定）：留到下次可见时再补，避免彻底白屏
       this.needReloadWhenVisible = true;
     }
+  }
+
+  private noteRenderPageEnd(): void {
+    this.lastRenderPageEndAtMs = monotonicNowMs();
+  }
+
+  private resetRenderReloadCountsAfterStablePage(): void {
+    const pageEndAtMs: number = this.lastRenderPageEndAtMs;
+    this.lastRenderPageEndAtMs = -1;
+    if (pageEndAtMs < 0 || monotonicNowMs() - pageEndAtMs < RENDER_RELOAD_STABLE_WINDOW_MS) { return; }
+    this.renderReloadCountForCrashed = 0;
+    this.renderReloadCountForOthers = 0;
+    this.renderOomReloadCount = 0;
+  }
+
+  private recordRenderExitForRecovery(reason: RenderExitReason): boolean {
+    this.resetRenderReloadCountsAfterStablePage();
+    if (reason === RenderExitReason.ProcessCrashed) {
+      if (this.renderReloadCountForCrashed >= this.renderReloadMaxForCrashed) { return false; }
+      this.renderReloadCountForCrashed++;
+      this.renderReloadDelayMs = renderReloadBackoffMs(this.renderReloadCountForCrashed);
+    } else {
+      if (this.renderReloadCountForOthers >= this.renderReloadMaxForOthers) { return false; }
+      this.renderReloadCountForOthers++;
+      this.renderReloadDelayMs = renderReloadBackoffMs(this.renderReloadCountForOthers);
+    }
+    if (reason === RenderExitReason.ProcessOom) {
+      this.renderOomReloadCount++;
+      AppCoordinator.dispatchMemoryLevel(AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL);
+    }
+    return true;
+  }
+
+  private renderRecoveryTarget(): string {
+    return this.renderOomReloadCount >= RENDER_OOM_HOME_FALLBACK_COUNT ? HOME_ORIGIN : this.currentUrl;
   }
 
   /**
@@ -1956,9 +1995,13 @@ struct WebComponent {
    */
   private reloadAfterRenderExitChecked(): void {
     if (this.pageDisposed || this.filePickerActiveCount > 0 || !this.pageVisible ||
-      !this.webIsVisible || !this.webAttached ||
-      (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen()))) {
+      !this.webIsVisible || !this.webAttached) {
       this.needReloadWhenVisible = true;
+      return;
+    }
+    if (!this.benchMode && (!this.ui.proxyGateReady || !WebEgressGate.isOpen())) {
+      this.needReloadWhenVisible = true;
+      this.armRenderRecoveryCoverTimer();
       return;
     }
     if (this.renderReloadTimerId >= 0) { return; }
@@ -3240,14 +3283,7 @@ struct WebComponent {
                 this.dispatchFailed = false;
                 this.recoveryPageEnded = true;
               }
-              // 页面成功加载完成 = 渲染进程已恢复正常，把崩溃重载计数清零。
-              // 不清零的话计数只增不减，用久了到达上限后就再也不会自动恢复（永久白屏）。
-              if (this.renderReloadCountForCrashed !== 0) {
-                this.renderReloadCountForCrashed = 0;
-              }
-              if (this.renderReloadCountForOthers !== 0) {
-                this.renderReloadCountForOthers = 0;
-              }
+              this.noteRenderPageEnd();
               this.markStartupPhase(StartupPhase.PAGE_END);
               // onPageEnd is the preferred idle warm-up trigger.
               if (!this.firstPaintSeen) {
@@ -3570,37 +3606,18 @@ struct WebComponent {
                 this.perfMark('renderExited', 'reason=' + event.renderExitReason.toString());
                 this.clearRenderReloadTimer();
                 this.showRenderRecoveryCover(false);
+                if (!this.recordRenderExitForRecovery(event.renderExitReason)) {
+                  appLogger.error('Index', 'redacted diagnostic');
+                  this.retireRenderRecoveryCover(true);
+                  return;
+                }
                 if (this.filePickerActiveCount > 0) {
-                  // A picker may transiently tear down the render surface;
-                  // defer recovery until the picker has returned.
-                  const nextAttempt: number = event.renderExitReason === RenderExitReason.ProcessCrashed
-                    ? this.renderReloadCountForCrashed + 1 : this.renderReloadCountForOthers + 1;
-                  this.renderReloadDelayMs = renderReloadBackoffMs(nextAttempt);
                   this.needReloadWhenVisible = true;
                   return;
                 }
-                // 崩溃/被杀后的重载上限，防止渲染进程持续崩溃时无限重载把应用拖死。
-                // 关键点：计数必须在校验通过后、真正重载前推进，并且用户手动导航成功后清零，
-                // 否则计数只增不减，用久了就再也无法从渲染进程退出中恢复（表现为页面永久白屏）。
                 if (event.renderExitReason === RenderExitReason.ProcessCrashed) {
-                  if (this.renderReloadCountForCrashed >= this.renderReloadMaxForCrashed) {
-                    appLogger.error('Index', 'redacted diagnostic');
-                    this.retireRenderRecoveryCover(true);
-                    return;
-                  }
-                  this.renderReloadCountForCrashed++;
-                  this.renderReloadDelayMs = renderReloadBackoffMs(this.renderReloadCountForCrashed);
-                  // 崩溃重载是低频事件，这条日志对排查"页面白屏后是否恢复过"很有用，保留；
-                  // 统一用 warn 级别（与相邻的 error 一致），不再用 console.log。
                   appLogger.warn('Index', 'redacted diagnostic');
                 } else {
-                  if (this.renderReloadCountForOthers >= this.renderReloadMaxForOthers) {
-                    appLogger.error('Index', 'redacted diagnostic');
-                    this.retireRenderRecoveryCover(true);
-                    return;
-                  }
-                  this.renderReloadCountForOthers++;
-                  this.renderReloadDelayMs = renderReloadBackoffMs(this.renderReloadCountForOthers);
                   appLogger.warn('Index', 'redacted diagnostic');
                 }
                 // 页面不可见时 loadUrl 会被内核丢弃：先记账，回到可见再补，避免"回来一片空白"
