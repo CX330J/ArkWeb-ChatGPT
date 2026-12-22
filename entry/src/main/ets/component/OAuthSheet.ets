@@ -108,6 +108,17 @@ export struct OAuthSheet {
     this.disposed = true;
     if (this.unsubscribe !== null) { this.unsubscribe(); this.unsubscribe = null; }
     this.stopPage();
+    if (this.attached) {
+      try {
+        const cacheOptions: webview.BackForwardCacheOptions = new webview.BackForwardCacheOptions();
+        cacheOptions.size = 0;
+        cacheOptions.timeToLive = 0;
+        this.controller.setBackForwardCacheOptions(cacheOptions);
+      } catch (err) { appLogger.warn('OAuthSheet', 'cache cleanup failed'); }
+      try {
+        this.controller.loadUrl('about:blank');
+      } catch (err) { appLogger.warn('OAuthSheet', 'blank navigation failed'); }
+    }
     this.attached = false;
     this.onSheetClosed();
   }
@@ -235,12 +246,14 @@ export struct OAuthSheet {
         .onWindowNew((event) => {
           if (!event) { return; }
           // 二级链接在当前预览打开；及时完成 handler，释放发起页面。
-          event.handler.setWebController(null);
+          try { event.handler.setWebController(null); }
+          catch (err) { appLogger.warn('OAuthSheet', 'popup handler release failed'); }
           this.loadTarget(event.targetUrl);
         })
         .onLoadIntercept((event) => {
           try {
             const target: string = event.data.getRequestUrl();
+            if (this.disposed) { return target !== 'about:blank'; }
             if (strictHttpsHost(target).length === 0) { return true; }
             if (!this.canLoad()) { this.pendingUrl = target; this.gateReady = false; return true; }
             return false;
