@@ -1046,6 +1046,8 @@ export struct ControlHubSheet {
         || (!this.visitedAdvanced && this.currentTab === HubTab.ADVANCED)) {
         Column() {
           Text('正在加载…')
+            .fontSize(BODY)
+            .fontWeight(WEIGHT_REGULAR)
             .fontColor(this.palette().textSecondary)
         }
         .width('100%')

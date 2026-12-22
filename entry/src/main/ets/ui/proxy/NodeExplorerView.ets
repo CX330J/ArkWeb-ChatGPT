@@ -1968,6 +1968,8 @@ export struct NodeExplorerView {
       // Render the paginated windows directly inside the host vertical Scroll.
       if (!this.dataReady) {
         Text('正在加载节点…')
+          .fontSize(BODY)
+          .fontWeight(WEIGHT_REGULAR)
           .width('100%')
           .height(48)
           .textAlign(TextAlign.Center)
