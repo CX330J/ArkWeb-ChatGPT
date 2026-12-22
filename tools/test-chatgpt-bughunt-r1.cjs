@@ -100,5 +100,25 @@ function subject() {
   assert.equal((vaultSource.match(/await huks\.abortSession\(sessionHandle\.handle, options\)/g) || []).length, 2);
   assert.match(vaultSource, /if \(sessionHandle !== null && !finishCompleted\)/,
     'HUKS abort runs only for an initialized session whose finish did not complete');
+
+  const manager = read('proxy/core/ProxyManager.ets');
+  const admissionStart = manager.indexOf('private async admitOutOfPoolChainForProbe(');
+  const admission = manager.substring(admissionStart,
+    manager.indexOf('/** True while a bounded probe-and-select pass owns the kernel.', admissionStart));
+  assert.match(admission, /this\.probeAdmissionRunning \|\|/,
+    'a second out-of-pool probe is rejected before any async admission work');
+  assert.match(admission, /const ownerToken: number = this\.probeAdmissionToken;/);
+  assert.match(admission, /if \(this\.probeAdmissionToken === ownerToken\) \{\s*this\.probeAdmissionRunning = false;/,
+    'only the admission owner can release the probe lock');
+
+  const ports = read('proxy/core/ProxyListenerPorts.ets');
+  const listenerStageStart = ports.indexOf('async stage(prefs: IPreferencesStore, requested: ListenerPair): Promise<void>');
+  const listenerStage = ports.substring(listenerStageStart,
+    ports.indexOf('\n  }\n}\n\nexport const proxyListeners', listenerStageStart));
+  const lockIndex = listenerStage.indexOf('this.staging = true;');
+  const firstAwaitIndex = listenerStage.indexOf('await ');
+  assert.ok(lockIndex >= 0 && lockIndex < firstAwaitIndex,
+    'port staging claims its lock before the first await');
+  assert.match(listenerStage, /if \(this\.staging\) \{ throw new Error\('正在保存端口'\); \}/);
   console.log('PASS completed-download cancel/failure preservation and retry feedback');
 })().catch(error => { console.error(error); process.exitCode = 1; });

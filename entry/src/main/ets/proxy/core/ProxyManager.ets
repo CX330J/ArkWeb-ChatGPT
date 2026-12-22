@@ -2478,6 +2478,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private candidateYamlContent: string = '';
   /** Serialize catalogue reads with selection and config replacement. */
   private probeAdmissionRunning: boolean = false;
+  /** Owner generation for the probe-admission guard. */
+  private probeAdmissionToken: number = 0;
 
   // ---- DIRECT-mode standby probe kernel (iter53) ----
   /**
@@ -4567,13 +4569,16 @@ export class ProxyManagerImpl implements IProxyManager {
    * plain front hop when the requested landing route is unavailable. */
   private async admitOutOfPoolChainForProbe(canonical: string,
     knownLive?: Array<string>): Promise<string> {
-    if (!canonical || this.fixedTransitEnabled() || this.isKernelLifecycleBusy() ||
+    if (!canonical || this.fixedTransitEnabled() || this.probeAdmissionRunning ||
+      this.isKernelLifecycleBusy() ||
       this.snapshot.networkTransitionPending || this.isNetworkOffline() ||
       !canProbeInCurrentState(this.state, this.standbyProbeActive)) { return ''; }
     const context: string = this.poolProbeContext();
     const revision: number = this.selectionRevision;
     const tap: number = this.manualSelectionRevision;
     this.probeAdmissionRunning = true;
+    this.probeAdmissionToken++;
+    const ownerToken: number = this.probeAdmissionToken;
     try {
       const candidates: Array<string> = knownLive === undefined
         ? await this.getProbeTargets(true) : await this.fetchGroupMembers(GROUP_PROBE_ONLY);
@@ -4588,7 +4593,9 @@ export class ProxyManagerImpl implements IProxyManager {
     } catch (_err) {
       return '';
     } finally {
-      this.probeAdmissionRunning = false;
+      if (this.probeAdmissionToken === ownerToken) {
+        this.probeAdmissionRunning = false;
+      }
       this.schedulePendingLifecycleDrain();
     }
   }
