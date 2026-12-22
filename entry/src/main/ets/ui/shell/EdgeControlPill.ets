@@ -30,7 +30,12 @@ import { curves } from '@kit.ArkUI';
 import {
   PILL_FADE_KEY, PillFadeOptions, pillFadeOptions, readPillFade, pillOpacityFor
 } from '../../core/storage/PillFadeSettings';
-import { DisplaySync120HzBooster, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
+import {
+  DisplaySync120HzBooster,
+  FRAME_BOOST_FLING_MS,
+  FRAME_BOOST_REARM_COALESCE_MS,
+  FRAME_RATE_120HZ
+} from '../../core/performance/FrameRateHelper';
 import { ProxyMode, ProxyRuntimeState } from '../../contracts/ProxyContracts';
 import { readableForegroundOn } from '../proxy/ProxyUiModels';
 import {
@@ -106,10 +111,13 @@ const AUTO_COLLAPSE_MS: number = 3500;
 /** Expand / collapse animation duration (ms). */
 const PILL_ANIM_MS: number = 180;
 /**
- * Pan recognition threshold (vp). 4vp keeps free X/Y dragging snappy while a
- * normal tap (1–3vp of finger travel) still resolves on touch-up.
+ * Drag recognition threshold (vp). The capsule tracks raw touch coordinates
+ * instead of waiting for a competing PanGesture, so this only distinguishes a
+ * tap from a drag and never delays the native click path.
  */
-const PILL_PAN_DISTANCE_VP: number = 4;
+const PILL_DRAG_THRESHOLD_VP: number = 4;
+/** Idle 120Hz window armed on touch-down and coalesced during a drag (ms). */
+const PILL_TOUCH_BOOST_MS: number = 600;
 
 /** Docked sides. */
 export const PILL_SIDE_LEFT: string = 'left';
@@ -536,6 +544,8 @@ export struct EdgeControlPill {
    * docked top and the persisted yRatio are never rewritten by the IME.
    */
   @State private displayTopVp: number = 120;
+  /** Live visible top used during a drag; avoids rebuilding docked state per frame. */
+  @State private dragTopVp: number = 120;
   /** Docked side (`left` | `right`). */
   @State private dockSide: string = PILL_SIDE_RIGHT;
   /** Live horizontal drag offset from the docked edge (vp). */
@@ -553,6 +563,10 @@ export struct EdgeControlPill {
 
   private dragStartTopVp: number = 120;
   private dragStartSide: string = PILL_SIDE_RIGHT;
+  private dragTouchId: number = -1;
+  private touchStartX: number = 0;
+  private touchStartY: number = 0;
+  private suppressNextClick: boolean = false;
   private autoCollapseTimer: number = -1;
   @StorageProp(PILL_FADE_KEY) @Watch('onPillFadeChanged') private fadeRaw: string = '';
   @State private pillOpacity: number = 1;
@@ -571,6 +585,8 @@ export struct EdgeControlPill {
     this.imeWasVisible = this.imeHeightVp() > 0;
     this.restorePersistedPosition();
     this.touching = false;
+    this.dragTouchId = -1;
+    this.suppressNextClick = false;
     this.onPillFadeChanged();
   }
 
@@ -590,6 +606,7 @@ export struct EdgeControlPill {
     this.dragDxVp = 0;
     this.fabTopVp = this.clampTop(this.ratioToTop(this.initialYRatio));
     this.displayTopVp = this.renderedTop(this.fabTopVp);
+    this.dragTopVp = this.displayTopVp;
   }
 
   /** Absolute pill top (vp) for a vertical ratio. */
@@ -633,6 +650,9 @@ export struct EdgeControlPill {
   private reclampForBounds(): void {
     this.fabTopVp = this.clampTop(this.fabTopVp);
     this.displayTopVp = this.renderedTop(this.fabTopVp);
+    if (this.dragging) {
+      this.dragTopVp = this.clampDragTop(this.dragTopVp);
+    }
     this.dragDxVp = 0;
   }
 
@@ -684,8 +704,10 @@ export struct EdgeControlPill {
   /** Absolute position: right-docked uses 100% + right anchor, left uses 0. */
   private dockPosition(): Position {
     const x: Length = this.dockSide === PILL_SIDE_RIGHT ? '100%' : 0;
-    // Render from the IME-lifted top; `fabTopVp` keeps the docked position.
-    const position: Position = { x: x, y: this.displayTopVp };
+    // Keep the drag frame on one state-backed top; commit it to docked state
+    // only once at release so the end frame cannot jump vertically.
+    const y: number = this.dragging ? this.dragTopVp : this.displayTopVp;
+    const position: Position = { x: x, y: y };
     return position;
   }
 
@@ -782,14 +804,150 @@ export struct EdgeControlPill {
     this.syncPillFade();
   }
 
-  private onPillTouch(event: TouchEvent): void {
-    if (this.disposed || event.type === TouchType.Move) { return; }
-    // Up may still carry the released point. Do not keep the handle awake for other screen touches.
-    const down: boolean = event.type === TouchType.Down;
-    if (this.touching !== down) {
-      this.touching = down;
-      this.syncPillFade();
+  private touchPointForEvent(event: TouchEvent): TouchObject | null {
+    const points: TouchObject[] = event.changedTouches.length > 0
+      ? event.changedTouches : event.touches;
+    if (points.length === 0) {
+      return null;
     }
+    if (this.dragTouchId < 0) {
+      return points[0];
+    }
+    for (let index = 0; index < points.length; index++) {
+      if (points[index].id === this.dragTouchId) {
+        return points[index];
+      }
+    }
+    return null;
+  }
+
+  private clampDragTop(candidateTop: number): number {
+    return this.renderedTop(this.clampTop(candidateTop));
+  }
+
+  private horizontalDragOffset(deltaX: number): number {
+    const travel: number = Math.max(0, this.screenWidthVp - this.capsuleWidthVp());
+    return this.dragStartSide === PILL_SIDE_LEFT
+      ? Math.max(0, Math.min(travel, deltaX))
+      : Math.min(0, Math.max(-travel, deltaX));
+  }
+
+  private armPillTouchBoost(durationMs: number, coalesced: boolean): void {
+    if (this.disposed) {
+      return;
+    }
+    if (this.imeBooster === null) {
+      try {
+        this.imeBooster = new DisplaySync120HzBooster();
+      } catch (err) {
+        this.imeBooster = null;
+        return;
+      }
+    }
+    if (coalesced) {
+      this.imeBooster.coalescedBoostFor(durationMs, FRAME_BOOST_REARM_COALESCE_MS);
+      return;
+    }
+    this.imeBooster.boostFor(durationMs);
+  }
+
+  private finishDrag(): void {
+    if (!this.dragging) {
+      return;
+    }
+    const epoch: number = this.lifecycleEpoch;
+    const width: number = this.pillWidthVp > 0 ? this.pillWidthVp : PILL_WIDTH_VP;
+    const baseCenterX: number = this.dragStartSide === PILL_SIDE_LEFT
+      ? width / 2 : this.screenWidthVp - width / 2;
+    const nextSide: string = snapPillSide(baseCenterX + this.dragDxVp, this.screenWidthVp);
+    const nextTop: number = this.dragTopVp;
+    const height: number = this.screenHeightVp > 0 ? this.screenHeightVp : 800;
+    const yRatio: number = clampPillYRatio(nextTop / height);
+    this.getUIContext().animateTo({
+      curve: curves.responsiveSpringMotion(),
+      expectedFrameRateRange: FRAME_RATE_120HZ
+    }, () => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
+      this.dockSide = nextSide;
+      this.dragTopVp = nextTop;
+      this.fabTopVp = nextTop;
+      this.displayTopVp = nextTop;
+      this.dragDxVp = 0;
+      this.dragging = false;
+    });
+    if (this.expanded) { this.scheduleAutoCollapse(); }
+    this.onPositionCommitted(nextSide, yRatio);
+    this.dragTouchId = -1;
+  }
+
+  private cancelDrag(): void {
+    if (!this.dragging) {
+      return;
+    }
+    this.dragTopVp = this.clampDragTop(this.dragStartTopVp);
+    this.fabTopVp = this.clampTop(this.dragStartTopVp);
+    this.displayTopVp = this.dragTopVp;
+    this.dragDxVp = 0;
+    this.dragging = false;
+    this.dragTouchId = -1;
+    if (this.expanded) { this.scheduleAutoCollapse(); }
+  }
+
+  private onPillTouch(event: TouchEvent): void {
+    if (this.disposed) { return; }
+    const point: TouchObject | null = this.touchPointForEvent(event);
+    if (event.type === TouchType.Down) {
+      if (point === null) { return; }
+      this.suppressNextClick = false;
+      this.dragTouchId = point.id;
+      this.touchStartX = point.windowX;
+      this.touchStartY = point.windowY;
+      this.dragStartTopVp = this.displayTopVp;
+      this.dragStartSide = this.dockSide;
+      this.dragTopVp = this.displayTopVp;
+      this.pillWidthVp = PILL_WIDTH_VP;
+      this.dragDxVp = 0;
+      this.touching = true;
+      this.syncPillFade();
+      this.armPillTouchBoost(PILL_TOUCH_BOOST_MS, false);
+      return;
+    }
+    if (event.type === TouchType.Move) {
+      if (point === null || this.dragTouchId < 0) { return; }
+      this.armPillTouchBoost(PILL_TOUCH_BOOST_MS, true);
+      const deltaX: number = point.windowX - this.touchStartX;
+      const deltaY: number = point.windowY - this.touchStartY;
+      if (!this.dragging && Math.max(Math.abs(deltaX), Math.abs(deltaY)) < PILL_DRAG_THRESHOLD_VP) {
+        return;
+      }
+      if (!this.dragging) {
+        this.clearAutoCollapse();
+        this.suppressNextClick = true;
+        this.dragging = true;
+      }
+      this.dragTopVp = this.clampDragTop(this.dragStartTopVp + deltaY);
+      this.dragDxVp = this.horizontalDragOffset(deltaX);
+      return;
+    }
+    if (point !== null && event.type === TouchType.Up && this.dragging) {
+      const deltaY: number = point.windowY - this.touchStartY;
+      const deltaX: number = point.windowX - this.touchStartX;
+      this.dragTopVp = this.clampDragTop(this.dragStartTopVp + deltaY);
+      this.dragDxVp = this.horizontalDragOffset(deltaX);
+    }
+    const wasDragging: boolean = this.dragging;
+    this.touching = false;
+    if (event.type === TouchType.Cancel) {
+      this.cancelDrag();
+      this.suppressNextClick = wasDragging;
+    } else if (wasDragging) {
+      this.finishDrag();
+      this.suppressNextClick = true;
+    } else {
+      this.dragTouchId = -1;
+    }
+    this.syncPillFade();
+    this.armPillTouchBoost(FRAME_BOOST_FLING_MS, false);
   }
 
   private syncPillFade(): void {
@@ -1068,8 +1226,13 @@ export struct EdgeControlPill {
     .translate({ x: this.dragDxVp, y: 0 })
     .opacity(this.pillOpacity)
     .onTouch((event: TouchEvent) => { this.onPillTouch(event); })
-    // 1st tap expands; 2nd tap opens the Control Hub.
+    // 1st tap expands; 2nd tap opens the Control Hub. A drag's native click
+    // is consumed so the manual touch path never competes with this fast tap.
     .onClick(() => {
+      if (this.suppressNextClick) {
+        this.suppressNextClick = false;
+        return;
+      }
       this.handleTap();
     })
     .accessibilityText(this.expanded
@@ -1079,68 +1242,5 @@ export struct EdgeControlPill {
       : '控制悬浮条，当前 ' +
         formatPillLabel(this.activeProfileBadge, this.activeProfileName, this.isIncognito) +
         '，' + this.currentModeSubtitle() + '，点击展开')
-    .gesture(
-      PanGesture({ direction: PanDirection.All, distance: PILL_PAN_DISTANCE_VP })
-        .onActionStart((event: GestureEvent) => {
-          // A drag is user intent: cancel the pending auto-collapse so the
-          // capsule never shrinks out from under the finger mid-drag.
-          this.clearAutoCollapse();
-          this.dragging = true;
-          // The drag math always uses the 34vp handle width, so the snap
-          // distance is identical whether the capsule is open or closed.
-          this.pillWidthVp = PILL_WIDTH_VP;
-          // Start from the VISIBLE top. While the IME lift is active the
-          // rendered pill sits above `fabTopVp`; rebasing keeps the capsule
-          // glued to the finger with zero dead zone and zero animation lag.
-          this.fabTopVp = this.displayTopVp;
-          this.dragStartTopVp = this.fabTopVp;
-          this.dragStartSide = this.dockSide;
-          this.dragDxVp = 0;
-        })
-        .onActionUpdate((event: GestureEvent) => {
-          this.fabTopVp = this.clampTop(this.dragStartTopVp + event.offsetY);
-          // Direct state write (no animateTo) keeps dragging immediate; the
-          // IME cap still prevents the capsule from entering the keyboard.
-          this.displayTopVp = this.renderedTop(this.fabTopVp);
-          const travel: number = Math.max(0, this.screenWidthVp - this.capsuleWidthVp());
-          this.dragDxVp = this.dragStartSide === PILL_SIDE_LEFT
-            ? Math.max(0, Math.min(travel, event.offsetX)) : Math.min(0, Math.max(-travel, event.offsetX));
-        })
-        .onActionEnd((event: GestureEvent) => {
-          if (this.disposed) { return; }
-          const epoch: number = this.lifecycleEpoch;
-          const width: number = this.pillWidthVp > 0 ? this.pillWidthVp : PILL_WIDTH_VP;
-          const baseCenterX: number = this.dragStartSide === PILL_SIDE_LEFT
-            ? width / 2 : this.screenWidthVp - width / 2;
-          const nextSide: string = snapPillSide(baseCenterX + event.offsetX, this.screenWidthVp);
-          // Commit the VISIBLE top (IME-lifted when the keyboard is open) so
-          // the persisted yRatio always matches what the user actually sees.
-          const nextTop: number = this.renderedTop(this.clampTop(this.fabTopVp));
-          const height: number = this.screenHeightVp > 0 ? this.screenHeightVp : 800;
-          const yRatio: number = clampPillYRatio(nextTop / height);
-          // Mirror smoothly into the chosen edge; persisted on commit.
-          this.getUIContext().animateTo({
-            curve: curves.responsiveSpringMotion(),
-            expectedFrameRateRange: FRAME_RATE_120HZ
-          }, () => {
-            if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
-            this.dockSide = nextSide;
-            this.dragging = false;
-            this.dragDxVp = 0;
-            this.fabTopVp = nextTop;
-            this.displayTopVp = nextTop;
-          });
-          if (this.expanded) { this.scheduleAutoCollapse(); }
-          this.onPositionCommitted(nextSide, yRatio);
-        })
-        .onActionCancel(() => {
-          if (!this.dragging) { return; }
-          this.dragging = false;
-          this.dragDxVp = 0;
-          this.fabTopVp = this.clampTop(this.dragStartTopVp);
-          this.displayTopVp = this.renderedTop(this.fabTopVp);
-          if (this.expanded) { this.scheduleAutoCollapse(); }
-        })
-    )
   }
 }
