@@ -10,10 +10,12 @@ const service = fs.readFileSync(path.join(__dirname,
 const callbackStart = service.indexOf('private bindDelegateCallbacks(): void');
 const callbackEnd = service.indexOf('private clearSession(): void', callbackStart);
 const callbacks = service.substring(callbackStart, callbackEnd);
-assert.equal((callbacks.match(/if \(this\.currentItem === null \|\| item !== this\.currentItem\)/g) || []).length,
-  3, 'all item callbacks reject null and stale sessions');
-assert.match(callbacks, /!WebEgressGate\.isOpen\(\)/);
-assert.match(callbacks, /this\.proxyRequired\(\) && !this\.proxyGateReady\(\)/);
+assert.equal((callbacks.match(/if \(!this\.matchesCurrent\(item\)\)/g) || []).length,
+  3, 'all item callbacks reject stale GUID sessions');
+assert.match(service, /private matchesCurrent\(item: webview\.WebDownloadItem\): boolean/);
+assert.match(service, /private safeDownloadGuid\(item: webview\.WebDownloadItem\): string/);
+assert.match(callbacks, /WebEgressGate\.isOpen\(\)/);
+assert.match(callbacks, /!this\.proxyRequired\(\) \|\| this\.proxyGateReady\(\)/);
 assert.match(callbacks, /this\.safeDownloadUrl\(item\)/);
 const safeUrlMethod = ts.createSourceFile('WebDownloadService.ets', service, ts.ScriptTarget.Latest, true)
   .statements.flatMap(statement => ts.isClassDeclaration(statement) ? statement.members : [])

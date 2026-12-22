@@ -211,6 +211,8 @@ function appHarness(completed, saveResult) {
     fs.writeFileSync(tempPath, Buffer.alloc(4096, 7));
     const owner = new Coordinator();
     let cancelled = 0;
+    owner.activeSavePaths = new Set();
+    owner.activeSaveOrder = [];
     owner.currentItem = { cancel() { cancelled++; } };
     owner.currentTempPath = tempPath;
     owner.percent = 100;

@@ -86,6 +86,11 @@ function copyWith(fileIo, warnings) {
     { logger: { error() {}, warn() {} } }, String, 'test');
   const owner = new Owner();
   let cleared = 0;
+  owner.activeSavePaths = new Set();
+  owner.activeSaveOrder = [];
+  owner.currentSuggestedName = '';
+  owner.trackActiveSavePath = () => {};
+  owner.untrackActiveSavePath = () => {};
   owner.currentTempPath = '/cache/web_download/report.pdf';
   owner.clearSession = () => { cleared++; owner.currentTempPath = ''; };
   const result = await owner.saveCompletedFile({});
