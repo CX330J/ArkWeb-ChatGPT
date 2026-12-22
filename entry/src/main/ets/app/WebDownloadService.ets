@@ -260,7 +260,14 @@ export struct DownloadConfirmDialog {
   dialogController: CustomDialogController;
   /** Called when the user taps 保存: coordinator starts the download. */
   onStartRequested: () => boolean = (): boolean => false;
-  /** Called on 取消下载 (both states). */
+  /** Called on 保存 for a completed download: coordinator runs the save picker. */
+  onSaveRequested: () => void = (): void => {
+  };
+  /**
+   * Called on 取消下载 / 丢弃 (and by the host on back-press). The coordinator
+   * cancels any in-flight transfer, deletes the staged temp file and hides the
+   * dialog state; it never opens the save picker.
+   */
   onCancelRequested: () => void = (): void => {
   };
 
@@ -350,8 +357,12 @@ export struct DownloadConfirmDialog {
       this.completed = false;
       this.errorText = '';
     } else {
+      // Nothing left to start (the session failed or was replaced). Resolve
+      // through the coordinator so its visible state and the host's open flag
+      // are reset; closing only the controller would orphan both.
       this.isDownloading = false;
       this.errorText = '无法开始下载';
+      this.onCancelRequested();
       this.dialogController.close();
     }
   }
@@ -375,13 +386,24 @@ export struct DownloadConfirmDialog {
               .fontColor('#D93025')
               .margin({ top: 6 })
           }
-          Button('保存')
-            .width(148)
-            .height(40)
-            .margin({ top: 16 })
-            .onClick(() => {
-              this.onSaveCompleted();
-            })
+          // P1-2: a finished file must be discardable without the save picker.
+          Row({ space: 12 }) {
+            Button('丢弃')
+              .width(132)
+              .height(40)
+              .backgroundColor('#1A182431')
+              .onClick(() => {
+                this.handleCancel();
+              })
+            Button('保存')
+              .width(132)
+              .height(40)
+              .backgroundColor('#007DFF')
+              .onClick(() => {
+                this.onSaveCompleted();
+              })
+          }
+          .margin({ top: 16 })
         } else if (this.isDownloading) {
           Text('下载中 ' + this.percent + '%')
             .fontSize(16)
@@ -441,8 +463,8 @@ export struct DownloadConfirmDialog {
   }
 
   /** Save the completed temp file through the system save picker. */
-  private async onSaveCompleted(): Promise<void> {
-    this.onCancelRequested(); // closes dialog; coordinator performs the save
+  private onSaveCompleted(): void {
+    this.onSaveRequested(); // coordinator hides the dialog and performs the save
     this.dialogController.close();
   }
 }

@@ -1895,20 +1895,42 @@ struct WebComponent {
         builder: CoordinatorDownloadConfirmDialog({
           downloadState: this.ui.downloadState,
           onStartRequested: (): boolean => this.coordinator.confirmDownloadDialog(),
-          onCancelRequested: (): void => { void this.coordinator.resolveDownloadDialog(); }
+          onSaveRequested: (): void => { void this.coordinator.resolveDownloadDialog(true); },
+          onCancelRequested: (): void => { void this.coordinator.resolveDownloadDialog(false); }
         }),
         customStyle: true,
         alignment: DialogAlignment.Bottom,
         autoCancel: false,
         isModal: false,
+        // P1-2: a system Back used to close the dialog with downloadDialogOpen
+        // still true, suppressing every later download dialog and keeping the
+        // temp file. Back now discards through the coordinator.
+        onWillDismiss: (action: DismissDialogAction): void => {
+          if (action.reason === DismissReason.PRESS_BACK) {
+            this.dismissDownloadDialog();
+            void this.coordinator.resolveDownloadDialog(false);
+          }
+        },
         openAnimation: { duration: 200, curve: Curve.Ease, delay: 0, playMode: PlayMode.Normal }
       });
       this.downloadWebLoading.open();
       this.downloadDialogOpen = true;
     } else if (this.downloadDialogOpen) {
-      this.downloadDialogOpen = false;
-      this.downloadWebLoading?.close();
-      this.downloadWebLoading = null;
+      this.dismissDownloadDialog();
+    }
+  }
+
+  /** Close the download dialog and clear the open flag so the next state reopens it. */
+  private dismissDownloadDialog(): void {
+    this.downloadDialogOpen = false;
+    const dialog: CustomDialogController | null = this.downloadWebLoading;
+    this.downloadWebLoading = null;
+    if (dialog !== null) {
+      try {
+        dialog.close();
+      } catch (err) {
+        // Already closed by the framework (back-press) or by the dialog itself.
+      }
     }
   }
 

@@ -28,7 +28,8 @@ const method = index.substring(start, end);
 assert.match(method, /if \(this\.ui\.downloadState\.visible\)/);
 assert.match(method, /downloadState: this\.ui\.downloadState/);
 assert.match(method, /this\.coordinator\.confirmDownloadDialog\(\)/);
-assert.match(method, /this\.coordinator\.resolveDownloadDialog\(\)/);
+assert.match(method, /this\.coordinator\.resolveDownloadDialog\(true\)/);
+assert.match(method, /this\.coordinator\.resolveDownloadDialog\(false\)/);
 assert.match(index, /this\.syncDownloadDialog\(\);/);
 
 const compiled = ts.transpileModule('class Host { ' + method + ' }', { compilerOptions: {

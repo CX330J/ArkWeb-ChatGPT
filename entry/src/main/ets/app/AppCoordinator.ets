@@ -6689,11 +6689,16 @@ export class AppCoordinator {
     return coordinator !== null && coordinator.hasActiveDownload();
   }
 
-  /** Dialog close: save the finished file or cancel the in-flight transfer. */
-  async resolveDownloadDialog(): Promise<void> {
+  /**
+   * Dialog close. `save=true` (completed 保存) runs the save picker for the
+   * finished file. `save=false` (取消下载 / 丢弃 / back-press) cancels any
+   * in-flight transfer, deletes the staged temp file and hides the dialog, so
+   * a declined download never leaves an orphaned temp file or a stuck dialog.
+   */
+  async resolveDownloadDialog(save: boolean): Promise<void> {
     const coordinator: WebDownloadCoordinator | null = this.downloadCoordinator;
     const context: common.UIAbilityContext | null = this.context;
-    if (this.downloadCompleted && context !== null && coordinator !== null) {
+    if (save && this.downloadCompleted && context !== null && coordinator !== null) {
       // Close the current dialog before entering the system picker. Publishing
       // hidden state also lets a retriable failure reopen a fresh controller.
       this.downloadState = buildHiddenDownloadState();
