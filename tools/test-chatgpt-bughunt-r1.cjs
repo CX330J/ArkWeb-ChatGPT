@@ -1,0 +1,90 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const ts = require(process.env.TYPESCRIPT_MODULE ||
+  'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+
+const root = path.join(__dirname, '../entry/src/main/ets');
+const read = relative => fs.readFileSync(path.join(root, relative), 'utf8').replace(/\r/g, '');
+const service = read('app/WebDownloadService.ets');
+const saveStart = service.indexOf('async saveCompletedFile(');
+const saveEnd = service.indexOf('/** Cancel the in-flight download', saveStart);
+const saveMethod = service.substring(saveStart, saveEnd)
+  .replace(/^async saveCompletedFile/, 'async function saveCompletedFile');
+const compiledSave = ts.transpileModule(saveMethod, {
+  compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+}).outputText;
+let pickerResult = [];
+let copyCalls = 0;
+let copyFailure = false;
+let deleted = 0;
+let cleared = 0;
+class DocumentSaveOptions {
+  constructor() { this.newFileNames = []; }
+}
+class DocumentViewPicker {
+  constructor(_context) {}
+  async save(_options) { return pickerResult; }
+}
+const picker = { DocumentSaveOptions, DocumentViewPicker };
+const saveCompletedFile = new Function('picker', 'streamCopyFile', 'CoreServices',
+  'describeCatchError', 'deleteQuietly', 'extractFileName', 'TAG',
+  compiledSave + '\nreturn saveCompletedFile;')(
+  picker,
+  async (_source, _destination) => {
+    copyCalls++;
+    if (copyFailure) { throw new Error('copy failed'); }
+  },
+  { logger: { error() {} } }, String, () => { deleted++; },
+  value => value.substring(value.lastIndexOf('/') + 1), 'WebDownloadService');
+
+function subject() {
+  return {
+    currentTempPath: '/cache/web_download/report.bin',
+    clearSession() { cleared++; }
+  };
+}
+
+(async () => {
+  pickerResult = [];
+  copyFailure = false;
+  deleted = 0;
+  cleared = 0;
+  copyCalls = 0;
+  const cancelledOwner = subject();
+  const cancelled = await saveCompletedFile.call(cancelledOwner, {});
+  assert.deepEqual(cancelled, { saved: false, cancelled: true, errorText: '已取消保存，可再次点击保存' });
+  assert.equal(cancelledOwner.currentTempPath, '/cache/web_download/report.bin');
+  assert.equal(deleted, 0);
+  assert.equal(cleared, 0);
+  assert.equal(copyCalls, 0);
+
+  pickerResult = ['file://destination/report.bin'];
+  copyFailure = true;
+  const failedOwner = subject();
+  const failed = await saveCompletedFile.call(failedOwner, {});
+  assert.deepEqual(failed, { saved: false, cancelled: false, errorText: '保存失败，请重试' });
+  assert.equal(failedOwner.currentTempPath, '/cache/web_download/report.bin');
+  assert.equal(deleted, 0);
+  assert.equal(cleared, 0);
+  assert.equal(copyCalls, 1);
+
+  copyFailure = false;
+  const successOwner = subject();
+  const success = await saveCompletedFile.call(successOwner, {});
+  assert.deepEqual(success, { saved: true, cancelled: false, errorText: '' });
+  assert.equal(deleted, 1);
+  assert.equal(cleared, 1);
+
+  const coordinator = read('app/AppCoordinator.ets');
+  const resolveStart = coordinator.indexOf('async resolveDownloadDialog(): Promise<void>');
+  const resolve = coordinator.substring(resolveStart, coordinator.indexOf('/** Clamp the persisted', resolveStart));
+  assert.match(resolve, /this\.downloadState = buildHiddenDownloadState\(\);\s*this\.publish\(\);/,
+    'save picker starts with the old dialog hidden');
+  assert.match(resolve, /if \(!result\.saved\)[\s\S]*?next\.visible = true[\s\S]*?next\.errorText = result\.errorText/,
+    'save failure keeps a completed retry dialog with visible feedback');
+  assert.match(resolve, /return;[\s\S]*?this\.downloadCompleted = false/,
+    'successful save is the only completion path that clears the session');
+  console.log('PASS completed-download cancel/failure preservation and retry feedback');
+})().catch(error => { console.error(error); process.exitCode = 1; });

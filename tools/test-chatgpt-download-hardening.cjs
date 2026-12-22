@@ -37,8 +37,11 @@ for (const value of ['file:///data/private', 'https://evil.test\\@chatgpt.com/x'
 const saveStart = service.indexOf('async saveCompletedFile(');
 const saveEnd = service.indexOf('/** Cancel the in-flight download', saveStart);
 const save = service.substring(saveStart, saveEnd);
-assert.match(save, /finally\s*\{[\s\S]*?deleteQuietly\(tempPath\);[\s\S]*?if \(this\.currentTempPath === tempPath\) \{ this\.clearSession\(\); \}/,
-  'picker cancellation and copy failure clean only their own temp session');
+assert.match(save, /SaveCompletedFileResult/);
+assert.match(save, /if \(result\.saved && this\.currentTempPath === tempPath\)/,
+  'only a successful copy owned by the current session removes its temp file');
+assert.match(save, /已取消保存，可再次点击保存/);
+assert.match(save, /保存失败，请重试/);
 
 const copyStart = service.indexOf('export async function streamCopyFile(');
 const copyEnd = service.indexOf('/** Ensure `${cacheDir}', copyStart);

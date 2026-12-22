@@ -242,6 +242,7 @@ import { MemoryPressurePolicy, MemoryTrimPlan } from '../core/performance/Memory
 import { WebPermissionCoordinator } from './WebPermissions';
 import {
   createWebDownloadCoordinator,
+  SaveCompletedFileResult,
   WebDownloadCoordinator
 } from './WebDownloadService';
 import { NodePurityEntry } from '../ui/proxy/NodeExplorerView';
@@ -6682,12 +6683,26 @@ export class AppCoordinator {
   async resolveDownloadDialog(): Promise<void> {
     const coordinator: WebDownloadCoordinator | null = this.downloadCoordinator;
     const context: common.UIAbilityContext | null = this.context;
-    if (coordinator !== null) {
-      if (this.downloadCompleted && context !== null) {
-        await coordinator.saveCompletedFile(context);
-      } else {
-        coordinator.cancelQuietly();
+    if (this.downloadCompleted && context !== null && coordinator !== null) {
+      // Close the current dialog before entering the system picker. Publishing
+      // hidden state also lets a retriable failure reopen a fresh controller.
+      this.downloadState = buildHiddenDownloadState();
+      this.publish();
+      const result: SaveCompletedFileResult = await coordinator.saveCompletedFile(context);
+      if (!result.saved) {
+        const next: DownloadTaskUiState = copyDownloadState(this.downloadState);
+        next.visible = true;
+        next.isDownloading = false;
+        next.completed = true;
+        next.errorText = result.errorText;
+        this.downloadState = next;
+        this.downloadCompleted = true;
+        this.syncDownloadKeeper(false);
+        this.publish();
+        return;
       }
+    } else if (coordinator !== null) {
+      coordinator.cancelQuietly();
     }
     this.downloadCompleted = false;
     this.downloadState = buildHiddenDownloadState();
