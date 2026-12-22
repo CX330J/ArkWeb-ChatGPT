@@ -1015,9 +1015,9 @@ function buildSsProxy(uri: string): Array<string> {
     else if (kind === 'gost-plugin') { mapped = 'gost-plugin'; }
     else { return []; }
     lines.push('  plugin: ' + q(mapped));
-    if (rawOptions.length > 0) {
+    if (rawOptions.length > 0 || kind === 'v2ray-plugin' || kind === 'obfs-local' || kind === 'simple-obfs') {
       lines.push('  plugin-opts:');
-      const options: Array<string> = rawOptions.split(';');
+      const options: Array<string> = rawOptions.length > 0 ? rawOptions.split(';') : [];
       const optionKeys: Array<string> = [];
       const optionValues: Array<string> = [];
       for (let optionIndex = 0; optionIndex < options.length; optionIndex++) {

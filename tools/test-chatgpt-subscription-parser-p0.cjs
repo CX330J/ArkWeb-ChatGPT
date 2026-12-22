@@ -142,6 +142,10 @@ async function main() {
     `ss://${ssCredentials}@good.example.com:8388?plugin=${encodeURIComponent('v2ray-plugin;tls;host=edge.example.com;path=/ws')}#v2ray`);
   assert.equal(v2ray.ok, true);
   assert.match(v2ray.yaml, /plugin: "v2ray-plugin"[\s\S]*mode: "websocket"[\s\S]*tls: true/);
+  const v2rayDefault = normalizeSubscriptionFallback(
+    `ss://${ssCredentials}@good.example.com:8388?plugin=${encodeURIComponent('v2ray-plugin')}#v2ray-default`);
+  assert.equal(v2rayDefault.ok, true);
+  assert.match(v2rayDefault.yaml, /plugin: "v2ray-plugin"[\s\S]*mode: "websocket"/);
   console.log('PASS: ChatGPT subscription parser P0/P1 guards');
 }
 
