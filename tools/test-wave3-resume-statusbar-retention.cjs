@@ -56,8 +56,11 @@ function recoveryFixture(target = 'https://chatgpt.com/c/test') {
   const page = host(index, ['showRenderRecoveryCover', 'clearRenderRecoveryTimer',
     'retireRenderRecoveryCover', 'finishRenderRecoveryCover', 'reloadAfterRenderExitChecked',
     'armRenderRecoveryCoverTimer', 'clearRenderReloadTimer', 'reloadDeferredRenderExit',
-    'reloadAfterRenderExit', 'captureContinuityFrame', 'isRetryableDocument', 'currentUrlSafe'], {
+    'reloadAfterRenderExit', 'renderRecoveryTarget', 'resetRenderReloadCountsAfterStablePage',
+    'recordRenderExitForRecovery',
+    'captureContinuityFrame', 'isRetryableDocument', 'currentUrlSafe'], {
     console: { error() {}, info() {}, warn() {} }, RENDER_RECOVERY_COVER_TIMEOUT_MS: 15000,
+    RENDER_OOM_HOME_FALLBACK_COUNT: 2,
     monotonicNowMs: () => 100, canonicalHandoffUrl: s => s,
     isChatGptOrigin: load('app/WebHostBridge').isChatGptOrigin,
     WebEgressGate: { isOpen: () => open },
@@ -78,6 +81,7 @@ function recoveryFixture(target = 'https://chatgpt.com/c/test') {
     dispatchFailed: false, firstPaintSeen: true, showingPreview: false, retainedNetworkDocument: false,
     currentUrl: target, needReloadWhenVisible: false, filePickerActiveCount: 0, renderReloadCountForCrashed: 0,
     renderReloadCountForOthers: 0, renderReloadMaxForCrashed: 5, renderReloadMaxForOthers: 10,
+    lastRenderPageEndAtMs: -1, renderOomReloadCount: 0,
     ui: { proxyGateReady: true, activeProfile: { id: 'a', isIncognito: false } },
     uiContext: { postFrameCallback: f => frames.push(f) }, handoffNav: { hasFailed: () => false },
     coordinator: { canCaptureContinuitySnapshot: () => true }, controller: { getUrl: () => target },
@@ -516,8 +520,9 @@ function recoveryFixture(target = 'https://chatgpt.com/c/test') {
     assert.match(index, /if \(attempt > RENDER_RELOAD_BACKOFF_MS\.length\)[\s\S]*return RENDER_RELOAD_BACKOFF_MS\[RENDER_RELOAD_BACKOFF_MS\.length - 1\]/);
 
     const timers = new Map([[7, () => {}]]);
-    const page = host(index, ['clearRenderRecoveryTimer'], {
-      StartupPhase: { PAGE_END: 1 }, isHttpOrHttpsUrl: () => false, isChatGptOrigin: () => false,
+    const page = host(index, ['clearRenderRecoveryTimer', 'noteRenderPageEnd'], {
+      StartupPhase: { PAGE_END: 1 }, monotonicNowMs: () => 100,
+      isHttpOrHttpsUrl: () => false, isChatGptOrigin: () => false,
       WebEgressGate: { isOpen: () => true }, clearTimeout: id => timers.delete(id)
     }, ['onPageEnd']);
     Object.assign(page, { pageDisposed: false, benchMode: true, recoveryLoadStarted: true,
