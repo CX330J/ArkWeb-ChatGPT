@@ -630,6 +630,7 @@ function recoveryFixture(target = 'https://chatgpt.com/c/test') {
     await task.onBackground(() => work);
     const lifecycle = host(ability, ['onForeground'], {
       hilog: { info() {} }, DOMAIN: 0, TAG: 'test', APP_FOREGROUND_KEY: 'foreground',
+      webview: { WebviewController: { resumeAllTimers() {} } },
       AppStorage: { setOrCreate() {}, get: () => false }
     });
     Object.assign(lifecycle, { transientTail: task, contentReady: false });

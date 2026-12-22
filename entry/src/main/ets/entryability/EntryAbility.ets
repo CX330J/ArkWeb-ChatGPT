@@ -1,11 +1,14 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { webview } from '@kit.ArkWeb';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 // Stage 3: process-shared AppCoordinator (profiles / proxy / sessions).
 // EntryAbility.onCreate() preloads it BEFORE loadContent, so CoreServices,
 // ProfileRepository and the proxy runtime overlap window chrome setup.
 // onDestroy() disposes it (which also shuts the mihomo kernel + keeper down).
-import { AppCoordinator } from '../app/AppCoordinator';
+import { AppCoordinator, AppUiSnapshot } from '../app/AppCoordinator';
+import { shouldPauseWebTimers, WEB_TIMER_ACTIVITY_STATE_KEY, WEB_TIMER_BACKGROUND_BUSY_KEY,
+  WEB_TIMER_PICKER_ACTIVE_KEY, WebTimerActivityState, WebTimerBackgroundGate } from '../app/WebLifecycle';
 import { strictHttpsHost } from '../app/WebSecurityPolicy';
 import { STAGE_STARTED_AT_MS, WEB_DARK_MODE, WEB_THEME_EVENT } from '../core/constants/StorageKeys';
 import { APP_FOREGROUND_KEY, NOTIFICATION_ROUTE_KEY, NotificationRoute,
@@ -39,6 +42,7 @@ export default class EntryAbility extends UIAbility {
   private mainWindowStage: window.WindowStage | null = null;
   private onWindowStageEventCallback: ((event: window.WindowStageEventType) => void) | null = null;
   private contentReady: boolean = false;
+  private webTimersPausedByAbility: boolean = false;
   private webTheme: string = 'system';
   private readonly systemBarWriter: SystemBarStyleQueue = new SystemBarStyleQueue();
   private readonly transientTail: TransientTailTask = new TransientTailTask();
@@ -117,6 +121,9 @@ export default class EntryAbility extends UIAbility {
     // 正常启动路径（无该参数）完全不受影响。
     const benchMode: boolean = this.readBenchModeParam(want) === '1';
     this.applyWave3Flags(want);
+    AppStorage.setOrCreate(WEB_TIMER_BACKGROUND_BUSY_KEY, true);
+    AppStorage.setOrCreate(WEB_TIMER_ACTIVITY_STATE_KEY, 'unknown');
+    AppStorage.setOrCreate(WEB_TIMER_PICKER_ACTIVE_KEY, false);
     AppStorage.setOrCreate('benchMode', benchMode);
     if (benchMode) {
       appLogger.info('EntryAbility', 'redacted diagnostic');
@@ -358,6 +365,13 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     appLogger.info('EntryAbility', 'redacted diagnostic');
+    try {
+      webview.WebviewController.resumeAllTimers();
+    } catch (err) {
+      this.logError('resume WebView timers exception', err);
+    } finally {
+      this.webTimersPausedByAbility = false;
+    }
     this.transientTail.cancel();
     // 长时任务的申请/释放由 AppCoordinator 统一管理（onPageShow/onPageHide +
     // disposeShared），Ability 层不再直接持有 BackgroundKeeper：
@@ -413,6 +427,33 @@ export default class EntryAbility extends UIAbility {
   onBackground(): void {
     appLogger.info('EntryAbility', 'redacted diagnostic');
     AppStorage.setOrCreate(APP_FOREGROUND_KEY, false);
+    const coordinator: AppCoordinator | null = AppCoordinator.peekShared();
+    let transferActive: boolean | undefined = undefined;
+    let transientWork: boolean | undefined = undefined;
+    if (coordinator !== null) {
+      const snapshot: AppUiSnapshot = coordinator.getSnapshot();
+      transferActive = snapshot.downloadState.visible || snapshot.downloadState.isDownloading;
+      transientWork = coordinator.hasTransientTailWork();
+    }
+    const storedActivity: WebTimerActivityState | undefined =
+      AppStorage.get<WebTimerActivityState>(WEB_TIMER_ACTIVITY_STATE_KEY);
+    const gate: WebTimerBackgroundGate = {
+      appIsBackground: AppStorage.get<boolean>(APP_FOREGROUND_KEY) === false,
+      busySignal: AppStorage.get<boolean>(WEB_TIMER_BACKGROUND_BUSY_KEY),
+      activityState: storedActivity ?? 'unknown',
+      pickerActive: AppStorage.get<boolean>(WEB_TIMER_PICKER_ACTIVE_KEY),
+      transferActive: transferActive,
+      backgroundRetention: AppStorage.get<boolean>(DEFER_INACTIVE_BACKGROUND_KEY),
+      transientWork: transientWork
+    };
+    if (shouldPauseWebTimers(gate) && !this.webTimersPausedByAbility) {
+      try {
+        webview.WebviewController.pauseAllTimers();
+        this.webTimersPausedByAbility = true;
+      } catch (err) {
+        this.logError('pause WebView timers exception', err);
+      }
+    }
     this.transientTail.onBackground((): boolean => {
       return AppStorage.get<boolean>(APP_FOREGROUND_KEY) === false &&
         AppCoordinator.peekShared()?.hasTransientTailWork() === true;
@@ -437,6 +478,9 @@ export default class EntryAbility extends UIAbility {
   /** Device A/B via aa start --ps highRefreshRequests system-default|adaptive
    * and --ps deferInactiveOnBackground 1|0. Never persisted. */
   private applyWave3Flags(want: Want): void {
+    if (AppStorage.get<boolean>(DEFER_INACTIVE_BACKGROUND_KEY) === undefined) {
+      AppStorage.setOrCreate(DEFER_INACTIVE_BACKGROUND_KEY, false);
+    }
     const params: Record<string, Object> | undefined = want.parameters;
     if (params === undefined) { return; }
     const refresh: string = params['highRefreshRequests']?.toString() ?? '';
