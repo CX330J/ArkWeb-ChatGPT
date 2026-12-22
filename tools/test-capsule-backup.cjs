@@ -119,7 +119,10 @@ function createApp(name, documents) {
   const sub = from('proxy/subscription/Subscriptions.ets');
   const dock = from('core/constants/StorageKeys.ets');
   const autoPolicyFile = path.join(source, 'proxy/core/AutoSwitchPolicy.ets');
-  const autoPolicy = fs.existsSync(autoPolicyFile) ? compile(autoPolicyFile, {}) : null;
+  const proxySettingsFile = path.join(source, 'proxy/core/ProxySettings.ets');
+  // Only some apps have ProxySettings depend on AutoSwitchPolicy; in others the policy imports ProxySettings.
+  const settingsUsesPolicy = /from '\.\/AutoSwitchPolicy'/.test(fs.readFileSync(proxySettingsFile, 'utf8'));
+  const autoPolicy = settingsUsesPolicy ? compile(autoPolicyFile, {}) : null;
   const proxyConstants = { DEFAULT_MIXED_PORT: 17892, DEFAULT_CONTROLLER_PORT: 19092,
     DEFAULT_CANDIDATE_POOL_SIZE: 60, DEFAULT_MAX_SLOTS_PER_HOST: 4,
     LEGACY_CANDIDATE_POOL_SIZE: 5, LEGACY_MAX_SLOTS_PER_HOST: 2 };
@@ -128,9 +131,9 @@ function createApp(name, documents) {
     '../../contracts/NetworkAutomationContracts':{}, './NetworkAutoRuleEngine':{}, './ProxyConstants':proxyConstants
   };
   if (autoPolicy !== null) { proxyImports['./AutoSwitchPolicy'] = autoPolicy; }
-  const proxy = compile(path.join(source, 'proxy/core/ProxySettings.ets'), proxyImports);
+  const proxy = compile(proxySettingsFile, proxyImports);
   const codec = compile(path.join(source, 'core/backup/CapsuleBackupCodec.ets'), {
-    '../constants/StorageKeys': dock, '../../proxy/core/ProxySettings': proxy
+    '../constants/StorageKeys': dock, '../../proxy/core/ProxySettings': proxy, '@kit.ArkTS': { util: encoding }
   });
   const prefs = new Map();
   const vault = {
