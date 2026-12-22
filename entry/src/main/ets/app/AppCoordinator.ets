@@ -1529,20 +1529,18 @@ export class AppCoordinator {
       // below is already in effect for the first fail-closed gate projection.
       this.loadLastExitMemory(prefs);
       SubscriptionUpdater.restoreLastCheckedAt(prefs.getNumber(SUBSCRIPTION_LAST_CHECKED_AT, 0));
-      // GitHub update checker: restore dismissal/cooldown memory immediately,
-      // then resolve installed metadata alongside cold-start profile/runtime
-      // work. The fallback keeps the state valid in non-device harnesses.
+      // GitHub update checker: restore dismissal/cooldown memory immediately;
+      // installed metadata updates the fallback state without joining startup.
       this.updateDismissedTag = prefs.getString(UPDATE_DISMISSED_TAG, '');
       this.updateLastCheckedAt = prefs.getNumber(UPDATE_LAST_CHECKED_AT, 0);
       this.updateState = buildDefaultAppUpdateState(DEFAULT_APP_VERSION);
       this.updateState.dismissedTag = this.updateDismissedTag;
       this.updateState.lastCheckedAt = this.updateLastCheckedAt;
-      const installedVersionReady: Promise<void> = this.readInstalledVersionNameAsync()
-        .then((versionName: string): void => {
-          if (!this.disposed) {
-            this.updateState.currentVersion = versionName;
-          }
-        });
+      this.readInstalledVersionNameAsync().then((versionName: string): void => {
+        if (!this.disposed) {
+          this.updateState.currentVersion = versionName;
+        }
+      });
       this.edgePillSide = prefs.getString(EDGE_PILL_SIDE, 'right') === 'left' ? 'left' : 'right';
       this.edgePillYRatio = this.clampEdgePillYRatio(
         prefs.getNumber(EDGE_PILL_Y_RATIO, 0.24));
@@ -1563,8 +1561,7 @@ export class AppCoordinator {
         AppCoordinator.settleColdStartBranch(
           this.initProfileBranch(context, repo, isolator), outcome),
         AppCoordinator.settleColdStartBranch(
-          this.initRuntimeBranch(context, settings, prefs, vault, logger), outcome),
-        installedVersionReady
+          this.initRuntimeBranch(context, settings, prefs, vault, logger), outcome)
       ];
       await Promise.all(branches);
       if (this.disposed) {
@@ -1582,8 +1579,6 @@ export class AppCoordinator {
       this.autoSelectOnStart = settings.getCached().autoSelectOnStart;
       try { this.proxyManager.setAutoSelectOnStart(this.autoSelectOnStart); } catch (err) { /* Legacy test seam. */ }
       this.chainConfig = settings.getCached().chainAdvanced;
-      this.filterConfig = this.loadFilterConfig();
-      this.filterDraft = this.cloneFilterConfig(this.filterConfig);
       // Iter 51: the persisted autoSilentScreen toggle drives the live manager
       // from the first boot; the alive floor is clamped 1..60 on load.
       this.syncSilentScreenPolicy(this.filterConfig);
