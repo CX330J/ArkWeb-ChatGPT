@@ -183,6 +183,7 @@ function coordinatorFixture() {
       };
       page.chainInjectionBuilder = () => gate.promise;
       page.applyChainPolicy = page.applyAutoScheduleValues = page.restoreValidatedPool = noop;
+      page.projectRememberedCachedRoute = noop;
       page.buildActiveConfig = ConfigHarness.prototype.buildActiveConfig;
       const pending = page.buildActiveConfig(true);
       for (let i = 0; i < 4; i++) await Promise.resolve();

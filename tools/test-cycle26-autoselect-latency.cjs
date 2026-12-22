@@ -424,16 +424,17 @@ async function fixture(delays, active, chained = false) {
     assert.ok(await m.runAutoSelectInternal(true, m.lifecycleGeneration));
     assert.equal(m.snapshot.activeNode, 'JP');
   });
-  await test('remembered boot compares controller delays and never publishes the web proof as latency', async () => {
-    const { m } = await fixture({ JP: 450, US: 60 }, '');
+  await test('remembered boot uses one live proof, skips the candidate sweep and never publishes the web proof as latency', async () => {
+    const { m, probes, writes } = await fixture({ JP: 450, US: 60 }, '');
     m.stickyHealth.getLastGoodNode = () => 'JP';
     assert.ok(await m.tryPipelinedRememberedBoot(m.lifecycleGeneration));
-    assert.equal(m.snapshot.activeNode, 'JP', 'gate-ready remembered route returns before the comparison window');
+    assert.equal(m.snapshot.activeNode, 'JP', 'gate-ready remembered route returns after its own proof');
     assert.equal(m.snapshot.activeDelayMs, 0, 'the web proof is never presented as controller latency');
     assert.equal(m.snapshot.verifiedExitReady, false);
     await ticks();
-    assert.equal(m.snapshot.activeNode, 'US', 'a faster candidate is applied after its fresh route proof');
-    assert.equal(m.snapshot.activeDelayMs, 60);
+    assert.equal(m.snapshot.activeNode, 'JP', 'cold start keeps the verified remembered route');
+    assert.deepEqual(writes, ['JP'], 'only the remembered route is selected');
+    assert.deepEqual(probes, [], 'cold start runs no controller delay sweep; full probing is user-initiated');
   });
   await test('chain batch and replenishment ignore front measurements and stale incumbent RTT', async () => {
     const { m, writes } = await fixture({ JP: 60, US: 450 }, 'JP', true);

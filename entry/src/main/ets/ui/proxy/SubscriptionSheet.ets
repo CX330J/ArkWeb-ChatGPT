@@ -94,6 +94,12 @@ const PILL_ANIM_MS: number = 160;
 const STANDARD_OPTIMISTIC_TIMEOUT_MS: number = 2000;
 
 /**
+ * Optimistic chained-pool window (ms). A BUSY / FAILED host may never echo a
+ * changed `enabledSubscriptionIds`, so the local flip must not outlive it.
+ */
+const POOL_OPTIMISTIC_TIMEOUT_MS: number = 2000;
+
+/**
  * WCAG-AA inks / fills for the compact single-row card controls, measured
  * against the exact surfaces they paint on:
  *   - light 更新  `#0A59F7` on `#E8F0FE`  ≈ 4.8:1
@@ -193,6 +199,8 @@ export struct SubscriptionSheet {
   private refreshTimer: number = -1;
   /** Safety timeout that retires the optimistic 普通 selection. */
   private optimisticTimer: number = -1;
+  /** Safety timeout that retires the optimistic chained-pool selection. */
+  private poolOptimisticTimer: number = -1;
   /** Holds the vsync pump at 120 Hz while the subscription list scrolls. */
   private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
   /** True after unmount — async continuations must not mutate state. */
@@ -215,12 +223,20 @@ export struct SubscriptionSheet {
     this.scrollBooster.dispose();
     this.clearRefreshTimer();
     this.clearOptimisticTimer();
+    this.clearPoolOptimisticTimer();
   }
 
   private clearOptimisticTimer(): void {
     if (this.optimisticTimer !== -1) {
       clearTimeout(this.optimisticTimer);
       this.optimisticTimer = -1;
+    }
+  }
+
+  private clearPoolOptimisticTimer(): void {
+    if (this.poolOptimisticTimer !== -1) {
+      clearTimeout(this.poolOptimisticTimer);
+      this.poolOptimisticTimer = -1;
     }
   }
 
@@ -449,6 +465,7 @@ export struct SubscriptionSheet {
    * `请至少启用 1 个订阅`.
    */
   private onEnabledIdsChanged(): void {
+    this.clearPoolOptimisticTimer();
     if (this.poolSelectionLocal) {
       this.poolSelectionLocal = false;
     }
@@ -582,7 +599,33 @@ export struct SubscriptionSheet {
         this.poolSelectionLocal = true;
       }
     });
+    this.armPoolOptimisticTimer();
     this.onToggleSubscriptionEnabled(record.id, isOn);
+  }
+
+  /**
+   * The host echo normally retires the optimistic pool copy through
+   * `onEnabledIdsChanged`. If it never arrives (BUSY / FAILED / ignored), fall
+   * back to the host list after the same 2 s window used by 普通 selection.
+   */
+  private armPoolOptimisticTimer(): void {
+    this.clearPoolOptimisticTimer();
+    if (this.disposed) {
+      return;
+    }
+    const epoch: number = this.lifecycleEpoch;
+    this.poolOptimisticTimer = setTimeout(() => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
+        return;
+      }
+      this.poolOptimisticTimer = -1;
+      if (this.poolSelectionLocal) {
+        this.poolSelectionLocal = false;
+      }
+      if (this.poolEnabledIds.length > 0) {
+        this.poolEnabledIds = [];
+      }
+    }, POOL_OPTIMISTIC_TIMEOUT_MS);
   }
 
   /** AA-safe ink for the soft `更新` / `更新中` action (both themes). */

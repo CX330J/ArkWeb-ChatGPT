@@ -261,8 +261,9 @@ export struct AdvancedTabHost {
       },
       // Same zero-stale-draft pattern as onChainSave.
       onFilterSave: (config?: NodeFilterConfig): void => {
-        this.coordinator?.saveFilterConfig(
-          config !== undefined ? config : this.ui.filterDraft);
+        // Save projects in memory synchronously; persistence and chained apply
+        // continue in the coordinator without holding this UI callback.
+        this.coordinator?.saveFilterConfig(config !== undefined ? config : this.ui.filterDraft);
       },
       // Iter 51 toggles. autoSilentScreen is a LIVE runtime policy (applied +
       // persisted immediately); the other three stay draft-only until save.

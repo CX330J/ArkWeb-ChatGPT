@@ -40,6 +40,17 @@ const queue = load('app/ProxyLifecycleQueue');
 const deps = { '../contracts/ProxyContracts': contracts };
 const coordinator = load('app/CoordinatorHelpers', deps);
 const policy = load('proxy/core/ProxyRecoveryPolicy', { '../../contracts/ProxyContracts': contracts });
+const filterBase = { excludeMetadataNodes: true, allowedProtocols: ['ss'], blockedRegions: [],
+  preferredRegions: ['JP'], dedupeMode: 'name', maxMultiplier: 0, ispFilter: '', nativeOnly: false,
+  autoSilentScreen: true, minAliveThreshold: 10, enableAdvancedRules: false,
+  weights: { ai: 1 }, enableMultiVerify: false, enableScoring: false };
+assert.equal(coordinator.filterConfigChangesChainedRouting(filterBase,
+  { ...filterBase, weights: { ai: 2 }, enableMultiVerify: true, enableScoring: true }), false,
+  'screening weights and verification choices must not restart the chained kernel');
+assert.equal(coordinator.filterConfigChangesChainedRouting(filterBase,
+  { ...filterBase, preferredRegions: ['US'] }), true, 'route ordering preferences change the chain pool');
+assert.equal(coordinator.filterConfigChangesChainedRouting(filterBase,
+  { ...filterBase, minAliveThreshold: 12 }), true, 'the chained pool floor changes routing config');
 const { redactSensitiveText } = load('core/logging/SafeLogger', {
   '@kit.PerformanceAnalysisKit': {}, '../constants/AppConfig': {}
 });

@@ -23,6 +23,7 @@
 import {
   ChainAdvancedConfig,
   LandingProtocol,
+  NodeFilterConfig,
   ProxyMode,
   ProxyNode,
   ProxyRuntimeState,
@@ -626,6 +627,26 @@ export function chainLandingComplete(config: ChainAdvancedConfig): boolean {
 /** P2-APP-3: structural config equality (skip a pointless kernel restart). */
 export function chainConfigsEqual(a: ChainAdvancedConfig, b: ChainAdvancedConfig): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Whether a saved filter changes the generated chained-routing pool. Scoring
+ * and screening-only preferences are deliberately excluded: they update live
+ * policy but must not rebuild Mihomo or invalidate an in-flight probe.
+ */
+export function filterConfigChangesChainedRouting(previous: NodeFilterConfig,
+  next: NodeFilterConfig): boolean {
+  return previous.excludeMetadataNodes !== next.excludeMetadataNodes ||
+    !stringArraysEqual(previous.allowedProtocols, next.allowedProtocols) ||
+    !stringArraysEqual(previous.blockedRegions, next.blockedRegions) ||
+    !stringArraysEqual(previous.preferredRegions, next.preferredRegions) ||
+    previous.dedupeMode !== next.dedupeMode ||
+    previous.maxMultiplier !== next.maxMultiplier ||
+    previous.ispFilter !== next.ispFilter ||
+    previous.nativeOnly !== next.nativeOnly ||
+    (previous.autoSilentScreen !== false) !== (next.autoSilentScreen !== false) ||
+    previous.minAliveThreshold !== next.minAliveThreshold ||
+    (previous.enableAdvancedRules !== false) !== (next.enableAdvancedRules !== false);
 }
 
 // --------------------------------------------------------------------------

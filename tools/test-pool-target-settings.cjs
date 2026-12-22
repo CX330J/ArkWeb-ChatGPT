@@ -133,7 +133,7 @@ async function test(name, body) {
     await f.value.setMinAliveThreshold(9);
     assert.equal(f.writes.length, 0);
   });
-  await test('higher live target starts bounded replenishment without restarting the kernel', () => {
+  await test('higher live target updates policy without a warm-up sweep or kernel restart', () => {
     timers.clear();
     const manager = new ProxyManagerImpl(log);
     manager.state = ProxyRuntimeState.RUNNING;
@@ -141,7 +141,10 @@ async function test(name, body) {
     manager.getLiveAliveNodeCount = () => 10;
     manager.setAutoSilentScreenEnabled(true, 15);
     assert.equal(manager.autoSilentScreenMinAlive, 15);
-    assert.ok(timers.has(manager.postBootWarmupTimerId));
+    // P0: full-pool probing is user-initiated; raising the target no longer
+    // arms the post-boot silent warm-up timer.
+    assert.equal(manager.postBootWarmupTimerId, -1);
+    assert.equal(timers.size, 0);
     assert.equal(manager.state, ProxyRuntimeState.RUNNING);
     manager.setAutoSilentScreenEnabled(true, 5);
     assert.equal(timers.size, 0);
