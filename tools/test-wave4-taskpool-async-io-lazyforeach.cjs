@@ -452,7 +452,7 @@ function checkExplorer() {
   const method = name => ui.match(new RegExp('^  private ' + name + '\\([\\s\\S]*?^  }', 'm'))[0];
   const harness = new Module('wave4-explorer');
   compile(harness, 'explorer.ts', model + '\n' + dataSource + `
-    export class Explorer { ${method('updateRowModels')}\n${method('windowRowIdentities')} }
+    export class Explorer { ${method('updateRowModel')}\n${method('updateRowModels')}\n${method('windowRowIdentities')} }
   `);
   const { Explorer, NodeExplorerDataSource } = harness.exports;
   const dataSourceCompat = new NodeExplorerDataSource();
