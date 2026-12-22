@@ -40,7 +40,11 @@ const extract = (source, names) => names.map(name => {
 }).join('\n');
 const js = ts.transpileModule(policy.replace(/^export /gm, '') + '\n' +
   card.match(/enum FadeField [^\n]+/)[0] + '\n' +
-  'class Pill { ' + extract(shell, ['onPillTouch', 'cancelPillFade', 'onPillFadeChanged', 'syncPillFade']) + ' }\n' +
+  'const PILL_WIDTH_VP = 34; const PILL_TOUCH_BOOST_MS = 600; const FRAME_BOOST_FLING_MS = 1600;\n' +
+  'class Pill { ' +
+  'touchPointForEvent(event) { return event.touches && event.touches.length > 0 ? event.touches[0] : { id: 0, windowX: 0, windowY: 0 }; } ' +
+  'armPillTouchBoost() {} clearAutoCollapse() {} finishDrag() {} cancelDrag() {} ' +
+  extract(shell, ['onPillTouch', 'cancelPillFade', 'onPillFadeChanged', 'syncPillFade']) + ' }\n' +
   'class Card { ' + extract(card, ['save', 'change', 'reload']) + ' }\n' +
   'return { readPillFade, pillFadeOptions, pillOpacityFor, Pill, Card, FadeField, PILL_FADE_KEY };',
   { compilerOptions: { target: ts.ScriptTarget.ES2021 } }).outputText;
