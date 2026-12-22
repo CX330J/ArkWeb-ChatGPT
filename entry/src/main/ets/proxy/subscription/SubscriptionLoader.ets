@@ -378,22 +378,36 @@ interface UriQuery {
 /** Subset of the v2rayN `vmess://` JSON payload used by the emitter. */
 interface VmessJson {
   v?: string;
-  ps?: string;
-  add?: string;
-  port?: string | number;
-  id?: string;
-  aid?: string | number;
-  net?: string;
-  host?: string;
-  path?: string;
-  tls?: string;
-  sni?: string;
-  scy?: string;
-  pbk?: string;
-  sid?: string;
-  fp?: string;
-  spx?: string;
-  serviceName?: string;
+  ps?: string | number | null;
+  add?: string | number | null;
+  port?: string | number | null;
+  id?: string | number | null;
+  aid?: string | number | null;
+  net?: string | number | null;
+  host?: string | number | null;
+  path?: string | number | null;
+  tls?: string | number | null;
+  sni?: string | number | null;
+  scy?: string | number | null;
+  pbk?: string | number | null;
+  sid?: string | number | null;
+  fp?: string | number | null;
+  spx?: string | number | null;
+  serviceName?: string | number | null;
+  mode?: string | number | null;
+}
+
+const SUPPORTED_PROXY_TYPES: Array<string> = [
+  'ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic',
+  'wireguard', 'anytls', 'snell', 'mieru', 'socks5', 'http', 'ssh'
+];
+
+function isSupportedProxyType(type: string): boolean {
+  return SUPPORTED_PROXY_TYPES.indexOf(type.trim().toLowerCase()) >= 0;
+}
+
+function isSupportedVlessFlow(flow: string): boolean {
+  return flow === 'xtls-rprx-vision' || flow === 'xtls-rprx-vision-udp443';
 }
 
 /** Builtin outbound names that must never be imported as proxy nodes. */
@@ -820,6 +834,19 @@ function appendWsOpts(lines: Array<string>, path: string, host: string): void {
   }
 }
 
+function jsonString(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    return value.toString();
+  }
+  return '';
+}
+
 /** True for boolean-true query flags (`1` / `true`). */
 function queryFlag(query: UriQuery, key: string): boolean {
   const value: string = queryValue(query, key).toLowerCase();
@@ -1067,7 +1094,7 @@ function buildVlessProxy(uri: string): Array<string> {
       lines.push('  skip-cert-verify: true');
     }
     const fingerprint: string = queryValueLocal(query, 'fp');
-    if (fingerprint.length > 0) {
+    if (fingerprint.length > 0 && security !== 'reality') {
       lines.push('  client-fingerprint: ' + q(fingerprint));
     }
     if (security === 'reality' && !appendReality(lines, query)) { return []; }
@@ -1845,14 +1872,17 @@ export class SubscriptionLoader {
     }
     let yamlText: string = '';
     let nativeError: string = '';
+    let nativeUnavailable: boolean = false;
     const input: NormalizeInput = { body: body, providers: [] };
     let providerBytes: number = 0;
     try {
       let normalized: NormalizeResult = await SubscriptionLoader.normalize(input);
       if (normalized === undefined || normalized === null) {
         nativeError = 'normalizer returned empty result';
+        nativeUnavailable = true;
       } else if (!normalized.ok) {
-        nativeError = normalized.error !== undefined ? normalized.error : 'subscription format invalid';
+        failed.error = normalized.error !== undefined ? normalized.error : 'subscription format invalid';
+        return failed;
       } else {
         // 2-pass: the normalizer may report proxy-providers that need fetching.
         if (normalized.providers.length > MAX_PROXY_PROVIDERS) {
@@ -1904,6 +1934,7 @@ export class SubscriptionLoader {
     } catch (err) {
       // Native bridge unavailable (x86_64 emulator, dlopen failure, NAPI
       // exception, local JSVM stub): the pure-TS fallback below takes over.
+      nativeUnavailable = true;
       nativeError = 'normalize failed: ' +
         (err instanceof Error ? err.message : JSON.stringify(err));
     }
@@ -1912,6 +1943,10 @@ export class SubscriptionLoader {
     input.providers = [];
     input.body = '';
     if (yamlText.length === 0) {
+      if (!nativeUnavailable) {
+        failed.error = nativeError.length > 0 ? nativeError : 'normalizer returned empty yaml';
+        return failed;
+      }
       let fallback: SubscriptionParseResult;
       try {
         fallback = body.length < YAML_OFFLOAD_THRESHOLD
@@ -2032,6 +2067,19 @@ export class SubscriptionLoader {
       // would make the kernel reject the WHOLE config (`proxy type is
       // required`), so it is dropped at parse time like other structural junk.
       if (type.length === 0) {
+        continue;
+      }
+      if (!isSupportedProxyType(type)) {
+        continue;
+      }
+      let blockFlow: string = fieldOf(norm[0], 'flow');
+      for (let fieldIndex = 1; fieldIndex < norm.length && blockFlow.length === 0; fieldIndex++) {
+        if (indentOf(norm[fieldIndex]) === 2) {
+          blockFlow = fieldOf(norm[fieldIndex], 'flow');
+        }
+      }
+      if (type.toLowerCase() === 'vless' && blockFlow.length > 0 &&
+        !isSupportedVlessFlow(blockFlow)) {
         continue;
       }
       // A node named after a mihomo builtin (DIRECT / GLOBAL / COMPATIBLE /
