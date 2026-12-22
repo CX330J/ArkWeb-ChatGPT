@@ -38,6 +38,7 @@ const Coordinator = compile(`
     proxySnapshot = buildDefaultProxySnapshot();
     listeners = [];
     subs = null;
+    pendingStorageRestoreScript = '';
     ${blocks(app, 'withActiveSubscription', 'refreshTrafficTick', 'subscribe', 'buildSnapshot', 'publish')}
   }`, {
   ProxyRuntimeState: { IDLE: 0, RUNNING: 1 }, ProxyMode: { DIRECT: 0 },
