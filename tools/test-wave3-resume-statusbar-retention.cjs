@@ -678,7 +678,21 @@ function recoveryFixture(target = 'https://chatgpt.com/c/test') {
     storage.set(keys.HIGH_REFRESH_REQUESTS_KEY, 'adaptive');
     assert.equal(frame.FRAME_RATE_120HZ.expected, 120);
     boost.boostFor(600); assert.equal(starts, 1); timer(); assert.equal(stops, 1);
-    boost.boostFor(600); storage.set('foreground', false); tick(1); assert.equal(stops, 2);
+    // Listener-less boosters (every production call site) subscribe a stable
+    // no-op frame callback since dbfb738; they release through the idle timer
+    // and refuse to re-arm while hidden instead of checking every frame.
+    boost.boostFor(600); assert.equal(starts, 2);
+    storage.set('foreground', false); tick(1); assert.equal(stops, 1, 'no-op frame callback does not stop');
+    timer(); assert.equal(stops, 2, 'idle timer still releases a backgrounded boost');
+    boost.boostFor(600); assert.equal(starts, 2, 'hidden app never re-arms');
+    storage.set('foreground', true);
+    // A booster with a frame listener stops on the first frame after backgrounding.
+    let frames = 0;
+    const observed = new frame.DisplaySync120HzBooster(() => { frames++; }, {
+      nowMs: () => 0, armTimeout(fn) { timer = fn; return 1; }, clearTimeout() {}
+    }, () => pump);
+    observed.boostFor(600); assert.equal(starts, 3); tick(1); assert.equal(frames, 1);
+    storage.set('foreground', false); tick(2); assert.equal(stops, 3); assert.equal(frames, 1);
     let options;
     frame.animateAt120Hz({ animateTo(o, fn) { options = o; fn(); } }, 200, {}, () => {});
     assert.equal(options.expectedFrameRateRange, undefined);
