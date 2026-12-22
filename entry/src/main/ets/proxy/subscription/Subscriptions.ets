@@ -36,7 +36,7 @@ import {
   GROUP_REMOTE,
   GROUP_PROBE_ONLY
 } from '../chain/ChainBuilder';
-import { AUTO_GROUP, q, STANDARD_EXIT_GROUP } from '../config/ConfigBuilder';
+import { AUTO_GROUP, isInfoOrJunkNode, q, STANDARD_EXIT_GROUP } from '../config/ConfigBuilder';
 import { appLogger } from '../../core/logging/SafeLogger';
 import { classifyNodeRegion } from '../filter/RegionDict';
 import {
@@ -309,6 +309,17 @@ export function redactUrlSecrets(text: string): string {
 function isHttpUrl(value: string): boolean {
   const lower: string = value.toLowerCase();
   return lower.indexOf('http://') === 0 || lower.indexOf('https://') === 0;
+}
+
+/** Count nodes that can represent an actual proxy, not provider metadata. */
+function countUsableProxyNodes(nodes: Array<ProxyNode>): number {
+  let count: number = 0;
+  for (let i = 0; i < nodes.length; i++) {
+    if (!isInfoOrJunkNode(nodes[i])) {
+      count++;
+    }
+  }
+  return count;
 }
 
 // --------------------------------------------------------------------------
@@ -1469,10 +1480,17 @@ export class Subscriptions {
         }
       }
     }
-    // Wait behind any in-flight rename for each path. A deleted provider must
-    // not reappear if a background serialization finishes after removal.
-    await Promise.all([this.removeCacheFile(this.cachePath(id)), this.removeCacheFile(this.parsedCachePath(id))]);
-    await this.persist();
+    // Persist the registry before touching the cache files. If the durable
+    // registry write fails, keeping orphaned cache files is safer than leaving
+    // a persisted record that can no longer load its last-known-good data.
+    const persisted: boolean = await this.persist(true);
+    if (persisted) {
+      // Wait behind any in-flight rename for each path. A deleted provider must
+      // not reappear if a background serialization finishes after removal.
+      await Promise.all([this.removeCacheFile(this.cachePath(id)), this.removeCacheFile(this.parsedCachePath(id))]);
+    } else {
+      this.logWarn('remove: registry persistence failed; keeping subscription cache files');
+    }
     // Rebuild the merged redundant pool without the removed provider.
     await this.getPooledData();
   }
@@ -1671,6 +1689,21 @@ export class Subscriptions {
         };
       }
       return { ok: false, error: parsed.error !== undefined ? parsed.error : 'fetch failed' };
+    }
+    if (countUsableProxyNodes(parsed.data.proxies) === 0) {
+      // Panels sometimes return an HTTP-200 YAML document containing only an
+      // expiry/traffic banner. Never let that response replace a usable cache.
+      const cached: ParsedSubscriptionData | null = await this.loadCached(record.id);
+      if (!current()) { return stale; }
+      if (cached !== null && countUsableProxyNodes(cached.proxies) > 0) {
+        return {
+          ok: true,
+          record: record,
+          data: cached,
+          error: 'subscription response has no usable proxy nodes; using local cache'
+        };
+      }
+      return { ok: false, error: 'subscription response has no usable proxy nodes' };
     }
     const cacheWritten: boolean = await this.writeRawYaml(record.id, parsed.rawYaml, parsed.data);
     if (!current()) { return stale; }
@@ -1876,13 +1909,13 @@ export class Subscriptions {
     return out;
   }
 
-  private async persist(): Promise<void> {
+  private async persist(durable: boolean = false): Promise<boolean> {
     // Registry persistence is a source mutation boundary: any merged view
     // built before this write must not be served afterwards.
     this.invalidatePoolCache();
     const prefs: IPreferencesStore | null = this.prefs;
     if (prefs === null) {
-      return;
+      return true;
     }
     try {
       // Registry entries carry the encrypted URL separately so the persisted
@@ -1916,12 +1949,23 @@ export class Subscriptions {
       // Registry + active id are one logical snapshot; issue them together so
       // the preferences facade performs a single coalesced flush.
       await Promise.all([
-        prefs.putString(KEY_REGISTRY, JSON.stringify(entries)),
-        prefs.putString(KEY_ACTIVE_ID, this.activeId)
+        this.putRegistryString(prefs, KEY_REGISTRY, JSON.stringify(entries), durable),
+        this.putRegistryString(prefs, KEY_ACTIVE_ID, this.activeId, durable)
       ]);
+      return true;
     } catch (err) {
       this.logWarn('persist failed: ' + JSON.stringify(err));
+      return false;
     }
+  }
+
+  private async putRegistryString(prefs: IPreferencesStore, key: string, value: string,
+    durable: boolean): Promise<void> {
+    if (durable && prefs.putStringDurable !== undefined) {
+      await prefs.putStringDurable(key, value);
+      return;
+    }
+    await prefs.putString(key, value);
   }
 
   private logWarn(msg: string): void {
