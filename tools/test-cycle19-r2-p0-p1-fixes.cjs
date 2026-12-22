@@ -97,7 +97,8 @@ Module._load = function (name, parent, main) {
       GROUP_FALLBACK: 'Fallback', GROUP_NEAR: 'Near', GROUP_PRIMARY: 'Primary', GROUP_REMOTE: 'Remote'
     };
     if (name.endsWith('/config/ConfigBuilder')) return {
-      AUTO_GROUP: 'Auto', STANDARD_EXIT_GROUP: 'Exit', q: value => String(value)
+      AUTO_GROUP: 'Auto', STANDARD_EXIT_GROUP: 'Exit', q: value => String(value),
+      isInfoOrJunkNode: () => false
     };
     if (name.endsWith('/filter/RegionDict')) return { classifyNodeRegion: () => ({ code: '', label: '', tier: 0 }) };
     if (name.endsWith('/proxy/subscription/SubscriptionLoader')) return { SubscriptionLoader: {} };

@@ -36,7 +36,7 @@ import {
   GROUP_REMOTE,
   GROUP_PROBE_ONLY
 } from '../chain/ChainBuilder';
-import { AUTO_GROUP, q, STANDARD_EXIT_GROUP } from '../config/ConfigBuilder';
+import { AUTO_GROUP, isInfoOrJunkNode, q, STANDARD_EXIT_GROUP } from '../config/ConfigBuilder';
 import { appLogger } from '../../core/logging/SafeLogger';
 import { classifyNodeRegion } from '../filter/RegionDict';
 import {
@@ -309,6 +309,17 @@ export function redactUrlSecrets(text: string): string {
 function isHttpUrl(value: string): boolean {
   const lower: string = value.toLowerCase();
   return lower.indexOf('http://') === 0 || lower.indexOf('https://') === 0;
+}
+
+/** Count nodes that can represent an actual proxy, not provider metadata. */
+function countUsableProxyNodes(nodes: Array<ProxyNode>): number {
+  let count: number = 0;
+  for (let i = 0; i < nodes.length; i++) {
+    if (!isInfoOrJunkNode(nodes[i])) {
+      count++;
+    }
+  }
+  return count;
 }
 
 // --------------------------------------------------------------------------
@@ -1678,6 +1689,21 @@ export class Subscriptions {
         };
       }
       return { ok: false, error: parsed.error !== undefined ? parsed.error : 'fetch failed' };
+    }
+    if (countUsableProxyNodes(parsed.data.proxies) === 0) {
+      // Panels sometimes return an HTTP-200 YAML document containing only an
+      // expiry/traffic banner. Never let that response replace a usable cache.
+      const cached: ParsedSubscriptionData | null = await this.loadCached(record.id);
+      if (!current()) { return stale; }
+      if (cached !== null && countUsableProxyNodes(cached.proxies) > 0) {
+        return {
+          ok: true,
+          record: record,
+          data: cached,
+          error: 'subscription response has no usable proxy nodes; using local cache'
+        };
+      }
+      return { ok: false, error: 'subscription response has no usable proxy nodes' };
     }
     const cacheWritten: boolean = await this.writeRawYaml(record.id, parsed.rawYaml, parsed.data);
     if (!current()) { return stale; }

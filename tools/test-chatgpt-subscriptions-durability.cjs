@@ -48,12 +48,14 @@ Module._load = function(request, parent, isMain) {
       GROUP_REMOTE: 'Remote', GROUP_PROBE_ONLY: 'Probe'
     };
     if (request.endsWith('/config/ConfigBuilder')) return {
-      AUTO_GROUP: 'Auto', STANDARD_EXIT_GROUP: 'Exit', q: value => String(value)
+      AUTO_GROUP: 'Auto', STANDARD_EXIT_GROUP: 'Exit', q: value => String(value),
+      isInfoOrJunkNode: node => node.name.includes('剩余流量') || node.name.includes('套餐到期') ||
+        node.server.length === 0 || node.port <= 0 || node.port > 65535
     };
     if (request.endsWith('/filter/RegionDict')) {
       return { classifyNodeRegion: () => ({ code: '', label: '', tier: 0 }) };
     }
-    if (request.endsWith('/subscription/SubscriptionLoader')) {
+    if (request.endsWith('SubscriptionLoader')) {
       return { SubscriptionLoader: subscriptionLoader, parseSubscriptionYamlAsync: async () => ({}) };
     }
     if (request.endsWith('/logging/SafeLogger')) return { appLogger: logger };
@@ -102,6 +104,12 @@ function seedCache(subs) {
   };
 }
 
+function goodData() {
+  return { proxies: [{ name: 'good', type: 'ss', server: 'proxy.example.org', port: 443,
+    lines: [], airport: '', regionCode: '', regionLabel: '', regionTier: 0,
+    isNativeTag: false, delayMs: -1, alive: false }], groups: [], rules: [], ruleProviders: [] };
+}
+
 async function testDurableRegistryPrecedesCacheDeletion() {
   disk.clear();
   events.length = 0;
@@ -132,11 +140,39 @@ async function testFailedDurableRegistryKeepsCacheFiles() {
   assert.equal(disk.get(paths.parsedPath), '{}');
 }
 
+async function testInfoOnlyResponseKeepsLastKnownGoodCache() {
+  disk.clear();
+  events.length = 0;
+  const prefs = makePrefs(false);
+  const subs = makeSubscription(prefs);
+  const paths = seedCache(subs);
+  subs.dataCache.set('one', goodData());
+  let wrote = false;
+  subs.writeRawYaml = async () => { wrote = true; return true; };
+  subscriptionLoader.fetchAndParse = async () => ({
+    ok: true,
+    rawYaml: 'proxies:\n  - name: 剩余流量：0GB\n    server: 1.1.1.1\n    port: 443\n',
+    data: { proxies: [{ name: '剩余流量：0GB', type: 'ss', server: '1.1.1.1', port: 443,
+      lines: [], airport: '', regionCode: '', regionLabel: '', regionTier: 0,
+      isNativeTag: false, delayMs: -1, alive: false }], groups: [], rules: [], ruleProviders: [] },
+    updateIntervalHours: 6
+  });
+  const result = await subs.refreshSubscription('one');
+  assert.equal(result.ok, true);
+  assert.match(result.error, /no usable proxy nodes/);
+  assert.equal(wrote, false, 'info-only response must not reach the cache writer');
+  assert.equal(disk.get(paths.yamlPath), 'proxies:\n  - name: good\n');
+  assert.equal(subs.dataCache.get('one').proxies[0].name, 'good');
+  assert.equal(subs.records[0].nodeCount, 1);
+}
+
 (async () => {
   await testDurableRegistryPrecedesCacheDeletion();
   console.log('PASS durable registry persistence precedes subscription cache deletion');
   await testFailedDurableRegistryKeepsCacheFiles();
   console.log('PASS failed durable registry persistence keeps subscription caches');
+  await testInfoOnlyResponseKeepsLastKnownGoodCache();
+  console.log('PASS info-only subscription response keeps last-known-good cache');
 })().catch(error => {
   console.error(error.stack);
   process.exitCode = 1;
