@@ -18,7 +18,7 @@ const originalLoad = Module._load;
 let ingressCallback;
 let httpResponse;
 let httpError;
-let normalizeSubscription = () => JSON.stringify({ ok: false, yaml: '', providers: [], error: 'use fallback' });
+let normalizeSubscription = () => { throw Error('native bridge unavailable; use fallback'); };
 let destroyedRequests = 0;
 let requestCalls = 0;
 let mutateOnRequest = null;

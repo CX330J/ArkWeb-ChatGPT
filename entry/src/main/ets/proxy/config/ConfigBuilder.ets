@@ -623,7 +623,29 @@ function sanitizeDanglingDialerProxy(lines: Array<string>,
 }
 
 /** mihomo proxy-group types this builder is allowed to emit. */
-const SAFE_GROUP_TYPES: Array<string> = ['select', 'url-test', 'fallback', 'load-balance', 'relay'];
+const SAFE_GROUP_TYPES: Array<string> = ['select', 'url-test', 'fallback', 'load-balance'];
+
+const SUPPORTED_PROXY_TYPES: Array<string> = [
+  'ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic',
+  'wireguard', 'anytls', 'snell', 'mieru', 'socks5', 'http', 'ssh'
+];
+
+function isSupportedProxyType(type: string): boolean {
+  return SUPPORTED_PROXY_TYPES.indexOf(type.trim().toLowerCase()) >= 0;
+}
+
+function hasGeodataRuleToken(raw: string): boolean {
+  const tokens: Array<string> = raw.split(/[,()]/);
+  const blocked: Array<string> = [
+    'GEOIP', 'GEOIP6', 'GEOSITE', 'SRC-GEOIP', 'IP-ASN', 'SRC-IP-ASN'
+  ];
+  for (let tokenIndex = 0; tokenIndex < tokens.length; tokenIndex++) {
+    if (blocked.indexOf(tokens[tokenIndex].trim().toUpperCase()) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Clamp a subscription-provided group type to a mihomo-supported one.
@@ -1420,6 +1442,9 @@ export class ConfigBuilder {
     const dialerTargets: Set<string> = new Set<string>();
     for (let i = 0; i < realNodes.length; i++) {
       const node: ProxyNode = realNodes[i];
+      if (!isSupportedProxyType(node.type)) {
+        continue;
+      }
       // A node named after a mihomo builtin would shadow that outbound
       // (DIRECT = real-IP leak) and collide with the kernel's own proxy.
       if (isReservedBuiltinName(node.name)) {
@@ -1745,7 +1770,7 @@ export class ConfigBuilder {
       const raw: string = input.parsed.rules[i];
       const parts: Array<string> = raw.split(',');
       const head: string = parts[0].trim().toUpperCase();
-      if (head === 'GEOIP' || head === 'GEOSITE' || head === 'GEOIP6' || head === 'MATCH') {
+      if (head === 'MATCH' || hasGeodataRuleToken(raw)) {
         continue;
       }
       // A payload rule needs at least TYPE,PAYLOAD,POLICY. A truncated line

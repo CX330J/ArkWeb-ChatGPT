@@ -378,22 +378,36 @@ interface UriQuery {
 /** Subset of the v2rayN `vmess://` JSON payload used by the emitter. */
 interface VmessJson {
   v?: string;
-  ps?: string;
-  add?: string;
-  port?: string | number;
-  id?: string;
-  aid?: string | number;
-  net?: string;
-  host?: string;
-  path?: string;
-  tls?: string;
-  sni?: string;
-  scy?: string;
-  pbk?: string;
-  sid?: string;
-  fp?: string;
-  spx?: string;
-  serviceName?: string;
+  ps?: string | number | null;
+  add?: string | number | null;
+  port?: string | number | null;
+  id?: string | number | null;
+  aid?: string | number | null;
+  net?: string | number | null;
+  host?: string | number | null;
+  path?: string | number | null;
+  tls?: string | number | null;
+  sni?: string | number | null;
+  scy?: string | number | null;
+  pbk?: string | number | null;
+  sid?: string | number | null;
+  fp?: string | number | null;
+  spx?: string | number | null;
+  serviceName?: string | number | null;
+  mode?: string | number | null;
+}
+
+const SUPPORTED_PROXY_TYPES: Array<string> = [
+  'ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic',
+  'wireguard', 'anytls', 'snell', 'mieru', 'socks5', 'http', 'ssh'
+];
+
+function isSupportedProxyType(type: string): boolean {
+  return SUPPORTED_PROXY_TYPES.indexOf(type.trim().toLowerCase()) >= 0;
+}
+
+function isSupportedVlessFlow(flow: string): boolean {
+  return flow === 'xtls-rprx-vision' || flow === 'xtls-rprx-vision-udp443';
 }
 
 /** Builtin outbound names that must never be imported as proxy nodes. */
@@ -808,7 +822,8 @@ function uriDisplayName(parsed: ParsedProxyUri): string {
 }
 
 /** Emit a `ws-opts` block for a WebSocket transport. */
-function appendWsOpts(lines: Array<string>, path: string, host: string): void {
+function appendWsOpts(lines: Array<string>, path: string, host: string,
+  httpUpgrade: boolean = false): void {
   lines.push('  network: ws');
   lines.push('  ws-opts:');
   if (path.length > 0) {
@@ -818,6 +833,22 @@ function appendWsOpts(lines: Array<string>, path: string, host: string): void {
     lines.push('    headers:');
     lines.push('      Host: ' + q(host));
   }
+  if (httpUpgrade) {
+    lines.push('    v2ray-http-upgrade: true');
+  }
+}
+
+function jsonString(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    return value.toString();
+  }
+  return '';
 }
 
 /** True for boolean-true query flags (`1` / `true`). */
@@ -834,10 +865,14 @@ function queryValueLocal(query: UriQuery, key: string): string {
 }
 
 function appendTransportOpts(lines: Array<string>, network: string, host: string,
-  path: string, service: string): boolean {
+  path: string, service: string, mode: string): boolean {
   if (network === '' || network === 'tcp') { return true; }
   if (network === 'ws') {
-    appendWsOpts(lines, path, host);
+    appendWsOpts(lines, path, host, false);
+    return true;
+  }
+  if (network === 'httpupgrade') {
+    appendWsOpts(lines, path, host, true);
     return true;
   }
   if (network === 'grpc') {
@@ -846,7 +881,7 @@ function appendTransportOpts(lines: Array<string>, network: string, host: string
     if (service.length > 0) { lines.push('    grpc-service-name: ' + q(service)); }
     return true;
   }
-  if (network === 'h2' || network === 'http') {
+  if (network === 'h2') {
     lines.push('  network: ' + network);
     lines.push('  ' + network + '-opts:');
     if (host.length > 0) {
@@ -856,7 +891,38 @@ function appendTransportOpts(lines: Array<string>, network: string, host: string
     if (path.length > 0) { lines.push('    path: ' + q(path)); }
     return true;
   }
+  if (network === 'http') {
+    lines.push('  network: http');
+    lines.push('  http-opts:');
+    if (path.length > 0) { lines.push('    path: [' + q(path) + ']'); }
+    if (host.length > 0) {
+      lines.push('    headers:');
+      lines.push('      Host: [' + q(host) + ']');
+    }
+    return true;
+  }
+  if (network === 'xhttp' || network === 'splithttp') {
+    lines.push('  network: xhttp');
+    lines.push('  xhttp-opts:');
+    if (path.length > 0) { lines.push('    path: ' + q(path)); }
+    if (host.length > 0) { lines.push('    host: ' + q(host)); }
+    const normalizedMode: string = mode.length > 0 && mode !== 'splithttp' ? mode : 'auto';
+    lines.push('    mode: ' + q(normalizedMode));
+    return true;
+  }
   return false;
+}
+
+function normalizeUriNetwork(query: UriQuery): string {
+  let network: string = queryValue(query, 'type').toLowerCase();
+  const headerType: string = queryValue(query, 'headerType').toLowerCase();
+  if (network === 'tcp' && headerType === 'http') {
+    return 'http';
+  }
+  if (network === 'http') {
+    return 'h2';
+  }
+  return network;
 }
 
 function validBase64Url(value: string): boolean {
@@ -949,25 +1015,59 @@ function buildSsProxy(uri: string): Array<string> {
     else if (kind === 'gost-plugin') { mapped = 'gost-plugin'; }
     else { return []; }
     lines.push('  plugin: ' + q(mapped));
-    if (rawOptions.length > 0) {
+    if (rawOptions.length > 0 || kind === 'v2ray-plugin' || kind === 'obfs-local' || kind === 'simple-obfs') {
       lines.push('  plugin-opts:');
-      const options: Array<string> = rawOptions.split(';');
-      const seenKeys: Set<string> = new Set<string>();
-      for (let i = 0; i < options.length; i++) {
-        const pair: Array<string> = options[i].split('=');
-        if (pair.length > 1 && pair[0].length > 0) {
-          const key: string = pair[0] === 'obfs-host' ? 'host' : pair[0];
-          const value: string = pair.slice(1).join('=');
-          if (!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(key) || seenKeys.has(key) ||
-            /[\r\n\u0085\u2028\u2029]/.test(key) || /[\r\n\u0085\u2028\u2029]/.test(value)) {
-            return [];
+      const options: Array<string> = rawOptions.length > 0 ? rawOptions.split(';') : [];
+      const optionKeys: Array<string> = [];
+      const optionValues: Array<string> = [];
+      for (let optionIndex = 0; optionIndex < options.length; optionIndex++) {
+        const option: string = options[optionIndex];
+        if (option.length === 0 || /[\r\n\u0085\u2028\u2029]/.test(option)) {
+          return [];
+        }
+        const equalsIndex: number = option.indexOf('=');
+        const rawKey: string = equalsIndex > 0 ? option.substring(0, equalsIndex) : option;
+        const key: string = rawKey.toLowerCase();
+        const value: string = equalsIndex > 0 ? option.substring(equalsIndex + 1) : 'true';
+        if (!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(rawKey) ||
+          optionKeys.indexOf(key) >= 0 || /[\r\n\u0085\u2028\u2029]/.test(value)) {
+          return [];
+        }
+        optionKeys.push(key);
+        optionValues.push(value);
+      }
+      const optionValue = (key: string): string => {
+        const index: number = optionKeys.indexOf(key);
+        return index >= 0 ? optionValues[index] : '';
+      };
+      if (kind === 'v2ray-plugin') {
+        const modeValue: string = optionValue('mode').length > 0
+          ? optionValue('mode') : 'websocket';
+        lines.push('    mode: ' + q(modeValue));
+        for (const booleanKey of ['tls', 'mux']) {
+          if (optionValue(booleanKey) === 'true') {
+            lines.push('    ' + booleanKey + ': true');
           }
-          seenKeys.add(key);
-          lines.push('    ' + key + ': ' + q(value));
-        } else if (options[i].length > 0) {
-          if (seenKeys.has('mode') || /[\r\n\u0085\u2028\u2029]/.test(options[i])) { return []; }
-          seenKeys.add('mode');
-          lines.push('    mode: ' + q(options[i]));
+        }
+        for (const textKey of ['host', 'path']) {
+          const textValue: string = optionValue(textKey);
+          if (textValue.length > 0) {
+            lines.push('    ' + textKey + ': ' + q(textValue));
+          }
+        }
+      } else if (kind === 'obfs-local' || kind === 'simple-obfs') {
+        const modeValue: string = optionValue('obfs').length > 0
+          ? optionValue('obfs') : optionValue('mode');
+        lines.push('    mode: ' + q(modeValue.length > 0 ? modeValue : 'http'));
+        const hostValue: string = optionValue('obfs-host').length > 0
+          ? optionValue('obfs-host') : optionValue('host');
+        if (hostValue.length > 0) {
+          lines.push('    host: ' + q(hostValue));
+        }
+      } else {
+        for (let optionIndex = 0; optionIndex < optionKeys.length; optionIndex++) {
+          const optionKey: string = optionKeys[optionIndex];
+          lines.push('    ' + optionKey + ': ' + q(optionValues[optionIndex]));
         }
       }
     }
@@ -997,41 +1097,43 @@ function buildVmessProxy(uri: string): Array<string> {
   if (json === null || json === undefined) {
     return lines;
   }
-  const server: string = json.add !== undefined ? json.add.trim() : '';
-  const port: number = json.port !== undefined ? parseInt(json.port.toString(), 10) : 0;
-  const uuid: string = json.id !== undefined ? json.id.trim() : '';
+  const server: string = jsonString(json.add).trim();
+  const port: number = parseInt(jsonString(json.port), 10);
+  const uuid: string = jsonString(json.id).trim();
   if (!isRoutableNode(server, port) || uuid.length === 0) {
     return lines;
   }
-  const name: string = json.ps !== undefined && json.ps.trim().length > 0
-    ? json.ps.trim() : server + ':' + port.toString();
-  const aid: number = json.aid !== undefined ? parseInt(json.aid.toString(), 10) : 0;
+  const rawName: string = jsonString(json.ps).trim();
+  const name: string = rawName.length > 0 ? rawName : server + ':' + port.toString();
+  const aid: number = parseInt(jsonString(json.aid), 10);
   lines.push('- name: ' + q(name));
   lines.push('  type: vmess');
   lines.push('  server: ' + q(server));
   lines.push('  port: ' + port.toString());
   lines.push('  uuid: ' + q(uuid));
   lines.push('  alterId: ' + (isNaN(aid) ? '0' : aid.toString()));
-  lines.push('  cipher: ' + q(json.scy !== undefined && json.scy.length > 0
-    ? json.scy : 'auto'));
+  const cipher: string = jsonString(json.scy);
+  lines.push('  cipher: ' + q(cipher.length > 0 ? cipher : 'auto'));
   lines.push('  udp: true');
-  const network: string = json.net !== undefined ? json.net.toLowerCase() : '';
-  const host: string = json.host !== undefined ? json.host : '';
-  const path: string = json.path !== undefined ? json.path : '';
-  const service: string = json.serviceName !== undefined ? json.serviceName : path;
-  if (!appendTransportOpts(lines, network, host, path, service)) { return []; }
-  const tls: string = json.tls !== undefined ? json.tls.toLowerCase() : '';
+  const network: string = jsonString(json.net).toLowerCase();
+  const host: string = jsonString(json.host);
+  const path: string = jsonString(json.path);
+  const service: string = jsonString(json.serviceName).length > 0
+    ? jsonString(json.serviceName) : path;
+  const mode: string = jsonString(json.mode).toLowerCase();
+  if (!appendTransportOpts(lines, network, host, path, service, mode)) { return []; }
+  const tls: string = jsonString(json.tls).toLowerCase();
   if (tls === 'tls' || tls === 'reality') {
     lines.push('  tls: true');
-    const sni: string = json.sni !== undefined && json.sni.length > 0 ? json.sni : host;
+    const rawSni: string = jsonString(json.sni);
+    const sni: string = rawSni.length > 0 ? rawSni : host;
     if (sni.length > 0) {
       lines.push('  servername: ' + q(sni));
     }
     if (tls === 'reality') {
       const realityQuery: UriQuery = {
         keys: ['pbk', 'sid', 'fp', 'spx'],
-        values: [json.pbk !== undefined ? json.pbk : '', json.sid !== undefined ? json.sid : '',
-          json.fp !== undefined ? json.fp : '', json.spx !== undefined ? json.spx : '']
+        values: [jsonString(json.pbk), jsonString(json.sid), jsonString(json.fp), jsonString(json.spx)]
       };
       if (!appendReality(lines, realityQuery)) { return []; }
     }
@@ -1049,7 +1151,11 @@ function buildVlessProxy(uri: string): Array<string> {
   }
   const query: UriQuery = parseUriQuery(parsed.query);
   const security: string = queryValue(query, 'security').toLowerCase();
-  const network: string = queryValue(query, 'type').toLowerCase();
+  const network: string = normalizeUriNetwork(query);
+  const flow: string = queryValue(query, 'flow');
+  if (flow.length > 0 && !isSupportedVlessFlow(flow)) {
+    return lines;
+  }
   lines.push('- name: ' + q(uriDisplayName(parsed)));
   lines.push('  type: vless');
   lines.push('  server: ' + q(parsed.host));
@@ -1067,7 +1173,7 @@ function buildVlessProxy(uri: string): Array<string> {
       lines.push('  skip-cert-verify: true');
     }
     const fingerprint: string = queryValueLocal(query, 'fp');
-    if (fingerprint.length > 0) {
+    if (fingerprint.length > 0 && security !== 'reality') {
       lines.push('  client-fingerprint: ' + q(fingerprint));
     }
     if (security === 'reality' && !appendReality(lines, query)) { return []; }
@@ -1076,8 +1182,8 @@ function buildVlessProxy(uri: string): Array<string> {
   const path: string = queryValueLocal(query, 'path');
   const service: string = queryValueLocal(query, 'serviceName').length > 0
     ? queryValueLocal(query, 'serviceName') : queryValueLocal(query, 'service');
-  if (!appendTransportOpts(lines, network, host, path, service)) { return []; }
-  const flow: string = queryValue(query, 'flow');
+  const mode: string = queryValueLocal(query, 'mode').toLowerCase();
+  if (!appendTransportOpts(lines, network, host, path, service, mode)) { return []; }
   if (flow.length > 0) {
     lines.push('  flow: ' + q(flow));
   }
@@ -1106,6 +1212,13 @@ function buildTrojanProxy(uri: string): Array<string> {
   if (queryFlag(query, 'allowInsecure')) {
     lines.push('  skip-cert-verify: true');
   }
+  const network: string = normalizeUriNetwork(query);
+  const path: string = queryValueLocal(query, 'path');
+  const host: string = queryValueLocal(query, 'host');
+  const service: string = queryValueLocal(query, 'serviceName').length > 0
+    ? queryValueLocal(query, 'serviceName') : queryValueLocal(query, 'service');
+  const mode: string = queryValueLocal(query, 'mode').toLowerCase();
+  if (!appendTransportOpts(lines, network, host, path, service, mode)) { return []; }
   lines.push('  udp: true');
   return lines;
 }
@@ -1346,30 +1459,34 @@ function buildYamlFromUriListLines(lines: Array<string>): string {
     }
     const lower: string = line.toLowerCase();
     let block: Array<string> = [];
-    if (lower.startsWith('ss://')) {
-      block = buildSsProxy(line.substring('ss://'.length));
-    } else if (lower.startsWith('vmess://')) {
-      block = buildVmessProxy(line.substring('vmess://'.length));
-    } else if (lower.startsWith('vless://')) {
-      block = buildVlessProxy(line.substring('vless://'.length));
-    } else if (lower.startsWith('trojan://')) {
-      block = buildTrojanProxy(line.substring('trojan://'.length));
-    } else if (lower.startsWith('hysteria2://')) {
-      block = buildHysteria2Proxy(line.substring('hysteria2://'.length));
-    } else if (lower.startsWith('hy2://')) {
-      block = buildHysteria2Proxy(line.substring('hy2://'.length));
-    } else if (lower.startsWith('tuic://')) {
-      block = buildTuicProxy(line.substring('tuic://'.length));
-    } else if (lower.startsWith('socks5h://')) {
-      block = buildSocksProxy(line.substring('socks5h://'.length));
-    } else if (lower.startsWith('socks5://')) {
-      block = buildSocksProxy(line.substring('socks5://'.length));
-    } else if (lower.startsWith('socks://')) {
-      block = buildSocksProxy(line.substring('socks://'.length));
-    } else if (lower.startsWith('https://') && isHttpProxyUriLine(line)) {
-      block = buildHttpProxy(line.substring('https://'.length), true);
-    } else if (lower.startsWith('http://') && isHttpProxyUriLine(line)) {
-      block = buildHttpProxy(line.substring('http://'.length), false);
+    try {
+      if (lower.startsWith('ss://')) {
+        block = buildSsProxy(line.substring('ss://'.length));
+      } else if (lower.startsWith('vmess://')) {
+        block = buildVmessProxy(line.substring('vmess://'.length));
+      } else if (lower.startsWith('vless://')) {
+        block = buildVlessProxy(line.substring('vless://'.length));
+      } else if (lower.startsWith('trojan://')) {
+        block = buildTrojanProxy(line.substring('trojan://'.length));
+      } else if (lower.startsWith('hysteria2://')) {
+        block = buildHysteria2Proxy(line.substring('hysteria2://'.length));
+      } else if (lower.startsWith('hy2://')) {
+        block = buildHysteria2Proxy(line.substring('hy2://'.length));
+      } else if (lower.startsWith('tuic://')) {
+        block = buildTuicProxy(line.substring('tuic://'.length));
+      } else if (lower.startsWith('socks5h://')) {
+        block = buildSocksProxy(line.substring('socks5h://'.length));
+      } else if (lower.startsWith('socks5://')) {
+        block = buildSocksProxy(line.substring('socks5://'.length));
+      } else if (lower.startsWith('socks://')) {
+        block = buildSocksProxy(line.substring('socks://'.length));
+      } else if (lower.startsWith('https://') && isHttpProxyUriLine(line)) {
+        block = buildHttpProxy(line.substring('https://'.length), true);
+      } else if (lower.startsWith('http://') && isHttpProxyUriLine(line)) {
+        block = buildHttpProxy(line.substring('http://'.length), false);
+      }
+    } catch (_) {
+      block = [];
     }
     if (block.length === 0) {
       continue;
@@ -1845,14 +1962,17 @@ export class SubscriptionLoader {
     }
     let yamlText: string = '';
     let nativeError: string = '';
+    let nativeUnavailable: boolean = false;
     const input: NormalizeInput = { body: body, providers: [] };
     let providerBytes: number = 0;
     try {
       let normalized: NormalizeResult = await SubscriptionLoader.normalize(input);
       if (normalized === undefined || normalized === null) {
         nativeError = 'normalizer returned empty result';
+        nativeUnavailable = true;
       } else if (!normalized.ok) {
-        nativeError = normalized.error !== undefined ? normalized.error : 'subscription format invalid';
+        failed.error = normalized.error !== undefined ? normalized.error : 'subscription format invalid';
+        return failed;
       } else {
         // 2-pass: the normalizer may report proxy-providers that need fetching.
         if (normalized.providers.length > MAX_PROXY_PROVIDERS) {
@@ -1904,6 +2024,7 @@ export class SubscriptionLoader {
     } catch (err) {
       // Native bridge unavailable (x86_64 emulator, dlopen failure, NAPI
       // exception, local JSVM stub): the pure-TS fallback below takes over.
+      nativeUnavailable = true;
       nativeError = 'normalize failed: ' +
         (err instanceof Error ? err.message : JSON.stringify(err));
     }
@@ -1912,6 +2033,10 @@ export class SubscriptionLoader {
     input.providers = [];
     input.body = '';
     if (yamlText.length === 0) {
+      if (!nativeUnavailable) {
+        failed.error = nativeError.length > 0 ? nativeError : 'normalizer returned empty yaml';
+        return failed;
+      }
       let fallback: SubscriptionParseResult;
       try {
         fallback = body.length < YAML_OFFLOAD_THRESHOLD
@@ -2032,6 +2157,19 @@ export class SubscriptionLoader {
       // would make the kernel reject the WHOLE config (`proxy type is
       // required`), so it is dropped at parse time like other structural junk.
       if (type.length === 0) {
+        continue;
+      }
+      if (!isSupportedProxyType(type)) {
+        continue;
+      }
+      let blockFlow: string = fieldOf(norm[0], 'flow');
+      for (let fieldIndex = 1; fieldIndex < norm.length && blockFlow.length === 0; fieldIndex++) {
+        if (indentOf(norm[fieldIndex]) === 2) {
+          blockFlow = fieldOf(norm[fieldIndex], 'flow');
+        }
+      }
+      if (type.toLowerCase() === 'vless' && blockFlow.length > 0 &&
+        !isSupportedVlessFlow(blockFlow)) {
         continue;
       }
       // A node named after a mihomo builtin (DIRECT / GLOBAL / COMPATIBLE /
