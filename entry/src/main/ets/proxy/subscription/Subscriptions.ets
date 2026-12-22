@@ -1469,10 +1469,17 @@ export class Subscriptions {
         }
       }
     }
-    // Wait behind any in-flight rename for each path. A deleted provider must
-    // not reappear if a background serialization finishes after removal.
-    await Promise.all([this.removeCacheFile(this.cachePath(id)), this.removeCacheFile(this.parsedCachePath(id))]);
-    await this.persist();
+    // Persist the registry before touching the cache files. If the durable
+    // registry write fails, keeping orphaned cache files is safer than leaving
+    // a persisted record that can no longer load its last-known-good data.
+    const persisted: boolean = await this.persist(true);
+    if (persisted) {
+      // Wait behind any in-flight rename for each path. A deleted provider must
+      // not reappear if a background serialization finishes after removal.
+      await Promise.all([this.removeCacheFile(this.cachePath(id)), this.removeCacheFile(this.parsedCachePath(id))]);
+    } else {
+      this.logWarn('remove: registry persistence failed; keeping subscription cache files');
+    }
     // Rebuild the merged redundant pool without the removed provider.
     await this.getPooledData();
   }
@@ -1876,13 +1883,13 @@ export class Subscriptions {
     return out;
   }
 
-  private async persist(): Promise<void> {
+  private async persist(durable: boolean = false): Promise<boolean> {
     // Registry persistence is a source mutation boundary: any merged view
     // built before this write must not be served afterwards.
     this.invalidatePoolCache();
     const prefs: IPreferencesStore | null = this.prefs;
     if (prefs === null) {
-      return;
+      return true;
     }
     try {
       // Registry entries carry the encrypted URL separately so the persisted
@@ -1916,12 +1923,23 @@ export class Subscriptions {
       // Registry + active id are one logical snapshot; issue them together so
       // the preferences facade performs a single coalesced flush.
       await Promise.all([
-        prefs.putString(KEY_REGISTRY, JSON.stringify(entries)),
-        prefs.putString(KEY_ACTIVE_ID, this.activeId)
+        this.putRegistryString(prefs, KEY_REGISTRY, JSON.stringify(entries), durable),
+        this.putRegistryString(prefs, KEY_ACTIVE_ID, this.activeId, durable)
       ]);
+      return true;
     } catch (err) {
       this.logWarn('persist failed: ' + JSON.stringify(err));
+      return false;
     }
+  }
+
+  private async putRegistryString(prefs: IPreferencesStore, key: string, value: string,
+    durable: boolean): Promise<void> {
+    if (durable && prefs.putStringDurable !== undefined) {
+      await prefs.putStringDurable(key, value);
+      return;
+    }
+    await prefs.putString(key, value);
   }
 
   private logWarn(msg: string): void {
