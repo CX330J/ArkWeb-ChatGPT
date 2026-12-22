@@ -89,7 +89,11 @@ Module._load = function (name, parent, main) {
       return { MihomoCore: { normalizeSubscription: value => normalizeSubscription(value) } };
     }
     if (name.endsWith('/filter/RegionDict')) return { classifyNodeRegion: () => ({ code: '', label: '', tier: 0 }) };
-    if (name.endsWith('/config/ConfigBuilder')) return { q: value => String(value) };
+    if (name.endsWith('/config/ConfigBuilder')) return {
+      q: value => String(value),
+      blockScalarNameOf: () => null,
+      YamlBlockScalarTracker: class { isPayload() { return false; } }
+    };
   }
   if (parentPath.endsWith('/proxy/subscription/Subscriptions.ets')) {
     if (name.endsWith('/chain/ChainModel')) return { decodeYamlUnicodeEscapes: value => value };

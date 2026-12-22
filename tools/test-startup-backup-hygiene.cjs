@@ -335,7 +335,11 @@ async function test(name, body) {
     if (name.endsWith('/filter/RegionDict')) {
       return { classifyNodeRegion() { return { code: 'XX', label: '', tier: 0 }; } };
     }
-    if (name.endsWith('/config/ConfigBuilder')) return { q: value => String(value) };
+    if (name.endsWith('/config/ConfigBuilder')) return {
+      q: value => String(value),
+      blockScalarNameOf: () => null,
+      YamlBlockScalarTracker: class { isPayload() { return false; } }
+    };
     return undefined;
   }, () => require(path.join(root, 'proxy/subscription/SubscriptionLoader.ets')));
 
