@@ -171,8 +171,10 @@ assert.match(sources.get('accounts/AccountTabView'), /if \(this\.generalSettings
 assert.match(sources.get('shell/EdgeControlPill'), /this\.disposed \|\| epoch !== this\.lifecycleEpoch/);
 assert.match(sources.get(proxy), /ProxyHeroCard\(\{\s*model: this\.heroCardModel\(\)/);
 const explorer = sources.get('proxy/NodeExplorerView');
-assert.match(explorer, /this\.nodeRow\(model\)/);
-assert.match(explorer, /@ObjectLink model: NodeExplorerRowModel/);
+// f3e057b inlined the nodeRow builder: both windows construct the observed row component directly.
+assert.doesNotMatch(explorer, /this\.nodeRow\(/);
+assert.equal(explorer.match(/ForEach\(this\.(?:visibleRowsState|visibleTimedOutRowsState), \(model: NodeExplorerRowModel\) => \{\s*NodeExplorerLazyRow\(\{\s*model: model, darkMode: this\.darkMode,/g)?.length, 2);
+assert.match(explorer, /struct NodeExplorerLazyRow \{\s*@ObjectLink model: NodeExplorerRowModel/);
 assert.match(explorer, /model: model, darkMode: this\.darkMode/);
 assert.match(explorer, /\}, \(model: NodeExplorerRowModel\) => model\.nodeName\)/);
 assert.match(explorer, /\}, \(model: NodeExplorerRowModel\) => 't_' \+ model\.nodeName\)/);
