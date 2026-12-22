@@ -18,7 +18,10 @@ const maintenance = body('  private async maintainValidatedPool(', '  private pe
 const yamlWriter = body('  private async writeYamlAtomically(', '  /** Candidate was consumed by hot reload');
 
 assert.match(foreground, /clearPostBootSilentWarmup\(\)/);
-assert.match(foreground, /schedulePostBootSilentWarmup\(this\.lifecycleGeneration\)/);
+// P0: returning to foreground resumes bounded replenishment only; the silent
+// full-pool warm-up is no longer scheduled automatically.
+assert.match(foreground, /schedulePostBootPoolReplenish\(this\.lifecycleGeneration\)/);
+assert.doesNotMatch(foreground, /schedulePostBootSilentWarmup\(/);
 assert.doesNotMatch(foreground, /armPostBootSilentWarmup\([^;]*15000/);
 assert.match(warmup, /if \(!this\.appForeground\) \{ return; \}/);
 assert.match(silentScreen, /if \(!manual && !this\.appForeground\) \{ return 0; \}/);

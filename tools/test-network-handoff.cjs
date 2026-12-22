@@ -555,13 +555,13 @@ function cellular() {
     m.buildAutoSelectPlan = async () => ({ candidates: ['A', 'B'], targetGroup: 'G' });
     m.preferredBootPlainNode = () => '';
     m.stickyHealth.getLastGoodNode = () => 'A';
-    let samples = 0, puts = 0;
+    let samples = 0, puts = 0, proofs = 0;
     m.stickyHealth.recordProbe = () => samples++;
     m.putSelection = async () => { puts++; return { ok: true }; };
     m.fetchGroupNow = async () => 'A';
     const clock = Date.now;
     let now = clock();
-    m.probeWebRoute = async () => { now += 40; return 40; };
+    m.probeWebRoute = async () => { proofs++; now += 40; return 40; };
     m.schedulePostBootPoolReplenish = m.schedulePostBootSilentWarmup = () => {};
     try {
       Date.now = () => now;
@@ -569,7 +569,8 @@ function cellular() {
       assert.equal(m.snapshot.verifiedExitReady, false);
     } finally { Date.now = clock; }
     flush(); await ticks();
-    assert.equal(samples, 1);
+    assert.equal(proofs, 1, 'cold start performs exactly one remembered-route live proof');
+    assert.equal(samples, 0, 'the gate proof is never recorded as a controller latency sample');
     m.snapshot.verifiedExitReady = true;
     m.fetchGroupMembers = async () => ['A', 'B'];
     let failedProofs = 0;

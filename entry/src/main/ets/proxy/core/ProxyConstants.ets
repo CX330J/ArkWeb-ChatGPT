@@ -20,9 +20,8 @@ export const WEB_ROUTE_PROOF_URL: string = 'https://www.gstatic.com/generate_204
 export const PROBE_TIMEOUT_MS: number = 1800;
 /** Fast shortlist pre-screen budget. A proof probe uses its remaining wall budget. */
 export const FAST_PROBE_TIMEOUT_MS: number = 1200;
-/** Total single-node budget for a manual scan, including its optional fallback URL. */
-export const ONE_HOP_PROBE_ROUND_BUDGET_MS: number = 1800;
-export const TWO_HOP_PROBE_ROUND_BUDGET_MS: number = 2800;
+/** Total manual single-node or batch-node budget, including optional fallback URL. */
+export const MANUAL_PROBE_TIMEOUT_MS: number = 5000;
 /** Socket slack over Mihomo's own timeout; kept inside a shared deadline. */
 export const PROBE_READ_TIMEOUT_PAD_MS: number = 600;
 

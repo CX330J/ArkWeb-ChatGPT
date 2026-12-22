@@ -298,7 +298,10 @@ test('SubscriptionSheet guards async submit, timers, animations and mirrored sta
   const activate = methodBody(subscriptionSheet, 'private activateStandard(', 'private onPoolToggle(');
   assert.match(activate, /this\.disposed \|\| epoch !== this\.lifecycleEpoch/);
   assert.match(activate, /this\.optimisticTimer = -1/);
-  assert.equal(countMatches(subscriptionSheet, /setTimeout\(/g), 2);
+  assert.equal(countMatches(subscriptionSheet, /setTimeout\(/g), 3);
+  const poolTimer = methodBody(subscriptionSheet, 'private armPoolOptimisticTimer(', '/** AA-safe ink');
+  assert.match(poolTimer, /this\.disposed \|\| epoch !== this\.lifecycleEpoch/);
+  assert.match(poolTimer, /this\.poolOptimisticTimer = -1/);
   assert.equal(countMatches(subscriptionSheet, /animateAt120Hz\(/g), 1);
   const anim = methodBody(subscriptionSheet, 'private animateGuarded(', 'private onActiveSubscriptionChanged(');
   assert.match(anim, /curves\.responsiveSpringMotion\(0\.3, 0\.9\)/);
@@ -312,6 +315,7 @@ test('SubscriptionSheet guards async submit, timers, animations and mirrored sta
   assert.match(disappear, /this\.scrollBooster\.dispose\(\)/);
   assert.match(disappear, /this\.clearRefreshTimer\(\)/);
   assert.match(disappear, /this\.clearOptimisticTimer\(\)/);
+  assert.match(disappear, /this\.clearPoolOptimisticTimer\(\)/);
 });
 
 test('SubscriptionSheet equality-guards rendered state and removes duplicate pool logic', () => {

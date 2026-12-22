@@ -79,7 +79,8 @@ const fixture=async(chained=false)=>{
   assert.equal((await m.getProbeTargets()).length,60,'bounded automatic comparison');
   let active=0,peak=0;
   m.probeDelay=async(name,url,timeout,cache)=>{
-    assert.equal(cache,false);assert.equal(url,PRIMARY_PROBE_URL);assert.ok(timeout>0);
+    assert.equal(cache,false);assert.equal(url,PRIMARY_PROBE_URL);
+    assert.equal(timeout,3250,'manual batch probes reserve a 5 s shared deadline');
     events.calls.push(name);active++;peak=Math.max(active,peak);
     await Promise.resolve(); active--;return delay(name);
   };

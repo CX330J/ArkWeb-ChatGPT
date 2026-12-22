@@ -82,12 +82,11 @@ import {
   DEFAULT_CANDIDATE_POOL_SIZE,
   FALLBACK_PROBE_URL,
   FAST_PROBE_TIMEOUT_MS,
-  ONE_HOP_PROBE_ROUND_BUDGET_MS,
+  MANUAL_PROBE_TIMEOUT_MS,
   PRIMARY_PROBE_URL,
   WEB_ROUTE_PROOF_URL,
   PROBE_READ_TIMEOUT_PAD_MS,
-  PROBE_TIMEOUT_MS,
-  TWO_HOP_PROBE_ROUND_BUDGET_MS
+  PROBE_TIMEOUT_MS
 } from './ProxyConstants';
 import {
   computeEffectiveConfigDigest,
@@ -537,7 +536,7 @@ const MANUAL_TOTAL_BUDGET_MS: number = 7500;
 const MANUAL_ROUTE_SWITCH_BUDGET_MS: number = 4000;
 /** User auto-select pre-screens a small shortlist, then confirms its best two. */
 const MANUAL_PROBE_CONCURRENCY: number = 8;
-const MANUAL_PROBE_TIMEOUT_MS: number = FAST_PROBE_TIMEOUT_MS;
+const MANUAL_AUTO_SELECT_PROBE_TIMEOUT_MS: number = FAST_PROBE_TIMEOUT_MS;
 const MANUAL_TARGET_SUCCESSES: number = 2;
 const MANUAL_GRACE_AFTER_FIRST_MS: number = 250;
 const MANUAL_WAVE_SIZE: number = 12;
@@ -570,7 +569,7 @@ export function fastBootRaceConfig(initial: boolean): FastBootRaceConfig {
   }
   const manual: FastBootRaceConfig = {
     concurrency: MANUAL_PROBE_CONCURRENCY,
-    probeTimeoutMs: MANUAL_PROBE_TIMEOUT_MS,
+    probeTimeoutMs: MANUAL_AUTO_SELECT_PROBE_TIMEOUT_MS,
     targetSuccesses: MANUAL_TARGET_SUCCESSES,
     graceAfterFirstMs: MANUAL_GRACE_AFTER_FIRST_MS,
     firstWaveSize: MANUAL_WAVE_SIZE
@@ -4538,7 +4537,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (!current() || !isStrictLandingChainName(measuredName)) { return STICKY_PROBE_OFFLINE; }
       this.liveChainMembers = live;
     }
-    const roundBudget: number = chained ? TWO_HOP_PROBE_ROUND_BUDGET_MS : ONE_HOP_PROBE_ROUND_BUDGET_MS;
+    const roundBudget: number = MANUAL_PROBE_TIMEOUT_MS;
     const startedAt: number = Date.now();
     const deadlineAt: number = startedAt + roundBudget;
     const primaryBudget: number = Math.max(1, Math.floor(roundBudget * 0.65));
@@ -4635,12 +4634,17 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     if (!enabled) {
       this.clearPostBootSilentWarmup();
-    } else if ((!wasEnabled || previousTarget !== this.autoSilentScreenMinAlive) &&
-      this.state === ProxyRuntimeState.RUNNING) {
-      this.schedulePostBootSilentWarmup(this.lifecycleGeneration);
     }
     this.logInfo('silent pool screen ' + (enabled ? 'enabled' : 'disabled') +
       ' threshold=' + this.autoSilentScreenMinAlive.toString());
+  }
+
+  /** Update saved filter policy without scheduling or cancelling probe work. */
+  updateAutoSilentScreenPolicy(enabled: boolean, minAliveThreshold?: number): void {
+    this.autoSilentScreenEnabled = enabled;
+    if (minAliveThreshold !== undefined && Number.isFinite(minAliveThreshold)) {
+      this.autoSilentScreenMinAlive = normalizePoolTargetCount(minAliveThreshold);
+    }
   }
 
   /** True when automatic silent screening is currently allowed. */
@@ -5299,7 +5303,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (!current() || !eligible.delete(name) || (chained && !isStrictLandingChainName(name))) {
         return STICKY_PROBE_OFFLINE;
       }
-      const roundBudget: number = chained ? TWO_HOP_PROBE_ROUND_BUDGET_MS : ONE_HOP_PROBE_ROUND_BUDGET_MS;
+      const roundBudget: number = MANUAL_PROBE_TIMEOUT_MS;
       const deadlineAt: number = Date.now() + roundBudget;
       let delay: number = await this.probeDelay(name, PRIMARY_PROBE_URL,
         Math.max(1, Math.floor(roundBudget * 0.65)), false, pending, ProbePriority.USER, current);
@@ -5654,7 +5658,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const targets: Array<string> = this.raceOrder(chains, '').filter((name: string): boolean =>
       name !== this.snapshot.activeNode && this.stickyHealth.eligible(name)).slice(0, REPLENISH_PROBE_MAX_CHAINS);
     const outcomes: Array<RouteSample> = await compareProbeWindow(targets, MANUAL_PROBE_CONCURRENCY,
-      MANUAL_PROBE_TIMEOUT_MS, MANUAL_GRACE_AFTER_FIRST_MS, '',
+      MANUAL_AUTO_SELECT_PROBE_TIMEOUT_MS, MANUAL_GRACE_AFTER_FIRST_MS, '',
       (name: string, remaining: number): Promise<number> =>
         this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false), current);
     if (!current()) { return false; }
@@ -6519,6 +6523,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     if (stale()) { return fail('config build canceled'); }
     if (!candidate) { this.restoreValidatedPool(data.proxies, effectiveMode); }
+    if (!candidate) { this.projectRememberedCachedRoute(data.proxies); }
     // Phase 1D chain injection (optional): resolve transit/landing YAML.
     //
     // Iter 44C audit of the `cfgChain` sub-phase (176-337 ms in v16): the cost
@@ -7040,12 +7045,8 @@ export class ProxyManagerImpl implements IProxyManager {
       this.snapshot.gateReason = '';
       this.clearSelectionErrors();
       if (!fastGate && this.appForeground) {
-        // The gate is OPEN: boot waves may have confirmed dead pool slots.
-        // Self-heal them in the background without touching boot latency.
-        // The pipelined path already scheduled the same check.
-        this.schedulePostBootPoolReplenish(generation);
-        // Gentle staggered <10-alive pool warm-up after the gate opened.
-        this.schedulePostBootSilentWarmup(generation);
+        // Cold start validates one remembered route; full-pool probing belongs
+        // to the explicit user speed-test flow only.
       }
       return { ok: true };
     }
@@ -7374,17 +7375,10 @@ export class ProxyManagerImpl implements IProxyManager {
     const epoch: number = this.networkHandoffEpoch;
     const netId: number = NetworkWatcher.currentNetId();
     const started: number = Date.now();
-    // Verify the remembered route while comparing controller delays in parallel.
-    // Only a second verified write can replace that route before the gate opens.
-    let comparing: boolean = true;
-    const current = (): boolean => comparing && this.routeCurrent(generation, epoch, netId) &&
+    // Cold start performs exactly one remembered-route live proof. Cached RTTs
+    // remain available for display/order but never certify the fail-closed gate.
+    const current = (): boolean => this.routeCurrent(generation, epoch, netId) &&
       this.networkObservationSettled;
-    const names: Array<string> = this.autoSwitchEnabled ? this.raceOrder(plan.candidates, remembered, true) : [remembered];
-    const comparison: Promise<Array<RouteSample>> = this.mode === ProxyMode.CHAINED
-      ? Promise.resolve(new Array<RouteSample>())
-      : compareProbeWindow(names, STARTUP_PROBE_CONCURRENCY,
-        REMEMBERED_BOOT_PROBE_TIMEOUT_MS, PIPELINED_BG_VERIFY_HEADSTART_MS, remembered,
-        (name: string, remaining: number): Promise<number> => this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false), current);
     const proofTimeoutMs: number = this.mode === ProxyMode.CHAINED
       ? REMEMBERED_BOOT_CHAINED_PROBE_TIMEOUT_MS : REMEMBERED_BOOT_PROBE_TIMEOUT_MS;
     const delay: number = await this.selectVerifiedRoute(plan.targetGroup, remembered, generation, epoch, netId,
@@ -7393,57 +7387,16 @@ export class ProxyManagerImpl implements IProxyManager {
     this.lastBootProbeWallMs += Math.max(0, wallMs);
     if (!this.routeCurrent(generation, epoch, netId) || !this.networkObservationSettled ||
       !isPipelinedSlot0Healthy(delay, wallMs)) {
-      // A controller failure or a slow selection does not identify a bad node.
-      comparing = false;
+      // A failed remembered proof falls through to the bounded fail-closed race.
       return false;
     }
-    // The remembered slot has already passed a fresh select/readback/HEAD
-    // proof. Never hold gate-open on the slower comparison grace window.
-    // The background result may only suggest a replacement; the replacement
-    // itself must pass the same fresh proof before any active route is changed.
-    comparison.then(async (rows: Array<RouteSample>): Promise<void> => {
-      if (!current()) { return; }
-      const compared: boolean = rows.some((row: RouteSample): boolean => row.name === remembered &&
-        validLatency(row.delay));
-      const best: RouteSample | null = compared ? this.bestLiveSample(rows, remembered) : null;
-      for (const row of rows) {
-        if (best !== null && row.name !== best.name) {
-          this.recordMeasuredDelay(row.name, row.delay);
-          this.stickyHealth.recordChainProbe(row.name, row.delay);
-        }
-      }
-      if (best !== null && best.name !== remembered && current()) {
-        const verified: number = await this.selectVerifiedRoute(plan.targetGroup, best.name,
-          generation, epoch, netId);
-        if (!current() || verified <= 0) { return; }
-        this.stickyHealth.observeActive(best.name, this.tierForName(best.name));
-        this.stickyHealth.recordProbe(best.name, best.delay);
-        this.recordMeasuredDelay(best.name, best.delay);
-        this.updateActiveSnapshot(best.name, best.delay);
-        this.stickyTargetGroup = plan.targetGroup;
-        this.lastBootSlot0Hit = false;
-        this.persistStickyState(true);
-      } else if (best !== null && best.name === remembered && current()) {
-        this.stickyHealth.recordProbe(remembered, best.delay);
-        this.recordMeasuredDelay(remembered, best.delay);
-        this.updateActiveSnapshot(remembered, best.delay);
-        this.persistStickyState(true);
-      }
-      comparing = false;
-    }).catch((err: Object): void => {
-      comparing = false;
-      appLogger.warn(TAG, 'remembered boot comparison failed ' + JSON.stringify(err));
-    });
     this.stickyHealth.observeActive(remembered, this.tierForName(remembered));
-    this.stickyHealth.recordProbe(remembered, STICKY_PROBE_OFFLINE);
     this.updateActiveSnapshot(remembered, 0);
     this.clearSelectionErrors();
     this.stickyTargetGroup = plan.targetGroup;
     this.lastBootSlot0Hit = true;
     this.bootPlanCache = null;
     this.persistStickyState(true);
-    this.schedulePostBootPoolReplenish(generation);
-    this.schedulePostBootSilentWarmup(generation);
     return true;
   }
 
@@ -7594,7 +7547,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.persistStickyState(true);
       if (this.appForeground) {
         this.schedulePostBootPoolReplenish(generation);
-        this.schedulePostBootSilentWarmup(generation);
+        // Do not launch a cold-start pool sweep after the live gate opens.
       }
       // Reuse the existing heartbeat to collect comparable RTTs after the page
       // resumes. Never put the web handshake time into the selection history.
@@ -9181,9 +9134,6 @@ export class ProxyManagerImpl implements IProxyManager {
       this.clearPostBootSilentWarmup();
     } else if (this.state === ProxyRuntimeState.RUNNING && !this.shutDown && !this.poolTasksStopped) {
       this.schedulePostBootPoolReplenish(this.lifecycleGeneration);
-      if (this.mode === ProxyMode.CHAINED || this.mode === ProxyMode.STANDARD) {
-        this.schedulePostBootSilentWarmup(this.lifecycleGeneration);
-      }
     }
     if (!this.stickyHeartbeatActive) {
       return;
@@ -10075,6 +10025,20 @@ export class ProxyManagerImpl implements IProxyManager {
     this.measuredDelaysVersion++;
     const restoredCount: number = countAliveLoadedNodes(nodes, restored);
     this.logInfo('pool cache restored candidates=' + restoredCount.toString());
+  }
+
+  /** Project the remembered route and cached RTT for the first cold-start list. */
+  private projectRememberedCachedRoute(nodes: Array<ProxyNode>): void {
+    if (this.snapshot.activeNode.length > 0) { return; }
+    const names: Array<string> = nodes.map((node: ProxyNode): string => node.name);
+    const remembered: string = resolveLastGoodInPool(this.stickyHealth.getLastGoodNode(), names);
+    if (remembered.length === 0) { return; }
+    const cached: number = this.measuredDelays.get(remembered) ?? 0;
+    this.snapshot.activeNode = remembered;
+    this.snapshot.activeDelayMs = validLatency(cached) ? cached : 0;
+    this.snapshot.attribution.activeChainName = this.mode === ProxyMode.CHAINED ? remembered : '';
+    this.snapshot.attribution.status = HopAttributionStatus.UNKNOWN;
+    this.snapshot.verifiedExitReady = false;
   }
 
   private scheduleValidatedPoolSave(): void {

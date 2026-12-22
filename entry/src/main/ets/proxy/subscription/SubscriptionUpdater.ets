@@ -6,8 +6,8 @@ import { appLogger } from '../../core/logging/SafeLogger';
  *  - FOREGROUND ONLY: callers (Phase 2 page lifecycle) invoke maybeUpdate()
  *    when returning to foreground / on timers. Background updates fight the
  *    continuous task and kernel rebuilds.
- *  - 30-MIN THROTTLE between checks so frequent foreground returns do not
- *    re-read the registry every time.
+ *  - Persisted 6-HOUR idle throttle so each cold start does not immediately
+ *    repeat the same subscription due-check and network fetch.
  *  - SKIP WHEN BUSY: refreshing the active subscription may restart the
  *    kernel; interleaving with a mode switch or probe batch fails both.
  *  - NEVER auto-updates a subscription that has never been fetched
@@ -22,8 +22,8 @@ import { SubscriptionRecord } from '../../contracts/ProxyContracts';
 
 /** Default hours when the subscription did not declare an interval. */
 const DEFAULT_INTERVAL_HOURS: number = 24;
-/** Minimum gap between checks (30 minutes). */
-const CHECK_THROTTLE_MS: number = 30 * 60 * 1000;
+/** Minimum idle gap between persisted subscription due-checks (6 hours). */
+const CHECK_THROTTLE_MS: number = 6 * 60 * 60 * 1000;
 
 export interface UpdateOutcome {
   updated: boolean;
@@ -44,6 +44,8 @@ export interface UpdateHooks {
   computeSignature?: () => string;
   /** Called only when the pool actually changed (kernel reload / hot reload). */
   onPoolReload?: () => Promise<boolean>;
+  /** Persist the due-check time so a process restart keeps the idle TTL. */
+  onCheckedAt?: (timestamp: number) => void;
 }
 
 /** Pure due-check (unit-testable): lastFetchAt<=0 means "never fetched". */
@@ -59,6 +61,30 @@ export class SubscriptionUpdater {
   /** Single-flight guard: concurrent triggers share one round. */
   private static inFlight: Promise<UpdateOutcome | null> | null = null;
   private static lastCheckAt: number = 0;
+
+  /**
+   * Restore the persisted due-check time. A timestamp from the future (clock
+   * moved backwards) is ignored so it cannot suppress checks indefinitely.
+   */
+  static restoreLastCheckedAt(timestamp: number): void {
+    if (Number.isFinite(timestamp) && timestamp <= Date.now() &&
+      timestamp > SubscriptionUpdater.lastCheckAt) {
+      SubscriptionUpdater.lastCheckAt = timestamp;
+    }
+  }
+
+  /** Best-effort persistence hook: a failing writer never aborts the round. */
+  private static reportCheckedAt(hook: ((timestamp: number) => void) | undefined,
+    timestamp: number): void {
+    if (hook === undefined) {
+      return;
+    }
+    try {
+      hook(timestamp);
+    } catch (err) {
+      appLogger.warn('SubscriptionUpdater', 'persist check time hook failed');
+    }
+  }
 
   /**
    * Run a throttled check. Fire-and-forget friendly; resolves null when the
@@ -101,6 +127,8 @@ export class SubscriptionUpdater {
     const now: number = Date.now();
     const signatureHook: (() => string) | undefined =
       hooks !== undefined ? hooks.computeSignature : undefined;
+    const checkedAtHook: ((timestamp: number) => void) | undefined =
+      hooks !== undefined ? hooks.onCheckedAt : undefined;
     const signatureBefore: string = signatureHook !== undefined ? signatureHook() : '';
     const records: Array<SubscriptionRecord> = subs.list();
     const due: Array<SubscriptionRecord> = [];
@@ -116,6 +144,7 @@ export class SubscriptionUpdater {
     }
     if (due.length === 0) {
       SubscriptionUpdater.lastCheckAt = now;
+      SubscriptionUpdater.reportCheckedAt(checkedAtHook, now);
       return null;
     }
     // Kernel busy (switching / probing): do not interleave. The throttle is
@@ -125,6 +154,7 @@ export class SubscriptionUpdater {
       return null;
     }
     SubscriptionUpdater.lastCheckAt = now;
+    SubscriptionUpdater.reportCheckedAt(checkedAtHook, now);
     const activeId: string = subs.getActiveId();
     let updatedAny: boolean = false;
     let errorText: string = '';

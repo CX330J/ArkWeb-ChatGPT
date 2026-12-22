@@ -120,6 +120,7 @@ export const UPDATE_DISMISSED_TAG: string = 'chatgpt.prefs.update.dismissedTag';
  * never advances it, so a transient network error does not suppress retries.
  */
 export const UPDATE_LAST_CHECKED_AT: string = 'chatgpt.prefs.update.lastCheckedAt';
+export const SUBSCRIPTION_LAST_CHECKED_AT: string = 'chatgpt.prefs.subscription.lastCheckedAt';
 
 // ==================== Preferences: locale & behavior ====================
 

@@ -56,6 +56,7 @@ import {
   STAGE_STARTED_AT_MS,
   UPDATE_DISMISSED_TAG,
   UPDATE_LAST_CHECKED_AT,
+  SUBSCRIPTION_LAST_CHECKED_AT,
   blanklessSessionEpochKey
 } from '../core/constants/StorageKeys';
 import {
@@ -272,6 +273,7 @@ import {
   formatBatchPingSummary,
   formatConfigSavedToast,
   filterSaveRequiresKernelRestart,
+  filterConfigChangesChainedRouting,
   formatSubscriptionActivatedToast,
   formatSubscriptionRefreshToast,
   isSubscriptionCacheFallback,
@@ -300,6 +302,7 @@ import {
 } from './CoordinatorHelpers';
 
 const TAG: string = 'AppCoordinator';
+const FILTER_PERSIST_DEBOUNCE_MS: number = 80;
 /** Download UI emitter ids (owned by WebDownloadService; string constants). */
 const DOWNLOAD_PROGRESS_EVENT: string = 'webDownloadProgress';
 const DOWNLOAD_STATE_EVENT: string = 'webDownloadState';
@@ -965,13 +968,6 @@ interface ChainConfigTransitionOutcome {
   notice: string;
 }
 
-/** Result of one filter-config persist + apply transition. */
-interface FilterConfigTransitionOutcome {
-  result: ProxyTransitionResult;
-  restarted: boolean;
-  error: string;
-}
-
 /** Result of one subscription-activation persist + apply transition. */
 interface SubscriptionTransitionOutcome {
   result: ProxyTransitionResult;
@@ -1287,6 +1283,12 @@ export class AppCoordinator {
    */
   private chainSaveRequestSeq: number = 0;
   private filterSaveRequestSeq: number = 0;
+  private filterPersistPending: boolean = false;
+  private filterApplyPendingCount: number = 0;
+  private filterPersistRevision: number = 0;
+  private filterPersistPayload: string = '';
+  private filterPersistTimerId: number = -1;
+  private filterPersistTail: Promise<void> = Promise.resolve();
   /**
    * Signature of the chain config the RUNNING kernel was actually built with.
    * Saving the same draft twice must not drop live connections (P2-APP-3), but
@@ -1525,6 +1527,7 @@ export class AppCoordinator {
       // evaluate the proxy requirement, so the mode/incognito memory restored
       // below is already in effect for the first fail-closed gate projection.
       this.loadLastExitMemory(prefs);
+      SubscriptionUpdater.restoreLastCheckedAt(prefs.getNumber(SUBSCRIPTION_LAST_CHECKED_AT, 0));
       // GitHub update checker: restore dismissal/cooldown memory immediately,
       // then resolve installed metadata alongside cold-start profile/runtime
       // work. The fallback keeps the state valid in non-device harnesses.
@@ -2485,6 +2488,17 @@ export class AppCoordinator {
     } else if (this.pageVisible && this.proxySnapshot.state === ProxyRuntimeState.IDLE) {
       this.scheduleDirectPrewarm(120);
     }
+  }
+
+  /** Apply saved policy values without starting or cancelling probe work. */
+  private syncSavedFilterPolicy(config: NodeFilterConfig): void {
+    this.proxyManager.setAutoSelectScoreWeights(config.autoSelectWeights);
+    this.proxyManager.updateAutoSilentScreenPolicy(config.autoSilentScreen !== false,
+      this.clampMinAliveThreshold(config.minAliveThreshold));
+  }
+
+  private updateFilterSavingState(): void {
+    this.filterSaving = this.filterPersistPending || this.filterApplyPendingCount > 0;
   }
 
   /** Recompute the gate projection from the live snapshot + policy. */
@@ -4854,12 +4868,21 @@ export class AppCoordinator {
         completion.seq)) {
       return;
     }
+    const rejected: boolean = failed ||
+      completion.result.outcome === ProxyTransitionOutcome.BUSY ||
+      completion.result.outcome === ProxyTransitionOutcome.FAILED;
     if (completion.result.outcome === ProxyTransitionOutcome.BUSY) {
       this.toast('订阅状态切换繁忙，请稍后重试');
-    } else if (failed || completion.result.outcome === ProxyTransitionOutcome.FAILED) {
+    } else if (rejected) {
       this.toast('切换订阅状态失败，请重试');
     } else if (errorText.length > 0) {
       this.toast(toUserFacingProxyError(errorText));
+    }
+    if (rejected) {
+      // The host list is unchanged, but the sheet's one-way @Prop only fires
+      // @Watch on a new array identity. Re-publish a fresh copy so the
+      // optimistic pool flip reverts to host truth immediately.
+      this.enabledSubscriptionIds = this.enabledSubscriptionIds.slice();
     }
     this.publish();
   }
@@ -5918,8 +5941,8 @@ export class AppCoordinator {
     }
   }
 
-  async saveFilterConfig(config: NodeFilterConfig): Promise<void> {
-    if (this.disposed || this.filterSaving || this.screeningActive) { return; }
+  saveFilterConfig(config: NodeFilterConfig): void {
+    if (this.disposed || this.screeningActive) { return; }
     if (config.nativeOnly && this.proxySnapshot.mode === ProxyMode.CHAINED &&
       this.proxySnapshot.state === ProxyRuntimeState.RUNNING) {
       const candidates: Array<ProxyNode> = this.proxyManager.getLoadedNodes().map(
@@ -5930,116 +5953,103 @@ export class AppCoordinator {
         return;
       }
     }
-    this.filterDraft = this.cloneFilterConfig(config);
-    const committed: NodeFilterConfig = this.cloneFilterConfig(this.filterDraft);
+    const previous: NodeFilterConfig = this.cloneFilterConfig(this.filterConfig);
+    const committed: NodeFilterConfig = this.cloneFilterConfig(config);
+    this.filterConfig = committed;
+    this.filterDraft = this.cloneFilterConfig(committed);
     const requestSeq: number = ++this.filterSaveRequestSeq;
-    this.filterSaving = true;
+    const runtime: ProxySnapshot = this.proxyManager.getSnapshot();
+    const applyToRunningChain: boolean = filterConfigChangesChainedRouting(previous, committed) &&
+      filterSaveRequiresKernelRestart(runtime.mode, runtime.state);
     this.filterError = '';
+    this.syncSavedFilterPolicy(committed);
+    this.filterPersistPending = true;
+    this.updateFilterSavingState();
     this.publish();
-    let restarted: boolean = true;
-    let applyError: string = '';
-    const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
-      PROXY_LANE_FILTER, 'filter-config',
-      async (seq: number): Promise<ProxyTransitionResult> => {
-        const outcome: FilterConfigTransitionOutcome =
-          await this.runFilterConfigTransition(committed, seq);
-        restarted = outcome.restarted;
-        applyError = outcome.error;
-        return outcome.result;
+    this.scheduleFilterConfigPersist(committed, requestSeq);
+    if (applyToRunningChain) {
+      this.runFilterConfigTransition(requestSeq).catch((): void => {});
+    }
+  }
+
+  /** Coalesce preference writes off the UI callback and serialize durable flushes. */
+  private scheduleFilterConfigPersist(config: NodeFilterConfig, revision: number): void {
+    this.filterPersistRevision = revision;
+    this.filterPersistPayload = JSON.stringify(config);
+    if (this.filterPersistTimerId >= 0) {
+      clearTimeout(this.filterPersistTimerId);
+    }
+    this.filterPersistTimerId = setTimeout((): void => {
+      this.filterPersistTimerId = -1;
+      const writeRevision: number = this.filterPersistRevision;
+      const payload: string = this.filterPersistPayload;
+      const write: Promise<void> = this.filterPersistTail.then(async (): Promise<void> => {
+        if (this.disposed || writeRevision !== this.filterPersistRevision) { return; }
+        await CoreServices.prefs.putStringDurable(FILTER_CONFIG_JSON, payload);
       });
-    const dropped: boolean =
-      completion.result.outcome === ProxyTransitionOutcome.SUPERSEDED;
-    const stale: boolean =
-      this.lifecycleQueue.isSupersededInLane(PROXY_LANE_FILTER, completion.seq);
-    if (requestSeq === this.filterSaveRequestSeq) {
-      this.filterSaving = false;
-    }
-    if (!dropped) {
-      if (completion.result.outcome === ProxyTransitionOutcome.BUSY) {
-        if (!stale) {
-          this.toast(formatConfigSavedToast('筛选配置', true, false));
-        }
-      } else if (completion.result.outcome === ProxyTransitionOutcome.FAILED) {
-        if (!stale) {
-          this.filterError = applyError.length > 0 ? applyError : '保存失败，请重试';
-          this.toast(this.filterError);
-        }
-      } else if (restarted) {
-        // A persisted success is never misleading, even when superseded.
-        this.toast(formatConfigSavedToast('筛选配置', true, true));
-      } else if (!stale) {
-        this.toast(formatConfigSavedToast('筛选配置', true, false));
-      }
-    }
+    this.filterPersistTail = write.then((): void => {
+        if (this.disposed || writeRevision !== this.filterPersistRevision) { return; }
+        this.filterPersistPending = false;
+        this.updateFilterSavingState();
+        this.toast('筛选配置已保存');
+        this.publish();
+      }, (): void => {
+        if (this.disposed || writeRevision !== this.filterPersistRevision) { return; }
+        this.filterPersistPending = false;
+        this.updateFilterSavingState();
+        this.filterError = '筛选配置保存失败，请重试';
+        CoreServices.logger.warn(TAG, 'persist filter config failed');
+        this.toast(this.filterError);
+        this.publish();
+      }).catch((): void => {});
+    }, FILTER_PERSIST_DEBOUNCE_MS);
+  }
+
+  /** Apply only a changed routing filter to a running chained kernel. */
+  private async runFilterConfigTransition(requestSeq: number): Promise<void> {
+    this.filterApplyPendingCount++;
+    this.updateFilterSavingState();
     this.publish();
-  }
-
-  /** One serialized filter-config persist + live kernel apply pass. */
-  private async runFilterConfigTransition(committed: NodeFilterConfig,
-    seq: number): Promise<FilterConfigTransitionOutcome> {
-    if (this.disposed) {
-      return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
-    }
     try {
-      await CoreServices.prefs.putStringDurable(FILTER_CONFIG_JSON, JSON.stringify(committed));
-      if (this.disposed) { return this.filterTransitionOutcome(proxyTransitionDone(), true, ''); }
-      this.filterConfig = committed;
-      // The auto-silent toggle takes effect as soon as the save commits; the
-      // screening engine reads the committed config, so no kernel restart is
-      // needed for this field alone.
-      this.syncSilentScreenPolicy(committed);
-      if (this.disposed) {
-        return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
+      const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
+        PROXY_LANE_FILTER, 'filter-config',
+        async (): Promise<ProxyTransitionResult> => {
+          if (this.disposed || requestSeq !== this.filterSaveRequestSeq) {
+            return proxyTransitionDone();
+          }
+          const runtimeNow: ProxySnapshot = this.proxyManager.getSnapshot();
+          if (!filterSaveRequiresKernelRestart(runtimeNow.mode, runtimeNow.state)) {
+            return proxyTransitionDone();
+          }
+          if (this.proxyManager.isBusy()) { return proxyTransitionBusy(); }
+          const reload: KernelReloadOutcome = await this.applyKernelConfigChange();
+          if (reload.busy) { return proxyTransitionBusy(); }
+          if (!reload.restarted) { return proxyTransitionFailed('筛选配置应用失败，请重试'); }
+          this.refreshProxyData();
+          this.publish();
+          return proxyTransitionDone();
+        });
+      const stale: boolean = requestSeq !== this.filterSaveRequestSeq ||
+        this.lifecycleQueue.isSupersededInLane(PROXY_LANE_FILTER, completion.seq);
+      if (this.disposed || stale) { return; }
+      if (completion.result.outcome === ProxyTransitionOutcome.BUSY) {
+        this.toast(formatConfigSavedToast('筛选配置', true, false));
+      } else if (completion.result.outcome === ProxyTransitionOutcome.FAILED) {
+        this.filterError = completion.result.error.length > 0
+          ? completion.result.error : '筛选配置应用失败，请重试';
+        this.toast(this.filterError);
       }
-      if (this.proxyManager.isBusy()) {
-        return this.filterTransitionOutcome(proxyTransitionBusy(), false, '');
-      }
-      // A newer filter save is already queued: it applies the final policy.
-      if (this.lifecycleQueue.isSupersededInLane(PROXY_LANE_FILTER, seq) &&
-        this.lifecycleQueue.hasPendingForLane(PROXY_LANE_FILTER)) {
-        this.publish();
-        return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
-      }
-      // The committed filter participates in chain building / screening, and
-      // a RUNNING CHAINED kernel embeds it at config-build time: apply it
-      // live. A STANDARD / DIRECT config never reads the filter, so the old
-      // unconditional restart dropped every live connection for a pure
-      // preference write — persist-only there (zero disconnect). ERROR/IDLE
-      // still fall through to the recovery path below.
-      const runtimeNow: ProxySnapshot = this.proxyManager.getSnapshot();
-      if (runtimeNow.state === ProxyRuntimeState.RUNNING &&
-        !filterSaveRequiresKernelRestart(runtimeNow.mode, runtimeNow.state)) {
-        this.refreshProxyData();
-        this.refreshGateView();
-        this.publish();
-        return this.filterTransitionOutcome(proxyTransitionDone(), true, '');
-      }
-      const reload: KernelReloadOutcome = await this.applyKernelConfigChange();
-      if (reload.busy) {
-        return this.filterTransitionOutcome(proxyTransitionBusy(), false, '');
-      }
-      this.refreshProxyData();
-      this.refreshGateView();
-      this.publish();
-      return this.filterTransitionOutcome(
-        reload.restarted ? proxyTransitionDone() : proxyTransitionFailed(''),
-        reload.restarted, '');
     } catch (err) {
-      const message: string = '保存失败：' + this.errText(err);
-      this.refreshProxyData();
-      this.publish();
-      return this.filterTransitionOutcome(proxyTransitionFailed(message), false, message);
+      if (!this.disposed && requestSeq === this.filterSaveRequestSeq) {
+        this.filterError = '筛选配置应用失败，请重试';
+        CoreServices.logger.warn(TAG, 'apply filter config failed');
+        this.toast(this.filterError);
+      }
+    } finally {
+      this.filterApplyPendingCount = Math.max(0, this.filterApplyPendingCount - 1);
+      this.updateFilterSavingState();
+      if (!this.disposed) { this.publish(); }
     }
-  }
-
-  private filterTransitionOutcome(result: ProxyTransitionResult, restarted: boolean,
-    error: string): FilterConfigTransitionOutcome {
-    const outcome: FilterConfigTransitionOutcome = {
-      result: result,
-      restarted: restarted,
-      error: error
-    };
-    return outcome;
   }
 
   /**
@@ -6913,7 +6923,12 @@ export class AppCoordinator {
       (): Promise<boolean> => this.reloadKernelAfterSubscriptionUpdate(),
       {
         computeSignature: (): string => this.proxyManager.getLoadedConfigDigest(),
-        onPoolReload: (): Promise<boolean> => this.reloadKernelAfterSubscriptionUpdate()
+        onPoolReload: (): Promise<boolean> => this.reloadKernelAfterSubscriptionUpdate(),
+        onCheckedAt: (timestamp: number): void => {
+          CoreServices.prefs.putNumber(SUBSCRIPTION_LAST_CHECKED_AT, timestamp).catch((): void => {
+            CoreServices.logger.warn(TAG, 'persist subscription check time failed');
+          });
+        }
       })
       .then((outcome: UpdateOutcome | null): void => {
         if (outcome === null || !outcome.updated) {
@@ -7122,6 +7137,10 @@ export class AppCoordinator {
       return;
     }
     this.disposed = true;
+    if (this.filterPersistTimerId >= 0) {
+      clearTimeout(this.filterPersistTimerId);
+      this.filterPersistTimerId = -1;
+    }
     continuitySnapshot.invalidate();
     this.finishTransientTail();
     this.cancelBatchScan?.();
