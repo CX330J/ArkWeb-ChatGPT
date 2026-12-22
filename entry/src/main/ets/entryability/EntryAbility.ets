@@ -16,8 +16,15 @@ import { TransientTailTask } from '../web/TransientTailTask';
 import { STATUS_BAR_OVERLAY_COVERS_KEY, STATUS_BAR_OVERLAY_DARK_KEY, STATUS_BAR_OVERLAY_EVENT,
   TRANSIENT_TAIL_COMPLETED_EVENT, HIGH_REFRESH_REQUESTS_KEY, DEFER_INACTIVE_BACKGROUND_KEY } from '../core/constants/StorageKeys';
 import appRecovery from '@ohos.app.ability.appRecovery';
+import { CAPSULE_RESTORE_REJECTED_EVENT } from '../core/backup/CapsuleBackupService';
+import { systemToastOptions } from '../ui/shell/SystemToast';
 
 const TAG = 'EntryAbility';
+// Index 承载闸门遮罩和「重试」，loadContent 失败时窗口只剩空白。按此退避重试，
+// 全部失败后结束本 Ability，下次启动重新建窗，不会一直白屏到用户强制停止。
+const LOAD_CONTENT_RETRY_DELAYS_MS: number[] = [100, 400];
+const RESTORE_REJECTED_NOTICE: string = '上次导入的备份无法恢复，已跳过，可重新导入';
+const RESTORE_REJECTED_TOAST_MS: number = 3500;
 const ALLOWED_DEEP_LINK_HOSTS: string[] = ['chatgpt.com', 'auth.openai.com', 'chat.openai.com', 'ab.chatgpt.com'];
 // 状态栏兜底高度（px）。仅在"取不到 TYPE_SYSTEM.topRect"时使用：全屏沉浸式下页面若拿到 0，
 // Web 顶栏就会钻到系统状态栏底下与时间/电量图标重叠。常见手机状态栏约 32~40vp，
@@ -39,6 +46,14 @@ export default class EntryAbility extends UIAbility {
   private chromeEpoch: number = 0;
   private readonly onNativeCover = (): void => { this.queueWindowChromeReapply(); };
   private readonly onTailCompleted = (): void => { this.transientTail.cancel(); };
+  // Bumped per window stage; a stale loadContent callback or retry timer sees a newer epoch and stops.
+  private contentLoadEpoch: number = 0;
+  private contentRetryTimer: number = -1;
+  private restoreNoticePending: boolean = false;
+  private readonly onRestoreRejected = (): void => {
+    this.restoreNoticePending = true;
+    this.showRestoreNotice();
+  };
   private readonly onWebTheme = (mode: string): void => {
     if (this.mainWindow === null) {
       return;
@@ -71,6 +86,8 @@ export default class EntryAbility extends UIAbility {
     this.context.eventHub.on(WEB_THEME_EVENT, this.onWebTheme);
     this.context.eventHub.on(STATUS_BAR_OVERLAY_EVENT, this.onNativeCover);
     this.context.eventHub.on(TRANSIENT_TAIL_COMPLETED_EVENT, this.onTailCompleted);
+    // Registered before the coordinator preload below, which is what may set a pending restore aside.
+    this.context.eventHub.on(CAPSULE_RESTORE_REJECTED_EVENT, this.onRestoreRejected);
     try {
       // API 14 runtime opt-in; onWindowStageCreate always loads a clean shell.
       this.context.setRestoreEnabled(true);
@@ -139,8 +156,10 @@ export default class EntryAbility extends UIAbility {
     this.context.eventHub.off(WEB_THEME_EVENT, this.onWebTheme);
     this.context.eventHub.off(STATUS_BAR_OVERLAY_EVENT, this.onNativeCover);
     this.context.eventHub.off(TRANSIENT_TAIL_COMPLETED_EVENT, this.onTailCompleted);
+    this.context.eventHub.off(CAPSULE_RESTORE_REJECTED_EVENT, this.onRestoreRejected);
     this.transientTail.cancel();
     this.systemBarWriter.invalidate();
+    this.invalidateContentLoad();
     this.detachWindowListeners();
     this.detachWindowStageListener();
     this.mainWindow = null;
@@ -193,20 +212,89 @@ export default class EntryAbility extends UIAbility {
       this.applyWindowDecoration(windowClass);
     }
 
-    windowStage.loadContent('pages/Index', (err: BusinessError) => {
-      if (err && err.code) {
-        appLogger.error('EntryAbility', 'redacted diagnostic');
-        return;
+    this.invalidateContentLoad();
+    this.loadIndexContent(windowStage, windowClass, this.contentLoadEpoch, 0);
+  }
+
+  private loadIndexContent(windowStage: window.WindowStage, windowClass: window.Window | null,
+    epoch: number, attempt: number): void {
+    let settled: boolean = false;
+    try {
+      windowStage.loadContent('pages/Index', (err: BusinessError) => {
+        settled = true;
+        if (epoch !== this.contentLoadEpoch) {
+          return;
+        }
+        if (err && err.code) {
+          this.retryIndexContent(windowStage, windowClass, epoch, attempt, err.code);
+          return;
+        }
+        appLogger.info('EntryAbility', 'redacted diagnostic');
+        if (windowClass === null || windowClass !== this.mainWindow) {
+          return;
+        }
+        this.contentReady = true;
+        // 页面已加载：系统栏样式这类较重的同步 IPC 放在这里，不占首帧关键路径
+        this.applyChromeAfterContent(windowClass);
+        this.queueWindowChromeReapply();
+        this.showRestoreNotice();
+      });
+    } catch (err) {
+      // A synchronous throw normally means the callback never runs; if it already ran, it owns the outcome.
+      if (!settled && epoch === this.contentLoadEpoch) {
+        const code: number = typeof (err as BusinessError).code === 'number' ? (err as BusinessError).code : -1;
+        this.retryIndexContent(windowStage, windowClass, epoch, attempt, code);
       }
-      appLogger.info('EntryAbility', 'redacted diagnostic');
-      if (windowClass === null || windowClass !== this.mainWindow) {
-        return;
+    }
+  }
+
+  private retryIndexContent(windowStage: window.WindowStage, windowClass: window.Window | null,
+    epoch: number, attempt: number, code: number): void {
+    if (attempt >= LOAD_CONTENT_RETRY_DELAYS_MS.length) {
+      appLogger.error('EntryAbility', 'loadContent failed code=' + code.toString() + ' attempts='
+        + (attempt + 1).toString() + '; ending ability');
+      try {
+        this.context.terminateSelf().catch((err: BusinessError) => {
+          this.logError('terminateSelf failed', err);
+        });
+      } catch (err) {
+        this.logError('terminateSelf exception', err);
       }
-      this.contentReady = true;
-      // 页面已加载：系统栏样式这类较重的同步 IPC 放在这里，不占首帧关键路径
-      this.applyChromeAfterContent(windowClass);
-      this.queueWindowChromeReapply();
-    });
+      return;
+    }
+    const delayMs: number = LOAD_CONTENT_RETRY_DELAYS_MS[attempt];
+    appLogger.warn('EntryAbility', 'loadContent failed code=' + code.toString() + '; retry in '
+      + delayMs.toString() + 'ms');
+    this.contentRetryTimer = setTimeout((): void => {
+      this.contentRetryTimer = -1;
+      if (epoch === this.contentLoadEpoch) {
+        this.loadIndexContent(windowStage, windowClass, epoch, attempt + 1);
+      }
+    }, delayMs);
+  }
+
+  /** Cancels a pending loadContent retry and makes every in-flight callback stale. */
+  private invalidateContentLoad(): void {
+    this.contentLoadEpoch++;
+    if (this.contentRetryTimer !== -1) {
+      clearTimeout(this.contentRetryTimer);
+      this.contentRetryTimer = -1;
+    }
+  }
+
+  /** One toast per set-aside restore, deferred until Index content can host it. */
+  private showRestoreNotice(): void {
+    const win: window.Window | null = this.mainWindow;
+    if (!this.restoreNoticePending || !this.contentReady || win === null) {
+      return;
+    }
+    this.restoreNoticePending = false;
+    try {
+      win.getUIContext().getPromptAction().showToast(
+        systemToastOptions(RESTORE_REJECTED_NOTICE, RESTORE_REJECTED_TOAST_MS));
+    } catch (err) {
+      this.logError('restore notice toast exception', err);
+    }
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
@@ -259,6 +347,7 @@ export default class EntryAbility extends UIAbility {
   onWindowStageDestroy(): void {
     appLogger.info('EntryAbility', 'redacted diagnostic');
     // 注销全部窗口监听，避免重复进入时监听器累积
+    this.invalidateContentLoad();
     this.detachWindowListeners();
     this.detachWindowStageListener();
     this.systemBarWriter.invalidate();

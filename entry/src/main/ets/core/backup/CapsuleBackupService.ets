@@ -27,6 +27,12 @@ import { decodePortableAccounts } from './PortableAccounts';
 import { CapsuleMergePlan, planCapsuleMerge } from './CapsuleMergePolicy';
 
 const PENDING_RESTORE: string = '/arkweb-capsule-restore-v1.json';
+/** A pending restore that can never be applied is renamed to this and never re-read. */
+const REJECTED_RESTORE_SUFFIX: string = '.rejected';
+/** Failed applies of a readable journal, per process, before it is set aside. */
+const MAX_RESTORE_APPLY_ATTEMPTS: number = 2;
+/** Emitted on the context eventHub after a pending restore was set aside instead of applied. */
+export const CAPSULE_RESTORE_REJECTED_EVENT: string = 'chatgpt.capsule.restoreRejected';
 const KDF_ROUNDS: number = 600000;
 const TAG_BYTES: number = 16;
 const SALT_BYTES: number = 16;
@@ -60,6 +66,7 @@ export interface CapsuleRestoreResult {
 }
 
 let restoring: boolean = false;
+let restoreApplyFailures: number = 0;
 
 function thisApp(): CapsuleApp {
   try {
@@ -645,13 +652,108 @@ export async function scheduleCapsuleRestore(context: common.Context, preview: C
   } finally { restoring = false; }
 }
 
+/**
+ * Runs on every cold start before the proxy gate can open, and AppCoordinator
+ * fails init on any rejection. A journal that cannot be applied must therefore
+ * never stay in place, or every launch and every 重试 fails the same way.
+ */
 export async function applyPendingCapsuleRestore(context: common.Context): Promise<void> {
   const journal: string = context.filesDir + PENDING_RESTORE;
+  // A failed probe is an I/O fault, not evidence against the journal: keep it and fail this init.
   if (!await fileExists(journal)) {
     return;
   }
-  const archived: CapsuleSnapshot = JSON.parse(await readText(journal));
-  const snapshot: CapsuleSnapshot = readCapsuleSnapshot(archived, true);
+  const snapshot: CapsuleSnapshot | null = await readPendingRestore(journal);
+  if (snapshot === null) {
+    await setAsidePendingRestore(context, journal, 'unreadable');
+    return;
+  }
+  const prefs: preferences.Preferences = getStore(context);
+  const keys: Array<string> = restoredPreferenceKeys();
+  const previous: Map<string, preferences.ValueType> = readPreferences(prefs, keys);
+  try {
+    await writeRestoredState(context, snapshot, prefs);
+  } catch (err) {
+    // Undo half-applied in-memory values; the shared store would otherwise flush them later.
+    rollbackPreferences(prefs, keys, previous);
+    restoreApplyFailures++;
+    if (restoreApplyFailures < MAX_RESTORE_APPLY_ATTEMPTS) {
+      throw err as Error;
+    }
+    restoreApplyFailures = 0;
+    await setAsidePendingRestore(context, journal, 'apply failed');
+    return;
+  }
+  restoreApplyFailures = 0;
+  await removeFile(journal);
+}
+
+/** Null when the journal is truncated, undecodable or invalid, which repeats on every read. */
+async function readPendingRestore(journal: string): Promise<CapsuleSnapshot | null> {
+  try {
+    const archived: CapsuleSnapshot = JSON.parse(await readText(journal));
+    return readCapsuleSnapshot(archived, true);
+  } catch (err) {
+    return null;
+  }
+}
+
+/** Moves the journal out of the boot path (deleting it if rename fails) and tells the UI once. */
+async function setAsidePendingRestore(context: common.Context, journal: string, reason: string): Promise<void> {
+  CoreServices.logger.warn('CapsuleBackup', 'pending restore set aside: ' + reason);
+  try {
+    await renameFile(journal, journal + REJECTED_RESTORE_SUFFIX);
+  } catch (renameErr) {
+    try {
+      await removeFile(journal);
+    } catch (removeErr) {
+      // Boot still continues; only a later import stays blocked until the file can be removed.
+      CoreServices.logger.warn('CapsuleBackup', 'pending restore could not be moved or removed');
+    }
+  }
+  try {
+    context.eventHub.emit(CAPSULE_RESTORE_REJECTED_EVENT);
+  } catch (emitErr) {
+    // No ability eventHub (background start or harness): nothing to notify.
+  }
+}
+
+function restoredPreferenceKeys(): Array<string> {
+  const keys: Array<string> = [KEY_AUTO_SCHEDULE, KEY_REGISTRY, KEY_ACTIVE_ID];
+  for (const field of CAPSULE_FIELDS) {
+    keys.push(field.key);
+  }
+  return keys;
+}
+
+function readPreferences(prefs: preferences.Preferences, keys: Array<string>): Map<string, preferences.ValueType> {
+  const values: Map<string, preferences.ValueType> = new Map<string, preferences.ValueType>();
+  for (const key of keys) {
+    if (prefsHas(prefs, key)) {
+      values.set(key, prefsGet(prefs, key, ''));
+    }
+  }
+  return values;
+}
+
+function rollbackPreferences(prefs: preferences.Preferences, keys: Array<string>,
+  previous: Map<string, preferences.ValueType>): void {
+  for (const key of keys) {
+    const value: preferences.ValueType | undefined = previous.get(key);
+    try {
+      if (value === undefined) {
+        prefsDelete(prefs, key);
+      } else {
+        prefsPut(prefs, key, value);
+      }
+    } catch (err) {
+      CoreServices.logger.warn('CapsuleBackup', 'restore rollback skipped a preference');
+    }
+  }
+}
+
+async function writeRestoredState(context: common.Context, snapshot: CapsuleSnapshot,
+  prefs: preferences.Preferences): Promise<void> {
   const dir: string = context.filesDir + '/' + SUB_DIR;
   if (snapshot.subscriptions.length > 0 && !await fileExists(dir)) {
     await makeDir(dir);
@@ -671,7 +773,6 @@ export async function applyPendingCapsuleRestore(context: common.Context): Promi
     }
     registry.push(copy.record);
   }
-  const prefs: preferences.Preferences = getStore(context);
   const mixedPortSetting: CapsuleSetting | undefined = snapshot.settings.find((item: CapsuleSetting): boolean =>
     item.id === 'mixedPort');
   const controllerPortSetting: CapsuleSetting | undefined = snapshot.settings.find((item: CapsuleSetting): boolean =>
@@ -707,5 +808,4 @@ export async function applyPendingCapsuleRestore(context: common.Context): Promi
   prefsPut(prefs, KEY_REGISTRY, JSON.stringify(registry));
   prefsPut(prefs, KEY_ACTIVE_ID, snapshot.activeSubscription);
   await prefsFlush(prefs);
-  await removeFile(journal);
 }
