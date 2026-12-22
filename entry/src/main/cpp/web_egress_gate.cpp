@@ -210,6 +210,30 @@ bool ConfigureSocket(int fd)
         fcntl(fd, F_SETFD, FD_CLOEXEC) == 0;
 }
 
+void ConfigureDirectSocketLiveness(int fd)
+{
+#ifdef SO_KEEPALIVE
+    const int enabled = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled));
+#endif
+#ifdef TCP_KEEPIDLE
+    const int keepIdleSeconds = 30;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdleSeconds, sizeof(keepIdleSeconds));
+#endif
+#ifdef TCP_KEEPINTVL
+    const int keepIntervalSeconds = 10;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepIntervalSeconds, sizeof(keepIntervalSeconds));
+#endif
+#ifdef TCP_KEEPCNT
+    const int keepCount = 3;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepCount, sizeof(keepCount));
+#endif
+#ifdef TCP_USER_TIMEOUT
+    const int userTimeoutMs = 30000;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &userTimeoutMs, sizeof(userTimeoutMs));
+#endif
+}
+
 void CloseSocket(int fd)
 {
     if (fd < 0) {
@@ -506,6 +530,9 @@ int DialAddresses(const addrinfo *addresses, const Route &route, bool internalPr
             if (!ConfigureSocket(fd)) {
                 close(fd);
                 continue;
+            }
+            if (route.upstreamPort == 0) {
+                ConfigureDirectSocketLiveness(fd);
             }
 #ifdef MUSE_OHOS_NETWORK_BINDING
             if (route.upstreamPort == 0) {
@@ -1148,10 +1175,7 @@ bool Relay(int client, int upstream, const Route &route)
     int64_t idleDeadline = NowMs() + RELAY_IDLE_TIMEOUT_MS;
     while ((pending[0].fd >= 0 || pending[1].fd >= 0) && Current(route)) {
         const int64_t remaining = idleDeadline - NowMs();
-        if (remaining <= 0) {
-            return false;
-        }
-        const int timeout = static_cast<int>(remaining < INT_MAX ? remaining : INT_MAX);
+        const int timeout = remaining > 0 ? static_cast<int>(std::min<int64_t>(remaining, INT_MAX)) : 0;
         const int count = poll(pending, 2, timeout);
         if (count < 0 && errno != EINTR) {
             return false;
@@ -1163,6 +1187,9 @@ bool Relay(int client, int upstream, const Route &route)
             continue;
         }
         if (count == 0) {
+            if (NowMs() < idleDeadline) {
+                continue;
+            }
             Gate &gate = State();
             std::unique_lock<std::mutex> lock(gate.mutex);
             if (!gate.waitingForRoute) {
@@ -1220,6 +1247,49 @@ bool Relay(int client, int upstream, const Route &route)
         }
     }
     return true;
+}
+
+void DrainClientInput(int client)
+{
+    constexpr int DRAIN_TIMEOUT_MS = 1000;
+    const int64_t deadline = NowMs() + DRAIN_TIMEOUT_MS;
+    char buffer[16384];
+    while (NowMs() < deadline) {
+        const int64_t remaining = deadline - NowMs();
+        pollfd pending{client, POLLIN, 0};
+        const int result = poll(&pending, 1, static_cast<int>(std::min<int64_t>(remaining, IO_SLICE_MS)));
+        if (result < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return;
+        }
+        if (result == 0) {
+            return;
+        }
+        if ((pending.revents & (POLLERR | POLLNVAL)) != 0) {
+            return;
+        }
+        if ((pending.revents & (POLLIN | POLLHUP)) == 0) {
+            return;
+        }
+        while (NowMs() < deadline) {
+            const ssize_t received = recv(client, buffer, sizeof(buffer), 0);
+            if (received > 0) {
+                continue;
+            }
+            if (received == 0) {
+                return;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                return;
+            }
+            break;
+        }
+    }
 }
 
 void SendForbidden(int client, const Route &route)
@@ -1289,6 +1359,7 @@ void Serve(int client, Route route)
             if (!relayOk || shutdownResult != 0) {
                 shutdown(upstream, SHUT_RDWR);
             }
+            DrainClientInput(client);
         }
     }
     CloseSocket(upstream);

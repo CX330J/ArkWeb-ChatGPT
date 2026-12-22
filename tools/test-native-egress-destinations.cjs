@@ -20,8 +20,31 @@ const serve = source.slice(source.indexOf('void Serve('), source.indexOf('struct
 assert.ok(serve.indexOf('!DirectRequest(') < serve.indexOf('upstream = Connect('),
   'validate the client target before either direct or proxy dial');
 assert.match(serve, /if \(forbidden\)\s*\{\s*SendForbidden\(client, route\)/);
+assert.match(serve, /shutdown\(client, SHUT_WR\)[\s\S]*?DrainClientInput\(client\)/,
+  'finished responses half-close the browser side and boundedly drain pending upload bytes');
 assert.doesNotMatch(source, /SO_PEERCRED|Proxy-Authorization:/);
+const relayStart = source.indexOf('bool Relay(');
+const relay = source.slice(relayStart, source.indexOf('\nvoid DrainClientInput(', relayStart));
+const relayPoll = relay.indexOf('const int count = poll(pending, 2, timeout);');
+assert.ok(relayPoll >= 0, 'production Relay must poll both stream directions');
+assert.doesNotMatch(relay.slice(0, relayPoll), /remaining\s*<=\s*0/,
+  'an expired idle deadline must not cut the stream before a readiness poll');
+assert.match(relay, /remaining > 0 \? static_cast<int>\(std::min<int64_t>\(remaining, INT_MAX\)\) : 0/);
+assert.match(relay, /if \(count == 0\) \{\s*if \(NowMs\(\) < idleDeadline\) \{\s*continue;/,
+  'only an empty poll at an expired deadline can trigger idle handling');
+const directLiveness = source.slice(source.indexOf('void ConfigureDirectSocketLiveness('),
+  source.indexOf('\nvoid CloseSocket(', source.indexOf('void ConfigureDirectSocketLiveness(')));
+for (const option of ['SO_KEEPALIVE', 'TCP_KEEPIDLE', 'TCP_KEEPINTVL', 'TCP_KEEPCNT', 'TCP_USER_TIMEOUT']) {
+  assert.match(directLiveness,
+    new RegExp(`#ifdef ${option}[\\s\\S]*?setsockopt\\([^\\n]*${option}`), `${option} is guarded and configured`);
+}
+assert.match(directLiveness, /keepIdleSeconds = 30/);
+assert.match(directLiveness, /keepIntervalSeconds = 10/);
+assert.match(directLiveness, /keepCount = 3/);
+assert.match(directLiveness, /userTimeoutMs = 30000/);
 const dialAddresses = source.slice(source.indexOf('int DialAddresses('), source.indexOf('\nint Connect('));
+assert.match(dialAddresses, /route\.upstreamPort == 0\)\s*\{\s*ConfigureDirectSocketLiveness\(fd\);/,
+  'TCP liveness tuning applies only to direct-mode upstream sockets');
 assert.match(dialAddresses, /if \(!sawDialable && pending\.count == 0\)\s*\{\s*TraceIo\(route, IoStage::DNS, EACCES\);/,
   'an empty filtered DNS result must record DNS/EACCES before any socket is opened');
 console.log('PASS native contract and unchanged P2-6 AllowOutbound');
