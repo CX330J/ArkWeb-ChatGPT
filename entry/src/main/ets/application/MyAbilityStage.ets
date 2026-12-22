@@ -18,10 +18,11 @@
  * launch — the engine simply runs with its defaults.
  */
 import { AbilityConstant, AbilityStage } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { STAGE_STARTED_AT_MS } from '../core/constants/StorageKeys';
+import { LAST_PROXY_MODE, LAST_PROXY_NETWORK_KEY, STAGE_STARTED_AT_MS } from '../core/constants/StorageKeys';
 import { WEB_CONNECTION_TIMEOUT_S, WEB_SOCKET_IDLE_TIMEOUT_S } from '../core/constants/AppConfig';
 import { CoreServices } from '../core/CoreServices';
 import { appLogger } from '../core/logging/SafeLogger';
@@ -31,8 +32,12 @@ import { CoreLoadResult } from 'libmihomo.so';
 import appRecovery from '@ohos.app.ability.appRecovery';
 import { Wave3Telemetry, monotonicNowMs } from '../core/performance/Wave3Telemetry';
 import { MemoryPressureBridge } from '../core/performance/MemoryPressureBridge';
+import { NetworkEnvironmentSnapshot, NetworkTransportType } from '../contracts/NetworkAutomationContracts';
+import { networkKeysEqual } from '../app/LastExitMemory';
+import { NetworkWatcher } from '../proxy/core/NetworkWatcher';
 
 const TAG: string = 'WebWarmup';
+const PREFS_FILE_NAME: string = 'arkweb_chatgpt_prefs';
 
 /**
  * Process-global guard. `initializeWebEngine` is documented to take effect
@@ -48,6 +53,7 @@ let webEngineInitialized: boolean = false;
  * the gate's 重试 owns every later attempt.
  */
 let proxyCorePreloadStarted: boolean = false;
+let directOriginPreconnectIssued: boolean = false;
 
 export default class MyAbilityStage extends AbilityStage {
   onCreate(): void {
@@ -67,25 +73,76 @@ export default class MyAbilityStage extends AbilityStage {
     // filesDir as its safe directory before it begins the native load.
     this.preloadProxyCore();
     this.initializeCoreServices();
-    // Auto-preconnect MUST stay disabled. When enabled, ArkWeb opens direct
-    // TCP/TLS connections to chatgpt.com at process startup — BEFORE the
-    // proxy gate is confirmed — which leaks the user's real IP to the
-    // origin. Preconnecting is instead triggered deliberately by Index.ets
-    // only after the proxy gate is verified ready.
-    try {
-      webview.WebviewController.setAutoPreconnect(false);
-      appLogger.info(TAG, 'setAutoPreconnect(false) (proxy-gate safety)');
-    } catch (err) {
-      appLogger.errorObject(TAG, 'setAutoPreconnect exception', err as Object);
-    }
+    const automaticPreconnectDisabled: boolean = this.disableAutomaticPreconnect();
 
     this.warmUpWebEngine();
+    this.scheduleDirectOriginPreconnect(automaticPreconnectDisabled);
     this.applyWebEngineOptimizations();
   }
 
   /** Route module-level pressure events into the shared active trim path. */
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
     MemoryPressureBridge.dispatch(level);
+  }
+
+  private disableAutomaticPreconnect(): boolean {
+    try {
+      webview.WebviewController.setAutoPreconnect(false);
+      appLogger.info(TAG, 'setAutoPreconnect(false) (proxy-gate safety)');
+      return true;
+    } catch (err) {
+      appLogger.errorObject(TAG, 'setAutoPreconnect exception', err as Object);
+      return false;
+    }
+  }
+
+  /** Preconnect only for a remembered DIRECT route on the same known Wi-Fi. */
+  private scheduleDirectOriginPreconnect(automaticPreconnectDisabled: boolean): void {
+    if (directOriginPreconnectIssued || !webEngineInitialized || !automaticPreconnectDisabled) {
+      return;
+    }
+    setTimeout((): void => {
+      try {
+        if (directOriginPreconnectIssued || !webEngineInitialized || !automaticPreconnectDisabled) {
+          return;
+        }
+        const store: preferences.Preferences = preferences.getPreferencesSync(this.context, {
+          name: PREFS_FILE_NAME
+        });
+        const modeValue: preferences.ValueType = store.getSync(LAST_PROXY_MODE, '');
+        const networkValue: preferences.ValueType = store.getSync(LAST_PROXY_NETWORK_KEY, '');
+        const lastMode: string = typeof modeValue === 'string' ? modeValue : '';
+        const lastNetworkKey: string = typeof networkValue === 'string' ? networkValue : '';
+        if (lastMode.trim().toLowerCase() !== 'direct' || !this.isKnownWifiNetworkKey(lastNetworkKey)) {
+          return;
+        }
+        const current: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+        if (!current.online || current.transport !== NetworkTransportType.WIFI ||
+          this.isUnknownWifiValue(current.ssid) || !this.isKnownWifiNetworkKey(current.networkKey) ||
+          !networkKeysEqual(lastNetworkKey, current.networkKey)) {
+          return;
+        }
+        webview.WebviewController.prepareForPageLoad('https://chatgpt.com', true, 2);
+        directOriginPreconnectIssued = true;
+        appLogger.info(TAG, 'remembered Wi-Fi direct origin preconnect scheduled');
+      } catch (err) {
+        appLogger.warn(TAG, 'remembered Wi-Fi direct origin preconnect skipped');
+      }
+    }, 0);
+  }
+
+  private isKnownWifiNetworkKey(networkKey: string): boolean {
+    const normalizedKey: string = networkKey.trim().toLowerCase();
+    if (!normalizedKey.startsWith('wifi:')) {
+      return false;
+    }
+    return !this.isUnknownWifiValue(normalizedKey.substring(5));
+  }
+
+  private isUnknownWifiValue(value: string): boolean {
+    const normalizedValue: string = value.trim().toLowerCase();
+    return normalizedValue.length === 0 || normalizedValue === '<unknown>' ||
+      normalizedValue === '<unknown ssid>';
   }
 
   /** Starts core services (prefs + HUKS vault); failures are non-fatal. */
@@ -198,12 +255,9 @@ export default class MyAbilityStage extends AbilityStage {
    * API 26 performance / isolation / security defaults. Each call degrades
    * safely: unsupported emulator or device builds log and continue.
    *
-   * NOTE: preconnect (`prepareForPageLoad`) is deliberately NOT called here.
-   * DNS/TCP/TLS warm-up must only run after the proxy gate is confirmed
-   * ready (Index.ets owns that trigger), otherwise startup would open a
-   * direct connection to chatgpt.com and expose the real IP before the
-   * proxy applies. `setAutoPreconnect(false)` guarantees the engine itself
-   * opens ZERO direct sockets before the gate.
+   * Auto-preconnect remains disabled. The only startup origin warm-up is the
+   * guarded direct-mode Wi-Fi path scheduled after `initializeWebEngine()`;
+   * proxy-required and unknown-network routes never enter that path.
    */
   private applyWebEngineOptimizations(): void {
     // Multi-render-process mode: each <Web> component gets its own renderer

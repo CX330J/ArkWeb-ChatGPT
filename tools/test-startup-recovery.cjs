@@ -431,13 +431,21 @@ function stageProcess() {
     '@kit.BasicServicesKit': { deviceInfo: { abiList: 'x86_64' } },
     '@kit.ArkWeb': { webview: { WebviewController, BackForwardCacheSupportedFeatures: class {},
       ArkWebEngineVersion: {}, RenderProcessMode: {}, SiteIsolationMode: {} } },
-    '../core/constants/StorageKeys': { STAGE_STARTED_AT_MS: 'stage' },
+    '@kit.ArkData': { preferences: { getPreferencesSync: () => ({ getSync: (_key, fallback) => fallback }) } },
+    '../core/constants/StorageKeys': {
+      STAGE_STARTED_AT_MS: 'stage', LAST_PROXY_MODE: 'last_mode', LAST_PROXY_NETWORK_KEY: 'last_network'
+    },
     '../core/constants/AppConfig': { WEB_CONNECTION_TIMEOUT_S: 15, WEB_SOCKET_IDLE_TIMEOUT_S: 90 },
     '../core/CoreServices': { CoreServices: { init: () => { const init = deferred(); coreInits.push(init); return init.promise; } } },
     '../core/logging/SafeLogger': { appLogger: { info: (tag, message) => logs.push(message), warn: noop,
       errorObject: (tag, message) => logs.push(message) } },
     '../proxy/core/MihomoCore': { MihomoCore },
     '../proxy/core/WebEgressGate': { WebEgressGate: { setAdvancedSecurityReady: noop } },
+    '../contracts/NetworkAutomationContracts': { NetworkTransportType: { WIFI: 'wifi' } },
+    '../app/LastExitMemory': { networkKeysEqual: (left, right) => left === right },
+    '../proxy/core/NetworkWatcher': { NetworkWatcher: {
+      queryCurrentEnvironment: () => ({ online: false, transport: 'offline', ssid: '', networkKey: 'offline' })
+    } },
     '@ohos.app.ability.appRecovery': { default: { enableAppRecovery: noop, RestartFlag: {}, SaveOccasionFlag: {},
       SaveModeFlag: {} } },
     '../core/performance/Wave3Telemetry': { Wave3Telemetry: { phase: noop }, monotonicNowMs: () => 0 },
