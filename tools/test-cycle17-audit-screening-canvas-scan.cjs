@@ -41,6 +41,8 @@ const dependencies = {
     constructor(config, probe, token, chat, purity, emit) { this.emit = emit; }
     run() { return runPipeline(this.emit); }
   },
+  MemoryPressureBridge: { detached: [], detach(sink) { this.detached.push(sink); } },
+  resetDocumentStartScriptCache() {}, resetFingerprintScriptCache() {},
   buildIdleScreeningProgress: () => progress(phase.IDLE, 0, 0, ''),
   mapPurityNamesToPlain: () => [],
   setTimeout(callback, delay) { const id = nextTimerId++; timerRows.set(id, { callback, delay }); return id; },
@@ -69,7 +71,7 @@ async function checkScreeningThrottle() {
     collectPreviouslyVettedNodes: () => [], errText: e => e.message, publishScreeningNotification: noop,
     context: null, lifecycleQueue: { dispose: noop }, proxyUnsubscribe: null, listeners: [],
     downloadProgressListener: null, downloadStateListener: null, downloadNameListener: null,
-    downloadCoordinator: null, clearUpdateCheckTimer: noop, cancelDirectPrewarm: noop,
+    downloadCoordinator: null, clearUpdateCheckTimer: noop, cancelDirectPrewarm: noop, ownMemoryLevelSink: null,
     clearBfCacheRelax: noop, clearIdlePrefetch: noop, stopTrafficRefresh: noop,
     publishes: [],
     publish() { this.snapshot = { screeningProgress: this.screeningProgress }; this.publishes.push(this.screeningProgress); }
@@ -136,7 +138,11 @@ async function checkScreeningThrottle() {
   emit(progress(phase.NETWORK, 0, 80, 'probe start'));
   emit(progress(phase.NETWORK, 2, 80, 'probe batch'));
   assert.equal(timerRows.size, 1);
+  const memorySink = () => {};
+  page.ownMemoryLevelSink = memorySink;
   page.dispose();
+  assert.deepEqual(dependencies.MemoryPressureBridge.detached, [memorySink], 'dispose detaches its own memory sink');
+  assert.equal(page.ownMemoryLevelSink, null);
   emit(progress(phase.NETWORK, 3, 80, 'late batch'));
   assert.equal(page.screeningPublishTimerId, -1, 'dispose cleanup resets the timer field');
   assert.equal(timerRows.size, 0, 'dispose cancels the timer and prevents rearming');
