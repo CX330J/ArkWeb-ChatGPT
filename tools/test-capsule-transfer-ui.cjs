@@ -146,17 +146,20 @@ function keyboard() {
   const methods=slice(page,'  private hubSheetSize()', '  private onHubVisibleChanged()');
   const Index=compile(methods,{SheetSize});
   const px=methods.includes('this.pxToVp(this.hubKeyboardHeight)');
-  const v=Object.assign(new Index(),{hubVisible:true,restingHubSize:0,hubKeyboardHeight:0,
+  const v=Object.assign(new Index(),{hubVisible:true,hubKeyboardHeight:0,fpVisible:false,subVisible:false,
     screenHeightVp:px?()=>800:800,pxToVp:x=>x/3.5,getUIContext:()=>({px2vp:x=>x/3.5})});
-  v.rememberHubSize(1656);assert.equal(v.hubSheetSize(),0);
+  // Without a keyboard the sheet keeps whatever detent the user dragged to (no forced selection).
+  assert.equal(v.hubSheetSize(),undefined);assert.equal(v.hubKeyboardInset(),0);
   v.hubKeyboardHeight=px?1260:360;
   assert.equal(v.hubSheetSize(),1);assert.equal(v.hubKeyboardInset(),360);
-  v.rememberHubSize(2596);v.hubKeyboardHeight=0;assert.equal(v.hubSheetSize(),0);
-  v.rememberHubSize(2596);v.hubKeyboardHeight=px?1260:360;
-  v.rememberHubSize(1656);v.hubKeyboardHeight=0;assert.equal(v.hubSheetSize(),1);
-  v.fpVisible=true;v.hubKeyboardHeight=100;assert.equal(v.hubKeyboardInset(),0);
-  v.fpVisible=false;v.hubVisible=false;assert.equal(v.hubKeyboardInset(),0);assert.equal(v.hubSheetSize(),0);
+  v.hubKeyboardHeight=px?3500:1000;assert.equal(v.hubKeyboardInset(),560);
+  v.hubKeyboardHeight=0;assert.equal(v.hubSheetSize(),undefined);
+  v.hubKeyboardHeight=NaN;assert.equal(v.hubKeyboardInset(),0);
+  v.fpVisible=true;v.hubKeyboardHeight=100;assert.equal(v.hubKeyboardInset(),0);assert.equal(v.hubSheetSize(),undefined);
+  v.fpVisible=false;v.subVisible=true;assert.equal(v.hubKeyboardInset(),0);assert.equal(v.hubSheetSize(),undefined);
+  v.subVisible=false;v.hubVisible=false;assert.equal(v.hubKeyboardInset(),0);assert.equal(v.hubSheetSize(),undefined);
   assert.match(page,/detentSelection: this.hubSheetSize\(\)/);
+  assert.doesNotMatch(page,/onDetentsDidChange/);
   assert.match(page,/padding\(\{ bottom: this.hubKeyboardInset\(\) \}\)/);
   assert.match(panel,/onFocus\(\(\) => \{ this.focusBackupPassword\(\); \}\)/);
   console.log('PASS input method preserves medium and large detents and does not resize the web surface');
