@@ -130,8 +130,18 @@ test('only the script revision links coordinator changes to the Web modifier', (
     'script navigation must not depend on a lifecycle hook skipped by ArkUI V1 incremental updates');
   assert.match(method('consumeStartScripts'), /this\.renderedScriptsRevision\s*=\s*revision/);
   assert.match(method('consumeStartScripts'), /this\.pendingScriptNavigation/);
-  assert.match(method('prefetchNextPage'), /!isHttpOrHttpsUrl\(u\)/);
   assert.match(method('schedulePostPaintPrewarm'), /!isHttpOrHttpsUrl\(this\.currentUrl\)/);
+  const pageEnd = indexSource.slice(indexSource.indexOf('.onPageEnd('), indexSource.indexOf('.onTitleReceive(', indexSource.indexOf('.onPageEnd(')));
+  assert.doesNotMatch(indexSource, /private prefetchNextPage\(/,
+    'homepage no longer owns an auth renderer prefetch helper');
+  assert.doesNotMatch(pageEnd, /prefetchNextPage|controller\.prefetchPage\(AUTH_ORIGIN\)/,
+    'homepage onPageEnd never starts an unconditional auth renderer prefetch');
+  assert.match(method('warmConnections'), /prepareForPageLoad\(HOME_ORIGIN, true, 1\)/,
+    'warmConnections keeps the lightweight homepage connection prewarm');
+  assert.match(method('warmConnections'), /prepareForPageLoad\(AUTH_ORIGIN, true, 1\)/,
+    'warmConnections keeps the delayed auth connection prewarm');
+  assert.doesNotMatch(method('warmConnections'), /prefetchPage\(/,
+    'connection prewarm does not allocate a renderer');
   assert.doesNotMatch(method('startScriptsForWeb') + method('composedEndScripts'), /this\.ui\b/);
   assert.match(indexSource, /this\.coordinator\.subscribe\([^{}]*\{\s*this\.syncComposedStartScripts\(snap\);\s*this\.ui = snap;/);
   assert.match(coordinatorSource, /documentStartScripts: this\.documentStartScripts,/);

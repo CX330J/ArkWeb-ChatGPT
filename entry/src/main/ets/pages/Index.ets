@@ -1878,8 +1878,7 @@ struct WebComponent {
     //   而 loadUrl→pageBegin 需要 735ms（旧真机基线 879ms）
     //   预取自己也要走 DNS+TCP+TLS+TTFB，12ms 时缓存必然为空，loadUrl 只能重新发起整条请求。
     // 要让它命中就得等它完整返回（约 700ms），那还不如直接 loadUrl。
-    // prefetchPage 的正确用途是"预取稍后才会打开的页面"（登录后跳转、下一个会话），
-    // 而不是"马上要 loadUrl 的同一个 URL"。相关预取已挪到 onPageEnd 里按需发起（见 prefetchNextPage）。
+    // prefetchPage 的正确用途是"预取稍后才会打开的页面"，而不是马上要 loadUrl 的同一个 URL。
     try {
       // Blankless：门禁就绪且目标是 chatgpt.com 时，loadUrl 前 get、后 set；
       // 其余情况退化为普通 loadUrl（行为与改动前完全一致）。
@@ -1887,30 +1886,6 @@ struct WebComponent {
       this.perfMark('loadUrlCalled');
     } catch (error) {
       appLogger.error('Index', 'redacted diagnostic');
-    }
-  }
-
-  // 首屏加载完成后，对未来可能打开的页面做预取（这才是 prefetchPage 的正确用法）。
-  // 依据（实测）：prefetchPage 对"紧跟着 loadUrl 的同一 URL"无效（提前量仅 12~53ms，
-  // 远小于一次请求所需的 700ms+）。但首屏稳定后我们有充足的空闲时间，
-  // 此时预取 SSO 登录域，用户点"用 Google 登录"时该页面能直接从缓存打开。
-  // 只预取一个 URL：官方限制 500ms 内重复预取只认第一次，且这里不需要多个。
-  private prefetchNextPage(): void {
-    // 会话页已经是登录态，预取 SSO 域没有收益；反而会和长会话自己的
-    // 资源加载抢网络/渲染进程（本页 6 万节点，加载期本来就很重）。
-    // 只在落地页保留预取：那里才是"用户可能马上点登录"的场景。
-    const u: string = this.currentUrl;
-    if (!isHttpOrHttpsUrl(u) || this.selfTestBarVisible() ||
-      u.indexOf('/c/') >= 0 || u.indexOf('/g/') >= 0) {
-      return;
-    }
-    const nextUrl: string = AUTH_ORIGIN;
-    try {
-      this.controller.prefetchPage(nextUrl);
-      this.perfMark('prefetchNext', nextUrl);
-    } catch (error) {
-      // 预取失败不影响任何功能，下次打开时正常加载即可
-      appLogger.warn('Index', 'redacted diagnostic');
     }
   }
 
@@ -3293,9 +3268,7 @@ struct WebComponent {
               }
               this.schedulePostPaintPrewarm(true);
               this.refreshWebLoadState(false, false);
-              // 为"未来才打开的页面"预取：首屏已结束，此时预取的网络开销不占关键路径，
-              // 而用户点 SSO 登录时能直接命中缓存（见 prefetchNextPage 的实测依据）。
-              this.prefetchNextPage();
+              // onPageEnd 只触发受门禁和前台状态保护的轻量 post-paint 预连接。
             })
             .onTitleReceive((event) => {
               try {
