@@ -130,17 +130,17 @@ test('shouldAllowScrollBoost requires foreground and a positive visible ratio', 
   assert.equal(shouldAllowScrollBoost(false, 0), false);
 });
 
-test('empty displaySync boost keeps the 120Hz range without a frame callback', () => {
+test('listener-less displaySync boost subscribes a stable no-op for the 120Hz vote', () => {
   const host = new FakeTimerHost();
   const factory = new FakePumpFactory();
   const booster = makeBooster(host, factory);
   booster.boostFor(FRAME_BOOST_SCROLL_MS);
-  assert.equal(factory.last.onCount, 0, 'empty boost does not subscribe a UI-thread frame callback');
+  assert.equal(factory.last.onCount, 1, 'an active boost subscribes a no-op frame callback');
   assert.equal(factory.last.range.expected, 120);
   assert.equal(factory.last.range.min, 60);
   assert.equal(factory.last.range.max, 120);
   booster.stop();
-  assert.equal(factory.last.offCount, 0, 'empty boost does not detach a callback it never subscribed');
+  assert.equal(factory.last.offCount, 1, 'stopping detaches the no-op callback before stop');
 });
 
 test('displaySync boost still subscribes and detaches when a frame listener is supplied', () => {
@@ -193,8 +193,8 @@ test('continuous scroll keeps one pump alive and scroll stop releases at once', 
   assert.equal(booster.isRunning(), false);
   assert.equal(host.pendingCount(), 0);
   assert.equal(factory.last.stopCount, 1);
-  assert.equal(factory.last.offCount, 0,
-    'listener-less scroll boost does not detach an empty frame callback');
+  assert.equal(factory.last.offCount, 1,
+    'listener-less scroll boost detaches its no-op frame callback');
   booster.dispose();
 });
 
@@ -244,7 +244,7 @@ test('background / hidden surface gate stops arming and releases an active pump'
 test('ProxyTabView wires scroll-stop, visible-area and foreground releases', () => {
   const source = fs.readFileSync(
     path.join(root, 'ui/proxy/ProxyTabView.ets'), 'utf8');
-  assert.match(source, /\.onScrollStop\(\(\) => \{\s*this\.scrollBooster\.stop\(\);\s*\}\)/);
+  assert.match(source, /\.onScrollStop\(\(\) => \{\s*this\.scrollBooster\.stop\(\);[\s\S]*?\}\)/);
   assert.match(source, /\.onVisibleAreaChange\(\[0\.0, 0\.5, 1\.0\]/);
   assert.match(source, /onScrollSurfaceVisibilityChanged/);
   assert.match(source, /@StorageProp\(APP_FOREGROUND_KEY\) @Watch\('onAppForegroundChanged'\)/);

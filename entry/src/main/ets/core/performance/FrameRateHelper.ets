@@ -401,6 +401,12 @@ export class DisplaySync120HzBooster {
   private disposed: boolean = false;
   private frameListener: DisplaySyncFrameListener | null = null;
   private frameSubscribed: boolean = false;
+  /** The SDK needs an active frame subscription to honor the HGM vote even
+   * when the caller has no per-frame observer. Keep this callback stable so
+   * `offFrame` can remove the exact function before stopping the pump. */
+  private readonly noopFrameHandler: DisplaySyncFrameListener =
+    (_timestampNanos: number): void => {};
+  private frameSubscriptionHandler: DisplaySyncFrameListener | null = null;
   private readonly timerHost: FrameBoostTimerHost;
   private readonly pumpFactory: DisplaySyncPumpFactory;
   /** Wall-clock deadline of the current 120 Hz window (0 = none). */
@@ -527,8 +533,12 @@ export class DisplaySync120HzBooster {
     }
     if (this.frameSubscribed) {
       this.frameSubscribed = false;
+      const handler: DisplaySyncFrameListener | null = this.frameSubscriptionHandler;
+      this.frameSubscriptionHandler = null;
       try {
-        pump.offFrame(this.pumpFrameHandler);
+        if (handler !== null) {
+          pump.offFrame(handler);
+        }
       } catch (err) {
         // Already detached — nothing to unsubscribe.
       }
@@ -557,16 +567,18 @@ export class DisplaySync120HzBooster {
     }
     let created: DisplaySyncPump | null = null;
     let frameSubscribed: boolean = false;
+    let frameSubscriptionHandler: DisplaySyncFrameListener | null = null;
     try {
       created = this.pumpFactory();
       created.setFrameRateRange(FRAME_RATE_120HZ);
-      if (this.frameListener !== null) {
-        created.onFrame(this.pumpFrameHandler);
-        frameSubscribed = true;
-      }
+      frameSubscriptionHandler = this.frameListener === null
+        ? this.noopFrameHandler : this.pumpFrameHandler;
+      created.onFrame(frameSubscriptionHandler);
+      frameSubscribed = true;
       created.start();
       this.pump = created;
       this.frameSubscribed = frameSubscribed;
+      this.frameSubscriptionHandler = frameSubscriptionHandler;
       this.running = true;
       return true;
     } catch (err) {
@@ -575,7 +587,9 @@ export class DisplaySync120HzBooster {
       if (created !== null) {
         if (frameSubscribed) {
           try {
-            created.offFrame(this.pumpFrameHandler);
+            if (frameSubscriptionHandler !== null) {
+              created.offFrame(frameSubscriptionHandler);
+            }
           } catch (offErr) {
             // Subscription already detached.
           }
@@ -588,6 +602,7 @@ export class DisplaySync120HzBooster {
       }
       this.pump = null;
       this.frameSubscribed = false;
+      this.frameSubscriptionHandler = null;
       this.running = false;
       return false;
     }
