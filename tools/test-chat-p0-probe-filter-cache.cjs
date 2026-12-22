@@ -14,3 +14,12 @@ assert.doesNotMatch(start, /if !controllerStarted/,
 assert.match(stop, /route\.StopEmbedServer\(\)[\s\S]*?controllerStarted = false[\s\S]*?executor\.Shutdown\(\)/,
   'stop closes the embedded controller, clears its state and then shuts down the executor');
 console.log('PASS P0 controller lifecycle: serialized stop/recreate across standby restarts');
+
+const constants = fs.readFileSync('entry/src/main/ets/proxy/core/ProxyConstants.ets', 'utf8');
+const manager = fs.readFileSync('entry/src/main/ets/proxy/core/ProxyManager.ets', 'utf8');
+assert.match(constants, /MANUAL_PROBE_TIMEOUT_MS: number = 5000/);
+assert.match(manager, /const roundBudget: number = MANUAL_PROBE_TIMEOUT_MS;/g);
+assert.match(manager, /const primaryBudget: number = Math\.max\(1, Math\.floor\(roundBudget \* 0\.65\)\)/);
+assert.match(manager, /const MANUAL_AUTO_SELECT_PROBE_TIMEOUT_MS: number = FAST_PROBE_TIMEOUT_MS/,
+  'shortlist pre-screening remains separate from final manual latency measurements');
+console.log('PASS manual batch/single probes use a 5 s shared budget while shortlist probes stay fast');

@@ -82,12 +82,11 @@ import {
   DEFAULT_CANDIDATE_POOL_SIZE,
   FALLBACK_PROBE_URL,
   FAST_PROBE_TIMEOUT_MS,
-  ONE_HOP_PROBE_ROUND_BUDGET_MS,
+  MANUAL_PROBE_TIMEOUT_MS,
   PRIMARY_PROBE_URL,
   WEB_ROUTE_PROOF_URL,
   PROBE_READ_TIMEOUT_PAD_MS,
-  PROBE_TIMEOUT_MS,
-  TWO_HOP_PROBE_ROUND_BUDGET_MS
+  PROBE_TIMEOUT_MS
 } from './ProxyConstants';
 import {
   computeEffectiveConfigDigest,
@@ -537,7 +536,7 @@ const MANUAL_TOTAL_BUDGET_MS: number = 7500;
 const MANUAL_ROUTE_SWITCH_BUDGET_MS: number = 4000;
 /** User auto-select pre-screens a small shortlist, then confirms its best two. */
 const MANUAL_PROBE_CONCURRENCY: number = 8;
-const MANUAL_PROBE_TIMEOUT_MS: number = FAST_PROBE_TIMEOUT_MS;
+const MANUAL_AUTO_SELECT_PROBE_TIMEOUT_MS: number = FAST_PROBE_TIMEOUT_MS;
 const MANUAL_TARGET_SUCCESSES: number = 2;
 const MANUAL_GRACE_AFTER_FIRST_MS: number = 250;
 const MANUAL_WAVE_SIZE: number = 12;
@@ -570,7 +569,7 @@ export function fastBootRaceConfig(initial: boolean): FastBootRaceConfig {
   }
   const manual: FastBootRaceConfig = {
     concurrency: MANUAL_PROBE_CONCURRENCY,
-    probeTimeoutMs: MANUAL_PROBE_TIMEOUT_MS,
+    probeTimeoutMs: MANUAL_AUTO_SELECT_PROBE_TIMEOUT_MS,
     targetSuccesses: MANUAL_TARGET_SUCCESSES,
     graceAfterFirstMs: MANUAL_GRACE_AFTER_FIRST_MS,
     firstWaveSize: MANUAL_WAVE_SIZE
@@ -4538,7 +4537,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (!current() || !isStrictLandingChainName(measuredName)) { return STICKY_PROBE_OFFLINE; }
       this.liveChainMembers = live;
     }
-    const roundBudget: number = chained ? TWO_HOP_PROBE_ROUND_BUDGET_MS : ONE_HOP_PROBE_ROUND_BUDGET_MS;
+    const roundBudget: number = MANUAL_PROBE_TIMEOUT_MS;
     const startedAt: number = Date.now();
     const deadlineAt: number = startedAt + roundBudget;
     const primaryBudget: number = Math.max(1, Math.floor(roundBudget * 0.65));
@@ -5299,7 +5298,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (!current() || !eligible.delete(name) || (chained && !isStrictLandingChainName(name))) {
         return STICKY_PROBE_OFFLINE;
       }
-      const roundBudget: number = chained ? TWO_HOP_PROBE_ROUND_BUDGET_MS : ONE_HOP_PROBE_ROUND_BUDGET_MS;
+      const roundBudget: number = MANUAL_PROBE_TIMEOUT_MS;
       const deadlineAt: number = Date.now() + roundBudget;
       let delay: number = await this.probeDelay(name, PRIMARY_PROBE_URL,
         Math.max(1, Math.floor(roundBudget * 0.65)), false, pending, ProbePriority.USER, current);
@@ -5654,7 +5653,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const targets: Array<string> = this.raceOrder(chains, '').filter((name: string): boolean =>
       name !== this.snapshot.activeNode && this.stickyHealth.eligible(name)).slice(0, REPLENISH_PROBE_MAX_CHAINS);
     const outcomes: Array<RouteSample> = await compareProbeWindow(targets, MANUAL_PROBE_CONCURRENCY,
-      MANUAL_PROBE_TIMEOUT_MS, MANUAL_GRACE_AFTER_FIRST_MS, '',
+      MANUAL_AUTO_SELECT_PROBE_TIMEOUT_MS, MANUAL_GRACE_AFTER_FIRST_MS, '',
       (name: string, remaining: number): Promise<number> =>
         this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false), current);
     if (!current()) { return false; }
