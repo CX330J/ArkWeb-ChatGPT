@@ -30,7 +30,7 @@ const connection = {
   NetCap: { NET_CAPABILITY_VALIDATED: 1 },
   getDefaultNetSync: () => ({ netId: environment.netId }),
   getNetCapabilitiesSync: () => ({ bearerTypes: environment.bearer === null ? [] : [environment.bearer],
-    networkCap: [connection.NetCap.NET_CAPABILITY_VALIDATED] }),
+    networkCap: environment.validated === false ? [] : [connection.NetCap.NET_CAPABILITY_VALIDATED] }),
   createNetConnection: () => ({
     on(name, callback) { callbacks[name] = callback; },
     register(callback) { callback(null); },
@@ -163,7 +163,27 @@ try {
     assert.deepEqual(events, ['blocked', 'published']);
   });
 
-  console.log('ChatGPT fast bearer swap: 5 focused tests passed.');
+  test('late VALIDATED on the same default netId bypasses publication deduplication', () => {
+    const events = [];
+    resetEnvironment({ netId: 7, bearer: 1, ssid: 'fixture-wifi', validated: false });
+    start(events);
+    environment.validated = true;
+    callbacks.netCapabilitiesChange({});
+    assert.equal(onlyTimer().delay, 80);
+    flushOne();
+    assert.deepEqual(events, ['published'], 'validation recovery must notify without a netId change');
+  });
+
+  test('Wi-Fi ENABLING does not cut or publish a bearer change', () => {
+    const events = [];
+    resetEnvironment({ netId: 8, bearer: 2, ssid: '' });
+    start(events);
+    callbacks.wifiStateChange(1);
+    assert.deepEqual(events, []);
+    assert.equal(timers.size, 0);
+  });
+
+  console.log('ChatGPT fast bearer swap: 7 focused tests passed.');
 } finally {
   NetworkWatcher.stop();
   Date.now = originalDateNow;

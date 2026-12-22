@@ -7,17 +7,21 @@
  * apps can run simultaneously on the same phone without a local port clash.
  */
 
-/** Low-traffic latency measurement using HTTPS HEAD and an empty response. */
-export const PRIMARY_PROBE_URL: string = 'https://www.gstatic.com/generate_204';
+/** Literal-IP HTTPS probe avoids fake-IP DNS on Wi-Fi routers. */
+export const PRIMARY_PROBE_URL: string = 'https://1.1.1.1/cdn-cgi/trace';
 
-/** Independent empty-response fallback for latency measurements. */
-export const FALLBACK_PROBE_URL: string = 'https://cp.cloudflare.com/generate_204';
+/** Independent HTTP fallback avoids a second DNS/TLS dependency. */
+export const FALLBACK_PROBE_URL: string = 'http://cp.cloudflare.com/generate_204';
 
 /** Fresh native HTTPS proof; never reuses controller delay results or a cached response. */
-export const WEB_ROUTE_PROOF_URL: string = 'https://www.gstatic.com/generate_204';
+export const WEB_ROUTE_PROOF_URL: string = 'https://1.1.1.1/cdn-cgi/trace';
 
 /** Default bounded controller probe timeout; batch scans use a shared round budget. */
-export const PROBE_TIMEOUT_MS: number = 1800;
+export const PROBE_TIMEOUT_MS: number = 6000;
+/** Whole two-hop transit-plus-landing probe budget. */
+export const CHAIN_PROBE_BUDGET_MS: number = 7500;
+/** Transit gate and batch screening budget. */
+export const BATCH_PROBE_TIMEOUT_MS: number = 5000;
 /** Fast shortlist pre-screen budget. A proof probe uses its remaining wall budget. */
 export const FAST_PROBE_TIMEOUT_MS: number = 1200;
 /** Total manual single-node or batch-node budget, including optional fallback URL. */

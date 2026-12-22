@@ -7,6 +7,9 @@ assert.match(source, /withTimeout\([\s\S]*?MihomoCore\.invokeStopAsync\(\), KERN
 assert.match(source, /stopped === null \|\| !stopped\.ok/);
 assert.match(source, /withTimeout\([\s\S]*?MihomoCore\.invokeStopAsync\(\), KERNEL_START_STOP_WAIT_MS\)/);
 assert.match(source, /private static async withTimeout/);
+assert.match(source, /private static stopBarrier: Promise<void> = Promise\.resolve\(\)/);
+assert.match(source, /MihomoCore\.stopBarrier = operation\.then/);
+assert.match(source, /await MihomoCore\.stopBarrier/);
 assert.match(policy, /KERNEL_START_STOP_WAIT_MS: number = 2000/);
 assert.match(policy, /retriesSoFar >= 2/);
 assert.match(policy, /KERNEL_START_RETRY_DELAY_MS: number = 250/);

@@ -81,6 +81,8 @@ export class MihomoCore {
   private static stopEpoch: number = 0;
   /** Timestamp of the last `stop()`; feeds the socket-release grace. */
   private static lastStopAtMs: number = 0;
+  /** A timed-out native stop must drain before any replacement start. */
+  private static stopBarrier: Promise<void> = Promise.resolve();
 
   /** Normalize a subscription payload (YAML / Base64 / URI list) into mihomo YAML. */
   static normalizeSubscription(input: string): string {
@@ -272,6 +274,7 @@ export class MihomoCore {
   }
 
   private static async startWithRetry(configPath: string, stopEpoch: number): Promise<CoreOpResult> {
+    await MihomoCore.stopBarrier;
     await MihomoCore.awaitPortReleaseGrace();
     let retries: number = 0;
     while (stopEpoch === MihomoCore.stopEpoch) {
@@ -337,7 +340,14 @@ export class MihomoCore {
       return MihomoCore.stop();
     }
     MihomoCore.invalidateStarts();
-    return MihomoCore.invokeStopAsync();
+    const operation: Promise<CoreOpResult> = MihomoCore.invokeStopAsync();
+    MihomoCore.stopBarrier = operation.then((): void => {}, (): void => {});
+    const stopped: CoreOpResult | null = await MihomoCore.withTimeout(
+      operation, KERNEL_START_STOP_WAIT_MS);
+    if (stopped === null) {
+      return { ok: false, error: 'kernel stop timed out; replacement start is held' };
+    }
+    return stopped;
   }
 
   private static hasAsyncStop(): boolean {
