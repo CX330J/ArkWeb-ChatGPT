@@ -270,8 +270,142 @@ async function capsuleTests() {
   });
 }
 
+// ---------------------------------------------------------------------------
+// EntryAbility loadContent: bounded retry, then end the ability instead of a
+// permanent blank window.
+// ---------------------------------------------------------------------------
+
+const ABILITY = 'entryability/EntryAbility.ets';
+const RETRY_DELAYS_MS = moduleLiteral(ABILITY, 'LOAD_CONTENT_RETRY_DELAYS_MS');
+
+function abilityFixture() {
+  const timers = new Map();
+  let nextTimer = 1;
+  const calls = { loads: 0, terminate: 0, toasts: [], chrome: 0, errors: [] };
+  const ctx = {
+    console,
+    appLogger: { info() {}, warn() {}, error: (tag, message) => calls.errors.push(message) },
+    LOAD_CONTENT_RETRY_DELAYS_MS: RETRY_DELAYS_MS,
+    RESTORE_REJECTED_NOTICE: moduleLiteral(ABILITY, 'RESTORE_REJECTED_NOTICE'),
+    RESTORE_REJECTED_TOAST_MS: 3500,
+    systemToastOptions: (message, duration) => ({ message, duration }),
+    setTimeout: (fn, delay) => { const id = nextTimer++; timers.set(id, { fn, delay }); return id; },
+    clearTimeout: (id) => { timers.delete(id); }
+  };
+  const members = classMembers(ABILITY, 'EntryAbility', ['contentLoadEpoch', 'contentRetryTimer',
+    'restoreNoticePending', 'onRestoreRejected', 'loadIndexContent', 'retryIndexContent',
+    'invalidateContentLoad', 'showRestoreNotice']);
+  vm.runInNewContext(transpile('class Host {\n' + members + '\n}\nglobalThis.Host = Host;'), ctx);
+  const window = { getUIContext: () => ({ getPromptAction: () => ({ showToast: (options) => calls.toasts.push(options) }) }) };
+  const ability = Object.assign(new ctx.Host(), {
+    mainWindow: window, contentReady: false,
+    context: { terminateSelf: () => { calls.terminate++; return Promise.resolve(); } },
+    logError: (message) => calls.errors.push(message),
+    applyChromeAfterContent: () => { calls.chrome++; },
+    queueWindowChromeReapply() {}
+  });
+  const results = [];
+  const callbacks = [];
+  const stage = {
+    loadContent: (url, callback) => {
+      assert.equal(url, 'pages/Index');
+      calls.loads++;
+      const result = results.shift() ?? 'ok';
+      if (result === 'throw') { const err = new Error('sync'); err.code = 1300002; throw err; }
+      if (result === 'hold') { callbacks.push(callback); return; }
+      callback(result === 'ok' ? { code: 0 } : { code: result });
+    }
+  };
+  const start = () => { ability.invalidateContentLoad(); ability.loadIndexContent(stage, window, ability.contentLoadEpoch, 0); };
+  const fireTimers = () => {
+    const pending = Array.from(timers.entries());
+    timers.clear();
+    for (const [, timer] of pending) timer.fn();
+    return pending.map(([, timer]) => timer.delay);
+  };
+  return { ability, stage, window, results, callbacks, timers, calls, start, fireTimers };
+}
+
+async function abilityTests() {
+  await test('loadContent success needs one attempt and arms the window chrome', async () => {
+    const fx = abilityFixture();
+    fx.start();
+    assert.equal(fx.calls.loads, 1);
+    assert.equal(fx.ability.contentReady, true);
+    assert.equal(fx.calls.chrome, 1);
+    assert.equal(fx.timers.size, 0);
+  });
+
+  await test('loadContent failures retry with the declared backoff and recover', async () => {
+    const fx = abilityFixture();
+    fx.results.push(1300002, 'throw');
+    fx.start();
+    assert.equal(fx.ability.contentReady, false);
+    assert.deepEqual(fx.fireTimers(), [RETRY_DELAYS_MS[0]]);
+    assert.deepEqual(fx.fireTimers(), [RETRY_DELAYS_MS[1]], 'a synchronous throw is retried like a callback error');
+    assert.equal(fx.calls.loads, 3);
+    assert.equal(fx.ability.contentReady, true);
+    assert.equal(fx.calls.terminate, 0);
+  });
+
+  await test('loadContent that keeps failing ends the ability instead of a permanent blank window', async () => {
+    const fx = abilityFixture();
+    fx.results.push(...Array(RETRY_DELAYS_MS.length + 1).fill(1300002));
+    fx.start();
+    while (fx.timers.size > 0) fx.fireTimers();
+    assert.equal(fx.calls.loads, RETRY_DELAYS_MS.length + 1, 'retries are bounded');
+    assert.equal(fx.calls.terminate, 1);
+    assert.equal(fx.ability.contentReady, false);
+    assert.ok(fx.calls.errors.some((message) => /loadContent failed code=1300002 attempts=3; ending ability/.test(message)));
+  });
+
+  await test('a replaced or destroyed window stage cancels the retry and ignores stale callbacks', async () => {
+    const fx = abilityFixture();
+    fx.results.push(1300002);
+    fx.start();
+    assert.equal(fx.timers.size, 1);
+    fx.ability.invalidateContentLoad();
+    assert.equal(fx.timers.size, 0, 'onWindowStageDestroy clears the pending retry');
+
+    const late = abilityFixture();
+    late.results.push('hold');
+    late.start();
+    late.start();
+    assert.equal(late.ability.contentReady, true, 'the replacement stage loaded');
+    late.ability.contentReady = false;
+    late.callbacks[0]({ code: 1300002 });
+    assert.equal(late.timers.size, 0, 'the first stage callback is stale and cannot schedule a retry');
+    assert.equal(late.calls.terminate, 0);
+    late.callbacks[0]({ code: 0 });
+    assert.equal(late.ability.contentReady, false);
+  });
+
+  await test('a set-aside restore shows one toast once Index content exists', async () => {
+    const fx = abilityFixture();
+    fx.ability.onRestoreRejected();
+    assert.equal(fx.calls.toasts.length, 0, 'no UI context before loadContent completes');
+    fx.start();
+    assert.equal(fx.calls.toasts.length, 1);
+    assert.equal(fx.calls.toasts[0].message, moduleLiteral(ABILITY, 'RESTORE_REJECTED_NOTICE'));
+    fx.ability.showRestoreNotice();
+    assert.equal(fx.calls.toasts.length, 1, 'the notice is one-shot');
+    fx.ability.onRestoreRejected();
+    assert.equal(fx.calls.toasts.length, 2, 'a later rejection with content ready shows immediately');
+
+    const source = read(ABILITY);
+    const onCreate = source.slice(source.indexOf('onCreate(want: Want'), source.indexOf('onNewWant('));
+    assert.ok(onCreate.indexOf('CAPSULE_RESTORE_REJECTED_EVENT, this.onRestoreRejected') >= 0 &&
+      onCreate.indexOf('CAPSULE_RESTORE_REJECTED_EVENT, this.onRestoreRejected') <
+      onCreate.indexOf('AppCoordinator.preloadForAbility'), 'listener is registered before the coordinator init starts');
+    assert.match(source.slice(source.indexOf('onDestroy(): void')),
+      /eventHub\.off\(CAPSULE_RESTORE_REJECTED_EVENT, this\.onRestoreRejected\)/);
+    assert.match(source.slice(source.indexOf('onWindowStageDestroy(): void')), /this\.invalidateContentLoad\(\);/);
+  });
+}
+
 (async () => {
   await capsuleTests();
+  await abilityTests();
   console.log('Startup recovery: ' + passed + ' tests passed.');
 })().catch((error) => {
   console.error(error);
