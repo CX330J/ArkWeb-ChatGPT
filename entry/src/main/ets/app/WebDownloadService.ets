@@ -128,12 +128,16 @@ export function sanitizeDownloadFileName(suggestedName: string, fallbackExt?: st
  * API 26 `@ohos.file.fs`: open/read/write/close all return Promises), so the
  * copy of a 50–100 MB media/artifact download never blocks the UI/JS thread.
  * Both descriptors are always closed in `finally`, even on error paths.
+ * A destination close failure rejects the copy (P2-7): document providers can
+ * report a deferred write error only on close, and treating it as success
+ * would delete the temp file behind a truncated save.
  */
 export async function streamCopyFile(srcPath: string, dstUri: string): Promise<void> {
   let srcFd: number = -1;
   let dstFd: number = -1;
   let srcFile: fileIo.File | null = null;
   let dstFile: fileIo.File | null = null;
+  let dstCloseError: Error | null = null;
   try {
     srcFile = await fileIo.open(srcPath, fileIo.OpenMode.READ_ONLY);
     srcFd = srcFile.fd;
@@ -179,9 +183,16 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
       try {
         await fileIo.close(dstFile);
       } catch (err) {
-        CoreServices.logger.warn(TAG, 'close dst failed: ' + describeCatchError(err));
+        const detail: string = describeCatchError(err);
+        CoreServices.logger.warn(TAG, 'close dst failed: ' + detail);
+        dstCloseError = new Error('close download destination failed: ' + detail);
       }
     }
+  }
+  // Raised after `finally` so an earlier copy error is never masked; this
+  // line is reached only when every read and write succeeded.
+  if (dstCloseError !== null) {
+    throw dstCloseError;
   }
 }
 
