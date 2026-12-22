@@ -478,7 +478,11 @@ async function main() {
       {}, { DocumentSaveOptions: class {}, DocumentViewPicker: class { async save() { return uris; } } },
       value => value.split('/').pop(), copy, remove, { logger }, error => String(error), 'test');
     const harness = new HarnessClass();
+    harness.activeSavePaths = new Set();
+    harness.trackActiveSavePath = p => harness.activeSavePaths.add(p);
+    harness.untrackActiveSavePath = p => harness.activeSavePaths.delete(p);
     harness.currentTempPath = '/cache/finished.bin';
+    harness.currentSuggestedName = '';
     harness.clearSession = () => { harness.currentTempPath = ''; };
     return harness;
   }
