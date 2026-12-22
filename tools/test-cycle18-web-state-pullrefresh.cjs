@@ -430,8 +430,18 @@ test('existing input, drag, ANR and picker-return invariants remain intact', () 
   assert.match(indexSource, /\.keyboardAvoidMode\(WebKeyboardAvoidMode\.RESIZE_VISUAL\)/);
   assert.match(abilitySource, /setKeyboardAvoidMode\(KeyboardAvoidMode\.NONE\)/);
   assert.match(indexSource, /\.enableDrag\(false\)/);
-  assert.match(indexSource, /frameBoostStartDistanceVp: number = 8;/);
-  assert.match(indexSource, /deltaX < this\.frameBoostStartDistanceVp && deltaY < this\.frameBoostStartDistanceVp/);
+  // 120Hz boost: Down arms 600ms at once, Move only renews an active gesture, Up/Cancel funds the fling.
+  const touchStart = indexSource.indexOf('private onWebTouch(');
+  const touchEnd = indexSource.indexOf('private isSidebarGesture(');
+  assert.ok(touchStart >= 0 && touchEnd > touchStart, 'onWebTouch must precede isSidebarGesture');
+  const webTouch = indexSource.slice(touchStart, touchEnd);
+  assert.match(indexSource, /private readonly frameBoostIdleMs: number = 600;/);
+  assert.match(webTouch, /if \(kind === TOUCH_KIND_DOWN\) \{\s*this\.lastUserGestureAtMs = Date\.now\(\);\s*this\.frameBoostGestureActive = true;[\s\S]*?this\.lastTouchDownYvp = t\.y;\s*\}\s*this\.armFrameRateBoost\(kind\);\s*return;\s*\}\s*if \(kind === TOUCH_KIND_MOVE\)/);
+  assert.match(webTouch, /if \(kind === TOUCH_KIND_MOVE\) \{\s*if \(!this\.frameBoostGestureActive\) \{\s*return;\s*\}\s*this\.armFrameRateBoost\(kind\);\s*return;\s*\}/);
+  assert.match(webTouch, /if \(isFrameBoostReleaseTouch\(kind\) && this\.frameBoostGestureActive\) \{\s*this\.frameBoostGestureActive = false;\s*this\.armFrameRateBoost\(kind\);/);
+  assert.match(indexSource, /isFrameBoostReleaseTouch\(touchKind\)\s*\?\s*FRAME_BOOST_FLING_MS\s*:\s*this\.frameBoostIdleMs/);
+  assert.doesNotMatch(webTouch, /Math\.abs\(|deltaX|deltaY/);
+  assert.doesNotMatch(indexSource, /frameBoostStartDistanceVp/);
   assert.match(read('web/RenderAnrPolicy.ets'), /ANR_GRACE_PERIOD_MS: number = 15000/);
   assert.match(indexSource, /if \(this\.filePickerLifecycleSkipped\)/);
   assert.doesNotMatch(indexSource + abilitySource, /\.bypassVsyncCondition\s*\(/);

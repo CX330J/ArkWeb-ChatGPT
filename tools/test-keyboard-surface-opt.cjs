@@ -130,7 +130,11 @@ for (const event of ['window.addEventListener("focusin"', 'window.addEventListen
 assert.match(perf.MEASURED_RENDER_JS, /t<interactionUntil/);
 assert.doesNotMatch([index, ...Object.values(interaction), ...Object.values(perf)].join('\n'),
   /contain\s*:\s*layout\b/i);
-assert.match(index, /frameBoostStartDistanceVp: number = 8/);
+// Web 120Hz boost arms on touch Down (no movement threshold); Up/Cancel extend it for the fling.
+assert.match(index, /private readonly frameBoostIdleMs: number = 600/);
+assert.match(index, /if \(kind === TOUCH_KIND_DOWN\) \{[\s\S]*?this\.frameBoostGestureActive = true;[\s\S]*?this\.armFrameRateBoost\(kind\);\s*return;\s*\}\s*if \(kind === TOUCH_KIND_MOVE\)/);
+assert.match(index, /isFrameBoostReleaseTouch\(touchKind\)\s*\?\s*FRAME_BOOST_FLING_MS\s*:\s*this\.frameBoostIdleMs/);
+assert.doesNotMatch(index, /frameBoostStartDistanceVp/);
 assert.match(pill, /@StorageProp\('ime\.heightPx'\) @Watch\('onImeHeightChanged'\)/);
 assert.match(pill, /visible !== this\.imeWasVisible[\s\S]*?new DisplaySync120HzBooster\(\)[\s\S]*?boostFor\(450\)/);
 assert.match(anr, /ANR_GRACE_PERIOD_MS: number = 15000/);
