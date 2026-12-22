@@ -7,16 +7,19 @@
 //
 // 导出接口（C ABI）：
 //   MihomoInit(const char* configPath)  加载配置，不启动
-//   MihomoStart()                        启动内核（开始监听 mixed-port）
-//   MihomoStop()                         停止
+//   MihomoStart()                        启动内核（开始监听 mixed-port 与控制器）
+//   MihomoStop()                         停止（同步关闭控制器与全部本地入站）
 //   MihomoIsRunning()                    1=运行中 0=未运行
-//   MihomoVersion()                      返回版本字符串
+//   MihomoVersion()                      返回版本字符串（宿主用 MihomoFree 释放）
 //   MihomoLastError()                    最近一次错误（无错误返回空串）
+//   MihomoFree(char*)                    释放本库返回的字符串
+//   MihomoNormalizeSubscription(char*)   订阅归一化
 //
 // 设计要点：
 //   1) 所有导出函数都**不 panic 到 C 侧**：用 recover 包住，避免 Go panic 直接杀掉宿主进程；
 //   2) Init/Start 分离：先确保配置解析成功再启动，失败时宿主能拿到明确错误；
-//   3) 错误信息用全局变量保存，通过 MihomoLastError 读取。
+//   3) 错误信息用全局变量保存，通过 MihomoLastError 读取；
+//   4) Start/Stop 与控制器 PUT /configs 热重载都在 lifecycleMu 下串行执行。
 
 package main
 
@@ -29,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/metacubex/mihomo/config"
@@ -39,13 +43,23 @@ import (
 
 const coreVersion = "ohos-mihomo-socks"
 
+// controllerBindTimeout bounds how long MihomoStart waits for the loopback
+// external controller to bind before reporting the start as failed.
+const controllerBindTimeout = 2 * time.Second
+
 var (
 	mu                sync.Mutex
+	lifecycleMu       sync.Mutex
 	running           bool
 	lastError         string
 	curConfig         *config.Config
 	controllerStarted bool
 )
+
+func init() {
+	// PUT /configs reaches executor.ApplyConfig only through this hook.
+	route.SetEmbedConfigApplier(applyControllerConfig)
+}
 
 // setErr 记录最近一次错误（线程安全）。
 func setErr(err error) {
@@ -65,6 +79,41 @@ func getErr() string {
 	return lastError
 }
 
+// applyControllerConfig serializes a controller PUT /configs reload with
+// MihomoStart/MihomoStop. current reports whether the controller generation
+// that accepted the request is still live; a request that was in flight when
+// MihomoStop ran (or across a Stop -> Start cycle) is rejected, so it can
+// never rebind listeners on a stopped or newer core. curConfig is left alone:
+// the host re-runs MihomoInit before every MihomoStart.
+func applyControllerConfig(current func() bool, cfg *config.Config, force bool) error {
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
+
+	mu.Lock()
+	isRunning := running
+	mu.Unlock()
+	if !isRunning || !current() {
+		return errors.New("core is not running; config update rejected")
+	}
+	executor.ApplyConfig(cfg, force)
+	return nil
+}
+
+// stopCoreLocked closes the controller first, so no new controller request
+// races listener teardown, then releases every local listener. Caller holds
+// lifecycleMu.
+func stopCoreLocked() {
+	mu.Lock()
+	running = false
+	mu.Unlock()
+	route.StopEmbedServer()
+	mu.Lock()
+	controllerStarted = false
+	mu.Unlock()
+	// executor.Shutdown 关闭所有 listener（mixed/socks/http/...，见 patch_listener_cleanup.py）
+	executor.Shutdown()
+}
+
 // MihomoInit 解析并应用配置（不启动监听）。
 //
 //export MihomoInit
@@ -77,6 +126,8 @@ func MihomoInit(cfgPath *C.char) (ret C.int) {
 			ret = -2
 		}
 	}()
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
 
 	if cfgPath == nil {
 		setErr(errors.New("config path is nil"))
@@ -98,7 +149,8 @@ func MihomoInit(cfgPath *C.char) (ret C.int) {
 	return 0
 }
 
-// MihomoStart 启动内核，开始监听配置里的 mixed-port / socks-port。
+// MihomoStart 启动内核，开始监听配置里的 mixed-port / socks-port 与控制器。
+// 控制器绑定失败时回滚全部监听并返回 -1，宿主可通过 MihomoLastError 取得原因。
 //
 //export MihomoStart
 func MihomoStart() (ret C.int) {
@@ -108,6 +160,8 @@ func MihomoStart() (ret C.int) {
 			ret = -2
 		}
 	}()
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
 
 	mu.Lock()
 	cfg := curConfig
@@ -123,16 +177,23 @@ func MihomoStart() (ret C.int) {
 	}
 
 	// executor.ApplyConfig 会真正建立 listeners（含 mixed-port 的 socks+http）。
-	// 它内部是异步启动各 listener，返回即代表已下发。
 	executor.ApplyConfig(cfg, true)
-	// 控制器在进程内复用，避免快速重启时异步监听的关闭/创建相互覆盖。
+	// Recreate the controller after every stop from the current config's
+	// address and secret. StartEmbedServer synchronously closes any older
+	// controller first and waits for the new TCP bind result.
 	if !controllerStarted {
 		route.SetEmbedMode(true)
-		route.ReCreateServer(&route.Config{
+		mu.Lock()
+		controllerStarted = true
+		mu.Unlock()
+		if err := route.StartEmbedServer(&route.Config{
 			Addr:   cfg.Controller.ExternalController,
 			Secret: cfg.Controller.Secret,
-		})
-		controllerStarted = true
+		}, controllerBindTimeout); err != nil {
+			stopCoreLocked()
+			setErr(fmt.Errorf("start controller failed: %w", err))
+			return -1
+		}
 	}
 
 	mu.Lock()
@@ -144,7 +205,7 @@ func MihomoStart() (ret C.int) {
 	return 0
 }
 
-// MihomoStop 停止内核。
+// MihomoStop 停止内核：同步关闭控制器与全部本地入站监听。
 //
 //export MihomoStop
 func MihomoStop() (ret C.int) {
@@ -154,17 +215,18 @@ func MihomoStop() (ret C.int) {
 			ret = -2
 		}
 	}()
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
 
 	mu.Lock()
 	wasRunning := running
-	running = false
+	hasController := controllerStarted
 	mu.Unlock()
 
-	if !wasRunning {
+	if !wasRunning && !hasController {
 		return 0
 	}
-	// executor.Shutdown 关闭所有 listener 与连接
-	executor.Shutdown()
+	stopCoreLocked()
 	setErr(nil)
 	log.Infoln("mihomo stopped")
 	return 0
@@ -182,7 +244,7 @@ func MihomoIsRunning() C.int {
 	return 0
 }
 
-// MihomoVersion 返回版本字符串（由宿主负责不释放：指向静态内存）。
+// MihomoVersion 返回版本字符串。返回值由 C.CString 分配，宿主须用 MihomoFree 释放。
 //
 //export MihomoVersion
 func MihomoVersion() *C.char {
