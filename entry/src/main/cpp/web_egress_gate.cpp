@@ -408,6 +408,31 @@ bool IsAllowedDirectDnsSockaddr(const sockaddr *address, socklen_t length)
                 (static_cast<uint32_t>(b[14]) << 8) | b[15];
             return !IsCoreForbiddenDirectDnsIpv4(ip);
         }
+        const auto ReadIpv4 = [](const uint8_t *bytes) {
+            return (static_cast<uint32_t>(bytes[0]) << 24) |
+                (static_cast<uint32_t>(bytes[1]) << 16) |
+                (static_cast<uint32_t>(bytes[2]) << 8) | bytes[3];
+        };
+        const bool ipv4Compatible = allZero12;
+        const bool ipv4Translated = std::all_of(b, b + 8, [](uint8_t x) { return x == 0; }) &&
+            b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0;
+        const bool nat64WellKnown = b[0] == 0x00 && b[1] == 0x64 &&
+            b[2] == 0xff && b[3] == 0x9b &&
+            std::all_of(b + 4, b + 12, [](uint8_t x) { return x == 0; });
+        const bool sixToFour = b[0] == 0x20 && b[1] == 0x02;
+        const bool teredo = b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00;
+        if (ipv4Compatible || ipv4Translated || nat64WellKnown || sixToFour || teredo) {
+            uint32_t embedded = ReadIpv4(b + 12);
+            if (sixToFour) {
+                embedded = ReadIpv4(b + 2);
+            } else if (teredo) {
+                // Teredo stores the client IPv4 address as one's complement.
+                embedded = ~embedded;
+            }
+            if (IsCoreForbiddenDirectDnsIpv4(embedded)) {
+                return false;
+            }
+        }
         const bool linkLocal = b[0] == 0xfe && (b[1] & 0xc0) == 0x80;
         const bool multicast = b[0] == 0xff;
         return !unspecifiedOrLoopback && !linkLocal && !multicast;

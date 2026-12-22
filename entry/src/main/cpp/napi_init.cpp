@@ -34,13 +34,13 @@
  * ===========================================================================
  * `loadCore` is the legacy SYNCHRONOUS entry point: it performs
  * setenv/dlopen/dlsym/MihomoVersion on the calling (ArkUI main JS) thread.
- * `loadCoreAsync` runs the exact same work on a libuv worker thread and
- * resolves a Promise on the JS thread, so a 68 MB dlopen never blocks the
- * first frame while EntryAbility/Index are mounting.
+ * `loadCoreAsync` prepares/restores the process environment on the JS thread,
+ * then runs the 68 MB dlopen/dlsym work on a libuv worker and resolves a
+ * Promise on the JS thread.
  *
  * Shared state is serialized with three mutexes:
- *   - g_loadMutex: one load path at a time (sync + async); setenv/dlopen/
- *     dlsym/version all execute under it;
+ *   - g_loadMutex: one dlopen/dlsym/version path at a time (sync + async);
+ *   - g_environmentMutex: one JS-thread-owned setenv/unsetenv scope at a time;
  *   - g_coreMutex: guards the CoreHandle (library handle, bound symbols,
  *     libPath, loadError); every reader copies a snapshot under it and then
  *     releases the lock before calling into the kernel;
@@ -98,6 +98,8 @@ struct CoreHandle {
 CoreHandle g_core;
 /** Serializes load paths (sync + async): setenv/dlopen/dlsym/version. */
 std::mutex g_loadMutex;
+/** Keeps process-environment mutation on one JS-thread-owned load path. */
+std::mutex g_environmentMutex;
 /** Guards g_core: handle, bound symbols, libPath, loadError. */
 std::mutex g_coreMutex;
 struct StartWork;
@@ -255,30 +257,43 @@ private:
 
 napi_value MakeString(napi_env env, const std::string &s) {
     napi_value v = nullptr;
-    napi_create_string_utf8(env, s.c_str(), s.size(), &v);
+    if (napi_create_string_utf8(env, s.c_str(), s.size(), &v) != napi_ok) {
+        return nullptr;
+    }
     return v;
 }
 
 struct ResultBuilder {
     napi_env env;
-    napi_value obj;
+    napi_value obj = nullptr;
+    bool valid = false;
     explicit ResultBuilder(napi_env e) : env(e) {
-        napi_create_object(env, &obj);
+        valid = napi_create_object(env, &obj) == napi_ok;
     }
     void SetBool(const char *k, bool v) {
+        if (!valid) {
+            return;
+        }
         napi_value n = nullptr;
-        napi_get_boolean(env, v, &n);
-        napi_set_named_property(env, obj, k, n);
+        valid = napi_get_boolean(env, v, &n) == napi_ok &&
+            napi_set_named_property(env, obj, k, n) == napi_ok;
     }
     void SetInt(const char *k, int32_t v) {
+        if (!valid) {
+            return;
+        }
         napi_value n = nullptr;
-        napi_create_int32(env, v, &n);
-        napi_set_named_property(env, obj, k, n);
+        valid = napi_create_int32(env, v, &n) == napi_ok &&
+            napi_set_named_property(env, obj, k, n) == napi_ok;
     }
     void SetStr(const char *k, const std::string &v) {
-        napi_set_named_property(env, obj, k, MakeString(env, v));
+        if (!valid) {
+            return;
+        }
+        napi_value value = MakeString(env, v);
+        valid = value != nullptr && napi_set_named_property(env, obj, k, value) == napi_ok;
     }
-    napi_value Value() const { return obj; }
+    napi_value Value() const { return valid ? obj : nullptr; }
 };
 
 /**
@@ -313,9 +328,8 @@ struct LoadOutcome {
 };
 
 /**
- * Load the kernel. Runs on the caller's thread; `loadCoreAsync` invokes the
- * exact same function from a libuv worker thread, so NOTHING here may touch
- * a napi_env / napi_value.
+ * Load the kernel. Runs on the caller's thread for `loadCore`, or on a libuv
+ * worker for `loadCoreAsync`; NOTHING here may touch a napi_env / napi_value.
  *
  * ===========================================================================
  * SAFE_PATHS must be set BEFORE dlopen (hard-won lesson)
@@ -336,11 +350,19 @@ struct LoadOutcome {
  * resolves the app directory first and loads afterwards.
  */
 void PerformLoad(const std::string &bundleCodeDir, const std::string &safeDir,
-                 LoadOutcome &out) {
+                 LoadOutcome &out, ScopedCoreEnvironment *preparedEnvironment = nullptr) {
     (void)bundleCodeDir;
+    std::unique_lock<std::mutex> environmentLock;
+    if (preparedEnvironment == nullptr) {
+        environmentLock = std::unique_lock<std::mutex>(g_environmentMutex, std::try_to_lock);
+        if (!environmentLock.owns_lock()) {
+            out.error = "core environment initialization is already in progress";
+            return;
+        }
+    }
     // One loader at a time: two concurrent loads would both dlopen and race
     // on the single CoreHandle.
-    std::lock_guard<std::mutex> loadLock(g_loadMutex);
+    std::unique_lock<std::mutex> loadLock(g_loadMutex);
     FnStr existingVersion = nullptr;
     FnFree existingFree = nullptr;
     {
@@ -361,10 +383,12 @@ void PerformLoad(const std::string &bundleCodeDir, const std::string &safeDir,
 
     // The Go package reads these paths during dlopen, then their prior process
     // values are restored immediately so this app-private path is not global.
-    ScopedCoreEnvironment scopedEnvironment;
-    if (!safeDir.empty()) {
-        if (!scopedEnvironment.Prepare(safeDir)) {
-            const bool restored = scopedEnvironment.Restore();
+    ScopedCoreEnvironment localEnvironment;
+    ScopedCoreEnvironment *scopedEnvironment = preparedEnvironment != nullptr ?
+        preparedEnvironment : &localEnvironment;
+    if (preparedEnvironment == nullptr && !safeDir.empty()) {
+        if (!scopedEnvironment->Prepare(safeDir)) {
+            const bool restored = scopedEnvironment->Restore();
             out.error = restored ? "failed to prepare kernel path environment" :
                 "failed to restore process environment after preparation";
             std::lock_guard<std::mutex> coreLock(g_coreMutex);
@@ -373,7 +397,7 @@ void PerformLoad(const std::string &bundleCodeDir, const std::string &safeDir,
                 static_cast<int>(restored));
             return;
         }
-    } else {
+    } else if (preparedEnvironment == nullptr) {
         OH_LOG_WARN(LOG_APP, "LoadCore missing safeDir, rule-set path validation may fail");
     }
 
@@ -384,7 +408,7 @@ void PerformLoad(const std::string &bundleCodeDir, const std::string &safeDir,
     void *h = dlopen(libName, RTLD_NOW | RTLD_LOCAL);
     const char *dlError = h == nullptr ? dlerror() : nullptr;
     const std::string loadError = dlError ? std::string(dlError) : std::string("dlopen returned nullptr");
-    if (!scopedEnvironment.Restore()) {
+    if (preparedEnvironment == nullptr && !scopedEnvironment->Restore()) {
         out.error = "failed to restore process environment after kernel load";
         {
             std::lock_guard<std::mutex> coreLock(g_coreMutex);
@@ -524,13 +548,15 @@ struct LoadWork {
     std::string bundleCodeDir;
     std::string safeDir;
     LoadOutcome outcome;
+    std::unique_ptr<ScopedCoreEnvironment> environment;
+    std::unique_lock<std::mutex> environmentLock;
 };
 
 // Runs on a libuv worker thread. No NAPI values may be accessed here.
 void ExecuteLoad(napi_env, void *data) {
     auto *load = static_cast<LoadWork *>(data);
     const auto began = std::chrono::steady_clock::now();
-    PerformLoad(load->bundleCodeDir, load->safeDir, load->outcome);
+    PerformLoad(load->bundleCodeDir, load->safeDir, load->outcome, load->environment.get());
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - began).count();
     OH_LOG_INFO(LOG_APP,
@@ -548,6 +574,15 @@ void CompleteLoad(napi_env env, napi_status status, void *data) {
         load->outcome.alreadyLoaded = false;
         load->outcome.error = "core load task did not complete";
     }
+    if (load->environment != nullptr) {
+        if (!load->environment->Restore()) {
+            load->outcome.ok = false;
+            load->outcome.error = "failed to restore process environment after kernel load";
+        }
+        if (load->environmentLock.owns_lock()) {
+            load->environmentLock.unlock();
+        }
+    }
     napi_value result = BuildLoadResult(env, load->outcome);
     if (load->deferred != nullptr) {
         napi_resolve_deferred(env, load->deferred, result);
@@ -562,10 +597,9 @@ void CompleteLoad(napi_env env, napi_status status, void *data) {
 /**
  * JS-THREAD ENTRY: asynchronous single-flight-friendly load.
  *
- * setenv/dlopen/dlsym/MihomoVersion all execute inside ExecuteLoad on a
- * libuv worker thread, so the ArkUI main JS thread is never blocked by the
- * 68 MB kernel load. An already-loaded kernel resolves immediately on the
- * JS thread without touching dlopen again.
+ * The environment scope is prepared and restored on the JS thread. The
+ * expensive dlopen/dlsym/version work remains on the libuv worker thread, but
+ * no worker thread calls setenv/unsetenv against the process environment.
  */
 napi_value LoadCoreAsync(napi_env env, napi_callback_info info) {
     size_t argc = 2;
@@ -612,6 +646,25 @@ napi_value LoadCoreAsync(napi_env env, napi_callback_info info) {
 
     load->bundleCodeDir = dir;
     load->safeDir = safeDir;
+    load->environmentLock = std::unique_lock<std::mutex>(g_environmentMutex, std::try_to_lock);
+    if (!load->environmentLock.owns_lock()) {
+        ResultBuilder result(env);
+        result.SetBool("ok", false);
+        result.SetStr("error", std::string("core environment initialization is already in progress"));
+        napi_resolve_deferred(env, load->deferred, result.Value());
+        return promise;
+    }
+    load->environment = std::make_unique<ScopedCoreEnvironment>();
+    if (!safeDir.empty() && !load->environment->Prepare(safeDir)) {
+        const bool restored = load->environment->Restore();
+        load->environmentLock.unlock();
+        ResultBuilder result(env);
+        result.SetBool("ok", false);
+        result.SetStr("error", restored ? "failed to prepare kernel path environment" :
+            "failed to restore process environment after preparation");
+        napi_resolve_deferred(env, load->deferred, result.Value());
+        return promise;
+    }
     napi_value resource = MakeString(env, "MihomoCoreLoad");
     napi_status queued = napi_create_async_work(env, nullptr, resource,
         ExecuteLoad, CompleteLoad, load.get(), &load->work);
@@ -625,6 +678,12 @@ napi_value LoadCoreAsync(napi_env env, napi_callback_info info) {
     if (load->work != nullptr) {
         napi_delete_async_work(env, load->work);
         load->work = nullptr;
+    }
+    if (load->environment != nullptr) {
+        load->environment->Restore();
+        if (load->environmentLock.owns_lock()) {
+            load->environmentLock.unlock();
+        }
     }
     ResultBuilder result(env);
     result.SetBool("ok", false);
