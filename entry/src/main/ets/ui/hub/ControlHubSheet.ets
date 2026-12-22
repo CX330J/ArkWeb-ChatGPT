@@ -10,7 +10,7 @@
 import { curves } from '@kit.ArkUI';
 import { DropdownChevron } from '../proxy/ProxyUiWidgets';
 import { MobileUsFingerprint, MuseAccountProfile, SecChBrandVersion } from '../../contracts/ProfileContracts';
-import { animateAt120Hz } from '../../core/performance/FrameRateHelper';
+import { animateAt120Hz, FRAME_RATE_120HZ } from '../../core/performance/FrameRateHelper';
 import {
   HopAttributionResult,
   HopAttributionStatus,
@@ -905,16 +905,7 @@ export struct ControlHubSheet {
     // Mount a first-visit body on the tap path, independently of the thumb
     // animation callback, so lazy content never waits for the 180 ms glide.
     this.markTabVisited(tab);
-    // Before measurement the percent anchor already targets the selected
-    // cell. Only animate a glide between two measured vp offsets.
-    if (!this.measuredReady()) {
-      this.currentTab = tab;
-      return;
-    }
-    animateAt120Hz(this.getUIContext(), TAB_SWITCH_ANIM_MS,
-      curves.responsiveSpringMotion(0.3, 0.9), (): void => {
-        this.currentTab = tab;
-      });
+    this.currentTab = tab;
   }
 
   /**
@@ -959,6 +950,11 @@ export struct ControlHubSheet {
           .shadow(this.segmentShadow())
           .position(this.segmentThumbPosition())
           .translate({ x: this.segmentThumbTranslateX(), y: 0 })
+          .animation(this.measuredReady() ? {
+            duration: TAB_SWITCH_ANIM_MS,
+            curve: curves.responsiveSpringMotion(0.3, 0.9),
+            expectedFrameRateRange: FRAME_RATE_120HZ
+          } : null)
           // Decorative: taps must always reach the transparent label cells.
           .hitTestBehavior(HitTestMode.None)
 
