@@ -403,9 +403,108 @@ async function abilityTests() {
   });
 }
 
+// ---------------------------------------------------------------------------
+// MyAbilityStage proxy-core preload: at most one stage attempt per process.
+// ---------------------------------------------------------------------------
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+/** One fresh "process": new module instances of the real MihomoCore and MyAbilityStage. */
+function stageProcess() {
+  const loads = [];
+  const native = { loadCoreAsync: () => { const load = deferred(); loads.push(load); return load.promise; } };
+  const { MihomoCore } = compileModule('proxy/core/MihomoCore.ets', {
+    'libmihomo.so': { default: native },
+    './ProxyRecoveryPolicy': { KERNEL_START_RETRY_DELAYS_MS: 0, KERNEL_START_RETRY_DELAY_MS: 0,
+      KERNEL_START_STOP_WAIT_MS: 0, KERNEL_STOP_START_GRACE_MS: 0, shouldRetryKernelStart: () => false }
+  });
+  const coreInits = [];
+  const logs = [];
+  const noop = () => {};
+  const WebviewController = new Proxy({}, { get: () => noop });
+  const Stage = compileModule('application/MyAbilityStage.ets', {
+    '@kit.AbilityKit': { AbilityStage: class {}, AbilityConstant: {} },
+    '@kit.BasicServicesKit': { deviceInfo: { abiList: 'x86_64' } },
+    '@kit.ArkWeb': { webview: { WebviewController, BackForwardCacheSupportedFeatures: class {},
+      ArkWebEngineVersion: {}, RenderProcessMode: {}, SiteIsolationMode: {} } },
+    '../core/constants/StorageKeys': { STAGE_STARTED_AT_MS: 'stage' },
+    '../core/constants/AppConfig': { WEB_CONNECTION_TIMEOUT_S: 15, WEB_SOCKET_IDLE_TIMEOUT_S: 90 },
+    '../core/CoreServices': { CoreServices: { init: () => { const init = deferred(); coreInits.push(init); return init.promise; } } },
+    '../core/logging/SafeLogger': { appLogger: { info: (tag, message) => logs.push(message), warn: noop,
+      errorObject: (tag, message) => logs.push(message) } },
+    '../proxy/core/MihomoCore': { MihomoCore },
+    '../proxy/core/WebEgressGate': { WebEgressGate: { setAdvancedSecurityReady: noop } },
+    '@ohos.app.ability.appRecovery': { default: { enableAppRecovery: noop, RestartFlag: {}, SaveOccasionFlag: {},
+      SaveModeFlag: {} } },
+    '../core/performance/Wave3Telemetry': { Wave3Telemetry: { phase: noop }, monotonicNowMs: () => 0 },
+    '../core/performance/MemoryPressureBridge': { MemoryPressureBridge: { dispatch: noop } }
+  }).default;
+  const launch = () => {
+    const stage = new Stage();
+    stage.context = { bundleCodeDir: '/bundle', filesDir: '/files' };
+    stage.onCreate();
+    return stage;
+  };
+  return { MihomoCore, loads, coreInits, logs, launch };
+}
+
+const failed = { ok: false, path: 'libmihomo_core.so', version: '', error: 'dlopen failed' };
+
+async function stageTests() {
+  await test('a failed stage preload is not re-run after CoreServices.init or a second stage', async () => {
+    const proc = stageProcess();
+    proc.launch();
+    assert.equal(proc.loads.length, 1, 'the preload starts before CoreServices.init resolves');
+    proc.loads[0].resolve(failed);
+    await flush();
+    assert.ok(proc.logs.includes('corePreload ok=0 in 0ms'));
+    proc.coreInits[0].resolve();
+    await flush();
+    assert.equal(proc.loads.length, 1, 'CoreServices.init no longer triggers a second stage dlopen');
+    proc.launch();
+    proc.coreInits[1].resolve();
+    await flush();
+    assert.equal(proc.loads.length, 1, 'the stage preloads once per process');
+    assert.equal(proc.MihomoCore.isAvailable(), false);
+  });
+
+  await test('the coordinator joins an in-flight stage preload and keeps its own retry', async () => {
+    const proc = stageProcess();
+    proc.launch();
+    const coordinator = proc.MihomoCore.loadAsync('/bundle', '/files');
+    assert.equal(proc.loads.length, 1, 'ensureCoreLoadedAsync shares the stage attempt');
+    proc.loads[0].resolve(failed);
+    assert.deepEqual(await coordinator, failed);
+    proc.coreInits[0].resolve();
+    await flush();
+    assert.equal(proc.loads.length, 1);
+    const retry = proc.MihomoCore.loadAsync('/bundle', '/files');
+    assert.equal(proc.loads.length, 2, 'the gate 重试 path still reaches the native loader');
+    proc.loads[1].resolve({ ok: true, path: 'libmihomo_core.so', version: 'v1' });
+    assert.equal((await retry).ok, true);
+    proc.launch();
+    assert.equal(proc.loads.length, 2, 'a loaded kernel is never reloaded');
+  });
+
+  await test('a stage preload that fails to start is not retried by the stage either', async () => {
+    const proc = stageProcess();
+    proc.MihomoCore.loadAsync = () => { throw new Error('bridge missing'); };
+    proc.launch();
+    proc.coreInits[0].resolve();
+    await flush();
+    assert.ok(proc.logs.includes('corePreload ok=0 exception'));
+    assert.equal(proc.logs.filter((message) => message === 'corePreload ok=0 exception').length, 1);
+  });
+}
+
 (async () => {
   await capsuleTests();
   await abilityTests();
+  await stageTests();
   console.log('Startup recovery: ' + passed + ' tests passed.');
 })().catch((error) => {
   console.error(error);

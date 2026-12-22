@@ -7,10 +7,11 @@
  * defaults.
  *
  * Cold-start overlap (ported from ArkWeb-Muse):
- * - `CoreServices.init()` is started here; only after it resolves does the
- *   proxy kernel dlopen run on a native libuv worker thread
- *   (`MihomoCore.loadAsync`, single-flight), overlapping EntryAbility
- *   onCreate + loadContent instead of blocking the ArkUI main thread later.
+ * - The proxy kernel dlopen starts first, on a native libuv worker thread
+ *   (`MihomoCore.loadAsync`, single-flight), alongside `CoreServices.init()`.
+ *   Both overlap EntryAbility onCreate + loadContent instead of blocking the
+ *   ArkUI main thread later. The stage makes that preload once per process
+ *   and never retries a failure; see `proxyCorePreloadStarted`.
  *
  * Every warm-up call is individually wrapped in try/catch: a failure or a
  * missing API on an emulator/older device build must never prevent app
@@ -39,6 +40,14 @@ const TAG: string = 'WebWarmup';
  * also makes a defensive re-entry a no-op instead of a second engine boot.
  */
 let webEngineInitialized: boolean = false;
+
+/**
+ * Process-global: the stage starts at most one kernel preload. A failed
+ * dlopen is not retried from here. AppCoordinator's runtime branch makes the
+ * authoritative load (it joins this one while it is still in flight), and
+ * the gate's 重试 owns every later attempt.
+ */
+let proxyCorePreloadStarted: boolean = false;
 
 export default class MyAbilityStage extends AbilityStage {
   onCreate(): void {
@@ -82,11 +91,9 @@ export default class MyAbilityStage extends AbilityStage {
   /** Starts core services (prefs + HUKS vault); failures are non-fatal. */
   private initializeCoreServices(): void {
     try {
-      CoreServices.init(this.context).then((): void => {
-        // Idempotent single-flight fallback in case the early preload could
-        // not start or the native core became unavailable during init.
-        this.preloadProxyCore();
-      }).catch((err: BusinessError) => {
+      // No kernel preload after this resolves: that second stage attempt only
+      // ever re-ran a dlopen that had just failed.
+      CoreServices.init(this.context).catch((err: BusinessError) => {
         appLogger.errorObject(TAG, 'CoreServices.init failed: ' + err.message, err);
       });
     } catch (err) {
@@ -106,9 +113,10 @@ export default class MyAbilityStage extends AbilityStage {
    * before. Only numeric timing is logged — no paths, no secrets.
    */
   private preloadProxyCore(): void {
-    if (MihomoCore.isAvailable()) {
+    if (proxyCorePreloadStarted || MihomoCore.isAvailable()) {
       return;
     }
+    proxyCorePreloadStarted = true;
     try {
       const startMs: number = monotonicNowMs();
       MihomoCore.loadAsync(this.context.bundleCodeDir, this.context.filesDir)
