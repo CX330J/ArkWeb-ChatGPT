@@ -264,7 +264,7 @@ for (const [label, overrides] of [
 
 assert.match(indexSource, /onWebTimerActivityChanged/);
 assert.match(indexSource, /methodList: \[[^\]]*'onWebTimerActivity'\]/);
-assert.match(indexSource, /\.onPageBegin\(\(event\) => \{\s*this\.setWebTimerActivityState\('unknown'\)/);
+assert.match(indexSource, /\.onPageBegin\(\(event\) => \{\s*(?:this\.cancelWebOverlayBackRequest\(\);\s*)?this\.setWebTimerActivityState\('unknown'\)/);
 assert.match(indexSource, /this\.installWebTimerActivityMonitor\(\)/);
 assert.match(indexSource, /AppStorage\.setOrCreate\(WEB_TIMER_PICKER_ACTIVE_KEY, true\)/);
 assert.match(abilitySource, /AppStorage\.setOrCreate\(WEB_TIMER_PICKER_ACTIVE_KEY, false\)/);
