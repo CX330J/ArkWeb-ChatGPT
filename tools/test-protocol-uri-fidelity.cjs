@@ -13,7 +13,11 @@ Module._load = function (name, parent, main) {
   if (name === 'libmihomo.so') return {};
   if (name.endsWith('/proxy/core/MihomoCore')) return { MihomoCore: {} };
   if (name.endsWith('/proxy/filter/RegionDict')) return { classifyNodeRegion: () => ({}) };
-  if (name.endsWith('/proxy/config/ConfigBuilder')) return { q: value => JSON.stringify(value) };
+  if (name.endsWith('/proxy/config/ConfigBuilder')) return {
+    q: value => JSON.stringify(value),
+    blockScalarNameOf: () => null,
+    YamlBlockScalarTracker: class { isPayload() { return false; } }
+  };
   if (name.endsWith('/core/logging/SafeLogger')) return { appLogger: { warn() {} } };
   if (name.endsWith('/proxy/contracts/ProxyContracts')) return { LandingProtocol: {} };
   return originalLoad.call(this, name, parent, main);

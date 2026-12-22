@@ -71,7 +71,12 @@ import {
   validateChainPool,
   yamlScalar
 } from './ChainValidator';
-import { filterRealProxyNodes, q } from '../config/ConfigBuilder';
+import {
+  filterRealProxyNodes,
+  isYamlBlockScalarHeader,
+  q,
+  YamlBlockScalarTracker
+} from '../config/ConfigBuilder';
 import { DEFAULT_CANDIDATE_POOL_SIZE, DEFAULT_MAX_SLOTS_PER_HOST } from '../core/ProxyConstants';
 
 /** Primary select group users pick from. */
@@ -120,50 +125,62 @@ export function resolveTransitNameForChain(chainName: string): string {
 export function sanitizeTransitLinesForMobile(lines: Array<string>, newName: string): Array<string> {
   const out: Array<string> = [];
   let inEchOpts = 0;
-  // YAML block-scalar continuation guard: when `name:` ends with `|`, `|-`,
-  // `|+`, `>`, `>-` or `>+`, every subsequent MORE-INDENTED line belongs to
-  // that scalar. Emitting them would leave orphaned text under the renamed
-  // key and corrupt the generated config, so they are consumed (skipped).
-  let nameBlockKeyIndent = -1;
+  const blockScalar: YamlBlockScalarTracker = new YamlBlockScalarTracker();
+  let dropBlockScalarPayload = false;
   const type = yamlScalar(lines, 'type').toLowerCase();
   const isVless = type === 'vless';
   for (const line of lines) {
+    const isScalarPayload: boolean = blockScalar.isPayload(line);
+    if (isScalarPayload) {
+      if (!dropBlockScalarPayload && inEchOpts === 0) {
+        out.push(line);
+      }
+      continue;
+    }
+    dropBlockScalarPayload = false;
     const trimmed = line.trim();
+    const isScalarHeader: boolean = isYamlBlockScalarHeader(line);
     // Reject YAML anchors/aliases outright — never propagate them.
     if (line.includes(': &') || line.includes(': *') || trimmed.startsWith('- &')
       || trimmed.startsWith('*')) {
+      if (isScalarHeader) {
+        dropBlockScalarPayload = true;
+      }
       continue;
     }
     const indent = line.length - line.trimStart().length;
-    if (nameBlockKeyIndent >= 0) {
-      if (trimmed.length === 0) {
-        continue;
-      }
-      if (indent > nameBlockKeyIndent) {
-        continue;
-      }
-      nameBlockKeyIndent = -1; // fell back to the parent level
-    }
     // ech-opts block: skip key line and any deeper-indented children.
     if (inEchOpts > 0) {
       if (trimmed.length === 0) {
         continue;
       }
       if (indent > inEchOpts) {
+        if (isScalarHeader) {
+          dropBlockScalarPayload = true;
+        }
         continue;
       }
       inEchOpts = 0; // fell back to the parent level
     }
     if (trimmed.startsWith('ech-opts:')) {
       inEchOpts = indent;
+      if (isScalarHeader) {
+        dropBlockScalarPayload = true;
+      }
       continue;
     }
     // VLESS mobile-hostile keys.
     if (isVless) {
       if (trimmed.startsWith('alterId:')) {
+        if (isScalarHeader) {
+          dropBlockScalarPayload = true;
+        }
         continue;
       }
       if (trimmed.startsWith('cipher:')) {
+        if (isScalarHeader) {
+          dropBlockScalarPayload = true;
+        }
         continue;
       }
       if (trimmed.startsWith('flow:')) {
@@ -175,6 +192,9 @@ export function sanitizeTransitLinesForMobile(lines: Array<string>, newName: str
     }
     // reality-opts legacy post-quantum flag.
     if (trimmed.startsWith('support-x25519mlkem768:')) {
+      if (isScalarHeader) {
+        dropBlockScalarPayload = true;
+      }
       continue;
     }
     // Rename the name scalar (list-style `- name:` or map-style `name:`).
@@ -183,13 +203,7 @@ export function sanitizeTransitLinesForMobile(lines: Array<string>, newName: str
     // if emitted bare.
     const isListItemName: boolean = trimmed.startsWith('- name:');
     if (isListItemName || trimmed.startsWith('name:')) {
-      const rawValue: string = trimmed.substring((isListItemName ? '- name:' : 'name:').length).trim();
-      const blockScalar: boolean = rawValue === '|' || rawValue === '|-' || rawValue === '|+' ||
-        rawValue === '>' || rawValue === '>-' || rawValue === '>+';
-      // The `name` KEY column: a list item's key starts after "- ".
-      if (blockScalar) {
-        nameBlockKeyIndent = indent + (isListItemName ? 2 : 0);
-      }
+      dropBlockScalarPayload = isScalarHeader;
       out.push(isListItemName ? '- name: ' + q(newName) : '  name: ' + q(newName));
       continue;
     }

@@ -25,7 +25,7 @@ import {
   RegionMatch
 } from '../../contracts/ProxyContracts';
 import { classifyNodeRegion } from '../filter/RegionDict';
-import { q } from '../config/ConfigBuilder';
+import { blockScalarNameOf, q, YamlBlockScalarTracker } from '../config/ConfigBuilder';
 import { appLogger } from '../../core/logging/SafeLogger';
 import { SubscriptionIntervalBox } from './SubscriptionHttpTypes';
 
@@ -1677,9 +1677,20 @@ function splitYamlList(lines: Array<string>, maxItems: number): Array<Array<stri
   const blocks: Array<Array<string>> = [];
   let cur: Array<string> = [];
   let itemIndent: number = -1;
+  const scalar: YamlBlockScalarTracker = new YamlBlockScalarTracker();
   for (let i = 0; i < lines.length; i++) {
     const line: string = lines[i];
+    const isScalarPayload: boolean = scalar.isPayload(line);
     if (line.trim().length === 0) {
+      if (isScalarPayload && cur.length > 0) {
+        cur.push(line);
+      }
+      continue;
+    }
+    if (isScalarPayload) {
+      if (cur.length > 0) {
+        cur.push(line);
+      }
       continue;
     }
     const ind: number = indentOf(line);
@@ -1979,7 +1990,8 @@ export class SubscriptionLoader {
       // below works identically for both YAML shapes.
       const flowBlock: Array<string> | null = flowMappingToBlock(blocks[i][0]);
       const norm: Array<string> = normalizeBlock(flowBlock !== null ? flowBlock : blocks[i]);
-      let name: string = fieldOf(norm[0], 'name');
+      const blockName: string | null = blockScalarNameOf(norm);
+      let name: string = blockName !== null ? blockName : fieldOf(norm[0], 'name');
       let type: string = fieldOf(norm[0], 'type');
       let server: string = fieldOf(norm[0], 'server');
       let port: string = fieldOf(norm[0], 'port');
