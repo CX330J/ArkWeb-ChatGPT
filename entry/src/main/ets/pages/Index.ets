@@ -89,6 +89,7 @@ import {
   shouldBlockUnsafeTopLevelNavigation,
   SCHEME_MAILTO, SCHEME_QQ_LOGIN, SCHEME_SMS, SCHEME_TEL, SCHEME_WEIXIN
 } from '../app/WebSecurityPolicy';
+import { isBlankPopupTarget, shouldUsePhotoViewPicker } from '../app/ChatGptUploadPopupPolicy';
 // 写 mihomo 配置文件用。**必须是普通 import，不能用 lazy**：
 // lazy 导入在 aboutToAppear 阶段可能尚未求值，调用会静默失败（实测踩过）。
 // 与文件后面 `import lazy { fileIo as fs }` 是两个不同的本地名，不冲突。
@@ -3447,13 +3448,15 @@ struct WebComponent {
                 return;
               }
               const targetUrl: string = event.targetUrl;
+              const blankPopupTarget: boolean = isBlankPopupTarget(targetUrl);
               const denyPopup = (): void => {
                 try { event.handler.setWebController(null); } catch (err) { appLogger.warn('Index', 'popup release failed'); }
               };
               if (this.pageDisposed || this.oauthVisible || !this.ui.initialized ||
                 isProfileSwitchActive(this.ui.switchProgress.stage) || !this.ui.proxyGateReady ||
                 !WebEgressGate.isOpen() || WebEgressGate.isWaitingForRoute() ||
-                strictHttpsHost(targetUrl).length === 0 || shouldBlockUnsafeTopLevelNavigation(targetUrl)) {
+                (!blankPopupTarget && strictHttpsHost(targetUrl).length === 0) ||
+                shouldBlockUnsafeTopLevelNavigation(targetUrl)) {
                 denyPopup();
                 return;
               }
@@ -3536,7 +3539,7 @@ struct WebComponent {
                     this.notifyFileSelectorAbort(event);
                     this.endFilePicker();
                   });
-                } else if (hasImage || hasVideo) {
+                } else if (shouldUsePhotoViewPicker(hasImage, hasVideo, hasOther)) {
                   // 图片/视频选择：PhotoViewPicker（系统相册，含图片+视频混合列表）
                   const photoPicker = new photoAccessHelper.PhotoViewPicker();
                   const photoOptions = new photoAccessHelper.PhotoSelectOptions();
