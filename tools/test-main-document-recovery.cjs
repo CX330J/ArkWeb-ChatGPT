@@ -42,7 +42,7 @@ const methods = [
   'handleDocumentFailure', 'handleNavCommand', 'onPageShow', 'onPageHide', 'aboutToDisappear',
   'onUiChanged', 'currentUrlSafe', 'onPullRefresh', 'reloadAfterRenderExit', 'onBackPress',
   'retireRenderRecoveryCover', 'clearRenderRecoveryTimer', 'clearRenderReloadTimer',
-  'armRenderRecoveryCoverTimer', 'showRenderRecoveryCover'
+  'armRenderRecoveryCoverTimer', 'showRenderRecoveryCover', 'noteRenderPageEnd'
   , 'hasPaintedChatGptDocument'
 ].map(method);
 const events = ['onErrorReceive', 'onHttpErrorReceive', 'onPageBegin', 'onPageEnd', 'onFirstContentfulPaint'].map(callback);

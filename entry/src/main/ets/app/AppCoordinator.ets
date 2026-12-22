@@ -384,6 +384,7 @@ const DEFAULT_APP_VERSION: string = '1.0.0';
  * background request (zero toast unless a newer release is found).
  */
 const UPDATE_SILENT_CHECK_DELAY_MS: number = 3000;
+const RUN_JS_TIMEOUT_MAX_MS: number = 3000;
 
 /**
  * Delay before the automatic DIRECT (直连) standby pre-warm after a cold
@@ -3432,11 +3433,18 @@ export class AppCoordinator {
     } finally { this.profileTransferBusy = false; }
   }
 
+  private rejectConcurrentAccountSwitch(): boolean {
+    if (!this.switching) { return false; }
+    this.toast('正在切换账号，请稍候');
+    return true;
+  }
+
   async switchProfile(targetId: string): Promise<void> {
     if (this.profileTransferBusy) { this.toast('正在处理账号备份，请稍后重试'); return; }
+    if (this.rejectConcurrentAccountSwitch()) { return; }
     const repo: ProfileRepository | null = this.repo;
     const isolator: SessionIsolator | null = this.isolator;
-    if (repo === null || isolator === null || this.switching) {
+    if (repo === null || isolator === null) {
       return;
     }
     const target: MuseAccountProfile | null = repo.getProfileById(targetId);
@@ -3572,9 +3580,10 @@ export class AppCoordinator {
 
   async openIncognitoSession(): Promise<void> {
     if (this.profileTransferBusy) { this.toast('正在处理账号备份，请稍后重试'); return; }
+    if (this.rejectConcurrentAccountSwitch()) { return; }
     const repo: ProfileRepository | null = this.repo;
     const isolator: SessionIsolator | null = this.isolator;
-    if (repo === null || isolator === null || this.switching) {
+    if (repo === null || isolator === null) {
       return;
     }
     this.switching = true;
@@ -6573,22 +6582,28 @@ export class AppCoordinator {
     }
   }
 
-  private runJs(script: string): Promise<string> {
+  private runJs(script: string, timeoutMs: number = RUN_JS_TIMEOUT_MAX_MS): Promise<string> {
     const controller: webview.WebviewController | null = this.controller;
     if (controller === null) {
       return Promise.resolve('');
     }
     return new Promise<string>((resolve: (value: string) => void): void => {
+      let done: boolean = false;
+      let timeoutId: number = -1;
+      const boundedTimeoutMs: number = Math.min(Math.max(timeoutMs, 1), RUN_JS_TIMEOUT_MAX_MS);
+      const finish = (value: string): void => {
+        if (done) { return; }
+        done = true;
+        if (timeoutId >= 0) { clearTimeout(timeoutId); }
+        resolve(value);
+      };
+      timeoutId = setTimeout((): void => finish(''), boundedTimeoutMs);
       try {
         controller.runJavaScript(script, (err: BusinessError, result: string): void => {
-          if (err) {
-            resolve('');
-          } else {
-            resolve(result);
-          }
+          finish(err ? '' : result);
         });
       } catch (err) {
-        resolve('');
+        finish('');
       }
     });
   }
