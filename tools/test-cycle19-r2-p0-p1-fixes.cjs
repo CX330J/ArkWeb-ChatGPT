@@ -458,7 +458,7 @@ async function main() {
   assert.equal(probeCount, 4, 'network probe plus every verification sample executes');
   console.log('PASS screening accepts 0ms and contains probe and sampler rejections');
 
-  // Save-picker cancel and a failed copy clean their completed temp session.
+  // Save-picker cancel and a failed copy keep their completed temp session retriable.
   const downloadSource = fs.readFileSync(path.join(root, 'app/WebDownloadService.ets'), 'utf8');
   const downloadFile = ts.createSourceFile('download.ts', downloadSource, ts.ScriptTarget.Latest, true);
   const coordinator = downloadFile.statements.find(statement => ts.isClassDeclaration(statement) &&
@@ -480,13 +480,13 @@ async function main() {
   let cancelDeletes = 0;
   const cancelled = downloadHarness([], async () => {}, () => { cancelDeletes++; });
   await cancelled.saveCompletedFile({});
-  assert.equal(cancelDeletes, 1);
-  assert.equal(cancelled.currentTempPath, '');
+  assert.equal(cancelDeletes, 0);
+  assert.equal(cancelled.currentTempPath, '/cache/finished.bin');
   let failureDeletes = 0;
   const failed = downloadHarness(['/document/file'], async () => { throw Error('copy error'); }, () => { failureDeletes++; });
   await failed.saveCompletedFile({});
-  assert.equal(failureDeletes, 1);
-  assert.equal(failed.currentTempPath, '');
+  assert.equal(failureDeletes, 0);
+  assert.equal(failed.currentTempPath, '/cache/finished.bin');
   let deleted = 0;
   const succeeded = downloadHarness(['/document/file'], async () => {}, () => { deleted++; });
   await succeeded.saveCompletedFile({});
@@ -497,8 +497,9 @@ async function main() {
   }, () => {});
   await replacement.saveCompletedFile({});
   assert.equal(replacement.currentTempPath, '/cache/replacement.bin', 'late save does not clear a replacement download');
-  assert.match(methodOutput, /finally[\s\S]*deleteQuietly\(tempPath\)/, 'all picker outcomes clean the temp');
-  console.log('PASS completed downloads clean temp files after picker cancel and copy errors');
+  assert.match(methodOutput, /result\.saved && this\.currentTempPath === tempPath/,
+    'only a successful save owned by the current session cleans the temp');
+  console.log('PASS completed downloads preserve cancelled/failed temp files and clean successful saves');
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; })

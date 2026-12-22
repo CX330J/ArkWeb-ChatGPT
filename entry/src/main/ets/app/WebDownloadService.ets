@@ -45,6 +45,13 @@ const COPY_CHUNK_SIZE: number = 64 * 1024;
  */
 export const DOWNLOAD_NAME_EVENT: string = 'webDownloadName';
 
+/** Result of the completed-file save flow, including retriable failures. */
+export interface SaveCompletedFileResult {
+  saved: boolean;
+  cancelled: boolean;
+  errorText: string;
+}
+
 /** Payload carried by {@link DOWNLOAD_NAME_EVENT}. */
 export interface DownloadSuggestedNamePayload {
   value: string;
@@ -133,10 +140,10 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
     dstFile = await fileIo.open(dstUri,
       fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
     dstFd = dstFile.fd;
-    // One 64 KB buffer reused for the whole copy: the final partial chunk is
-    // written with an explicit `length` instead of slicing a fresh ArrayBuffer
-    // per read, so large downloads create zero per-chunk garbage.
+    // One 64 KB buffer is reused for reads. Each write receives a source slice
+    // so the file offset and the payload offset advance together on short IO.
     const buffer: ArrayBuffer = new ArrayBuffer(COPY_CHUNK_SIZE);
+    let fileOffset: number = 0;
     while (true) {
       const readLen: number = await fileIo.read(srcFd, buffer);
       if (readLen === 0) {
@@ -144,13 +151,17 @@ export async function streamCopyFile(srcPath: string, dstUri: string): Promise<v
       }
       let written: number = 0;
       while (written < readLen) {
-        const writeLen: number = await fileIo.write(dstFd, buffer,
-          { offset: written, length: readLen - written });
+        // `offset` is the destination file position. Slice the source buffer
+        // for every retry so a short write never duplicates bytes from index 0.
+        const source: ArrayBuffer = buffer.slice(written, readLen);
+        const writeLen: number = await fileIo.write(dstFd, source,
+          { offset: fileOffset + written, length: source.byteLength });
         if (writeLen <= 0) {
           throw new Error('fileIo.write made no progress');
         }
         written += writeLen;
       }
+      fileOffset += readLen;
     }
   } catch (err) {
     // Rethrow unchanged: the caller reports 保存失败, and the finally below
@@ -358,6 +369,12 @@ export struct DownloadConfirmDialog {
             .margin({ top: 4 })
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.errorText.length > 0) {
+            Text(this.errorText)
+              .fontSize(12)
+              .fontColor('#D93025')
+              .margin({ top: 6 })
+          }
           Button('保存')
             .width(148)
             .height(40)
@@ -635,25 +652,38 @@ export class WebDownloadCoordinator {
    * Save the finished temp file via DocumentViewPicker.save() then stream-copy
    * it (64 KB chunks) to the SAF uri and clean the temp file up.
    */
-  async saveCompletedFile(context: common.UIAbilityContext): Promise<void> {
+  async saveCompletedFile(context: common.UIAbilityContext): Promise<SaveCompletedFileResult> {
     const tempPath: string = this.currentTempPath;
     if (tempPath.length === 0) {
-      return;
+      return { saved: false, cancelled: false, errorText: '下载文件不存在，请重试' };
     }
+    let result: SaveCompletedFileResult = {
+      saved: false, cancelled: false, errorText: '保存失败，请重试'
+    };
     try {
       const rawName: string = extractFileName(tempPath);
       const saveOptions = new picker.DocumentSaveOptions();
       saveOptions.newFileNames = [rawName];
       const picker2 = new picker.DocumentViewPicker(context);
       const uris: Array<string> = await picker2.save(saveOptions);
-      if (uris.length === 0 || uris[0].length === 0) { return; }
+      if (uris.length === 0 || uris[0].length === 0) {
+        result = { saved: false, cancelled: true, errorText: '已取消保存，可再次点击保存' };
+        return result;
+      }
       await streamCopyFile(tempPath, uris[0]);
+      result = { saved: true, cancelled: false, errorText: '' };
+      return result;
     } catch (err) {
       CoreServices.logger.error(TAG, 'saveCompletedFile failed: ' + describeCatchError(err));
+      result = { saved: false, cancelled: false, errorText: '保存失败，请重试' };
+      return result;
     } finally {
-      deleteQuietly(tempPath);
-      // Do not clear a newer download that replaced this file during picker/copy.
-      if (this.currentTempPath === tempPath) { this.clearSession(); }
+      // A picker cancel or copy failure remains retriable. Only the owner of a
+      // successfully copied session may remove its completed temp file.
+      if (result.saved && this.currentTempPath === tempPath) {
+        deleteQuietly(tempPath);
+        this.clearSession();
+      }
     }
   }
 

@@ -14,7 +14,7 @@ const code = ts.transpileModule(read('ProxyListenerPorts'), { compilerOptions: {
   module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021
 } }).outputText;
 const api = {};
-let opened = 0, closed = 0, binds = 0, permission = true, silentRebind = false;
+let opened = 0, closed = 0, binds = 0, permission = true, silentRebind = false, bindDelayMs = 0;
 // Windows may allocate a TCP ephemeral port reserved for UDP by another
 // service. Keep that host-only constraint out of the simulated OS allocator.
 // Never filter explicit binds, including permission and conflict tests.
@@ -36,6 +36,7 @@ function localSocket(udp) {
     async bind(address) {
       assert.equal(address.address, '127.0.0.1');
       assert.equal(address.family, 1);
+      if (bindDelayMs > 0) await new Promise(resolve => setTimeout(resolve, bindDelayMs));
       binds++;
       if (!permission) throw { code: 201 };
       const bind = port => new Promise((resolve, reject) => {
@@ -164,6 +165,19 @@ async function freePair() {
   saved.fail = false;
   await session.stage(saved, next);
   assert.deepEqual(session.view().pending, next);
+  const raceStore = prefs(pair), raceSession = new api.ListenerSession();
+  assert.deepEqual(await raceSession.prepare(raceStore), pair);
+  const raceNext = await freePair();
+  bindDelayMs = 20;
+  const raceFirst = raceSession.stage(raceStore, raceNext);
+  const raceSecond = raceSession.stage(raceStore, raceNext);
+  const raceResults = await Promise.allSettled([raceFirst, raceSecond]);
+  bindDelayMs = 0;
+  assert.equal(raceResults.filter(result => result.status === 'fulfilled').length, 1,
+    'only one concurrent stage call reaches port probing');
+  const rejected = raceResults.find(result => result.status === 'rejected');
+  assert.ok(rejected && /正在保存端口/.test(rejected.reason.message),
+    'the second concurrent save reports the staging lock');
   assert.deepEqual(await session.prepare(saved), pair, 'running controller remains pinned');
   const boot = new api.ListenerSession();
   assert.deepEqual(await boot.forConfig(saved, false), next);

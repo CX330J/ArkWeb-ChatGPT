@@ -173,6 +173,9 @@ export default class EntryAbility extends UIAbility {
     if (windowClass !== null) {
       this.contentReady = false;
       this.webTheme = 'system';
+      // Unbind callbacks from the previous window before replacing the field;
+      // otherwise detachWindowListeners() would only see the new window.
+      this.detachWindowListeners();
       this.mainWindow = windowClass;
       this.subscribeWindowStageEvents(windowStage);
       this.backgroundDark = undefined;

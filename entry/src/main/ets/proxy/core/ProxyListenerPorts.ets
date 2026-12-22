@@ -195,17 +195,17 @@ export class ListenerSession {
   }
 
   async stage(prefs: IPreferencesStore, requested: ListenerPair): Promise<void> {
-    if (this.initial) { await this.initial; }
-    if (this.committing) { await this.committing; }
-    const checked: ListenerPair = await checkListenerPair(requested, false,
-      this.verified && this.selected ? this.selected : undefined);
     if (this.staging) { throw new Error('正在保存端口'); }
     this.staging = true;
-    if (this.committing) { await this.committing; }
-    const cancel: boolean = this.selected !== null && same(checked, this.selected) &&
-      same(checked, this.confirmed);
-    const next: SavedPorts = { confirmed: this.confirmed, requested: cancel ? undefined : checked };
     try {
+      if (this.initial) { await this.initial; }
+      if (this.committing) { await this.committing; }
+      const checked: ListenerPair = await checkListenerPair(requested, false,
+        this.verified && this.selected ? this.selected : undefined);
+      if (this.committing) { await this.committing; }
+      const cancel: boolean = this.selected !== null && same(checked, this.selected) &&
+        same(checked, this.confirmed);
+      const next: SavedPorts = { confirmed: this.confirmed, requested: cancel ? undefined : checked };
       await persist(prefs, next);
       this.staged = next.requested;
       this.consumeOnBoot = false;
