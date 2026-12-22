@@ -80,6 +80,7 @@ using FnNormalize = char *(*)(const char *);
 namespace {
 
 constexpr size_t MAX_NAPI_STRING_BYTES = 32 * 1024 * 1024;
+constexpr int STOP_OPERATION_WAIT_TIMEOUT_MS = 10000;
 
 struct CoreHandle {
     void *handle = nullptr;
@@ -890,6 +891,7 @@ struct StopWork : AsyncWork {
     std::shared_ptr<StopCompletion> completion;
     uint64_t rollbackGeneration = 0;
     bool cancelledStart = false;
+    bool timedOut = false;
     int ret = 0;
 
     void SchedulingFailed() const {
@@ -956,13 +958,16 @@ StopAction RequestStop(napi_env env, StopWork &stop, bool cancelOnly) {
     return action;
 }
 
-int PerformStop(const StopWork &stop) {
+int PerformStop(StopWork &stop) {
     std::unique_lock<std::mutex> lock(g_opMutex);
     // Join the captured request, including its failure result. A replacement
     // start may already have drained it; never stop that replacement kernel.
-    g_kernelIdle.wait(lock, [&stop] {
+    if (!g_kernelIdle.wait_for(lock, std::chrono::milliseconds(STOP_OPERATION_WAIT_TIMEOUT_MS), [&stop] {
         return stop.completion->finished || (!g_kernelBusy && !g_statusReaders);
-    });
+    })) {
+        stop.timedOut = true;
+        return -1;
+    }
     if (stop.completion->finished) {
         return stop.completion->ret;
     }
@@ -991,8 +996,10 @@ void CompleteStop(napi_env env, napi_status status, void *data) {
         stop->SchedulingFailed();
     }
     if (stop->deferred) {
+        const char *error = status != napi_ok ? "kernel stop task did not complete" :
+            (stop->timedOut ? "kernel teardown join timed out" : nullptr);
         napi_resolve_deferred(env, stop->deferred, BuildStopResult(env, stop->ret,
-            status == napi_ok ? nullptr : "kernel stop task did not complete"));
+            error));
     }
     napi_delete_async_work(env, stop->work);
 }

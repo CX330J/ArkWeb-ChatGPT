@@ -34,6 +34,13 @@ assert.match(napiSource, /void ReadStatus\(StatusWork &status\)[\s\S]*?g_kernelB
 assert.match(napiSource, /struct StopCompletion[\s\S]*?g_stopCompletion[\s\S]*?g_stopping/);
 assert.match(napiSource, /stop\.completion->finished \|\| \(!g_kernelBusy && !g_statusReaders\)/,
   'async stop joins an in-flight stop worker');
+assert.match(napiSource, /STOP_OPERATION_WAIT_TIMEOUT_MS\s*=\s*10000/,
+  'stop joins have a bounded ten-second worker wait');
+const stopBody = bodyOf(napiSource, 'int PerformStop(');
+assert.match(stopBody, /g_kernelIdle\.wait_for\(lock, std::chrono::milliseconds\(STOP_OPERATION_WAIT_TIMEOUT_MS\)/);
+assert.match(stopBody, /stop\.timedOut = true/);
+assert.match(napiSource, /kernel teardown join timed out/,
+  'a timed-out stop join reports failure without claiming teardown completed');
 const log = { info() {}, debug() {}, warn() {}, error() {}, fatal() {} };
 const bridge = { default: {} };
 let providerBody = 'provider-body';
