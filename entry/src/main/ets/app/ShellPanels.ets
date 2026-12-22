@@ -34,6 +34,7 @@ import { SubscriptionSheet } from '../ui/proxy/SubscriptionSheet';
 import { AppCoordinator, AppUiSnapshot, buildDefaultAppUiSnapshot } from './AppCoordinator';
 import { isOAuthPopupTarget } from './CoordinatorHelpers';
 
+
 /** Account tab host: profile list, isolation audit, switch progress. */
 @Component
 export struct AccountTabHost {
@@ -305,6 +306,9 @@ export struct AdvancedTabHost {
 export struct ControlHubModalHost {
   // Keep IME updates off the page root while the hub is closed.
   @StorageProp('ime.heightPx') @Watch('reportHubKeyboard') private keyboardSample: number = 0;
+  @StorageProp('insets.top') private insetsTopPx: number = 0;
+  @StorageProp('insets.bottom') private insetsBottomPx: number = 0;
+  @StorageProp('win.widthPx') private windowWidthPx: number = 0;
   onHubKeyboard: (height: number) => void = (): void => {};
   coordinator: AppCoordinator | null = null;
   @Prop isDark: boolean = false;
@@ -404,6 +408,14 @@ export struct ControlHubModalHost {
     })
   }
 
+  private dockedSafeAreaInsetVp(insetPx: number): number {
+    if (this.windowWidthPx <= 0 || this.surfaceWidthVp <= 0 || insetPx <= 0 ||
+      this.getUIContext().px2vp(this.windowWidthPx) <= this.surfaceWidthVp) {
+      return 0;
+    }
+    return this.getUIContext().px2vp(insetPx);
+  }
+
   build() {
     ControlHubSheet({
       activeProfile: this.ui.activeProfile,
@@ -452,6 +464,10 @@ export struct ControlHubModalHost {
         this.renderAdvancedTab();
       }
     })
+      .padding({
+        top: this.dockedSafeAreaInsetVp(this.insetsTopPx),
+        bottom: this.dockedSafeAreaInsetVp(this.insetsBottomPx)
+      })
   }
 }
 
