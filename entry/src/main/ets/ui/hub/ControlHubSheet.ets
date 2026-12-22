@@ -307,6 +307,10 @@ export struct ControlHubSheet {
   @State private visitedAccounts: boolean = false;
   @State private visitedProxy: boolean = false;
   @State private visitedAdvanced: boolean = false;
+  private pendingVisitedAccounts: boolean = false;
+  private pendingVisitedProxy: boolean = false;
+  private pendingVisitedAdvanced: boolean = false;
+  private tabMountTimer: number = -1;
 
   /**
    * Measured inner width (vp) of the segmented track, reported by
@@ -349,6 +353,7 @@ export struct ControlHubSheet {
   aboutToDisappear(): void {
     this.disposed = true;
     this.lifecycleEpoch++;
+    this.clearPendingTabMount();
   }
 
   /** @Watch: the first visit to a tab mounts its body; it then stays mounted. */
@@ -358,12 +363,52 @@ export struct ControlHubSheet {
 
   private markTabVisited(tab: HubTab): void {
     if (tab === HubTab.ACCOUNTS) {
-      if (!this.visitedAccounts) { this.visitedAccounts = true; }
+      if (!this.visitedAccounts) { this.pendingVisitedAccounts = true; }
     } else if (tab === HubTab.PROXY) {
-      if (!this.visitedProxy) { this.visitedProxy = true; }
+      if (!this.visitedProxy) { this.pendingVisitedProxy = true; }
     } else {
-      if (!this.visitedAdvanced) { this.visitedAdvanced = true; }
+      if (!this.visitedAdvanced) { this.pendingVisitedAdvanced = true; }
     }
+    this.scheduleTabMount();
+  }
+
+  private scheduleTabMount(): void {
+    if (this.disposed || this.tabMountTimer !== -1) {
+      return;
+    }
+    const epoch: number = this.lifecycleEpoch;
+    this.tabMountTimer = setTimeout((): void => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) {
+        return;
+      }
+      this.tabMountTimer = -1;
+      this.flushPendingTabMount();
+    }, 16);
+  }
+
+  private flushPendingTabMount(): void {
+    if (this.pendingVisitedAccounts) {
+      this.pendingVisitedAccounts = false;
+      this.visitedAccounts = true;
+    }
+    if (this.pendingVisitedProxy) {
+      this.pendingVisitedProxy = false;
+      this.visitedProxy = true;
+    }
+    if (this.pendingVisitedAdvanced) {
+      this.pendingVisitedAdvanced = false;
+      this.visitedAdvanced = true;
+    }
+  }
+
+  private clearPendingTabMount(): void {
+    if (this.tabMountTimer !== -1) {
+      clearTimeout(this.tabMountTimer);
+      this.tabMountTimer = -1;
+    }
+    this.pendingVisitedAccounts = false;
+    this.pendingVisitedProxy = false;
+    this.pendingVisitedAdvanced = false;
   }
 
   private setUpdateDrawerOpen(open: boolean): void {
@@ -994,6 +1039,19 @@ export struct ControlHubSheet {
         .visibility(this.currentTab === HubTab.ADVANCED ? Visibility.Visible : Visibility.None)
         .hitTestBehavior(this.currentTab === HubTab.ADVANCED
           ? HitTestMode.Default : HitTestMode.None)
+      }
+
+      if ((!this.visitedAccounts && this.currentTab === HubTab.ACCOUNTS)
+        || (!this.visitedProxy && this.currentTab === HubTab.PROXY)
+        || (!this.visitedAdvanced && this.currentTab === HubTab.ADVANCED)) {
+        Column() {
+          Text('正在加载…')
+            .fontColor(this.palette().textSecondary)
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
       }
     }
     .width('100%')

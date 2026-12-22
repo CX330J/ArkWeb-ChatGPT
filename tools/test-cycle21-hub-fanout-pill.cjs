@@ -173,33 +173,71 @@ async function checkFanout() {
 
 function checkSegments() {
   let animations = 0;
+  let nextTimerId = 0;
+  const timers = new Map();
+  const scheduleTimeout = (callback, delay) => {
+    assert.equal(delay, 16, 'tab mounts wait for the current UI frame');
+    nextTimerId++;
+    timers.set(nextTimerId, callback);
+    return nextTimerId;
+  };
+  const flushTimers = () => {
+    const callbacks = Array.from(timers.values());
+    timers.clear();
+    for (const callback of callbacks) callback();
+  };
   const Sheet = compile(`
     ${blocks(hub, 'hubTabIndex', 'computeSegmentThumbOffsetPercent')}
     class Harness {
-      ${blocks(hub, 'aboutToAppear', 'onCurrentTabChanged', 'markTabVisited', 'measuredReady',
+      ${blocks(hub, 'aboutToAppear', 'aboutToDisappear', 'onCurrentTabChanged', 'markTabVisited',
+        'scheduleTabMount', 'flushPendingTabMount', 'clearPendingTabMount', 'measuredReady',
         'segmentThumbPosition', 'segmentThumbTranslateX', 'selectTab')}
     }`, {
     HubTab, HUB_TAB_COUNT: 3, SEGMENT_THUMB_ORIGIN: { x: 0, y: 0 }, TAB_SWITCH_ANIM_MS: 180,
+    setTimeout: scheduleTimeout, clearTimeout: timerId => timers.delete(timerId),
     curves: { responsiveSpringMotion() {} }, animateAt120Hz(ctx, ms, curve, apply) { animations++; apply(); }
   });
   for (const start of [HubTab.PROXY, HubTab.ADVANCED]) {
-    const sheet = Object.assign(new Sheet(), { currentTab: start, segmentTrackInnerWidthVp: 0, getUIContext() {} });
+    const sheet = Object.assign(new Sheet(), {
+      currentTab: start, segmentTrackInnerWidthVp: 0, getUIContext() {},
+      visitedAccounts: false, visitedProxy: false, visitedAdvanced: false,
+      pendingVisitedAccounts: false, pendingVisitedProxy: false, pendingVisitedAdvanced: false,
+      tabMountTimer: -1, disposed: false, lifecycleEpoch: 0
+    });
     sheet.aboutToAppear();
+    assert.equal(sheet.visitedProxy || sheet.visitedAdvanced, false,
+      'initial tab content waits until after the sheet frame');
+    flushTimers();
     assert.equal(sheet.segmentThumbPosition().x, start === HubTab.PROXY ? '33.33%' : '66.67%');
     assert.equal(sheet.segmentThumbTranslateX(), 0);
     sheet.selectTab(3 - start);
     sheet.onCurrentTabChanged();
     assert.equal(animations, 0);
     assert.equal(sheet.currentTab, 3 - start);
+    flushTimers();
     sheet.segmentTrackInnerWidthVp = 360;
     assert.equal(sheet.segmentThumbPosition().x, 0);
     assert.equal(sheet.segmentThumbTranslateX(), (3 - start) * 120);
     sheet.selectTab(HubTab.ACCOUNTS);
     sheet.onCurrentTabChanged();
+    flushTimers();
     assert.ok(sheet.visitedAccounts && sheet.visitedProxy && sheet.visitedAdvanced);
     assert.equal(animations, 1);
     animations = 0;
   }
+  const remount = Object.assign(new Sheet(), {
+    currentTab: HubTab.PROXY, segmentTrackInnerWidthVp: 0, getUIContext() {},
+    visitedAccounts: false, visitedProxy: false, visitedAdvanced: false,
+    pendingVisitedAccounts: false, pendingVisitedProxy: false, pendingVisitedAdvanced: false,
+    tabMountTimer: -1, disposed: false, lifecycleEpoch: 0
+  });
+  remount.aboutToAppear();
+  assert.equal(timers.size, 1, 'first-open mount is queued once');
+  remount.aboutToDisappear();
+  assert.equal(timers.size, 0, 'dismissal cancels a pending first-open mount');
+  remount.aboutToAppear();
+  flushTimers();
+  assert.equal(remount.visitedProxy, true, 'reopen schedules a fresh lifecycle-safe mount');
   assert.match(hub, /onClick\(\(\) => \{\s*this\.selectTab\(tab\);/);
   assert.equal((hub.match(/\.visibility\(this\.currentTab === HubTab\.\w+ \? Visibility\.Visible : Visibility\.None\)/g) || []).length, 3);
   console.log('PASS lazy mounted tabs, direct-open thumb anchors and measured-only glide');
