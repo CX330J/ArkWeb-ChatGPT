@@ -170,4 +170,10 @@ test('the single region Scroll keeps its 120Hz boost and lifecycle release', () 
   assert.match(source, /private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster\(\)/);
   assert.match(source, /@StorageProp\(APP_FOREGROUND_KEY\) @Watch\('onAppForegroundChanged'\)/);
   assert.match(source, /private onAppForegroundChanged\(\): void \{\s*if \(!shouldAllowScrollBoost\(this\.appForeground, 1\)\)\s*\{\s*this\.scrollBooster\.stop\(\);/s);
+  assert.match(source, /Scroll\(\) \{[\s\S]*?\.scrollable\(ScrollDirection\.Horizontal\)\s*\.scrollBar\(BarState\.Off\)/,
+    'the region filter Scroll hides its scrollbar explicitly');
+  const hubSource = fs.readFileSync(path.resolve(__dirname,
+    '../entry/src/main/ets/ui/hub/ControlHubSheet.ets'), 'utf8').replace(/\r/g, '');
+  assert.match(hubSource, /Scroll\(\) \{[\s\S]*?\.constraintSize\(\{ maxHeight: 132 \}\)\s*\.scrollBar\(BarState\.Off\)/,
+    'the ControlHub update notes Scroll hides its scrollbar explicitly');
 });
