@@ -12,6 +12,9 @@ require.extensions['.ets'] = (module, filename) => {
 };
 
 let capturedPlain = null;
+let failInit = true;
+let failFinish = false;
+const abortedHandles = [];
 const kit = {
   '@kit.CryptoArchitectureKit': {
     cryptoFramework: {
@@ -29,9 +32,14 @@ const kit = {
       generateKeyItem: async () => undefined,
       initSession: async (_alias, options) => {
         capturedPlain = options.inData;
-        throw new Error('simulated HUKS failure');
+        if (failInit) throw new Error('simulated HUKS failure');
+        return { handle: 42 };
       },
-      finishSession: async () => ({ outData: new Uint8Array([1]) })
+      finishSession: async () => {
+        if (failFinish) throw new Error('simulated finish failure');
+        return { outData: new Uint8Array([1]) };
+      },
+      abortSession: async handle => { abortedHandles.push(handle); }
     }
   },
   '@kit.BasicServicesKit': { SuppressWarnings: () => {}, SuppressWarningsType: { SYSCAP: 'SYSCAP' } }
@@ -85,6 +93,15 @@ assert.rejects(() => vault.encryptBytes(plain), /simulated HUKS failure/).then((
   assert.deepEqual(Array.from(capturedPlain), [0, 0, 0]);
   assert.deepEqual(Array.from(plain), [1, 2, 3]);
 
+  failInit = false;
+  failFinish = true;
+  return assert.rejects(() => vault.encryptBytes(plain), /simulated finish failure/).then(() => {
+    assert.deepEqual(abortedHandles, [42], 'failed finish aborts the allocated HUKS session');
+    const envelope = new Uint8Array(30);
+    envelope[0] = 1;
+    return assert.rejects(() => vault.decryptBytes(envelope), /simulated finish failure/).then(() => {
+      assert.deepEqual(abortedHandles, [42, 42], 'failed decrypt finish aborts its allocated HUKS session');
+
   const stringVault = new vaultModule.HuksVault();
   let capturedStringPlain = null;
   let capturedStringEnvelope = null;
@@ -109,6 +126,8 @@ assert.rejects(() => vault.encryptBytes(plain), /simulated HUKS failure/).then((
       assert.deepEqual(Array.from(capturedEnvelope), [0, 0, 0]);
       assert.deepEqual(Array.from(returnedPlain), [0, 0, 0, 0, 0, 0]);
       console.log('Cycle 8 hardening: 12 regression tests passed.');
+    });
+  });
     });
   });
 });

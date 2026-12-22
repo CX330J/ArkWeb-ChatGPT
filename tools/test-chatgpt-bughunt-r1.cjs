@@ -95,5 +95,10 @@ function subject() {
   assert.ok(detachIndex >= 0 && detachIndex < assignIndex,
     'old window listeners are detached before mainWindow is replaced');
   assert.match(stage, /this\.detachWindowListeners\(\);[\s\S]*?this\.mainWindow = windowClass;/);
+  const vaultSource = read('core/security/HuksVault.ets');
+  assert.equal((vaultSource.match(/let sessionHandle: huks\.HuksSessionHandle \| null = null/g) || []).length, 2);
+  assert.equal((vaultSource.match(/await huks\.abortSession\(sessionHandle\.handle, options\)/g) || []).length, 2);
+  assert.match(vaultSource, /if \(sessionHandle !== null && !finishCompleted\)/,
+    'HUKS abort runs only for an initialized session whose finish did not complete');
   console.log('PASS completed-download cancel/failure preservation and retry feedback');
 })().catch(error => { console.error(error); process.exitCode = 1; });
