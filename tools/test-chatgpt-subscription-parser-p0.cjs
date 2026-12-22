@@ -86,7 +86,63 @@ async function main() {
   ].join('\n'));
   assert.equal(fallback.ok, true);
   assert.equal((fallback.yaml.match(/client-fingerprint:/g) || []).length, 1);
-  console.log('PASS: ChatGPT parser P0 guards');
+
+  const httpVless = normalizeSubscriptionFallback(
+    'vless://uuid@good.example.com:443?security=tls&type=tcp&headerType=http&host=edge.example.com&path=%2Fhttp#http');
+  assert.equal(httpVless.ok, true);
+  assert.match(httpVless.yaml, /network: http/);
+  assert.match(httpVless.yaml, /path: \[/);
+  assert.match(httpVless.yaml, /\/http/);
+  assert.match(httpVless.yaml, /Host: \["edge\.example\.com"\]/);
+
+  const h2Vless = normalizeSubscriptionFallback(
+    'vless://uuid@good.example.com:443?security=tls&type=http&host=edge.example.com&path=%2Fh2#h2');
+  assert.equal(h2Vless.ok, true);
+  assert.match(h2Vless.yaml, /network: h2/);
+  assert.match(h2Vless.yaml, /h2-opts:/);
+
+  for (const transport of [
+    ['httpupgrade', /network: ws[\s\S]*v2ray-http-upgrade: true/],
+    ['xhttp', /network: xhttp[\s\S]*xhttp-opts:[\s\S]*mode: "auto"/],
+    ['splithttp', /network: xhttp[\s\S]*xhttp-opts:[\s\S]*mode: "auto"/]
+  ]) {
+    const modern = normalizeSubscriptionFallback(
+      `vless://uuid@good.example.com:443?security=tls&type=${transport[0]}&host=edge.example.com&path=%2Fmodern#modern`);
+    assert.equal(modern.ok, true);
+    assert.match(modern.yaml, transport[1]);
+  }
+
+  const trojanWs = normalizeSubscriptionFallback(
+    'trojan://pass@good.example.com:443?security=tls&type=ws&host=edge.example.com&path=%2Fws#trojan-ws');
+  assert.equal(trojanWs.ok, true);
+  assert.match(trojanWs.yaml, /type: trojan[\s\S]*network: ws/);
+  const trojanGrpc = normalizeSubscriptionFallback(
+    'trojan://pass@good.example.com:443?security=tls&type=grpc&serviceName=chat#trojan-grpc');
+  assert.equal(trojanGrpc.ok, true);
+  assert.match(trojanGrpc.yaml, /network: grpc[\s\S]*grpc-service-name: "chat"/);
+
+  const invalidFlow = normalizeSubscriptionFallback(
+    'vless://uuid@good.example.com:443?security=tls&flow=xtls-rprx-direct#invalid-flow');
+  assert.equal(invalidFlow.ok, false);
+
+  const vmessPayload = Buffer.from(JSON.stringify({
+    v: '2', ps: null, add: 'good.example.com', port: 443,
+    id: 'uuid', aid: null, net: 'ws', host: 'edge.example.com', path: '/vmess', tls: 'tls'
+  })).toString('base64');
+  const vmess = normalizeSubscriptionFallback('vmess://' + vmessPayload);
+  assert.equal(vmess.ok, true);
+  assert.match(vmess.yaml, /type: vmess[\s\S]*port: 443[\s\S]*alterId: 0/);
+
+  const ssCredentials = Buffer.from('aes-256-gcm:pass').toString('base64url');
+  const obfs = normalizeSubscriptionFallback(
+    `ss://${ssCredentials}@good.example.com:8388?plugin=${encodeURIComponent('obfs-local;obfs=http;obfs-host=bing.com')}#obfs`);
+  assert.equal(obfs.ok, true);
+  assert.match(obfs.yaml, /plugin: "obfs"[\s\S]*mode: "http"[\s\S]*host: "bing\.com"/);
+  const v2ray = normalizeSubscriptionFallback(
+    `ss://${ssCredentials}@good.example.com:8388?plugin=${encodeURIComponent('v2ray-plugin;tls;host=edge.example.com;path=/ws')}#v2ray`);
+  assert.equal(v2ray.ok, true);
+  assert.match(v2ray.yaml, /plugin: "v2ray-plugin"[\s\S]*mode: "websocket"[\s\S]*tls: true/);
+  console.log('PASS: ChatGPT subscription parser P0/P1 guards');
 }
 
 main().catch(error => {
