@@ -53,7 +53,7 @@ assert.match(index, /detentSelection: this\.hubSheetSize\(\)/);
 assert.match(index, /onWillSpringBackWhenDismiss:\s*\(_action: SpringBackAction\): void => \{\}/,
   'hub dismissal owns the spring-back callback without restarting the detent animation');
 const willDismiss = methodBody(index,
-  'onWillDismiss: (action: DismissSheetAction): void => {', '\n          detents:');
+  'onWillDismiss: (action: DismissSheetAction): void => {', '\n            detents:');
 assert.match(willDismiss, /action\.dismiss\(\)/);
 assert.doesNotMatch(willDismiss, /this\.hubVisible\s*=\s*false/,
   'onWillDismiss leaves visibility to the native dismissal lifecycle');
