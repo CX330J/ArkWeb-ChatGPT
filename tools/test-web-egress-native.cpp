@@ -526,7 +526,9 @@ int ResolveCandidates(const char *host, const char *service, const addrinfo *hin
         const std::vector<const char *> blockMatrix = {
             "0.0.0.0", "127.0.0.1", "127.0.0.2", "169.254.169.254", "224.0.0.1",
             "::", "::1", "fe80::1", "ff02::1",
-            "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:0.0.0.1"
+            "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:0.0.0.1",
+            "::7f00:1", "::ffff:0:7f00:1", "64:ff9b::7f00:1", "2002:7f00:1::",
+            "2001:0::80ff:fffe"
         };
         const size_t index = static_cast<size_t>(std::atoi(name.substr(name.find_last_of('-') + 1).c_str()));
         if (index >= blockMatrix.size()) { return EAI_NONAME; }
@@ -993,7 +995,9 @@ void TestNumericAddresses(int gate, int echoPort, int proxyPort)
     const std::vector<std::string> directDnsBlocked = {
         "0.0.0.0", "127.0.0.1", "127.0.0.2", "169.254.169.254", "224.0.0.1",
         "::", "::1", "fe80::1", "ff02::1",
-        "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:0.0.0.1"
+        "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:0.0.0.1",
+        "::7f00:1", "::ffff:0:7f00:1", "64:ff9b::7f00:1", "2002:7f00:1::",
+        "2001:0::80ff:fffe"
     };
     for (size_t i = 0; i < directDnsBlocked.size(); ++i) {
         const int beforeDial = socketsCreated;
