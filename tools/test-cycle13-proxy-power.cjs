@@ -19,9 +19,9 @@ assert.match(manager, /const flight: Promise<void> = this\.stickyTick\(\);[\s\S]
 assert.match(manager, /if \(this\.shutDown \|\| this\.poolTasksStopped \|\| this\.state !== ProxyRuntimeState\.RUNNING\) \{\s*this\.stopStickyHeartbeat\(\)/);
 assert.match(manager, /if \(!this\.appForeground\) \{ this\.persistValidatedPool\(\); return; \}/);
 assert.match(manager, /this\.shutDown \|\| this\.poolTasksStopped \|\| !this\.appForeground \|\| generation !== this\.lifecycleGeneration/);
-assert.match(hub, /if \(!this\.visitedAccounts\) \{ this\.visitedAccounts = true; \}/);
-assert.match(hub, /if \(!this\.visitedProxy\) \{ this\.visitedProxy = true; \}/);
-assert.match(hub, /if \(!this\.visitedAdvanced\) \{ this\.visitedAdvanced = true; \}/);
+assert.match(hub, /if \(this\.pendingVisitedAccounts\) \{\s*this\.pendingVisitedAccounts = false;\s*this\.visitedAccounts = true;/);
+assert.match(hub, /if \(this\.pendingVisitedProxy\) \{\s*this\.pendingVisitedProxy = false;\s*this\.visitedProxy = true;/);
+assert.match(hub, /if \(this\.pendingVisitedAdvanced\) \{\s*this\.pendingVisitedAdvanced = false;\s*this\.visitedAdvanced = true;/);
 assert.match(hub, /private setUpdateDrawerOpen\(open: boolean\): void \{\s*if \(this\.updateDrawerOpen !== open\)/);
 assert.doesNotMatch(hub, /this\.updateDrawerOpen = (?:true|false);/);
 assert.ok(proxyTab.includes('export struct ProxyTabView'));
