@@ -83,6 +83,7 @@ export class NetworkWatcher {
   private static netConnection: connection.NetConnection | null = null;
   private static wifiLink: ((status: number) => void) | null = null;
   private static wifiPower: ((status: number) => void) | null = null;
+  private static wifiDisablingListener: (() => void) | null = null;
   private static wifiClosing: boolean = false;
   private static wifiPowerTimer: number = -1;
   private static listener: NetworkEnvironmentListener | null = null;
@@ -113,6 +114,8 @@ export class NetworkWatcher {
   private static cellularValidationSettleArmed: boolean = false;
   private static cellularValidationNetId: number = 0;
   private static lastNetId: number = 0;
+  private static lastValidatedNetId: number = 0;
+  private static lastDefaultValidated: boolean = false;
   private static observedId: number = 0;
   private static observedKey: string = '';
   private static observation: number = 0;
@@ -122,9 +125,11 @@ export class NetworkWatcher {
   private static offlineGracePending: boolean = false;
 
   /** Start listening; idempotent, re-invocations only swap the listener. */
-  static start(listener: NetworkEnvironmentListener, onTransition?: () => void): void {
+  static start(listener: NetworkEnvironmentListener, onTransition?: () => void,
+    onWifiDisabling?: () => void): void {
     NetworkWatcher.listener = listener;
     NetworkWatcher.transitionListener = onTransition !== undefined ? onTransition : null;
+    NetworkWatcher.wifiDisablingListener = onWifiDisabling !== undefined ? onWifiDisabling : null;
     if (NetworkWatcher.started) {
       return;
     }
@@ -136,6 +141,8 @@ export class NetworkWatcher {
     NetworkWatcher.lastWifiId = NetworkWatcher.lastEnv.transport === NetworkTransportType.WIFI
       ? NetworkWatcher.currentNetId() : 0;
     NetworkWatcher.lastNetId = NetworkWatcher.currentNetId();
+    NetworkWatcher.lastValidatedNetId = NetworkWatcher.lastNetId;
+    NetworkWatcher.lastDefaultValidated = NetworkWatcher.isCurrentDefaultValidated();
     try {
       const net: connection.NetConnection = connection.createNetConnection();
       // Register the reference before register(): the callback is async, and
@@ -213,10 +220,13 @@ export class NetworkWatcher {
     NetworkWatcher.cancelPending();
     NetworkWatcher.listener = null;
     NetworkWatcher.transitionListener = null;
+    NetworkWatcher.wifiDisablingListener = null;
     NetworkWatcher.transitionPending = false;
     NetworkWatcher.lastWifiKey = '';
     NetworkWatcher.lastWifiId = 0;
     NetworkWatcher.lastNetId = 0;
+    NetworkWatcher.lastValidatedNetId = 0;
+    NetworkWatcher.lastDefaultValidated = false;
     NetworkWatcher.observedId = 0;
     NetworkWatcher.settledAnonymousId = 0;
     NetworkWatcher.observedKey = '';
@@ -294,14 +304,25 @@ export class NetworkWatcher {
     return handle !== undefined && handle.netId > 0 && handle.netId !== NetworkWatcher.currentNetId();
   }
 
+  static isCurrentDefaultValidated(): boolean {
+    try {
+      const handle: connection.NetHandle = connection.getDefaultNetSync();
+      if (handle.netId <= 0) { return false; }
+      const capabilities: connection.NetCapabilities = connection.getNetCapabilitiesSync(handle);
+      return capabilities.networkCap !== undefined &&
+        capabilities.networkCap.indexOf(connection.NetCap.NET_CAPABILITY_VALIDATED) >= 0;
+    } catch (err) {
+      return false;
+    }
+  }
+
   private static isCurrentCellularValidated(): boolean {
     try {
       const handle: connection.NetHandle = connection.getDefaultNetSync();
       if (handle.netId <= 0) { return false; }
       const capabilities: connection.NetCapabilities = connection.getNetCapabilitiesSync(handle);
       return capabilities.bearerTypes.indexOf(connection.NetBearType.BEARER_CELLULAR) >= 0 &&
-        capabilities.networkCap !== undefined &&
-        capabilities.networkCap.indexOf(connection.NetCap.NET_CAPABILITY_VALIDATED) >= 0;
+        NetworkWatcher.isCurrentDefaultValidated();
     } catch (err) {
       return false;
     }
@@ -650,14 +671,19 @@ export class NetworkWatcher {
     NetworkWatcher.burstAt = 0;
     NetworkWatcher.offlineGracePending = false;
     NetworkWatcher.cellularValidationSettleArmed = false;
+    NetworkWatcher.cellularValidationNetId = 0;
   }
 
   /** Emit the snapshot to the listener when it represents a real change. */
   private static publish(env: NetworkEnvironmentSnapshot, forced: boolean): void {
     const prev: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
-    if (!forced && !NetworkWatcher.transitionPending && prev !== null &&
+    const netId: number = NetworkWatcher.currentNetId();
+    const validated: boolean = NetworkWatcher.isCurrentDefaultValidated();
+    const validationRecovered: boolean = netId > 0 && netId === NetworkWatcher.lastValidatedNetId &&
+      !NetworkWatcher.lastDefaultValidated && validated;
+    if (!forced && !validationRecovered && !NetworkWatcher.transitionPending && prev !== null &&
       prev.networkKey === env.networkKey && prev.online === env.online &&
-        NetworkWatcher.currentNetId() === NetworkWatcher.lastNetId) {
+        netId === NetworkWatcher.lastNetId) {
       // Nothing actually changed; keep lastEnv.detectedAt fresh but stay quiet.
       NetworkWatcher.lastEnv = env;
       return;
@@ -668,7 +694,9 @@ export class NetworkWatcher {
       NetworkWatcher.lastWifiId = NetworkWatcher.currentNetId();
       NetworkWatcher.settledAnonymousId = 0;
     }
-    NetworkWatcher.lastNetId = NetworkWatcher.currentNetId();
+    NetworkWatcher.lastNetId = netId;
+    NetworkWatcher.lastValidatedNetId = netId;
+    NetworkWatcher.lastDefaultValidated = validated;
     NetworkWatcher.transitionPending = false;
     NetworkWatcher.cellularValidationSettleArmed = false;
     const listener: NetworkEnvironmentListener | null = NetworkWatcher.listener;
@@ -833,7 +861,15 @@ export class NetworkWatcher {
       }
     }, closing ? OFFLINE_DEBOUNCE_MS : WIFI_SETTLE_RECHECK_MS);
     NetworkWatcher.wifiPowerTimer = timer;
-    if (closing) { NetworkWatcher.handleSystemEvent(true); }
+    if (closing) {
+      const prearm: (() => void) | null = NetworkWatcher.wifiDisablingListener;
+      if (prearm !== null) {
+        try { prearm(); } catch (err) {
+          appLogger.warn('NetworkWatcher', 'Wi-Fi disabling pre-arm callback failed');
+        }
+      }
+      NetworkWatcher.handleSystemEvent(true);
+    }
   }
 
   private static registerWifiChannel(): void {
@@ -850,6 +886,11 @@ export class NetworkWatcher {
     const link = (status: number): void => {
       // 0 = disconnected, 1 = connected; both can flip the SSID.
       if (registration !== NetworkWatcher.registration) { return; }
+      if (status === 1) {
+        try {
+          if (!wifiManager.isConnected()) { return; }
+        } catch (err) { return; }
+      }
       const previous: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
       NetworkWatcher.handleSystemEvent(status === 0 &&
         (previous === null || previous.transport === NetworkTransportType.WIFI), true);
