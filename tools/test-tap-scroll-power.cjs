@@ -51,7 +51,6 @@ const TouchHarness = new Function('TOUCH_KIND_DOWN', 'TOUCH_KIND_UP', 'TOUCH_KIN
   0, 1, 2, 3, kind => kind === 1 || kind === 3);
 
 const tapPage = new TouchHarness();
-tapPage.frameBoostStartDistanceVp = 8;
 tapPage.lastTouchDownXvp = -1;
 tapPage.lastTouchDownYvp = -1;
 tapPage.frameBoostGestureActive = false;
@@ -62,17 +61,16 @@ const touch = (type, x, y) => tapPage.onWebTouch({ type, touches: [{ x, y }] });
 touch(0, 100, 100);
 touch(2, 102, 102);
 touch(1, 102, 102);
-assert.deepEqual(tapPage.boostKinds, [], 'a tap and sub-threshold movement do not start/extend a boost');
+assert.deepEqual(tapPage.boostKinds, [0, 2, 1], 'Down arms immediately and Up extends the fling tail');
+tapPage.boostKinds = [];
 touch(0, 100, 100);
 touch(2, 107, 100);
-assert.deepEqual(tapPage.boostKinds, [], 'movement below the drag threshold stays idle');
-touch(2, 108, 100);
-assert.deepEqual(tapPage.boostKinds, [2], 'the first real drag arms the display-rate window');
+assert.deepEqual(tapPage.boostKinds, [0, 2], 'Move extends an already active Down window without a drag threshold');
 touch(2, 110, 110);
 touch(3, 110, 110);
-assert.deepEqual(tapPage.boostKinds, [2, 2, 3], 'an active drag stays boosted through cancel');
+assert.deepEqual(tapPage.boostKinds, [0, 2, 2, 3], 'an active touch stays boosted through cancel');
 touch(3, 110, 110);
-assert.deepEqual(tapPage.boostKinds, [2, 2, 3], 'an idle cancel does not wake the display-rate pump');
+assert.deepEqual(tapPage.boostKinds, [0, 2, 2, 3], 'an idle cancel does not wake the display-rate pump');
 
 const hidePage = new TouchHarness();
 Object.assign(hidePage, {
@@ -91,7 +89,7 @@ assert.deepEqual([hidePage.lastTouchDownXvp, hidePage.lastTouchDownYvp], [-1, -1
 assert.equal(hidePage.stopped, true, 'background releases the active frame pump');
 assert.equal(hidePage.webActive, false, 'background inactivates the WebView');
 assert.equal(hidePage.coordinatorHidden, true, 'background preserves coordinator handoff');
-console.log('PASS tap does not arm frame boost; real scroll and background lifecycle remain covered');
+console.log('PASS Down arms frame boost immediately; move/up/cancel and background lifecycle remain covered');
 
 const overlay = require(path.join(root, 'component/WebOverlayNavigation.ets'));
 const perf = require(path.join(root, 'component/WebPerformanceScripts.ets'));
