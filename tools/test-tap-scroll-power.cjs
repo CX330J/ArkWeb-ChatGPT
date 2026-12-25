@@ -181,6 +181,19 @@ window.addEventListener('load', async () => {
       'streaming height changes set the render-ready marker once');
     check(styleWrites.length === 3,
       'each real height change updates the intrinsic-size placeholder');
+    window.eval(${JSON.stringify(perf.PASSIVE_ROOT_LISTENERS_JS)});
+    const rootListener = EventTarget.prototype.addEventListener;
+    window.eval(${JSON.stringify(perf.SCROLL_PERF_JS)});
+    const controller = new AbortController();
+    const target = document.createElement('div');
+    const options = Object.create({ signal: controller.signal, capture: true });
+    let calls = 0;
+    target.addEventListener('scroll', () => calls++, options);
+    target.dispatchEvent(new Event('scroll'));
+    controller.abort();
+    target.dispatchEvent(new Event('scroll'));
+    check(calls === 1, 'scroll listener keeps its inherited AbortSignal');
+    check(EventTarget.prototype.addEventListener === rootListener, 'documentEnd does not wrap listeners twice');
     document.title = 'PASS';
   } catch (error) {
     document.title = 'FAIL ' + error.message;

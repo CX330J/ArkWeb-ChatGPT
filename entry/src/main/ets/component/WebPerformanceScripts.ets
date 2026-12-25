@@ -12,8 +12,7 @@
  *     滚动锁库（菜单/弹窗打开时锁背景滚动）依赖它们的 preventDefault；
  *     强行 passive 会让“菜单打开时背景仍能滚动”这类行为改变，收益却无法证明。
  *
- *   · SCROLL_PERF_JS —— documentEnd：补上元素级 scroll 被动监听，
- *     并暂停屏幕外的装饰性媒体，保留消息与用户播放。
+ *   · SCROLL_PERF_JS —— documentEnd：暂停屏幕外的装饰性媒体，保留消息与用户播放。
  *
  *   · MEASURED_RENDER_JS —— documentEnd：用 content-visibility 跳过屏幕外内容，
  *     同时把 MutationObserver 的扫描工作挪到滚动结束之后（或按 <4ms/帧 分摊），
@@ -48,11 +47,10 @@ export const PASSIVE_ROOT_LISTENERS_JS: string = '(function(){try{'
   + 'if(typeof EventTarget==="undefined"||!EventTarget.prototype)return;'
   + 'var proto=EventTarget.prototype,orig=proto.addEventListener;'
   + 'if(!orig)return;'
-  + 'var passiveTypes={scroll:1};'
   + 'function isRoot(t){'
   + 'return t===window||t===document||t===document.documentElement||t===document.body;}'
   + 'proto.addEventListener=function(type,listener,options){'
-  + 'if(passiveTypes[type]&&isRoot(this)&&(options===undefined||options===null)){'
+  + 'if(type==="scroll"&&(options===undefined||options===null)&&isRoot(this)){'
   + 'options={passive:true};}'
   + 'return orig.call(this,type,listener,options);};'
   + '}catch(e){}})();';
@@ -440,14 +438,6 @@ export const OFFSCREEN_MEDIA_JS: string = "(function(){"
 /**
  * 滚动期间的额外减负。
  *
- * 把 scroll 监听降级为 passive，并追加有界的屏幕外装饰媒体管理。
- *   根节点上的 scroll 已由 documentStart 的 PASSIVE_ROOT_LISTENERS_JS 处理；
- *   这里补它覆盖不到的元素级注册。scroll 事件本身不可取消（规范里它就是
- *   non-cancelable），所以加 passive 对网页逻辑零影响 —— 这是唯一的"白拿"优化。
- *   【为什么不顺手把 touchmove / wheel 也改成 passive】这两类事件是**可取消**的，
- *   网页常用 preventDefault 拦截（例如阻止滚动链、禁用双指缩放、自定义下拉）。
- *   元素级强行 passive 会让那些 preventDefault 静默失效，属于改行为，不做。
- *
  * 【已移除：滚动中给 <html> 加 data-ohos-scrolling 冻结动画/毛玻璃】
  *   原实现每次滚动开始/结束都在 <html> 上切换 data-ohos-scrolling，配合
  *     html[data-ohos-scrolling] [class*=animate-] { ... }
@@ -459,17 +449,7 @@ export const OFFSCREEN_MEDIA_JS: string = "(function(){"
  *
  * 注意：不改任何点击/长按行为，手势屏蔽仍由 ArkTS 侧的 onGestureRecognizerJudgeBegin 负责。
  */
-export const SCROLL_PERF_JS: string = '(function(){'
-  + 'if(window.__ohosScrollPerf)return;window.__ohosScrollPerf=1;'
-  + 'try{'
-  + 'var orig=EventTarget.prototype.addEventListener;'
-  + 'EventTarget.prototype.addEventListener=function(type,fn,opts){'
-  + 'if(type==="scroll"){'
-  + 'if(opts===undefined||opts===null){opts={passive:true};}'
-  + 'else if(typeof opts==="object"&&opts.passive===undefined){'
-  + 'opts=Object.assign({},opts,{passive:true});}}'
-  + 'return orig.call(this,type,fn,opts);};}catch(e0){}'
-  + '})();' + OFFSCREEN_MEDIA_JS;
+export const SCROLL_PERF_JS: string = OFFSCREEN_MEDIA_JS;
 
 /**
  * 大页面 `:has()` 失效风暴防护（documentEnd）。
