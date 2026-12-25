@@ -47,6 +47,7 @@ function createPullHarness(initialScrollTop, interactive = false, pointer = fals
   const attributes = {};
   let nextFrame = -1;
   let refreshes = 0;
+  let bridgeAccepted = true;
   let nowMs = 1000;
   let appendedBar = null;
   const arc = { setAttribute: (name, value) => { attributes[name] = value; } };
@@ -89,7 +90,7 @@ function createPullHarness(initialScrollTop, interactive = false, pointer = fals
       return id;
     },
     cancelAnimationFrame: (id) => { frames.delete(id); },
-    ohosBridge: { onPullRefresh: () => { refreshes++; } }
+    ohosBridge: { onPullRefresh: () => { if (bridgeAccepted) refreshes++; return bridgeAccepted; } }
   };
   const schedule = window.requestAnimationFrame;
   const cancel = window.cancelAnimationFrame;
@@ -121,7 +122,7 @@ function createPullHarness(initialScrollTop, interactive = false, pointer = fals
     const callback = handlers.get(eventName);
     assert.equal(typeof callback, 'function', 'missing listener: ' + eventName);
     const point = { clientX: x, clientY: y };
-    callback(pointer ? {target, ...point} : { target, touches: [point] });
+    callback(pointer ? {target, pointerId: 1, ...point} : { target, touches: [point] });
     if (flush) flushFrames();
   };
   return {
@@ -140,6 +141,7 @@ function createPullHarness(initialScrollTop, interactive = false, pointer = fals
     reinject: () => vm.runInContext(interaction.PULL_REFRESH_JS, context),
     get appendedBar() { return appendedBar; },
     get refreshes() { return refreshes; },
+    setBridgeAccepted(value) { bridgeAccepted = value; },
     touch
   };
 }
@@ -178,6 +180,8 @@ test('only the script revision links coordinator changes to the Web modifier', (
 test('pull-to-refresh rejects fast downward flings even when held, while slow long pulls pass', () => {
   const fast = createPullHarness(0);
   fast.touch('touchstart', 100);
+  fast.touch('touchmove', 130);
+  fast.touch('touchmove', 160);
   fast.touch('touchmove', 300);
   fast.touch('touchmove', 300, 20, true, 500);
   fast.touch('touchend');
@@ -331,6 +335,38 @@ test('pull-to-refresh has no repeated scroll/layout reads and preserves the ring
   harness.touch('touchmove', 300);
   harness.touch('touchend');
   assert.equal(harness.refreshes, 1, 'cooldown suppresses consecutive refreshes');
+});
+
+test('a rejected native refresh does not consume the JS pull cooldown', () => {
+  const harness = createPullHarness(0);
+  const slowPull = () => {
+    harness.touch('touchstart', 100);
+    harness.touch('touchmove', 150);
+    harness.touch('touchmove', 200);
+    harness.touch('touchmove', 250);
+    harness.touch('touchmove', 300);
+    harness.touch('touchend');
+  };
+  harness.setBridgeAccepted(false);
+  slowPull();
+  assert.equal(harness.refreshes, 0, 'native rejection is not a refresh');
+  harness.setBridgeAccepted(true);
+  slowPull();
+  assert.equal(harness.refreshes, 1,
+    'a valid pull within the 1200ms JS gap remains visible after native rejection');
+});
+
+test('pointer fallback tracks the active pointer id', () => {
+  const harness = createPullHarness(0, false, true);
+  harness.touch('pointerdown', 100);
+  harness.handlers.get('pointermove')({ target: harness.target, pointerId: 2, clientX: 20, clientY: 300 });
+  assert.equal(harness.frames.size, 0, 'a secondary pointer cannot paint the active pull');
+  harness.touch('pointermove', 150);
+  harness.touch('pointermove', 200);
+  harness.touch('pointermove', 250);
+  harness.touch('pointermove', 300);
+  harness.touch('pointerup', 300);
+  assert.equal(harness.refreshes, 1, 'the active pointer still completes the pull');
 });
 
 const pullInputs = [

@@ -29,12 +29,17 @@ function runFixture(name, html, budgetMs) {
 // 1) IME composition: editor updates are ignored and the queued page scan resumes after composition,
 //    without any whole-document getElementsByTagName("*") probe while typing is active.
 runFixture('2000 editor updates ignored, queued page scan resumes after composition', `<body><main></main><div id="editor" contenteditable></div><script>
-    let frames = [], scans = 0, starCalls = 0;
+    let frames = [], scans = 0, subtreeQueries = 0, starCalls = 0;
     window.requestAnimationFrame = f => frames.push(f);
     const matches = Element.prototype.matches;
     Element.prototype.matches = function(selector){
       if(selector.startsWith('main article,')&&(this.id==='sample'||this.parentElement===editor))scans++;
       return matches.call(this,selector);
+    };
+    const querySelectorAll = Element.prototype.querySelectorAll;
+    Element.prototype.querySelectorAll = function(selector){
+      if(this===editor||this.id==='sample')subtreeQueries++;
+      return querySelectorAll.call(this,selector);
     };
     const gtag = Document.prototype.getElementsByTagName;
     Document.prototype.getElementsByTagName = function(n){if(n==='*')starCalls++;return gtag.call(this,n)};
@@ -46,8 +51,8 @@ runFixture('2000 editor updates ignored, queued page scan resumes after composit
     setTimeout(()=>{
       const starsBefore = starCalls;
       drain();
-      if(scans||starCalls!==starsBefore||!editor.firstChild)throw Error('typing stars='+(starCalls-starsBefore)+' scans='+scans);
-      setTimeout(()=>{drain();document.title=(scans===1&&starCalls-starsBefore<=1)?'PASS':'FAIL-'+scans+'-'+(starCalls-starsBefore)},500)
+      if(scans||subtreeQueries||starCalls!==starsBefore||!editor.firstChild)throw Error('typing qsa='+subtreeQueries+' stars='+(starCalls-starsBefore)+' scans='+scans);
+      setTimeout(()=>{drain();document.title=(scans===1&&subtreeQueries===0&&starCalls-starsBefore<=1)?'PASS':'FAIL-'+scans+'-'+subtreeQueries+'-'+(starCalls-starsBefore)},500)
     },0);
   </script>`, 1200);
 

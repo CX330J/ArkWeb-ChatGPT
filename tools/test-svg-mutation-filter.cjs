@@ -26,6 +26,7 @@ const checks = async function () {
   const passed = [];
   await tick(); await tick();
   const icon = document.querySelector('#icon');
+  check(window.svgFrameIds[0] === 0, 'the first SVG scan frame may legally use request id zero');
   const inline = () => icon.nextElementSibling;
   check(inline()?.getAttribute('data-ohos-inline') === 'one', 'initial external icon renders');
   check(inline().querySelector('path').getAttribute('fill-rule') === 'nonzero', 'evenodd path is repaired');
@@ -93,7 +94,12 @@ const checks = async function () {
   return { passed, fullScans, streamedParagraphs: 2000 };
 };
 const setup = `
-window.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 16);
+window.svgFrameIds = [];
+let nextSvgFrame = 0;
+window.requestAnimationFrame = callback => {
+  const id = nextSvgFrame++; window.svgFrameIds.push(id);
+  setTimeout(() => callback(performance.now()), 16); return id;
+};
 window.fetch = async () => ({ text: async () => '<svg><symbol id="one" viewBox="0 0 10 10"><path fill-rule="evenodd" d="M0 0h10v10z"/></symbol><symbol id="two" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M0 0h20v20z"/></symbol></svg>' });
 window.productionScript = ${JSON.stringify(script)};
 window.eval(window.productionScript);

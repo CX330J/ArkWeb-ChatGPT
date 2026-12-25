@@ -31,6 +31,7 @@ const html = `<!doctype html><meta charset="utf-8"><title>boot</title>
     constructor(callback){window.resize=callback;}
     observe(el){observed.add(el);}
     unobserve(el){observed.delete(el);}
+    disconnect(){observed.clear();}
   };
   const deliver=(el,height)=>resize([{target:el,contentRect:{height}}]);
   const idle=async()=>{
@@ -49,6 +50,7 @@ const html = `<!doctype html><meta charset="utf-8"><title>boot</title>
     return el;
   };
   const recent=()=>[...document.querySelectorAll('[data-ohos-live-turn]')].map(el=>el.id).join(',');
+  const recentSet=()=>[...document.querySelectorAll('[data-ohos-live-turn]')].map(el=>el.id).sort().join(',');
   for(let i=0;i<81;i++)turns.append(row(i));
   const odd=document.createElement('div');
   odd.innerHTML='<div><article id="legacy"><div data-message-id="old"></div></article></div>';
@@ -139,6 +141,48 @@ const html = `<!doctype html><meta charset="utf-8"><title>boot</title>
   history.append(mixed);document.body.append(history);await idle();
   check(observed.has(mixed)&&inside===0,'formula interiors skipped: '+inside);
   check(mixed.querySelectorAll('.katex').length===3000&&mixed.querySelector('video').controls,'mixed content intact');
+  history.remove();await idle();
+  let clock=10000;
+  Object.defineProperty(performance,'now',{value:()=>clock});
+  const group=document.createElement('div');
+  const rows=Array.from({length:10},(_,index)=>row(3000+index));
+  group.append(...rows);
+  Element.prototype.matches=function(selector){
+    if(this.parentElement===group&&selector.startsWith('main article,'))clock+=4;
+    return matches.call(this,selector);
+  };
+  turns.append(group);await Promise.resolve();
+  frames.shift()();await Promise.resolve();
+  check(observed.has(rows[0])&&!observed.has(rows[1]),'force yield before second turn');
+  group.append(rows[1]);await idle();
+  const enrolled=rows.filter(el=>observed.has(el)).length;
+  const snapshots=[];
+  const restore=async()=>{
+    window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));
+    for(let step=0;frames.length&&step<50;step++){
+      frames.shift()();await Promise.resolve();snapshots.push(recentSet());
+    }
+    check(!frames.length&&snapshots.length>=5,'restore must yield and settle');
+  };
+  const hide=()=>window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));
+  const stable='turn-3001,turn-3008,turn-3009';
+  hide();await restore();
+  check(enrolled===10&&snapshots.every(value=>value===stable),
+    'reordered '+enrolled+'/10; restore '+JSON.stringify([...new Set(snapshots)]));
+  hide();group.prepend(rows[1]);snapshots.length=0;await restore();
+  const changed='turn-3007,turn-3008,turn-3009';
+  check(snapshots.at(-1)===changed&&snapshots.every(value=>value===stable||value===changed),
+    'hidden reorder publishes only the completed new tail: '+JSON.stringify(snapshots));
+  check(observed.size===11,'restore reconnects all resize targets');
+  const stats=window.__ohosMeasuredRenderStats();
+  check(stats.restarts>0&&stats.yields>0&&stats.errors===0&&!stats.pending,'scan diagnostics reflect completed recovery');
+  const broken=document.createElement('div');
+  broken.matches=selector=>{if(selector.startsWith('main article,'))throw Error('injected selector failure');return false;};
+  turns.append(broken,row(4000));await idle();
+  check(window.__ohosMeasuredRenderStats().errors===1&&observed.has(document.getElementById('turn-4000')),
+    'failed root counted, subsequent roots still processed');
+  hide();turns.replaceChildren();window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));await idle();
+  check(recent()===''&&observed.size===0&&!rows.some(el=>el.hasAttribute('data-ohos-live-turn')),'empty restore clears old tail');
   document.title='PASS';
 })().catch(e=>{document.title='FAIL '+e.message;});
 </script>`;
@@ -151,7 +195,7 @@ try {
   ],{windowsHide:true,timeout:30000,encoding:'utf8',maxBuffer:4*1024*1024});
   assert.equal(result.status,0);
   assert.equal(result.stdout.match(/<title>([^<]*)<\/title>/)?.[1],'PASS');
-  console.log('PASS nested, flat and wrapped message tails, streamed sizes, prepend, overlay, removal, reorder and SPA replacement');
+  console.log('PASS wrapped tails, streamed sizes, SPA replacement, same-root reorder 10/10, atomic restore and scan failure isolation');
 } finally {
   const resolved=fs.realpathSync(dir);
   assert.equal(path.dirname(resolved),parent);

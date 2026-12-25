@@ -301,6 +301,22 @@ for (const [label, overrides] of [
   idle.state.hasBusyMarker = false;
   idle.window.__ohosWebTimerActivityInspect();
   assert.equal(idle.reported.at(-1), false, 'observed stream marker disappearance confirms idle');
+  const generations = runMonitor();
+  generations.state.marker = { isConnected: true, id: 'old-stream' };
+  generations.state.hasBusyMarker = true;
+  generations.window.__ohosWebTimerActivityInspect();
+  generations.handlers.submit({ type: 'submit', target: { closest: selector => selector === 'main' } });
+  generations.state.hasBusyMarker = false;
+  generations.advance(20);
+  generations.window.__ohosWebTimerActivityInspect();
+  assert.equal(generations.reported.at(-1), true,
+    'old stream completion 20ms after a new submit keeps the new request busy');
+  generations.state.marker = { isConnected: true, id: 'new-stream' };
+  generations.state.hasBusyMarker = true;
+  generations.window.__ohosWebTimerActivityInspect();
+  generations.state.hasBusyMarker = false;
+  generations.window.__ohosWebTimerActivityInspect();
+  assert.equal(generations.reported.at(-1), false, 'new stream completion clears the matching request');
   const typing = runMonitor();
   const input = { target: { closest: () => true } };
   for (let index = 0; index < 500; index++) typing.handlers.input(input);

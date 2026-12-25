@@ -150,13 +150,13 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // The last three children of each wrapper are not the last three messages.
   // Keep at most three outer turns in DOM order. A prepend must not make history
   // live. Coalesce writes so a large scan does not mark every row in transit.
-  + 'function publishLatest(){publishQueued=false;var i,el,h;'
+  + 'function publishLatest(){if(publishBlocked){publishQueued=false;return;}publishQueued=false;var i,el,h;'
   + 'for(i=0;i<shown.length;i++){el=shown[i];if(latest.indexOf(el)>=0)continue;'
   + 'h=sizes.get(el);if(h!==undefined&&el.isConnected)el.style.setProperty("--ohos-block-size",h+"px");'
   + 'el.removeAttribute(live);}'
   + 'for(i=0;i<latest.length;i++)if(shown.indexOf(latest[i])<0)latest[i].setAttribute(live,"");'
   + 'shown=latest.slice();}'
-  + 'function syncLatest(){if(!publishQueued){publishQueued=true;Promise.resolve().then(publishLatest);}}'
+  + 'function syncLatest(){if(publishBlocked)return;if(!publishQueued){publishQueued=true;Promise.resolve().then(publishLatest);}}'
   + 'function remember(el){if(latest.indexOf(el)>=0)return;var i=latest.length;'
   + 'while(i&&(el.compareDocumentPosition(latest[i-1])&4))i--;'
   + 'if(i===0&&latest.length===3)return;latest.splice(i,0,el);'
@@ -168,8 +168,10 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'var BUDGET=4,GENERAL_MIN_NODES=6000,GENERAL_MIN_BLOCK=160,'
   + 'GENERAL_MIN_TURNS=24,GENERAL_FULL_INTERVAL=20000;'
   + 'var queue=[],sweep=null,prunePending=false,resizePending=new Set(),observed=new Set(),scheduled=0,scheduleId=0,'
-  + 'scheduleTimeout=false,fullScan=0,budgetStart=0,active=!d.hidden,restoring=false;'
+  + 'scheduleTimeout=false,fullScan=0,publishBlocked=0,budgetStart=0,active=!d.hidden,restoring=false;'
   + 'var general=false,lastGeneralCheck=-1,lastFullCount=-1;'
+  + 'var scanStats={restarts:0,yields:0,errors:0,scanned:0};'
+  + 'window.__ohosMeasuredRenderStats=function(){return {restarts:scanStats.restarts,yields:scanStats.yields,errors:scanStats.errors,scanned:scanStats.scanned,pending:!!(queue.length||sweep||prunePending||resizePending.size||fullScan||scheduled)};};'
   + 'function now(){return window.performance&&window.performance.now?window.performance.now():Date.now();}'
   + 'function observeElement(el){if(!observed.has(el)){observed.add(el);resize.observe(el);}}'
   + 'function unobserveElement(el){resize.unobserve(el);observed.delete(el);}'
@@ -222,14 +224,18 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(el.hasAttribute(mark))return;'
   + 'if(isGeneral)el.setAttribute("data-ohos-general","1");'
   + 'el.setAttribute(mark,"pending");observeElement(el);}'
-  + 'function resumeScan(cursor){var root=cursor.root,el=cursor.next;if(!root.isConnected)return;'
-  + 'if(!root.contains(el))el=root.firstElementChild;'
+  + 'function nextScanElement(root,last){var el=last;'
+  + 'if(el.firstElementChild&&!el.matches(SIDEBAR_SEL)&&!el.matches(OVERLAY_SEL))return el.firstElementChild;'
+  + 'while(el&&el!==root){if(el.nextElementSibling)return el.nextElementSibling;el=el.parentElement;}return null;}'
+  + 'function resumeScan(cursor){var root=cursor.root,el;if(!root.isConnected)return;'
+  + 'if(cursor.last&&root.contains(cursor.last))el=nextScanElement(root,cursor.last);'
+  + 'else{cursor.last=null;el=root.contains(cursor.next)?cursor.next:root.firstElementChild;}'
   + 'while(el){var matched=el.matches(selector);'
-  + 'if(matched)enroll(el,isGeneralEl(el));'
+  + 'cursor.last=el;scanStats.scanned++;if(matched)enroll(el,isGeneralEl(el));'
   + 'if(!matched&&el.firstElementChild&&!el.matches(SIDEBAR_SEL)&&!el.matches(OVERLAY_SEL))el=el.firstElementChild;'
   + 'else{while(el!==root&&!el.nextElementSibling)el=el.parentElement;'
   + 'el=el===root?null:el.nextElementSibling;}'
-  + 'if(el&&now()-budgetStart>=BUDGET){cursor.next=el;queue.push(cursor);return;}}}'
+  + 'if(el&&now()-budgetStart>=BUDGET){scanStats.yields++;queue.push(cursor);return;}}}'
   // 入口处再挡一次浮层子树（P0-3）：observer 已经过滤，这里兜住 fullScan / 未来
   // 新增调用路径，保证任何扫描都不会走进 popover / dialog / composer。
   // 侧栏同理：扫描入口直接返回，nav/aside 下的任何节点都不会被登记。
@@ -242,13 +248,13 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(root.matches(selector)){enroll(root,isGeneralEl(root));return;}'
   // 流式回复内部新增的段落不遍历；外层消息已由 ResizeObserver 跟踪。
   + 'if(root.parentElement&&root.parentElement.closest(selector))return;'
-  + 'if(root.firstElementChild)resumeScan({root:root,next:root.firstElementChild});}'
+  + 'if(root.firstElementChild)resumeScan({root:root,next:root.firstElementChild,last:null});}'
   + 'function clearElement(el){unobserveElement(el);resizePending.delete(el);sizes.delete(el);'
   + 'el.removeAttribute(mark);el.removeAttribute(live);el.removeAttribute("data-ohos-general");'
   + 'el.style.removeProperty("--ohos-block-size");}'
   + 'function prune(){var step;while(!(step=sweep.next()).done){var el=step.value;'
   + 'if(!el.isConnected||excluded(el))clearElement(el);else if(restoring)resize.observe(el);'
-  + 'if(now()-budgetStart>=BUDGET)return false;}sweep=null;restoring=false;return true;}'
+  + 'if(now()-budgetStart>=BUDGET){scanStats.yields++;return false;}}sweep=null;restoring=false;return true;}'
   // 大页面判定：
   //   · 先做轻量结构探测（main 子节点数 / article 回合数），长会话通常直接
   //     命中，根本不触碰 getElementsByTagName("*")；
@@ -311,12 +317,12 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(pendingEl.isConnected&&observed.has(pendingEl)){resize.unobserve(pendingEl);resize.observe(pendingEl);}'
   + 'if(now()-budgetStart>=BUDGET){schedule();return;}}'
   // A fresh document scan covers every root queued before this flush.
-  + 'if(fullScan){fullScan=0;latest=[];syncLatest();queue=[d.documentElement];}'
+  + 'if(fullScan){fullScan=0;publishBlocked=1;scanStats.restarts++;latest=[];queue=[{root:d.documentElement,next:d.documentElement.firstElementChild,last:null}];}'
   + 'if(queue.length){var batch=queue;queue=[];'
-  + 'for(var i=0;i<batch.length;i++){try{scan(batch[i]);}catch(e){}'
+  + 'for(var i=0;i<batch.length;i++){try{scan(batch[i]);}catch(e){scanStats.errors++;}'
   + 'if(queue.length||now()-budgetStart>=BUDGET){'
   + 'if(i+1<batch.length){queue=batch.slice(i+1).concat(queue);}if(queue.length)schedule();return;}}}'
-  + 'maybeEnableGeneral();budgetStart=0;}'
+  + 'if(publishBlocked){publishBlocked=0;syncLatest();}maybeEnableGeneral();budgetStart=0;}'
   + 'function cancelSchedule(){if(!scheduled)return;'
   + 'if(scheduleTimeout)clearTimeout(scheduleId);else if(window.cancelAnimationFrame)window.cancelAnimationFrame(scheduleId);'
   + 'scheduleId=0;scheduled=0;scheduleTimeout=false;}'
@@ -382,7 +388,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
 /** Pause only offscreen decorative media; conversation and user playback stay untouched. */
 export const OFFSCREEN_MEDIA_JS: string = "(function(){"
   + "if(window.__ohosMediaPause||!window.IntersectionObserver||!window.MutationObserver)return;"
-  + "window.__ohosMediaPause=1;var d=document,active=!d.hidden,frame=0,queue=[],items=[],touched=new WeakSet();var MAX_MEDIA=96,MAX_ROOTS=64,SCAN_STEPS=128,SCAN_MS=4;"
+  + "window.__ohosMediaPause=1;var d=document,active=!d.hidden,frame=null,queue=[],items=[],touched=new WeakSet();var MAX_MEDIA=96,MAX_ROOTS=64,SCAN_STEPS=128,SCAN_MS=4;"
   + "var SEL=\"video,[data-ohos-decorative],img[aria-hidden=true],svg[aria-hidden=true]\";"
   + "var KEEP=\"article,[data-message-id],[data-turn-id],[data-testid^=conversation-turn-],[data-chatgpt-search-unit-key],[data-ohos-live-turn],form,[contenteditable],[data-testid*=composer],[role=dialog]\";"
   + "function safe(el){if(!el.isConnected||touched.has(el)||el.closest(KEEP))return false;"
@@ -404,12 +410,12 @@ export const OFFSCREEN_MEDIA_JS: string = "(function(){"
   + "for(var i=0;i<items.length;i++)if(items[i].el===el)return;"
   + "items.push({el:el,visible:true,paused:false,animations:[]});io.observe(el);}"
   + "function clock(){return window.performance?window.performance.now():Date.now();}"
-  + "function flush(){frame=0;if(!active)return;var start=clock(),steps=0;"
+  + "function flush(){frame=null;if(!active)return;var start=clock(),steps=0;"
   + "for(var i=items.length-1;i>=0;i--){if(!safe(items[i].el)){io.unobserve(items[i].el);restore(items[i]);items.splice(i,1);}}"
   + "while(queue.length){var cursor=queue[0],el;"
   + "if(!cursor.root.isConnected){queue.shift();continue;}"
   + "while((el=cursor.nextNode())){enroll(el);steps++;if(steps>=SCAN_STEPS||clock()-start>=SCAN_MS){schedule();return;}}queue.shift();}}"
-  + "function schedule(){if(active&&!frame)frame=window.requestAnimationFrame(flush);}"
+  + "function schedule(){if(active&&frame===null)frame=window.requestAnimationFrame(flush);}"
   + "function enqueue(root){if(!root||root.nodeType!==1||root.closest(KEEP))return;"
   + "if(queue.length>=MAX_ROOTS)return;"
   + "var walker=d.createTreeWalker(root,1,{acceptNode:function(el){return el.matches(KEEP)?2:1;}});"
@@ -422,7 +428,7 @@ export const OFFSCREEN_MEDIA_JS: string = "(function(){"
   + "function intent(e){var el=e.target&&e.target.closest?e.target.closest(SEL):null;if(!el)return;"
   + "for(var i=0;i<items.length;i++)if(items[i].el===el){restore(items[i]);items[i].paused=false;}"
   + "touched.add(el);schedule();}"
-  + "function pause(){if(!active)return;active=false;if(frame)window.cancelAnimationFrame(frame);frame=0;queue=[];mo.disconnect();io.disconnect();"
+  + "function pause(){if(!active)return;active=false;if(frame!==null)window.cancelAnimationFrame(frame);frame=null;queue=[];mo.disconnect();io.disconnect();"
   + "for(var i=0;i<items.length;i++)update(items[i]);}"
   + "function resume(){if(active||d.hidden)return;active=true;mo.observe(d.documentElement,{childList:true,subtree:true});"
   + "for(var i=items.length-1;i>=0;i--){if(!safe(items[i].el)){restore(items[i]);items.splice(i,1);}"

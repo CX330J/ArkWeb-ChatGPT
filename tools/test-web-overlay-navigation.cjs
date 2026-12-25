@@ -151,6 +151,15 @@ const checks = async function () {
   check(window.reports.at(-1) === false, 'collapsed expanded state overrides a stale hide label');
   trigger.setAttribute('aria-expanded', 'true'); await tick();
   check(window.reports.at(-1) === true, 'expanded-only changes are observed on the tracked trigger');
+  const reparentedHost = document.createElement('div');
+  reparentedHost.setAttribute('data-turn-id', 'reparented-container');
+  document.body.appendChild(reparentedHost); reparentedHost.appendChild(trigger); await tick();
+  reparentedHost.setAttribute('hidden', ''); await tick();
+  check(window.reports.at(-1) === false,
+    'a tracked trigger hidden after data-turn-id reparenting clears overlay state');
+  reparentedHost.removeAttribute('hidden'); await tick();
+  check(window.reports.at(-1) === true,
+    'the same trigger reappearing after data-turn-id reparenting restores overlay state');
   const panel = document.createElement('aside');
   panel.style.cssText = 'position:fixed;inset:0;z-index:20;background:white';
   panel.innerHTML = '<button aria-label="隐藏侧边栏" aria-expanded="true" style="position:absolute;left:280px;top:20px;width:48px;height:48px"><span>关闭</span></button>';
@@ -346,6 +355,6 @@ const found = run.stdout.match(/<pre id="result">([^<]+)<\/pre>/);
 assert.ok(found, 'browser returned a result');
 const result = JSON.parse(found[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
 assert.ok(!result.error, JSON.stringify(result));
-assert.equal(result.passed.length, 58, 'all browser checks completed');
+assert.equal(result.passed.length, 60, 'all browser checks completed');
 console.log(JSON.stringify(result));
 console.log('PASS production overlay discovery, actual Popover API and incremental streaming filter');

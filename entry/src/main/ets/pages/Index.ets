@@ -471,7 +471,7 @@ class OhosBridge {
    *   桥对象在 controller 挂载前就创建了（构造早于 Web 组件），直接存 controller 会拿到
    *   一个还没 attach 的实例；而且刷新要避开"页面不可见/正在加载"等状态，这些判断都在页面里。
    */
-  onPullRefreshRequest: () => void = () => {};
+  onPullRefreshRequest: () => boolean = () => false;
   onWebOverlayChanged: (open: boolean) => void = (_open: boolean): void => {};
   onWebTimerActivityChanged: (busy: boolean) => void = (_busy: boolean): void => {};
   constructor(context: common.UIAbilityContext, controller: webview.WebviewController) {
@@ -517,14 +517,15 @@ class OhosBridge {
    * 只做一次"转发"，所有状态判断（是否可见、是否正在加载、当前 URL 是否可刷新）
    * 都留给页面里的回调 —— 桥对象不该知道页面生命周期。
    */
-  onPullRefresh(): void {
+  onPullRefresh(): boolean {
     if (!this.isTrustedPage()) {
-      return;
+      return false;
     }
     try {
-      this.onPullRefreshRequest();
+      return this.onPullRefreshRequest();
     } catch (err) {
       appLogger.error('Index', 'redacted diagnostic');
+      return false;
     }
   }
 
@@ -2730,7 +2731,7 @@ struct WebComponent {
     // 网页长距离下拉 -> 刷新当前页。桥对象在构建期就存在，这里只注入回调，
     // 不在回调里捕获 this 之外的东西，避免页面销毁后仍被引用。
     this.jsBridge.active = true;
-    this.jsBridge.onPullRefreshRequest = () => { this.onPullRefresh(); };
+    this.jsBridge.onPullRefreshRequest = (): boolean => this.onPullRefresh();
     this.jsBridge.onWebOverlayChanged = (open: boolean): void => {
       if (!this.pageDisposed && this.webAttached) {
         if (!open) {
@@ -2844,28 +2845,32 @@ struct WebComponent {
    * 只刷新 http(s) 页面：错误页、about:blank、还在加载中的页面都不重载 ——
    * 加载中重载会把正在进行的首屏导航打断，反而更慢。
    */
-  private onPullRefresh(): void {
+  private onPullRefresh(): boolean {
     if (this.pageDisposed || !this.pageVisible || !this.webIsVisible) {
-      return;
+      return false;
     }
-    if (this.dispatchFailed || this.handoffNav.hasFailed()) { return; }
+    if (this.dispatchFailed || this.handoffNav.hasFailed()) { return false; }
+    const previousPullRefreshAt: number = this.lastPullRefreshAt;
     const now: number = Date.now();
     if (now - this.lastPullRefreshAt < this.pullRefreshCooldownMs) {
-      return;
+      return false;
     }
     if (!this.webAttached || !this.initialNavigationStarted) {
-      return;
+      return false;
     }
     try {
       const current: string = this.controller.getUrl();
       if (!/^https?:\/\//i.test(current)) {
-        return;
+        return false;
       }
       this.lastPullRefreshAt = now;
       this.perfMark('pullRefresh');
       this.controller.refresh();
+      return true;
     } catch (err) {
+      this.lastPullRefreshAt = previousPullRefreshAt;
       appLogger.error('Index', 'redacted diagnostic');
+      return false;
     }
   }
 
@@ -2944,7 +2949,7 @@ struct WebComponent {
 
   private releaseWebBridge(): void {
     this.jsBridge.active = false;
-    this.jsBridge.onPullRefreshRequest = (): void => {};
+    this.jsBridge.onPullRefreshRequest = (): boolean => false;
     this.jsBridge.onWebOverlayChanged = (_open: boolean): void => {};
     this.jsBridge.onWebTimerActivityChanged = (_busy: boolean): void => {};
     if (!this.webAttached) {
