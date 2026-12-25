@@ -23,6 +23,14 @@ const { NetworkWatcher: watcher, WebEgressGate: gate, ProxyMode: mode, ProxyRunt
 const { MihomoCore } = require(path.join(root, 'proxy/core/MihomoCore.ets'));
 const { NetworkAutoAction } = require(path.join(root, 'contracts/NetworkAutomationContracts.ets'));
 const { UNKNOWN_WIFI_HOLD_LABEL } = require(path.join(root, 'proxy/core/NetworkAutoRuleEngine.ets'));
+const { connection } = kit['@kit.NetworkKit'];
+connection.NetCap.NET_CAPABILITY_CHECKING_CONNECTIVITY = 31;
+const readCapabilities = connection.getNetCapabilitiesSync;
+function checkingCapabilities() {
+  const capabilities = readCapabilities();
+  capabilities.networkCap.push(connection.NetCap.NET_CAPABILITY_CHECKING_CONNECTIVITY);
+  return capabilities;
+}
 const webGateSource = fs.readFileSync(path.join(root, 'proxy/core/WebEgressGate.ets'), 'utf8');
 const blockStart = webGateSource.indexOf('static block(browserReset: boolean = false): void {');
 const handoffStart = webGateSource.indexOf('static beginHandoff(): void {', blockStart);
@@ -63,6 +71,32 @@ async function live() {
 
 (async () => {
   await gate.initialize();
+  await test('checking overrides stale validation until a fresh cellular confirmation', () => {
+    const events = [];
+    watcher.start(() => events.push('ready'), () => events.push('cut'));
+    try {
+      connection.getNetCapabilitiesSync = checkingCapabilities;
+      cellular();
+      assert.equal(watcher.isCurrentDefaultValidated(), false);
+      flush();
+      assert.deepEqual(events, ['cut']);
+      assert.equal(timers.get(watcher.pendingTimer).delay, 500);
+      connection.getNetCapabilitiesSync = readCapabilities;
+      callbacks.netCapabilitiesChange({ netHandle: { netId: 2 } });
+      assert.equal(timers.get(watcher.pendingTimer).delay, 80);
+      flush();
+      assert.deepEqual(events, ['cut', 'ready']);
+      connection.getNetCapabilitiesSync = () => {
+        const sample = readCapabilities();
+        wifi(3, 'replacement');
+        return sample;
+      };
+      assert.equal(watcher.isCurrentDefaultValidated(), false, 'a replaced handle invalidates the sample');
+    } finally {
+      connection.getNetCapabilitiesSync = readCapabilities;
+      watcher.stop();
+    }
+  });
   await test('offline gap and duplicate raw cuts share a single pause and proof', async () => {
     const m = await live();
     const before = stats().nativeBlocks;
@@ -302,6 +336,29 @@ async function live() {
     });
   }
   for (const stage of ['controller', 'proof']) {
+    await test('connectivity recheck during ' + stage + ' cannot authorize recovery', async () => {
+      const manager = await live();
+      let proofs = 0;
+      try {
+        manager.fail('当前网络需要代理');
+        manager.evaluateAndApply = async () => ({ action: NetworkAutoAction.ENABLE_STANDARD });
+        manager.control = async () => {
+          if (stage === 'controller') connection.getNetCapabilitiesSync = checkingCapabilities;
+          return { ok: true };
+        };
+        manager.verifyAndSelectInitialExit = async () => {
+          proofs++;
+          connection.getNetCapabilitiesSync = checkingCapabilities;
+          return true;
+        };
+        await manager.applyAutomationNow(false);
+        assert.equal(proofs, stage === 'controller' ? 0 : 1);
+        terminal(manager);
+      } finally {
+        connection.getNetCapabilitiesSync = readCapabilities;
+        manager.stopNetworkWatcher();
+      }
+    });
     await test('superseded ' + stage + ' recovery cannot consume the new network observation', async () => {
       const manager = await live();
       manager.fail('当前网络需要代理');

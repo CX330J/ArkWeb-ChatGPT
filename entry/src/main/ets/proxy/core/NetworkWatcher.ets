@@ -309,24 +309,21 @@ export class NetworkWatcher {
   }
 
   static isCurrentDefaultValidated(): boolean {
-    try {
-      const handle: connection.NetHandle = connection.getDefaultNetSync();
-      if (handle.netId <= 0) { return false; }
-      const capabilities: connection.NetCapabilities = connection.getNetCapabilitiesSync(handle);
-      return capabilities.networkCap !== undefined &&
-        capabilities.networkCap.indexOf(connection.NetCap.NET_CAPABILITY_VALIDATED) >= 0;
-    } catch (err) {
-      return false;
-    }
+    return NetworkWatcher.hasValidatedDefault(false);
   }
 
   private static isCurrentCellularValidated(): boolean {
+    return NetworkWatcher.hasValidatedDefault(true);
+  }
+
+  private static hasValidatedDefault(cellularOnly: boolean): boolean {
     try {
       const handle: connection.NetHandle = connection.getDefaultNetSync();
       if (handle.netId <= 0) { return false; }
       const capabilities: connection.NetCapabilities = connection.getNetCapabilitiesSync(handle);
-      return capabilities.bearerTypes.indexOf(connection.NetBearType.BEARER_CELLULAR) >= 0 &&
+      return (!cellularOnly || capabilities.bearerTypes.indexOf(connection.NetBearType.BEARER_CELLULAR) >= 0) &&
         capabilities.networkCap !== undefined &&
+        capabilities.networkCap.indexOf(connection.NetCap.NET_CAPABILITY_CHECKING_CONNECTIVITY) < 0 &&
         capabilities.networkCap.indexOf(connection.NetCap.NET_CAPABILITY_VALIDATED) >= 0 &&
         handle.netId === NetworkWatcher.currentNetId();
     } catch (err) {
