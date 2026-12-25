@@ -40,6 +40,9 @@ import {
   shouldRetryKernelStart
 } from './ProxyRecoveryPolicy';
 
+/** Bound a replacement start while the previous native stop is still draining. */
+const CORE_STOP_WAIT_CAP_MS: number = 4000;
+
 /**
  * TEST-ONLY seam: the local unit-test JSVM resolves `libmihomo.so` to
  * `undefined`, so a real start/stop race cannot be scripted through the NAPI
@@ -81,7 +84,7 @@ export class MihomoCore {
   private static stopEpoch: number = 0;
   /** Timestamp of the last `stop()`; feeds the socket-release grace. */
   private static lastStopAtMs: number = 0;
-  /** A timed-out native stop must drain before any replacement start. */
+  /** A timed-out native stop remains a non-overlap barrier for later starts. */
   private static stopBarrier: Promise<void> = Promise.resolve();
 
   /** Normalize a subscription payload (YAML / Base64 / URI list) into mihomo YAML. */
@@ -274,7 +277,15 @@ export class MihomoCore {
   }
 
   private static async startWithRetry(configPath: string, stopEpoch: number): Promise<CoreOpResult> {
-    await MihomoCore.stopBarrier;
+    // Keep the native stop operation alive and let stopAsync retain its full
+    // 10 s reporting deadline, but never leave a new start waiting forever on
+    // a wedged teardown. A replacement start fails closed without overlapping
+    // the unsettled native singleton.
+    const barrier: Promise<void> = MihomoCore.stopBarrier;
+    const drained: void | null = await MihomoCore.withTimeout<void>(barrier, CORE_STOP_WAIT_CAP_MS);
+    if (drained === null) {
+      return { ok: false, error: '内核停止超时，已暂缓新的启动' };
+    }
     await MihomoCore.awaitPortReleaseGrace();
     let retries: number = 0;
     while (stopEpoch === MihomoCore.stopEpoch) {
