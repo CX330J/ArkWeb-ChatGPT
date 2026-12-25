@@ -135,8 +135,11 @@ for (const enabled of [false, true]) {
     'focus prewarm never contaminates the DOM benchmark');
 }
 assert.match(index, /\.gestureFocusMode\(GestureFocusMode\.GESTURE_TAP_AND_LONG_PRESS\)/);
-assert.match(index, /methodList: \['onWebTheme', 'onPullRefresh', 'onWebOverlayState'\]/);
-assert.doesNotMatch(index, /asyncMethodList: \['onWebTheme'/, 'theme bridge must return trust validation synchronously');
+const proxy = index.match(/private jsProxyConfig: JavaScriptProxy = \{([\s\S]*?)\n  \};/)[1];
+assert.match(proxy, /name: 'ohosBridge'/);
+assert.match(proxy, /methodList: \['onWebTheme', 'onPullRefresh', 'onWebOverlayState', 'onWebTimerActivity'\]/);
+assert.doesNotMatch(proxy, /asyncMethodList:/, 'synchronous methods must not be shadowed by async registrations');
+assert.match(proxy, /permission: buildChatGptBridgePermission\(\)/);
 assert.doesNotMatch(index, /\.bypassVsyncCondition\s*\(/);
 assert.match(index, /enableScrollDirectionalLock\(true, ScrollDirectionalLockType\.NESTED_SCROLL\)/);
 assert.match(index, /Web\(\{ src: '', controller: this\.controller, renderMode: RenderMode\.SYNC_RENDER \}\)/,
