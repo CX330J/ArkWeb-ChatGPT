@@ -39,12 +39,13 @@ function probe(names, mocks, source = indexSource) {
   return new Function(...Object.keys(mocks), compiled + '\nreturn new Probe();')(...Object.values(mocks));
 }
 
-function createPullHarness(initialScrollTop, interactive = false) {
+function createPullHarness(initialScrollTop, interactive = false, pointer = false, fallback = false) {
   const handlers = new Map();
+  const lifecycle = new Map();
   const frames = new Map();
   const counters = { scrollHeight: 0, clientHeight: 0, scrollTop: 0, computedStyle: 0 };
   const attributes = {};
-  let nextFrame = 0;
+  let nextFrame = -1;
   let refreshes = 0;
   let nowMs = 1000;
   let appendedBar = null;
@@ -68,11 +69,19 @@ function createPullHarness(initialScrollTop, interactive = false) {
     documentElement: { scrollTop: 0 },
     scrollingElement: {},
     activeElement: null,
-    addEventListener: (name, callback) => { handlers.set(name, callback); },
+    addEventListener(name, callback) {
+      assert.ok(!handlers.has(name), 'duplicate ' + name);
+      handlers.set(name, callback);
+    },
+    removeEventListener(name, callback) {
+      assert.equal(handlers.get(name), callback);
+      handlers.delete(name);
+    },
     createElement: () => bar
   };
   const window = {
-    ontouchstart: true,
+    ...(pointer ? {PointerEvent: class {}} : {ontouchstart: true}),
+    addEventListener(name, callback) { lifecycle.set(name, callback); },
     scrollY: 0,
     requestAnimationFrame: (callback) => {
       const id = ++nextFrame;
@@ -82,13 +91,16 @@ function createPullHarness(initialScrollTop, interactive = false) {
     cancelAnimationFrame: (id) => { frames.delete(id); },
     ohosBridge: { onPullRefresh: () => { refreshes++; } }
   };
+  const schedule = window.requestAnimationFrame;
+  const cancel = window.cancelAnimationFrame;
+  if (fallback) delete window.cancelAnimationFrame;
   const context = vm.createContext({
     window,
     document,
     Math,
     Date: { now: () => nowMs },
-    setTimeout,
-    clearTimeout,
+    setTimeout: schedule,
+    clearTimeout: cancel,
     getComputedStyle: () => {
       counters.computedStyle++;
       return { overflowY: 'auto' };
@@ -105,13 +117,20 @@ function createPullHarness(initialScrollTop, interactive = false) {
     nowMs += advanceMs;
     const callback = handlers.get(eventName);
     assert.equal(typeof callback, 'function', 'missing listener: ' + eventName);
-    callback({ target, touches: [{ clientX: x, clientY: y }] });
+    const point = { clientX: x, clientY: y };
+    callback(pointer ? {target, ...point} : { target, touches: [point] });
     if (flush) flushFrames();
   };
   return {
     attributes,
     counters,
     frames,
+    handlers,
+    lifecycle,
+    document,
+    target,
+    flushFrames,
+    reinject: () => vm.runInContext(interaction.PULL_REFRESH_JS, context),
     get appendedBar() { return appendedBar; },
     get refreshes() { return refreshes; },
     touch
@@ -177,6 +196,8 @@ function webProbe() {
     setTimeout: callback => tasks.push(callback)
   });
   Object.assign(page, {
+    syncWebTimerBackgroundBusy(snapshot) { assert.equal(snapshot, this.ui); },
+    cancelWebOverlayBackRequest() { this.webOverlayOpen = false; },
     syncStatusBarContrast() {}, syncDownloadDialog() {}, webScriptsRevision: 0, renderedScriptsRevision: 0, pendingScriptNavigation: null, scriptNavigationTimerId: -1,
     webAttached: true, benchMode: false, initialNavigationStarted: false, lastWebMountKey: '',
     applyUaAndLoad() { loads.push(this.currentUrl); }, dispatchBlanklessLoad(target) { loads.push(target); },
@@ -303,6 +324,62 @@ test('pull-to-refresh has no repeated scroll/layout reads and preserves the ring
   harness.touch('touchmove', 300);
   harness.touch('touchend');
   assert.equal(harness.refreshes, 1, 'cooldown suppresses consecutive refreshes');
+});
+
+test('pull-to-refresh drops pending frame zero and input listeners across hide and restore', () => {
+  for (const pointer of [false, true]) {
+    const harness = createPullHarness(0, false, pointer);
+    const [start, move, finish] = pointer ? ['pointerdown', 'pointermove', 'pointerup'] : ['touchstart', 'touchmove', 'touchend'];
+    harness.touch(start, 100);
+    harness.touch(move, 130, 20, false);
+    harness.touch(move, 150, 20, false);
+    assert.deepEqual([...harness.frames.keys()], [0]);
+    harness.lifecycle.get('pagehide')({persisted: true});
+    assert.equal(harness.frames.size, 0);
+    assert.equal(harness.handlers.size, 1);
+    harness.document.hidden = true;
+    harness.lifecycle.get('pageshow')({persisted: true});
+    assert.equal(harness.handlers.has(start), false);
+    harness.document.hidden = false;
+    harness.handlers.get('visibilitychange')();
+    harness.lifecycle.get('pageshow')({persisted: true});
+    harness.reinject();
+    assert.equal(harness.handlers.size, 5);
+    harness.touch(finish);
+    assert.equal(harness.appendedBar, null);
+    harness.touch(start, 100);
+    harness.touch(move, 160);
+    harness.touch(move, 220);
+    harness.touch(move, 290);
+    harness.touch(finish);
+    assert.equal(harness.refreshes, 1);
+    harness.touch(start, 100);
+    harness.touch(move, 150, 20, false);
+    harness.document.hidden = true;
+    harness.handlers.get('visibilitychange')();
+    assert.equal(harness.frames.size, 0);
+    assert.equal(harness.handlers.size, 1);
+  }
+});
+
+test('a detached pull target or second finger cancels without a late layout read or refresh', () => {
+  const detached = createPullHarness(0, false, false, true);
+  detached.touch('touchstart', 100);
+  detached.touch('touchmove', 160, 20, false);
+  detached.target.isConnected = false;
+  detached.flushFrames();
+  assert.equal(detached.counters.scrollTop, 0);
+  assert.equal(detached.appendedBar, null);
+  const pinch = createPullHarness(0, false, false, true);
+  pinch.touch('touchstart', 100);
+  pinch.touch('touchmove', 160);
+  pinch.touch('touchmove', 220);
+  pinch.touch('touchmove', 290, 20, false);
+  pinch.handlers.get('touchmove')({ touches: [{}, {}] });
+  assert.equal(pinch.frames.size, 0);
+  pinch.touch('touchend');
+  assert.equal(pinch.appendedBar.style.opacity, '0');
+  assert.equal(pinch.refreshes, 0);
 });
 
 test('pull-to-refresh immediately abandons a gesture that starts below the top', () => {
