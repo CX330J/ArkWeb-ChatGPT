@@ -71,6 +71,20 @@ const fixture = `<!doctype html><html><head></head><body>
         const newAncestor = document.createElement('div');
         document.body.appendChild(newAncestor);
         newAncestor.appendChild(closeButton);
+        await wait(80);
+        check(oldAncestor.isConnected && !attrsObserver.activeTargets.has(oldAncestor) &&
+          attrsObserver.activeTargets.has(newAncestor), 'connected old parent is released after a button moves');
+        document.getElementById('old-popover').hidePopover();
+        await wait(200);
+        check(window.reports.at(-1) === false, 'no other overlay masks the movement test');
+        closeButton.setAttribute('aria-expanded', 'true');
+        await wait(180);
+        check(window.reports.at(-1) === true, 'the moved button opens the sidebar');
+        newAncestor.hidden = true;
+        await wait(180);
+        check(window.reports.at(-1) === false, 'visibility follows the new ancestor without a button mutation');
+        closeButton.setAttribute('aria-expanded', 'false');
+        newAncestor.hidden = false;
         oldAncestor.remove();
         await wait(80);
         check(!attrsObserver.activeTargets.has(oldAncestor),
@@ -117,6 +131,16 @@ const fixture = `<!doctype html><html><head></head><body>
         await wait(40);
         check(window.reports.length === reportCount,
           'SPA reinjection remains idempotent and does not install duplicate observers');
+        await wait(200);
+        const jobs = new Map();
+        window.setTimeout = callback => { const id = jobs.size; jobs.set(id, callback); return id; };
+        window.clearTimeout = id => jobs.delete(id);
+        closeButton.setAttribute('aria-expanded', 'true');
+        await Promise.resolve();
+        document.dispatchEvent(new Event('scroll'));
+        check(jobs.size === 1 && jobs.has(0), 'a zero report handle is still an active timer');
+        window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}));
+        check(!jobs.size && !attrsObserver.activeTargets.size, 'pagehide cancels timer zero and attribute observation');
         document.title = 'PASS detached DOM and navigation observer hygiene';
       } catch (error) {
         document.title = 'FAIL ' + error.message;
