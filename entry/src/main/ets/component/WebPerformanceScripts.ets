@@ -77,7 +77,7 @@ export const PASSIVE_ROOT_LISTENERS_JS: string = '(function(){try{'
  *
  * 【Stage 2 的四项根因修复】
  *   P0-3 Radix portal 排除：打开 + 菜单时 MutationObserver 不再对弹层子树跑
- *        querySelectorAll；关闭时也不做 forget() 遍历。
+ *        querySelectorAll。
  *   P0-3 流式快路径：流式 token 的 mutation.target 一定在已登记消息内部，
  *        一条 closest() 直接跳过，不再每个节点扫描一次。
  *   P0-3 交互闸门：pointerdown 后 300ms 内不跑 flush()（队列保留、稍后补扫），
@@ -167,7 +167,7 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // GENERAL_FULL_INTERVAL 是轻量提示未命中时整文档节点计数的最小间隔。
   + 'var BUDGET=4,GENERAL_MIN_NODES=6000,GENERAL_MIN_BLOCK=160,'
   + 'GENERAL_MIN_TURNS=24,GENERAL_FULL_INTERVAL=20000;'
-  + 'var queue=[],removed=[],resizePending=[],observed=new Set(),scheduled=0,scheduleId=0,'
+  + 'var queue=[],sweep=null,prunePending=false,resizePending=new Set(),observed=new Set(),scheduled=0,scheduleId=0,'
   + 'scheduleTimeout=false,fullScan=0,budgetStart=0,active=!d.hidden;'
   + 'var general=false,lastGeneralCheck=-1,lastFullCount=-1;'
   + 'function now(){return window.performance&&window.performance.now?window.performance.now():Date.now();}'
@@ -192,8 +192,8 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   //   · 只有"通用大页面小块"与已断开节点才 unobserve。
   // 这样占位高度始终跟着真实高度走，骨架 -> 正文的替换不会再留下错误估高。
   + 'var resize=new ResizeObserver(function(entries){if(!active)return;'
+  + 'if(now()<interactionUntil){for(var entry of entries)resizePending.add(entry.target);schedule();return;}'
   + 'for(var i=0;i<entries.length;i++){var e=entries[i],el=e.target;'
-  + 'if(now()<interactionUntil){if(resizePending.indexOf(el)<0)resizePending.push(el);schedule();continue;}'
   + 'if(!el.isConnected){unobserveElement(el);sizes.delete(el);el.removeAttribute(mark);continue;}'
   + 'var h=e.contentRect.height;if(h<=0)continue;'
   // 通用模式的小块（按钮行、单行代码、短表格）跳过收益极低，观察一次后直接出列，
@@ -222,12 +222,14 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(el.hasAttribute(mark))return;'
   + 'if(isGeneral)el.setAttribute("data-ohos-general","1");'
   + 'el.setAttribute(mark,"pending");observeElement(el);}'
-  // NodeIterator keeps its position even if the last visited turn is removed
-  // between frames. Charge non-matches to the same budget as message rows.
-  + 'function resumeScan(cursor){var el;if(!cursor.root.isConnected)return;'
-  + 'while((el=cursor.nextNode())){'
-  + 'if(el.matches(selector))enroll(el,isGeneralEl(el));'
-  + 'if(now()-budgetStart>=BUDGET){queue.push(cursor);return;}}}'
+  + 'function resumeScan(cursor){var root=cursor.root,el=cursor.next;if(!root.isConnected)return;'
+  + 'if(!root.contains(el))el=root.firstElementChild;'
+  + 'while(el){var matched=el.matches(selector);'
+  + 'if(matched)enroll(el,isGeneralEl(el));'
+  + 'if(!matched&&el.firstElementChild&&!el.matches(SIDEBAR_SEL)&&!el.matches(OVERLAY_SEL))el=el.firstElementChild;'
+  + 'else{while(el!==root&&!el.nextElementSibling)el=el.parentElement;'
+  + 'el=el===root?null:el.nextElementSibling;}'
+  + 'if(el&&now()-budgetStart>=BUDGET){cursor.next=el;queue.push(cursor);return;}}}'
   // 入口处再挡一次浮层子树（P0-3）：observer 已经过滤，这里兜住 fullScan / 未来
   // 新增调用路径，保证任何扫描都不会走进 popover / dialog / composer。
   // 侧栏同理：扫描入口直接返回，nav/aside 下的任何节点都不会被登记。
@@ -240,22 +242,13 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'if(root.matches(selector)){enroll(root,isGeneralEl(root));return;}'
   // 流式回复内部新增的段落不遍历；外层消息已由 ResizeObserver 跟踪。
   + 'if(root.parentElement&&root.parentElement.closest(selector))return;'
-  + 'if(root===d.documentElement||root===d.body||root.tagName==="MAIN"){'
-  + 'resumeScan(d.createNodeIterator(root,1));return;}'
-  // Keep the native selector fast path for ordinary mutation subtrees.
-  + 'var list=root.querySelectorAll(selector);'
-  + 'for(var i=0;i<list.length;i++){'
-  + 'enroll(list[i],isGeneralEl(list[i]));'
-  + 'if(now()-budgetStart>=BUDGET){'
-  + 'for(var j=i+1;j<list.length;j++)queue.push(list[j]);return;}}}'
+  + 'if(root.firstElementChild)resumeScan({root:root,next:root.firstElementChild});}'
   + 'function clearElement(el){sizes.delete(el);'
   + 'el.removeAttribute(mark);el.removeAttribute("data-ohos-general");'
   + 'el.style.removeProperty("--ohos-block-size");}'
-  + 'function forget(root){if(root.nodeType!==1||root.isConnected)return;'
-  + 'function drop(el){unobserveElement(el);clearElement(el);}'
-  + 'if(root.hasAttribute(mark))drop(root);'
-  + 'var list=root.querySelectorAll("[data-ohos-render-skip]");'
-  + 'for(var i=0;i<list.length;i++)drop(list[i]);}'
+  + 'function prune(){var step;while(!(step=sweep.next()).done){var el=step.value;'
+  + 'if(!el.isConnected){unobserveElement(el);clearElement(el);resizePending.delete(el);}'
+  + 'if(now()-budgetStart>=BUDGET)return false;}sweep=null;return true;}'
   // 大页面判定：
   //   · 先做轻量结构探测（main 子节点数 / article 回合数），长会话通常直接
   //     命中，根本不触碰 getElementsByTagName("*")；
@@ -306,21 +299,19 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 没有 CHAT_INPUT_FOCUS_JS 时 __ohosInteractionAt 是 undefined，行为不变。
   + 'function flush(){scheduled=0;scheduleId=0;scheduleTimeout=false;if(!active)return;'
   // fullScan 也必须算作"有活要干"：队列超过上限时会清空并只留 fullScan 标记，
-  // 若这里只看 queue/removed，全量扫描会被永久跳过。
-  + 'if(!queue.length&&!removed.length&&!resizePending.length&&!fullScan){budgetStart=0;return;}'
+  + 'if(!queue.length&&!sweep&&!prunePending&&!resizePending.size&&!fullScan){budgetStart=0;return;}'
   + 'var t=now();'
   + 'if(t<busyUntil||t<interactionUntil||window.__ohosInteractionAt&&t-window.__ohosInteractionAt<INTERACT_GATE){'
   + 'scheduleAfter(INTERACT_GATE);return;}'
   + 'budgetStart=t;'
-  + 'if(resizePending.length){var pendingResize=resizePending;resizePending=[];'
-  + 'for(var rp=0;rp<pendingResize.length;rp++){var pendingEl=pendingResize[rp];'
-  + 'if(pendingEl.isConnected){resize.unobserve(pendingEl);resize.observe(pendingEl);}}}'
-  + 'if(removed.length){var gone=removed;removed=[];'
-  + 'for(var r=0;r<gone.length;r++){forget(gone[r]);'
-  + 'if(now()-budgetStart>=BUDGET){'
-  + 'if(r+1<gone.length){removed=gone.slice(r+1).concat(removed);}if(removed.length||queue.length||fullScan)schedule();return;}}}'
+  + 'if(!sweep&&prunePending){prunePending=false;sweep=observed.values();}'
+  + 'if(sweep&&!prune()){schedule();return;}'
+  + 'if(prunePending)schedule();'
+  + 'for(var pendingEl of resizePending){resizePending.delete(pendingEl);'
+  + 'if(pendingEl.isConnected&&observed.has(pendingEl)){resize.unobserve(pendingEl);resize.observe(pendingEl);}'
+  + 'if(now()-budgetStart>=BUDGET){schedule();return;}}'
   // A fresh document scan covers every root queued before this flush.
-  + 'if(fullScan){fullScan=0;queue=[d.documentElement];}'
+  + 'if(fullScan){fullScan=0;latest=latest.filter(function(el){return el.isConnected;});syncLatest();queue=[d.documentElement];}'
   + 'if(queue.length){var batch=queue;queue=[];'
   + 'for(var i=0;i<batch.length;i++){try{scan(batch[i]);}catch(e){}'
   + 'if(queue.length||now()-budgetStart>=BUDGET){'
@@ -344,18 +335,17 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   // 【P0-3 快速路径】三条过滤，全部是 O(1) 的 matches/closest：
   //   · 浮层子树（portal/menu/dialog/composer）：挂载、卸载、内部更新全部忽略；
   //   · 已登记消息内部的变更（流式 token）：mutation.target 命中 selector -> 跳过；
-  //   · 浮层内部节点的卸载：不对其做 forget() 遍历。
+  //   · 浮层内部节点的卸载：不遍历子树。
   // 打开 + 菜单时 dirty 保持 0，不调度 flush —— 弹层动画帧上零 querySelectorAll。
   //
   // 【队列上限】滚动中队列只进不出，极端页面（无限滚动）可能积到很大。
   // 超过 1500 条就清空并标记一次全量扫描：内存有界，滚动结束后补一次扫描即可。
   + 'var mutations=new MutationObserver(function(records){if(!active)return;'
-  + 'var dirty=0,i,j;'
+  + 'var dirty=0,i,j,limit=1500;'
   + 'for(i=0;i<records.length;i++){var r=records[i],tgt=r.target;'
   + 'if(tgt&&(tgt.isContentEditable||tgt.tagName==="TEXTAREA"||tgt.tagName==="INPUT"))continue;'
-  // 侧栏子树整体忽略：既不排队新节点，也不对卸载节点做 forget()。
-  // 侧栏里既没有消息、也不该有任何被登记的元素，任何处理都是纯浪费。
-  + 'if(tgt&&tgt.nodeType===1&&tgt.closest&&tgt.closest(SIDEBAR_SEL))continue;'
+  + 'if(tgt&&tgt.nodeType===1&&tgt.closest&&(tgt.closest(SIDEBAR_SEL)||tgt.closest(OVERLAY_SEL)||tgt.closest(selector)))continue;'
+  + 'if(r.removedNodes.length>limit){prunePending=true;fullScan=1;dirty=1;continue;}'
   + 'for(j=0;j<r.removedNodes.length;j++){var x=r.removedNodes[j];'
   + 'if(!x||x.nodeType!==1)continue;'
   // A closing portal cannot affect tracked content; never queue it.
@@ -366,27 +356,20 @@ export const MEASURED_RENDER_JS: string = '(function(){'
   + 'for(var a=0;a<latest.length;a++){if(x.contains(latest[a])){'
   + 'latest=latest.filter(function(el){return el.isConnected&&!x.contains(el);});'
   + 'syncLatest();fullScan=1;dirty=1;break;}}'
-  + 'removed.push(x);}'
-  // Portal roots live on body; their mount is never a message row.
-  + 'if(tgt&&tgt.nodeType===1&&tgt.closest&&tgt.closest(OVERLAY_SEL))continue;'
-  // Streaming: every added token/paragraph is inside an already-enrolled message.
-  // One closest() per mutation record instead of one querySelectorAll per node.
-  + 'if(tgt&&tgt.nodeType===1&&tgt.closest&&tgt.closest(selector))continue;'
+  + 'prunePending=true;dirty=1;if(fullScan)break;}'
+  + 'if(fullScan)continue;'
   + 'for(j=0;j<r.addedNodes.length;j++){var n=r.addedNodes[j];'
   + 'if(!n||n.nodeType!==1)continue;'
   + 'if(n.matches&&n.matches(OVERLAY_SEL))continue;'
   + 'if(n.closest&&n.closest(OVERLAY_SEL))continue;'
   + 'if(n.matches&&n.matches(SIDEBAR_SEL))continue;'
   + 'if(n.closest&&n.closest(SIDEBAR_SEL))continue;'
-  + 'queue.push(n);dirty=1;}}'
-  + 'if(!dirty&&!removed.length)return;'
-  + 'if(removed.length>1500){removed.length=0;}'
-  + 'if(queue.length>1500){queue.length=0;fullScan=1;}'
-  + 'schedule();});'
+  + 'queue.push(n);dirty=1;if(queue.length>limit){queue.length=0;fullScan=1;break;}}}'
+  + 'if(dirty)schedule();});'
   + 'function pause(){if(!active)return;active=false;cancelSchedule();mutations.disconnect();resize.disconnect();'
-  + 'queue.length=0;removed.length=0;resizePending.length=0;fullScan=1;}'
+  + 'queue.length=0;sweep=null;prunePending=false;resizePending.clear();fullScan=1;}'
   + 'function resume(){if(active||d.hidden)return;active=true;mutations.observe(d.documentElement,{childList:true,subtree:true});'
-  + 'observed.forEach(function(el){if(el.isConnected)resize.observe(el);else{observed.delete(el);clearElement(el);}});'
+  + 'prunePending=true;resizePending=new Set(observed);'
   + 'latest=latest.filter(function(el){return el.isConnected;});syncLatest();fullScan=1;schedule();}'
   + 'function visibility(){if(d.hidden)pause();else resume();}'
   + 'd.addEventListener("visibilitychange",visibility);window.addEventListener("pagehide",pause);'

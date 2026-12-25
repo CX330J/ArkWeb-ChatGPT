@@ -31,8 +31,11 @@ function runFixture(name, html, budgetMs) {
 runFixture('2000 editor updates ignored, queued page scan resumes after composition', `<body><main></main><div id="editor" contenteditable></div><script>
     let frames = [], scans = 0, starCalls = 0;
     window.requestAnimationFrame = f => frames.push(f);
-    const query = Element.prototype.querySelectorAll;
-    Element.prototype.querySelectorAll = function(s){if(this.id==='sample'||this.parentElement===editor)scans++;return query.call(this,s)};
+    const matches = Element.prototype.matches;
+    Element.prototype.matches = function(selector){
+      if(selector.startsWith('main article,')&&(this.id==='sample'||this.parentElement===editor))scans++;
+      return matches.call(this,selector);
+    };
     const gtag = Document.prototype.getElementsByTagName;
     Document.prototype.getElementsByTagName = function(n){if(n==='*')starCalls++;return gtag.call(this,n)};
     ${perf.MEASURED_RENDER_JS}
