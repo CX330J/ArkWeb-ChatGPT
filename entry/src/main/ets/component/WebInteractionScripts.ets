@@ -133,7 +133,7 @@ export const TOUCH_RESPONSE_CSS: string =
  *     起手上滑、横滑或不在顶部时退出本次跟踪；
  *   · 真正需要画的时候，transform 与 stroke-dashoffset 通过 requestAnimationFrame
  *     合并成"每帧最多一次"写入，快速下滑/回滑不会同步触发布局抖动；
- *   · 从未触发过下拉时，圆环 DOM 根本不会被创建（paint(0) 直接返回）。
+ *   · 从未触发过下拉时，圆环 DOM 根本不会被创建（applyPaint(0) 直接返回）。
  *
  * 【交互起点排除（Stage 2 / P2-12）】
  *   旧版只排除输入框。从 composer（form）、+ 菜单、dialog、按钮、label 上往下拖
@@ -149,8 +149,9 @@ export const PULL_REFRESH_JS: string = '(function(){'
   + 'if(window.__ohosPullRefresh)return;window.__ohosPullRefresh=1;'
   + 'var THRESHOLD=180,MAX_DY=420,GAP=1200,MIN_PULL_MS=350,MAX_DOWN_SPEED=0.85;'
   + 'var startY=0,startX=0,tracking=false,armed=false,dy=0,lastFire=0,startAt=0,lastY=0,lastMoveAt=0;'
-  + 'var bar=null,arc=null,shown=false,pendingRatio=0,rafId=null,listening=false;'
+  + 'var bar=null,arc=null,shown=false,pendingFrame=null,listening=false,pageAway=false;'
   + 'var useFrame=!!(window.requestAnimationFrame&&window.cancelAnimationFrame);'
+  + 'function canPull(){return !pageAway&&!document.hidden;}'
   // 从触摸点向上找最近的纵向滚动容器。
   // 先比较 scrollHeight/clientHeight，只有确实溢出的祖先才读
   // getComputedStyle 确认 overflowY —— 大多数祖先在这里被直接跳过。
@@ -191,7 +192,7 @@ export const PULL_REFRESH_JS: string = '(function(){'
   + '(document.body||document.documentElement).appendChild(bar);'
   + 'arc=bar.querySelector("#ohos-pull-arc");'
   + 'return bar;}'
-  // 真正的绘制。只在 rAF 回调或手势结束（paintNow）时调用。
+  // 真正的绘制。只在当前帧回调或收起圆环（hideProgress）时调用。
   // 从未显示过、且本次也是隐藏时直接返回：零 DOM 创建、零样式写入。
   + 'function applyPaint(p){'
   + 'if(bar&&bar.isConnected===false){bar=null;arc=null;shown=false;}'
@@ -213,17 +214,17 @@ export const PULL_REFRESH_JS: string = '(function(){'
   // 到 100% 换成更亮的绿色，提示"可以松手了"。
   + 'arc.setAttribute("stroke",ratio>=1?"#0ac97f":"#10a37f");}}'
   // 取消已排队的帧，避免手势结束后还多画一帧旧进度。
-  + 'function cancelPaint(){'
-  + 'if(rafId===null)return;'
-  + 'if(useFrame)window.cancelAnimationFrame(rafId);else clearTimeout(rafId);rafId=null;}'
-  + 'function queue(callback){rafId=useFrame?window.requestAnimationFrame(callback):setTimeout(callback,16);}'
-  + 'function draw(){rafId=null;if(tracking)applyPaint(pendingRatio);}'
+  + 'function hideProgress(){var frame=pendingFrame;pendingFrame=null;'
+  + 'if(frame){if(useFrame)window.cancelAnimationFrame(frame.id);else clearTimeout(frame.id);}'
+  + 'applyPaint(0);}'
   // 每帧最多一次写入：touchmove 可能一帧内触发多次，这里只保留最新进度。
-  + 'function paint(p){'
-  + 'if(!bar&&p<=0)return;'
-  + 'pendingRatio=p;'
-  + 'if(rafId===null)queue(draw);}'
-  + 'function paintNow(p){cancelPaint();pendingRatio=p;applyPaint(p);}'
+  + 'function queuePaint(target){if(pendingFrame)return;'
+  + 'var frame={};pendingFrame=frame;'
+  + 'function run(){if(pendingFrame!==frame)return;pendingFrame=null;'
+  + 'if(!tracking||!canPull()){cancel();return;}'
+  + 'if(!armed){if(target.isConnected===false||!atTop(scroller(target))){cancel();return;}armed=true;}'
+  + 'applyPaint(dy>=12?Math.max(0.02,dy/THRESHOLD):0);}'
+  + 'frame.id=useFrame?window.requestAnimationFrame(run):setTimeout(run,16);}'
   // 注意：字符串里绝对不能写 // 注释 —— 生成出来的 JS 是一整行，
   // 行注释会把后面所有代码都注释掉，表现为 "Unexpected end of input"。
   // 【坐标字段】Touch 对象只有 clientX/clientY，没有 x/y。
@@ -255,26 +256,18 @@ export const PULL_REFRESH_JS: string = '(function(){'
   // 横向为主 -> 用户在左右滑（例如消息横向滚动/侧栏手势），退出本次判定。
   + 'if(dx>=12&&dx>d*1.5){cancel();return;}'
   // 第一次下移就判定顶部，不能等到圆环显示时才检查，否则短距离滚到顶也会触发。
-  + 'if(!armed&&d>0){dy=Math.min(d,MAX_DY);queueArm(e.target);return;}'
-  + 'if(d<12){if(dy!==0){dy=0;paintNow(0);}return;}'
-  + 'dy=Math.min(d,MAX_DY);paint(Math.max(0.02,dy/THRESHOLD));}'
-  // Resolve geometry once in the read phase, before creating/writing the ring.
-  + 'function queueArm(target){if(rafId!==null)return;'
-  + 'function sample(){rafId=null;if(!tracking)return;'
-  + 'if(target.isConnected===false||!atTop(scroller(target))){cancel();return;}armed=true;'
-  + 'applyPaint(dy>=12?Math.max(0.02,dy/THRESHOLD):0);}'
-  + 'queue(sample);}'
+  + 'if(d===0||(armed&&d<12)){if(dy!==0){dy=0;hideProgress();}return;}'
+  + 'dy=Math.min(d,MAX_DY);queuePaint(e.target);}'
   + 'function finish(){'
-  + 'if(!tracking){paintNow(0);return;}'
-  + 'tracking=false;'
+  + 'if(!tracking||!canPull()){cancel();return;}'
   + 'var endedAt=Date.now();'
   + 'var fire=armed&&dy>=THRESHOLD&&endedAt-startAt>=MIN_PULL_MS&&endedAt-lastFire>GAP;'
-  + 'armed=false;dy=0;paintNow(0);'
+  + 'cancel();'
   + 'if(!fire)return;'
   + 'lastFire=Date.now();'
   + 'try{var b=window.ohosBridge;'
   + 'if(b&&b.onPullRefresh){b.onPullRefresh();}}catch(e){}}'
-  + 'function cancel(){tracking=false;armed=false;dy=0;paintNow(0);}'
+  + 'function cancel(){tracking=false;armed=false;dy=0;hideProgress();}'
   // 【必须用 touch，不能用 pointer】
   // 真机实测：页面一开始向下滚动，浏览器就把它当作滚动手势接管，
   // pointer 事件立刻收到 pointercancel，此后 pointermove 全部消失 ——
@@ -284,14 +277,14 @@ export const PULL_REFRESH_JS: string = '(function(){'
   + 'var touch="ontouchstart" in window||!window.PointerEvent;'
   + 'var types=touch?["touchstart","touchmove","touchend","touchcancel"]:["pointerdown","pointermove","pointerup","pointercancel"];'
   + 'function multi(event){return touch&&(!event.touches||event.touches.length!==1);}'
-  + 'function begin(event){if(multi(event)){cancel();return;}beginAt(event,pos(event));}'
-  + 'function move(event){if(!tracking)return;if(multi(event)){cancel();return;}moveTo(event,pos(event));}'
+  + 'function begin(event){if(!canPull()||multi(event)){cancel();return;}beginAt(event,pos(event));}'
+  + 'function move(event){if(!tracking)return;if(!canPull()||multi(event)){cancel();return;}moveTo(event,pos(event));}'
   + 'function listen(enable){if(listening===enable)return;listening=enable;if(!enable)cancel();'
   + 'var method=enable?"addEventListener":"removeEventListener",options={capture:true,passive:true};'
   + '[begin,move,finish,cancel].forEach(function(handler,index){document[method](types[index],handler,options);});}'
-  + 'function visibility(){listen(!document.hidden);}'
-  + 'window.addEventListener("pagehide",function(){listen(false);});'
-  + 'window.addEventListener("pageshow",function(event){if(event.persisted)visibility();});'
+  + 'function visibility(){listen(canPull());}'
+  + 'window.addEventListener("pagehide",function(){pageAway=true;visibility();});'
+  + 'window.addEventListener("pageshow",function(event){if(event.persisted){pageAway=false;visibility();}});'
   + 'document.addEventListener("visibilitychange",visibility);visibility();'
   + '})();';
 

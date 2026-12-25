@@ -93,14 +93,17 @@ function createPullHarness(initialScrollTop, interactive = false, pointer = fals
   };
   const schedule = window.requestAnimationFrame;
   const cancel = window.cancelAnimationFrame;
-  if (fallback) delete window.cancelAnimationFrame;
+  if (fallback) {
+    delete window.cancelAnimationFrame;
+    window.requestAnimationFrame = () => assert.fail('cannot schedule an uncancellable frame');
+  }
   const context = vm.createContext({
     window,
     document,
     Math,
     Date: { now: () => nowMs },
-    setTimeout: schedule,
-    clearTimeout: cancel,
+    setTimeout: fallback ? schedule : () => assert.fail('prefer cancellable rAF'),
+    clearTimeout: fallback ? cancel : () => assert.fail('cancel rAF with cancelAnimationFrame'),
     getComputedStyle: () => {
       counters.computedStyle++;
       return { overflowY: 'auto' };
@@ -130,6 +133,10 @@ function createPullHarness(initialScrollTop, interactive = false, pointer = fals
     document,
     target,
     flushFrames,
+    resetFrameIds() {
+      assert.equal(frames.size, 0);
+      nextFrame = -1;
+    },
     reinject: () => vm.runInContext(interaction.PULL_REFRESH_JS, context),
     get appendedBar() { return appendedBar; },
     get refreshes() { return refreshes; },
@@ -326,10 +333,14 @@ test('pull-to-refresh has no repeated scroll/layout reads and preserves the ring
   assert.equal(harness.refreshes, 1, 'cooldown suppresses consecutive refreshes');
 });
 
+const pullInputs = [
+  ['touchstart', 'touchmove', 'touchend'],
+  ['pointerdown', 'pointermove', 'pointerup']
+];
+
 test('pull-to-refresh drops pending frame zero and input listeners across hide and restore', () => {
-  for (const pointer of [false, true]) {
-    const harness = createPullHarness(0, false, pointer);
-    const [start, move, finish] = pointer ? ['pointerdown', 'pointermove', 'pointerup'] : ['touchstart', 'touchmove', 'touchend'];
+  for (const [start, move, finish] of pullInputs) {
+    const harness = createPullHarness(0, false, start === 'pointerdown');
     harness.touch(start, 100);
     harness.touch(move, 130, 20, false);
     harness.touch(move, 150, 20, false);
@@ -360,6 +371,93 @@ test('pull-to-refresh drops pending frame zero and input listeners across hide a
     assert.equal(harness.frames.size, 0);
     assert.equal(harness.handlers.size, 1);
   }
+});
+
+for (const fallback of [false, true]) {
+  const scheduler = fallback ? 'timeout' : 'rAF';
+  test(`stale ${scheduler} cannot arm a restored pull or orphan its pending frame`, () => {
+    for (const [start, move, finish] of pullInputs) {
+      const harness = createPullHarness(0, false, start === 'pointerdown', fallback);
+      harness.touch(start, 100);
+      harness.touch(move, 160, 20, false);
+      const stale = harness.frames.get(0);
+      harness.lifecycle.get('pagehide')({ persisted: true });
+      assert.equal(harness.frames.size, 0);
+      harness.resetFrameIds();
+      harness.lifecycle.get('pageshow')({ persisted: true });
+      harness.touch(start, 100);
+      harness.touch(move, 280, 20, false, 400);
+      stale();
+      harness.touch(finish, 280, 20, false);
+      assert.equal(harness.refreshes, 0, 'release before the new top check must not refresh');
+      assert.equal(harness.counters.scrollHeight, 0);
+      assert.equal(harness.appendedBar, null);
+      assert.equal(harness.frames.size, 0, 'release cancels the current frame, not the stale one');
+    }
+  });
+
+  test(`stale ${scheduler} cannot paint or split a new pull after visibility changes`, () => {
+    for (const [start, move, finish] of pullInputs) {
+      const harness = createPullHarness(0, false, start === 'pointerdown', fallback);
+      const queueProgress = () => {
+        harness.touch(start, 100);
+        harness.touch(move, 150);
+        harness.touch(move, 210, 20, false);
+      };
+      queueProgress();
+      const [stale] = harness.frames.values();
+      harness.document.hidden = true;
+      harness.handlers.get('visibilitychange')();
+      assert.equal(harness.frames.size, 0);
+      assert.equal(harness.appendedBar.style.opacity, '0');
+      harness.document.hidden = false;
+      harness.handlers.get('visibilitychange')();
+      queueProgress();
+      const progress = harness.attributes['stroke-dashoffset'];
+      stale();
+      assert.equal(harness.attributes['stroke-dashoffset'], progress);
+      harness.touch(move, 280, 20, false);
+      assert.equal(harness.frames.size, 1);
+      harness.flushFrames();
+      assert.equal(harness.attributes['stroke-dashoffset'], '0.0');
+      assert.equal(harness.counters.scrollTop, 2);
+      harness.touch(finish);
+      assert.equal(harness.refreshes, 1);
+    }
+  });
+}
+
+test('a hidden document rejects pull input, frames and release before visibilitychange', () => {
+  for (const phase of ['start', 'move', 'sample', 'progress', 'release']) {
+    const harness = createPullHarness(0);
+    harness.document.hidden = phase === 'start';
+    harness.touch('touchstart', 100);
+    harness.document.hidden = phase === 'move';
+    if (phase === 'progress') harness.touch('touchmove', 150);
+    harness.touch('touchmove', 280, 20, phase === 'release', 400);
+    if (phase === 'start' || phase === 'move') assert.equal(harness.frames.size, 0, phase);
+    const reads = { ...harness.counters };
+    const progress = { ...harness.attributes };
+    harness.document.hidden = true;
+    harness.flushFrames();
+    assert.deepEqual(harness.counters, reads, phase);
+    assert.deepEqual(harness.attributes, progress, phase);
+    if (phase !== 'release') harness.document.hidden = false;
+    harness.touch('touchend');
+    assert.equal(harness.refreshes, 0, phase);
+    assert.notEqual(harness.appendedBar?.style.opacity, '1', phase);
+  }
+});
+
+test('pagehide keeps pull listeners suspended until a persisted pageshow', () => {
+  const harness = createPullHarness(0);
+  harness.lifecycle.get('pagehide')({ persisted: true });
+  harness.document.hidden = false;
+  harness.handlers.get('visibilitychange')();
+  harness.lifecycle.get('pageshow')({ persisted: false });
+  assert.equal(harness.handlers.size, 1);
+  harness.lifecycle.get('pageshow')({ persisted: true });
+  assert.equal(harness.handlers.size, 5);
 });
 
 test('a detached pull target or second finger cancels without a late layout read or refresh', () => {
