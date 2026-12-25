@@ -91,6 +91,7 @@ struct Gate {
     bool watchdogStarted = false;
     Route route;
     bool waitingForRoute = false;
+    bool handoffExpired = false;
     int pausedProxyPort = -1;
     int64_t resumeBy = 0;
     std::condition_variable routeChanged;
@@ -138,7 +139,6 @@ bool AwaitRoute(Gate &gate, std::unique_lock<std::mutex> &lock, const Route &rou
         if (remaining <= 0) {
             return false;
         }
-        // A repeated pause can extend the deadline while this worker sleeps.
         gate.routeChanged.wait_for(lock, std::chrono::milliseconds(remaining));
     }
     return CurrentLocked(gate, route) && gate.route.upstreamPort == route.upstreamPort;
@@ -1307,9 +1307,8 @@ void Serve(int client, Route route)
     if (route.upstreamPort < 0) {
         Gate &gate = State();
         std::unique_lock<std::mutex> lock(gate.mutex);
-        const int64_t deadline = NowMs() + HANDOFF_WAIT_MS;
         while (gate.waitingForRoute && gate.route.epoch == route.epoch) {
-            const int64_t remaining = (gate.resumeBy > 0 ? gate.resumeBy : deadline) - NowMs();
+            const int64_t remaining = gate.resumeBy - NowMs();
             if (remaining <= 0) {
                 break;
             }
@@ -1491,6 +1490,9 @@ void AcceptLoop(int listener)
 
 void BlockLocked(Gate &gate)
 {
+    if (gate.waitingForRoute && NowMs() >= gate.resumeBy) {
+        gate.handoffExpired = true;
+    }
     gate.pausedProxyPort = -1;
     gate.resumeBy = 0;
     gate.route.epoch++;
@@ -1707,28 +1709,27 @@ void BlockWebEgressGate(bool handoff)
 {
     Gate &gate = State();
     std::lock_guard<std::mutex> lock(gate.mutex);
-    if (handoff && (gate.route.upstreamPort > 0 || gate.pausedProxyPort > 0)) {
-        // A repeated raw network callback can arrive while the first handoff
-        // is still waiting for its replacement route. Keep the original
-        // tunnel and only extend the bounded pause window; BlockLocked() here
-        // would tear down every active stream during a normal bearer switch.
-        if (gate.route.upstreamPort > 0) {
-            gate.pausedProxyPort = gate.route.upstreamPort;
-            gate.route.upstreamPort = -1;
+    if (handoff && gate.handoffExpired) {
+        return;
+    }
+    const int64_t now = NowMs();
+    if (handoff && gate.waitingForRoute) {
+        if (now >= gate.resumeBy) {
+            BlockLocked(gate);
         }
-        gate.resumeBy = NowMs() + HANDOFF_WAIT_MS;
-        gate.waitingForRoute = true;
-        gate.routeChanged.notify_all();
         return;
     }
-    if (handoff && gate.waitingForRoute && gate.pausedProxyPort <= 0) {
-        gate.resumeBy = NowMs() + HANDOFF_WAIT_MS;
-        gate.routeChanged.notify_all();
-        return;
+    if (handoff && gate.route.upstreamPort > 0) {
+        gate.pausedProxyPort = gate.route.upstreamPort;
+        gate.route.upstreamPort = -1;
+    } else {
+        BlockLocked(gate);
+        if (!handoff) {
+            return;
+        }
     }
-    BlockLocked(gate);
-    gate.waitingForRoute = handoff;
-    gate.resumeBy = handoff ? NowMs() + HANDOFF_WAIT_MS : 0;
+    gate.waitingForRoute = true;
+    gate.resumeBy = now + HANDOFF_WAIT_MS;
     gate.routeChanged.notify_all();
 }
 
@@ -1751,6 +1752,8 @@ bool OpenWebEgressGate(int upstreamPort, int directNetworkId)
         gate.route.upstreamPort = upstreamPort;
         gate.route.directNetworkId = upstreamPort == 0 ? directNetworkId : 0;
         gate.waitingForRoute = false;
+        gate.handoffExpired = false;
+        gate.resumeBy = 0;
         gate.routeChanged.notify_all();
     }
     return true;

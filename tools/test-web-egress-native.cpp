@@ -903,21 +903,34 @@ void TestDirectNetworkCheckThrottle()
     Require(muse::OpenWebEgressGate(0, 1), "restore direct after throttled network check");
 }
 
+void CheckOneShotHandoff(int gate, int waiting)
+{
+    const int budget = muse::testing::HandoffWaitMsForTest();
+    pollfd held{waiting, POLLIN, 0};
+    Require(poll(&held, 1, budget / 3) == 0, "handoff holds traffic before duplicate callback");
+    muse::BlockWebEgressGate(true);
+    Require(poll(&held, 1, budget / 2) == 0, "duplicate callback keeps the original pause active");
+    muse::BlockWebEgressGate(true);
+    Require(poll(&held, 1, budget / 3) > 0, "duplicates cannot extend the original handoff deadline");
+    char byte = 0;
+    const ssize_t received = recv(waiting, &byte, sizeof(byte), 0);
+    Require(received == 0 || (received < 0 && errno == ECONNRESET),
+        "expired handoff closes the old socket without forwarding queued bytes");
+    close(waiting);
+    muse::BlockWebEgressGate(true);
+    const int late = Dial(gate);
+    pollfd rejected{late, POLLIN, 0};
+    Require(late >= 0 && poll(&rejected, 1, 500) > 0 && recv(late, &byte, sizeof(byte), 0) == 0,
+        "late callback cannot arm another waiting window before a verified open");
+    close(late);
+}
+
 void TestNoProxyHandoffDeadline(int gate)
 {
     muse::BlockWebEgressGate(true);
     const int waiting = Dial(gate);
     Require(waiting >= 0, "client can wait during a no-proxy handoff");
-    pollfd held{waiting, POLLIN, 0};
-    Require(poll(&held, 1, 100) == 0, "no-proxy handoff holds the request before its deadline");
-    held.revents = 0;
-    Require(poll(&held, 1, muse::testing::HandoffWaitMsForTest() + 2000) > 0,
-        "no-proxy handoff watchdog expires waiting clients");
-    char byte = 0;
-    Require(recv(waiting, &byte, sizeof(byte), 0) == 0,
-        "expired no-proxy handoff closes the waiting client cleanly");
-    close(waiting);
-    muse::BlockWebEgressGate();
+    CheckOneShotHandoff(gate, waiting);
     Require(muse::OpenWebEgressGate(0, 1), "new direct route opens after no-proxy timeout");
 }
 
@@ -1232,25 +1245,20 @@ int main()
     muse::BlockWebEgressGate(true);
     Require(Send(waiting, "hold"), "queue data on a protected tunnel");
     Require(poll(&held, 1, 100) == 0, "no forwarding while revalidation is pending");
+    muse::BlockWebEgressGate(true);
     Require(muse::OpenWebEgressGate(proxy->port, 0) && Read(waiting) == "hold" &&
         proxy->accepted == oldProxyCount + 1, "same approved proxy resumes original tunnel");
+    const size_t bytesBeforePause = proxy->payloadBytes.load();
     muse::BlockWebEgressGate(true);
     Require(Send(waiting, "hold-through-repeated-pause"), "queue bytes before repeated pause");
-#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
-    // Park a sender on the first 12 s deadline, then resume past that
-    // original deadline but well inside the second pause's window.
-    usleep(3000000);
-#endif
-    muse::BlockWebEgressGate(true);
-    pollfd repeatedPause{waiting, POLLIN, 0};
-#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
-    Require(poll(&repeatedPause, 1, 9600) == 0, "repeat pause refreshes sleeping workers' deadline");
-#endif
-    Require(poll(&repeatedPause, 1, 100) == 0 && proxy->accepted == oldProxyCount + 1,
-        "second handoff pause preserves the paused tunnel without forwarding");
-    Require(muse::OpenWebEgressGate(proxy->port, 0) && Read(waiting) == "hold-through-repeated-pause" &&
-        proxy->accepted == oldProxyCount + 1,
-        "idempotent second pause resumes the original tunnel without redial");
+    CheckOneShotHandoff(gate, waiting);
+    Require(proxy->payloadBytes == bytesBeforePause && proxy->accepted == oldProxyCount + 1 &&
+        echo->accepted == oldOriginCount, "expired pause neither forwards nor redials either destination");
+    Require(muse::OpenWebEgressGate(proxy->port, 0), "reopen verified proxy after timeout");
+    const int replacement = Tunnel(gate, authority);
+    Require(replacement >= 0 && Send(replacement, "fresh") && Read(replacement) == "fresh" &&
+        proxy->accepted == oldProxyCount + 2 && echo->accepted == oldOriginCount,
+        "only a fresh CONNECT reaches the reopened proxy");
     int sse = Tunnel(gate, authority);
     int websocket = Tunnel(gate, authority);
     const std::string initialEvent = "data: before-switch\n\n";
@@ -1276,8 +1284,8 @@ int main()
     close(sse);
     close(websocket);
     muse::BlockWebEgressGate(true);
-    Require(muse::OpenWebEgressGate(0, 1) && Read(waiting).empty(), "a direct route cannot inherit a proxy stream");
-    close(waiting);
+    Require(muse::OpenWebEgressGate(0, 1) && Read(replacement).empty(), "a direct route cannot inherit a proxy stream");
+    close(replacement);
     muse::BlockWebEgressGate(true);
     const int canceled = Dial(gate);
     Require(canceled >= 0 && Send(canceled, handshake), "stage request during second handoff");
