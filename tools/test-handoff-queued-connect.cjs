@@ -47,12 +47,17 @@ function enqueue(n = 1) {
   assert.equal(gate.isOpen(), false);
   queued += n;
 }
+function openDirect(networkId) {
+  const grant = { networkId, networkKey: 'wifi:fixture', observation: 1, handoffEpoch: gate.generation(), validated: true };
+  gate.setDirectAuthority(() => grant);
+  return gate.open(false, 0, networkId, '', undefined, grant);
+}
 let complete = false;
 process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error('unsettled ingress'); });
 (async () => {
   await gate.initialize();
   gate.setAdvancedSecurityReady(true);
-  assert.equal(gate.open(false, 0, 71), true);
+  assert.equal(openDirect(71), true);
   events.length = 0;
   gate.beginHandoff();
   const epoch = gate.generation();
@@ -73,12 +78,12 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
     [false, '', true, ['pause', 'block', 'direct']]
   ]) {
     events.length = 0; gate.beginHandoff(); enqueue();
-    assert.equal(gate.open(proxy, 17890, 74, key), expectedOpen);
+    assert.equal(proxy ? gate.open(true, 17890, 74, key) : openDirect(74), expectedOpen);
     assert.deepEqual(events, expected);
   }
   console.log('PASS retaining a verified proxy still requires the exact key, never transfer a stream to DIRECT');
   for (const kind of ['invalid', 'empty', 'denied', 'stopped', 'direct']) {
-    gate.open(false, 0, 31);
+    assert.ok(openDirect(31));
     const before = forwarded;
     events.length = 0; gate.beginHandoff(); enqueue();
     if (kind === 'invalid') assert.equal(gate.open(true, -1, 31, 'valid'), false);
@@ -87,14 +92,14 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
       deny = true; assert.equal(gate.open(true, 17890, 0, 'valid'), false); deny = false;
     }
     if (kind === 'stopped') gate.block();
-    if (kind === 'direct') assert.equal(gate.open(false, 0, 33), true);
+    if (kind === 'direct') assert.equal(openDirect(33), true);
     assert.equal(queued, 0); assert.equal(forwarded, before);
     assert.ok(events.includes('block'));
     if (kind !== 'direct') assert.equal(gate.isOpen(), false);
     gate.block();
   }
   console.log('PASS invalid ports, missing identity, native rejection, hard stop and direct replacement discard the queue');
-  gate.open(false, 0, 29);
+  assert.ok(openDirect(29));
   gate.beginHandoff(); enqueue(); gate.block();
   events.length = 0;
   gate.beginHandoff(); enqueue();
@@ -103,7 +108,7 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
   assert.equal(gate.isWaitingForRoute(), false);
   console.log('PASS a hard stop clears the previous handoff identity');
   for (const fromProxy of [false, true]) {
-    assert.ok(gate.open(fromProxy, 17890, 29, 'verified'));
+    assert.ok(fromProxy ? gate.open(true, 17890, 29, 'verified') : openDirect(29));
     events.length = 0;
     const delivered = forwarded;
     gate.beginHandoff();

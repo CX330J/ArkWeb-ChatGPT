@@ -59,6 +59,14 @@ const c = Object.assign(new Coordinator(), {
 });
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const routes = () => events.filter(event => event !== 'block' && event !== 'pause');
+let observation = 0;
+function approveDirect(networkId) {
+  const grant = { networkId, networkKey: 'wifi:fixture', observation: ++observation,
+    handoffEpoch: gate.generation(), validated: true };
+  c.proxySnapshot.approvedDirectNetworkId = networkId;
+  c.proxySnapshot.directGrant = grant;
+  gate.setDirectAuthority(() => grant);
+}
 async function initialize() {
   const ready = gate.initialize();
   assert.equal(gate.initialize(), ready);
@@ -73,7 +81,8 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
   for (const proxy of [true, false]) {
     c.proxyRequired = proxy;
     Object.assign(c.proxySnapshot, { state: proxy ? state.RUNNING : state.IDLE,
-      approvedDirectNetworkId: proxy ? undefined : 11, verifiedExitReady: proxy });
+      approvedDirectNetworkId: undefined, verifiedExitReady: proxy });
+    if (!proxy) approveDirect(11);
     c.refreshGateView();
     assert.ok(c.proxyGateReady && gate.isOpen());
     const before = callbacks.length, publications = c.publications;
@@ -84,7 +93,7 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
     assert.deepEqual(routes(), []);
     assert.equal(callbacks.length, before + 1, 'coalesce repeated projections');
     if (proxy) c.proxySnapshot.mixedPort++;
-    else c.proxySnapshot.approvedDirectNetworkId++;
+    else approveDirect(12);
     callbacks.at(-1)(); await flush();
     assert.deepEqual(routes(), [proxy ? 'proxy:7891' : 'direct:12'], 'read the current policy after acknowledgement');
     assert.ok(c.proxyGateReady && gate.isOpen());
@@ -100,12 +109,19 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
   assert.deepEqual(events, ['pause', 'block'], 'pending HOLD projections cannot restart an expired pause');
   assert.ok(!gate.isWaitingForRoute() && !c.proxyGateReady && !gate.isOpen());
   c.proxySnapshot.networkTransitionPending = false;
+  for (let refresh = 0; refresh < 8; refresh++) c.refreshGateView();
+  assert.deepEqual(routes(), [], 'clearing pending cannot revive the pre-cut DIRECT grant');
+  assert.ok(!gate.isOpen() && !c.proxyGateReady && !gate.isWaitingForRoute());
+  const stale = c.proxySnapshot.directGrant;
+  approveDirect(12);
+  assert.equal(gate.open(false, 0, 12, '', undefined, stale), false, 'same netId does not revive the old grant');
   c.refreshGateView();
   assert.deepEqual(routes(), ['direct:12']);
-  console.log('PASS coordinator cannot re-arm an expired HOLD during repeated pending projections');
+  assert.ok(gate.isOpen() && c.proxyGateReady);
+  console.log('PASS expired HOLD rejects the old DIRECT projection until a new approval');
   for (const action of ['disposed', 'handoff', 'block', 'reset', 'unapproved', 'timeout', 'error']) {
     if (!gate.isProtected()) await initialize();
-    c.disposed = false; c.proxySnapshot.approvedDirectNetworkId = 12;
+    c.disposed = false; approveDirect(12);
     c.refreshGateView(); assert.ok(gate.isOpen());
     events.length = 0; port++; c.refreshGateView();
     const ack = callbacks.at(-1);
@@ -128,16 +144,16 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
   assert.ok(!gate.isProtected() && !gate.isOpen());
   failBlock = false;
   await initialize();
-  c.proxySnapshot.approvedDirectNetworkId = 12;
+  approveDirect(12);
   port++; c.refreshGateView();
   port++; callbacks.at(-1)(); await flush();
   assert.ok(!gate.isProtected() && !gate.isOpen(), 'a second port change invalidates the first acknowledgement');
   c.refreshGateView(); callbacks.at(-1)(); await flush();
   assert.ok(gate.isOpen() && c.proxyGateReady, 'a fresh projection retries the newly live port');
   gate.block(true);
-  const stale = gate.initialize(), late = callbacks.at(-1);
+  const staleIngress = gate.initialize(), late = callbacks.at(-1);
   const fresh = gate.reapplyProxyOverride();
-  await assert.rejects(stale); late();
+  await assert.rejects(staleIngress); late();
   assert.equal(gate.initialize(), fresh);
   assert.equal(gate.isProtected(), false);
   callbacks.at(-1)(); await fresh;

@@ -6,6 +6,7 @@
 import { webview } from '@kit.ArkWeb';
 import { BusinessError } from '@kit.BasicServicesKit';
 import mihomoNative from 'libmihomo.so';
+import { DirectNetworkGrant } from '../../contracts/ProxyContracts';
 import { appLogger } from '../../core/logging/SafeLogger';
 import { monotonicNowMs } from '../../core/performance/Wave3Telemetry';
 
@@ -24,6 +25,7 @@ export class WebEgressGate {
   private static lastOpenedPort: number = -1;
   private static handoffStartedAt: number = 0;
   private static handoffExpired: boolean = false;
+  private static directAuthority: (() => DirectNetworkGrant | undefined) | null = null;
   private static cutDirect: boolean = false;
   private static epoch: number = 0;
   private static routeKey: string = '';
@@ -188,6 +190,7 @@ export class WebEgressGate {
       WebEgressGate.handoffExpired = WebEgressGate.handoffExpired || !WebEgressGate.withinHandoffWindow();
       WebEgressGate.handoffStartedAt = 0;
     }
+    if (WebEgressGate.handoffExpired) { WebEgressGate.directAuthority = null; }
     WebEgressGate.routeKey = '';
     WebEgressGate.pausedKey = '';
     WebEgressGate.pausedProxyPort = -1;
@@ -205,6 +208,7 @@ export class WebEgressGate {
 
   static beginHandoff(): void {
     WebEgressGate.refreshAfterRepair = null;
+    WebEgressGate.directAuthority = null;
     // Repeated bearer events must not invalidate the pending ingress queue.
     if (WebEgressGate.isWaitingForRoute() || WebEgressGate.handoffExpired) { return; }
     const startedAt: number = monotonicNowMs();
@@ -229,13 +233,37 @@ export class WebEgressGate {
     appLogger.info('WebEgressGate', 'cut epoch=' + WebEgressGate.epoch.toString());
   }
 
+  static setDirectAuthority(authority: (() => DirectNetworkGrant | undefined) | null): void {
+    if (authority !== null) {
+      WebEgressGate.isWaitingForRoute();
+      WebEgressGate.handoffExpired = false;
+    }
+    WebEgressGate.directAuthority = authority;
+  }
+
+  static currentDirectGrant(): DirectNetworkGrant | undefined {
+    WebEgressGate.isWaitingForRoute();
+    const current: (() => DirectNetworkGrant | undefined) | null = WebEgressGate.directAuthority;
+    if (WebEgressGate.handoffExpired || current === null) { return undefined; }
+    try {
+      const live: DirectNetworkGrant | undefined = current();
+      if (current !== WebEgressGate.directAuthority) { return undefined; }
+      if (live !== undefined && live.validated === true) { return live; }
+    } catch (err) {
+      appLogger.error('WebEgressGate', 'direct network verification failed');
+    }
+    if (current === WebEgressGate.directAuthority) { WebEgressGate.directAuthority = null; }
+    return undefined;
+  }
+
   /**
    * Called only by the coordinator's authoritative gate projection.
    * Repeating an allowed route does not disconnect existing streams.
    */
   static open(proxyRequired: boolean, mixedPort: number, directNetworkId: number, key: string = '',
-    refresh?: () => void): boolean {
+    refresh?: () => void, grant?: DirectNetworkGrant): boolean {
     const waiting: boolean = WebEgressGate.isWaitingForRoute();
+    if (!proxyRequired && WebEgressGate.handoffExpired) { return false; }
     if (!WebEgressGate.ingressApplied && WebEgressGate.needsRepair) {
       WebEgressGate.repairIngress(refresh);
       return false;
@@ -256,7 +284,8 @@ export class WebEgressGate {
       return false;
     }
     const port: number = proxyRequired ? mixedPort : 0;
-    if (!proxyRequired && (!Number.isInteger(directNetworkId) || directNetworkId <= 0)) {
+    if (!proxyRequired && (grant === undefined || !Number.isInteger(directNetworkId) || directNetworkId <= 0 ||
+      grant.networkId !== directNetworkId || WebEgressGate.currentDirectGrant() !== grant)) {
       WebEgressGate.block();
       return false;
     }
@@ -278,7 +307,7 @@ export class WebEgressGate {
       (WebEgressGate.lastOpenedPort !== port || WebEgressGate.routeKey !== key);
     if ((waiting && !canResume) || changed) {
       WebEgressGate.block();
-      if (!WebEgressGate.ingressApplied) { return false; }
+      if (!WebEgressGate.ingressApplied || (!proxyRequired && WebEgressGate.handoffExpired)) { return false; }
     }
     WebEgressGate.pausedKey = '';
     WebEgressGate.pausedProxyPort = -1;
@@ -294,7 +323,10 @@ export class WebEgressGate {
       return false;
     }
     WebEgressGate.handoffStartedAt = 0;
-    WebEgressGate.handoffExpired = false;
+    if (proxyRequired) {
+      WebEgressGate.directAuthority = null;
+      WebEgressGate.handoffExpired = false;
+    }
     // A concurrent projection can already have consumed a synchronous acknowledgement.
     WebEgressGate.refreshAfterRepair = null;
     if (opened && WebEgressGate.lastOpenedPort !== port) {

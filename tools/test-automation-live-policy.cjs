@@ -82,8 +82,10 @@ function setup(running, hasRule) {
     toast(text) { this.notices.push(text); }, publish() {},
     refreshProxyData() { this.proxySnapshot = m.getSnapshot(); },
     refreshGateView() {
-      const view = computeProxyGateView(true, this.proxyRequired, m.snapshot, this.targetMode);
-      if (view.ready) WebEgressGate.open(this.proxyRequired, m.snapshot.mixedPort, m.snapshot.approvedDirectNetworkId || 0);
+      const view = computeProxyGateView(true, this.proxyRequired, m.snapshot, this.targetMode,
+        WebEgressGate.currentDirectGrant());
+      if (view.ready) WebEgressGate.open(this.proxyRequired, m.snapshot.mixedPort, m.snapshot.approvedDirectNetworkId || 0,
+        m.protectedRouteKey(), undefined, m.snapshot.directGrant);
       else WebEgressGate.block();
     },
     async enableKernelWithRecovery() { throw Error('unexpected duplicate enable'); }

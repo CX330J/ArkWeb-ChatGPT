@@ -152,10 +152,15 @@ function cellular() {
     assert.equal(ingressConfig.implicitCleared, true);
     assert.equal(ingressConfig.rule, 'http://127.0.0.1:31999');
   });
-  await test('invalid proxy port cannot become direct fallback', () => {
+  await test('invalid proxy port cannot become direct fallback', async () => {
     assert.equal(WebEgressGate.open(true, 0, 1), false);
     assert.equal(lastNativeRoute, -1);
-    assert.equal(WebEgressGate.open(false, 0, 17), true);
+    assert.equal(WebEgressGate.open(false, 0, 17), false, 'netId is not a grant');
+    environment.netId = 17;
+    const manager = new ProxyManagerImpl(log);
+    manager.evaluateAndApply = async () => ({ action: 'keep' });
+    await manager.applyAutomationNow(false);
+    assert.equal(WebEgressGate.open(false, 0, 17, '', undefined, manager.snapshot.directGrant), true);
     assert.equal(lastNativeRoute, 0);
     assert.equal(lastDirectNetwork, 17);
     WebEgressGate.block();
@@ -316,9 +321,6 @@ function cellular() {
   await test('Wi-Fi direct to cellular boot keeps the ingress paused and retains the loaded document', async () => {
     // Wi-Fi with proxy intentionally off: the gate is OPEN in DIRECT mode.
     environment = { netId: 1, bearer: 1, ssid: 'fixture-wifi' };
-    assert.equal(WebEgressGate.open(false, 0, 1), true);
-    assert.equal(WebEgressGate.isOpen(), true);
-    assert.equal(WebEgressGate.isWaitingForRoute(), false);
     const m = new ProxyManagerImpl(log);
     m.state = ProxyRuntimeState.IDLE;
     m.snapshot.state = ProxyRuntimeState.IDLE;
@@ -335,6 +337,9 @@ function cellular() {
     m.startNetworkWatcher();
     await m.networkEvaluationTail;
     assert.equal(m.snapshot.state, ProxyRuntimeState.IDLE);
+    assert.equal(WebEgressGate.open(false, 0, 1, '', undefined, m.snapshot.directGrant), true);
+    assert.equal(WebEgressGate.isOpen(), true);
+    assert.equal(WebEgressGate.isWaitingForRoute(), false);
     const blocksBefore = nativeBlocks;
     cellular();
     // The raw transition listener cut + paused BEFORE any debounce/policy work.

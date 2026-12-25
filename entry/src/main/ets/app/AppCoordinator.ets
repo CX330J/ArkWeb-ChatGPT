@@ -900,7 +900,8 @@ function copyProxySnapshot(previous: ProxySnapshot, source: ProxySnapshot,
     previous.traffic === nextTraffic && previous.attribution === attribution &&
     previous.lastError === source.lastError && previous.verifiedExitReady === verifiedExitReady &&
     previous.gateReason === gateReason && previous.networkTransitionPending === networkTransitionPending &&
-    previous.approvedDirectNetworkId === approvedDirectNetworkId && previous.pipelinedSwitchTick === pipelinedSwitchTick) {
+    previous.approvedDirectNetworkId === approvedDirectNetworkId && previous.directGrant === source.directGrant &&
+    previous.pipelinedSwitchTick === pipelinedSwitchTick) {
     return previous;
   }
   const copy: ProxySnapshot = {
@@ -921,6 +922,7 @@ function copyProxySnapshot(previous: ProxySnapshot, source: ProxySnapshot,
     approvedDirectNetworkId: approvedDirectNetworkId,
     pipelinedSwitchTick: pipelinedSwitchTick
   };
+  if (source.directGrant !== undefined) { copy.directGrant = source.directGrant; }
   return copy;
 }
 
@@ -2504,7 +2506,8 @@ export class AppCoordinator {
     }
     const wasGateOpen: boolean = this.proxyGateReady && WebEgressGate.isOpen();
     const view: ProxyGateView = computeProxyGateView(this.initialized, this.proxyRequired,
-      this.proxySnapshot, this.targetMode);
+      this.proxySnapshot, this.targetMode, !this.proxyRequired && this.proxySnapshot.directGrant !== undefined
+        ? WebEgressGate.currentDirectGrant() : undefined);
     if (view.ready) {
       if (!WebEgressGate.open(this.proxyRequired, this.proxySnapshot.mixedPort,
         this.proxySnapshot.approvedDirectNetworkId !== undefined
@@ -2512,7 +2515,7 @@ export class AppCoordinator {
             if (this.disposed || !this.initialized) { return; }
             this.refreshGateView();
             this.publish();
-          })) {
+          }, this.proxySnapshot.directGrant)) {
         view.ready = false;
         view.statusText = '网络保护入口尚未就绪';
         view.errorText = '已保持阻断，请重试连接';
