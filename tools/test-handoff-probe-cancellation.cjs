@@ -55,6 +55,46 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('st
 (async () => {
   await gate.initialize();
   {
+    const m = create(), samples = [];
+    m.recordMeasuredDelay = (name, delay) => samples.push([name, delay]);
+    const probes = [false, true, true].map(cache => m.probeDelay('shared', undefined, 2000, cache));
+    assert.equal(requests.length, 1);
+    requests[0].ok(response);
+    assert.deepEqual(await Promise.all(probes), [37, 37, 37]);
+    assert.deepEqual(samples, [['shared', 37]], 'live owners publish a single shared measurement');
+  }
+  for (const cancelled of [0, 1]) {
+    const m = create();
+    const owners = [new Set(), new Set()];
+    const probes = owners.map(owner => m.probeDelay('shared', undefined, 2000, false, owner));
+    assert.equal(requests.length, 1, 'same probe shares a single controller read');
+    owners[cancelled].forEach(cancel => cancel());
+    assert.equal(await probes[cancelled], -2);
+    await flush();
+    assert.equal(requests[0].destroys, 0, 'one owner cannot destroy another owner’s request');
+    requests[0].ok(response);
+    assert.equal(await probes[1 - cancelled], 37);
+    assert.equal(requests[0].destroys, 1);
+    assert.ok(owners.every(owner => owner.size === 0));
+    assert.equal(m.pendingNetworkProbes.size, 0);
+  }
+  {
+    const m = create(), owners = [new Set(), new Set()];
+    const probes = owners.map(owner => m.probeDelay('shared', undefined, 2000, true, owner));
+    owners.forEach(owner => owner.forEach(cancel => cancel()));
+    const replacement = m.probeDelay('shared', undefined, 2000, false);
+    assert.equal(requests.length, 2, 'the cancelled flight immediately releases its key');
+    assert.deepEqual(await Promise.all(probes), [-2, -2]);
+    await flush();
+    assert.equal(requests[0].destroys, 1);
+    requests[0].ok(response);
+    requests[1].ok(response);
+    assert.equal(await replacement, 37);
+    assert.equal(m.measuredDelays.size, 0, 'late responses cannot populate the delay cache');
+    assert.equal(m.pendingNetworkProbes.size, 0);
+    console.log('PASS shared controller reads survive either owner leaving and abort on last cancellation');
+  }
+  {
     const m = create();
     let result;
     const batch = m.runDirectPrewarmBatch(10).then(n => { result = n; });

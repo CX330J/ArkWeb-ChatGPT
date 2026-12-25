@@ -75,7 +75,7 @@ import {
 import { MihomoCore } from './MihomoCore';
 import { WebEgressGate } from './WebEgressGate';
 import { ListenerPair, proxyListeners } from './ProxyListenerPorts';
-import { ProbePriority, ProxyProbeScheduler } from './ProxyProbeScheduler';
+import { PROBE_BUSY, ProbePriority, ProxyProbeScheduler } from './ProxyProbeScheduler';
 import {
   DEFAULT_CONTROLLER_PORT,
   DEFAULT_MIXED_PORT,
@@ -6239,6 +6239,8 @@ export class ProxyManagerImpl implements IProxyManager {
             Math.max(1, deadlineAt - Date.now()));
           transitDelay = await this.probeDelay(transit, PRIMARY_PROBE_URL, transitBudget,
             false, pending, priority, ownerCurrent, deadlineAt);
+          if (!current()) { return STICKY_PROBE_OFFLINE; }
+          if (transitDelay === STICKY_PROBE_OFFLINE || transitDelay === PROBE_BUSY) { return transitDelay; }
           this.transitProbeCache.set(transitKey, transitDelay);
         }
         if (!validLatency(transitDelay) || !current()) {
@@ -6250,44 +6252,22 @@ export class ProxyManagerImpl implements IProxyManager {
     if (remainingBudget < minimumRemainingMs) {
       return STICKY_PROBE_OFFLINE;
     }
-    const scheduled: Promise<number> = this.probeScheduler.probe(nodeName, probeUrl, epoch,
+    const publish = (delay: number): void => {
+      if (!this.routeWriting && validLatency(delay)) { this.recordMeasuredDelay(nodeName, delay); }
+    };
+    return this.probeScheduler.probe(nodeName, probeUrl, epoch,
       Math.min(timeout, remainingBudget), priority,
-      (remainingMs: number): Promise<number> => {
+      (remainingMs: number, sharedPending: Set<() => void>): Promise<number> => {
         if (remainingMs < minimumRemainingMs) {
           return Promise.resolve(STICKY_PROBE_OFFLINE);
         }
         return this.performProbeDelay(nodeName, probeUrl, Math.min(timeout, remainingMs),
-          cacheResult, pending, probeContext);
-      },
-      current);
-    if (pending === undefined) {
-      return scheduled;
-    }
-    return new Promise<number>((resolve: (value: number) => void): void => {
-      let settled: boolean = false;
-      const cancel = (): void => {
-        if (settled) { return; }
-        settled = true;
-        pending.delete(cancel);
-        resolve(STICKY_PROBE_OFFLINE);
-      };
-      pending.add(cancel);
-      scheduled.then((delay: number): void => {
-        if (settled) { return; }
-        settled = true;
-        pending.delete(cancel);
-        resolve(delay);
-      }, (_err: Error): void => {
-        if (settled) { return; }
-        settled = true;
-        pending.delete(cancel);
-        resolve(STICKY_PROBE_FAIL);
-      });
-    });
+          sharedPending, probeContext);
+      }, current, undefined, pending, cacheResult ? publish : undefined);
   }
 
   private async performProbeDelay(nodeName: string, probeUrl: string, timeout: number,
-    cacheResult: boolean, pending: Set<() => void> | undefined, probeContext: string): Promise<number> {
+    pending: Set<() => void>, probeContext: string): Promise<number> {
     // P1-PERF: the socket read must expire shortly AFTER mihomo's own probe
     // budget. The old unconditional 10 s readTimeout let one hung `/delay`
     // request stall a 1.8-2.2 s startup probe by a full 10 s.
@@ -6324,7 +6304,6 @@ export class ProxyManagerImpl implements IProxyManager {
         this.logWarn('delay probe failed message=' + parsed.message);
       }
       if (typeof parsed.delay === 'number' && validLatency(parsed.delay)) {
-        if (cacheResult && !this.routeWriting) { this.recordMeasuredDelay(nodeName, parsed.delay); }
         return parsed.delay;
       }
     } catch (err) {

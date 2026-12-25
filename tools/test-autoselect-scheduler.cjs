@@ -52,6 +52,30 @@ async function check(name, body) {
     assert.deepEqual(await Promise.all([first, duplicate]), [31, 31]);
   });
 
+  await check('shared work checks each owner at dispatch and completion', async () => {
+    for (const queued of [false, true]) {
+      const scheduler = new ProxyProbeScheduler();
+      scheduler.configure(1, 7, false, false);
+      const release = deferred(), result = deferred();
+      if (queued) {
+        for (const name of ['A', 'B']) {
+          scheduler.probe(name, 'u', 7, 1000, ProbePriority.ACTIVE, () => release.promise, () => true);
+        }
+      }
+      const live = [true, true, true];
+      let reads = 0;
+      const probes = live.map((_, i) => scheduler.probe('shared', 'u', 7, 1000, ProbePriority.ACTIVE,
+        () => { reads++; return result.promise; }, () => live[i]));
+      live[0] = false;
+      release.resolve(17);
+      await tick();
+      assert.equal(reads, 1);
+      live[2] = false;
+      result.resolve(29);
+      assert.deepEqual(await Promise.all(probes), [-2, 29, -2]);
+    }
+  });
+
   await check('uses 8 one-hop, 4 two-hop and reduced background admission', async () => {
     const scheduler = new ProxyProbeScheduler();
     scheduler.configure(1, 1, false, true);
