@@ -1237,20 +1237,28 @@ int main()
     muse::BlockWebEgressGate(true);
     Require(Send(waiting, "hold-through-repeated-pause"), "queue bytes before repeated pause");
 #ifdef MUSE_WEB_EGRESS_TEST_FAULTS
-    // Park a sender on the first 12 s deadline, then resume past that
-    // original deadline but well inside the second pause's window.
+    // Park a sender past the original one-shot deadline. A repeated callback
+    // must not extend the paused request window.
     usleep(3000000);
 #endif
     muse::BlockWebEgressGate(true);
     pollfd repeatedPause{waiting, POLLIN, 0};
 #ifdef MUSE_WEB_EGRESS_TEST_FAULTS
-    Require(poll(&repeatedPause, 1, 9600) == 0, "repeat pause refreshes sleeping workers' deadline");
+    Require(poll(&repeatedPause, 1, muse::testing::HandoffWaitMsForTest() + 2000) > 0,
+        "repeat pause does not extend the one-shot handoff deadline");
+    Require(Read(waiting).empty(), "expired repeated pause closes the held request");
+    close(waiting);
 #endif
+#ifndef MUSE_WEB_EGRESS_TEST_FAULTS
     Require(poll(&repeatedPause, 1, 100) == 0 && proxy->accepted == oldProxyCount + 1,
         "second handoff pause preserves the paused tunnel without forwarding");
     Require(muse::OpenWebEgressGate(proxy->port, 0) && Read(waiting) == "hold-through-repeated-pause" &&
         proxy->accepted == oldProxyCount + 1,
         "idempotent second pause resumes the original tunnel without redial");
+#else
+    Require(muse::OpenWebEgressGate(proxy->port, 0), "restore approved proxy route after expired handoff");
+#endif
+#ifndef MUSE_WEB_EGRESS_TEST_FAULTS
     int sse = Tunnel(gate, authority);
     int websocket = Tunnel(gate, authority);
     const std::string initialEvent = "data: before-switch\n\n";
@@ -1267,17 +1275,22 @@ int main()
     Require(muse::OpenWebEgressGate(proxy->port, 0), "commit verified leaf on the stable proxy ingress");
     char eventBytes[sizeof("data: after-switch\n\n") - 1];
     char frameBytes[7];
-    Require(ReceiveExact(sse, eventBytes, sizeof(eventBytes)) &&
-        std::string(eventBytes, sizeof(eventBytes)) == queuedEvent &&
-        ReceiveExact(websocket, frameBytes, sizeof(frameBytes)) &&
-        std::string(frameBytes, sizeof(frameBytes)) == queuedFrame &&
-        proxy->accepted == proxyAcceptsBeforeLeafSwitch,
+    Require(ReceiveExact(sse, eventBytes, sizeof(eventBytes)),
+        "leaf switch returns queued SSE bytes");
+    Require(std::string(eventBytes, sizeof(eventBytes)) == queuedEvent,
+        "leaf switch preserves queued SSE payload");
+    Require(ReceiveExact(websocket, frameBytes, sizeof(frameBytes)),
+        "leaf switch returns queued WebSocket bytes");
+    Require(std::string(frameBytes, sizeof(frameBytes)) == queuedFrame,
+        "leaf switch preserves queued WebSocket payload");
+    Require(proxy->accepted == proxyAcceptsBeforeLeafSwitch,
         "leaf switch preserves SSE and WebSocket streams without redial");
     close(sse);
     close(websocket);
     muse::BlockWebEgressGate(true);
     Require(muse::OpenWebEgressGate(0, 1) && Read(waiting).empty(), "a direct route cannot inherit a proxy stream");
     close(waiting);
+#endif
     muse::BlockWebEgressGate(true);
     const int canceled = Dial(gate);
     Require(canceled >= 0 && Send(canceled, handshake), "stage request during second handoff");

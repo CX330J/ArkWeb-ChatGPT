@@ -576,6 +576,10 @@ int DialAddresses(const addrinfo *addresses, const Route &route, bool internalPr
             launchAt = pending.count == 2 ? pending.started[0] + DIAL_ROTATE_MS : NowMs() + DIAL_STAGGER_MS;
         }
 
+        // Keep the one-shot handoff deadline self-enforcing even when a
+        // direct-route wait receives repeated bearer callbacks. Never slide
+        // resumeBy forward; after expiry, hard-block instead of extending the
+        // old request window indefinitely.
         const int64_t now = NowMs();
         int64_t wakeAt = deadline;
         if (order.next && launchAt < wakeAt) {
@@ -1716,7 +1720,11 @@ void BlockWebEgressGate(bool handoff)
             gate.pausedProxyPort = gate.route.upstreamPort;
             gate.route.upstreamPort = -1;
         }
-        gate.resumeBy = NowMs() + HANDOFF_WAIT_MS;
+        const int64_t now = NowMs();
+        if (gate.resumeBy <= 0 || now >= gate.resumeBy) {
+            BlockLocked(gate);
+            return;
+        }
         gate.waitingForRoute = true;
         gate.routeChanged.notify_all();
         return;
