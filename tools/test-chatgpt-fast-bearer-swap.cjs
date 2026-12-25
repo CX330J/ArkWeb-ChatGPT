@@ -89,6 +89,55 @@ function test(name, body) {
 }
 
 try {
+  test('duplicate validation events cannot postpone the same cellular handoff', () => {
+    const events = [];
+    let now = 1000;
+    Date.now = () => now;
+    resetEnvironment({ netId: 1, bearer: 1, ssid: 'fixture-wifi' });
+    start(events);
+    environment = { netId: 2, bearer: 2, validated: true };
+    callbacks.netAvailable({ netId: 2 });
+    const deadline = now + onlyTimer().delay;
+    for (let i = 0; i < 7; i++) {
+      now += 10;
+      callbacks.netCapabilitiesChange({ netHandle: { netId: 2 } });
+      assert.equal(now + onlyTimer().delay, deadline, 'duplicate callback moved the deadline');
+    }
+    assert.equal(deadline - 1000, 80);
+    assert.deepEqual(events, ['blocked']);
+    now = deadline;
+    flushOne();
+    assert.deepEqual(events, ['blocked', 'published']);
+    Date.now = originalDateNow;
+  });
+
+  test('a changed handle or lost validation invalidates the previous confirmation', () => {
+    const events = [];
+    let now = 2000;
+    Date.now = () => now;
+    resetEnvironment({ netId: 1, bearer: 1, ssid: 'fixture-wifi' });
+    start(events);
+    environment = { netId: 2, bearer: 2, validated: true };
+    callbacks.netAvailable({ netId: 2 });
+    now += 65;
+    environment.netId = 3;
+    callbacks.netAvailable({ netId: 3 });
+    assert.equal(onlyTimer().delay, 80);
+    now += 80;
+    environment.validated = false;
+    flushOne();
+    assert.deepEqual(events, ['blocked']);
+    assert.equal(onlyTimer().delay, 500, 'unvalidated networks keep the slow poll');
+    now += 10;
+    environment.validated = true;
+    callbacks.netCapabilitiesChange({ netHandle: { netId: 3 } });
+    assert.equal(onlyTimer().delay, 80);
+    now += 80;
+    flushOne();
+    assert.deepEqual(events, ['blocked', 'published']);
+    Date.now = originalDateNow;
+  });
+
   test('cross-bearer online preempts offline grace after the synchronous barrier', () => {
     const events = [];
     resetEnvironment({ netId: 1, bearer: 1, ssid: 'fixture-wifi' });
@@ -101,7 +150,7 @@ try {
     environment = { netId: 2, bearer: 2, ssid: '' };
     callbacks.netAvailable({ netId: 2 });
     assert.deepEqual(events, ['blocked'], 'the barrier must remain first');
-    assert.equal(onlyTimer().delay, 500, 'validated cellular must wait through the bounded handoff settle window');
+    assert.equal(onlyTimer().delay, 80, 'validated cellular must pass a second observation before release');
     flushOne();
     assert.deepEqual(events, ['blocked', 'published']);
     assert.equal(timers.size, 0, 'offline grace timer must be canceled immediately');
@@ -183,7 +232,7 @@ try {
     assert.equal(timers.size, 0);
   });
 
-  console.log('ChatGPT fast bearer swap: 7 focused tests passed.');
+  console.log('ChatGPT fast bearer swap: 9 focused tests passed.');
 } finally {
   NetworkWatcher.stop();
   Date.now = originalDateNow;

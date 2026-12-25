@@ -51,6 +51,8 @@ function terminal(m) {
   assert.equal(gate.isWaitingForRoute(), false);
 }
 async function live() {
+  // A previous fixture may have destroyed the ability and retired its browser acknowledgement.
+  await gate.initialize();
   const m = await managerFixture();
   m.snapshot.activeGroup = 'G';
   m.snapshot.activeNode = 'A';

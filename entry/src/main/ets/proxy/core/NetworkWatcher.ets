@@ -112,6 +112,7 @@ export class NetworkWatcher {
   private static transitionListener: (() => void) | null = null;
   private static transitionPending: boolean = false;
   private static cellularValidationSettleArmed: boolean = false;
+  private static cellularValidationDueAt: number = 0;
   private static cellularValidationNetId: number = 0;
   private static lastNetId: number = 0;
   private static lastValidatedNetId: number = 0;
@@ -284,6 +285,9 @@ export class NetworkWatcher {
     const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
     if (NetworkWatcher.wifiPowerTimer >= 0 && !env.online) { return; }
     if (NetworkWatcher.deferReusedWifi(env)) { return; }
+    if (env.transport === NetworkTransportType.CELLULAR && NetworkWatcher.cellularValidationSettleArmed &&
+      NetworkWatcher.pendingTimer >= 0 && NetworkWatcher.cellularValidationNetId === NetworkWatcher.currentNetId() &&
+      NetworkWatcher.isCurrentCellularValidated()) { return; }
     NetworkWatcher.cancelPending();
     NetworkWatcher.evaluateAndNotify(true, false);
   }
@@ -322,7 +326,9 @@ export class NetworkWatcher {
       if (handle.netId <= 0) { return false; }
       const capabilities: connection.NetCapabilities = connection.getNetCapabilitiesSync(handle);
       return capabilities.bearerTypes.indexOf(connection.NetBearType.BEARER_CELLULAR) >= 0 &&
-        NetworkWatcher.isCurrentDefaultValidated();
+        capabilities.networkCap !== undefined &&
+        capabilities.networkCap.indexOf(connection.NetCap.NET_CAPABILITY_VALIDATED) >= 0 &&
+        handle.netId === NetworkWatcher.currentNetId();
     } catch (err) {
       return false;
     }
@@ -444,6 +450,10 @@ export class NetworkWatcher {
     const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
     const networkId: number = NetworkWatcher.currentNetId();
     const newHandle: boolean = networkId !== NetworkWatcher.lastNetId;
+    if (env.transport !== NetworkTransportType.CELLULAR || !env.online || forceBarrier ||
+      networkId !== NetworkWatcher.cellularValidationNetId) {
+      NetworkWatcher.cellularValidationSettleArmed = false;
+    }
     const staleWifi: boolean = (wifiSignal || newHandle || NetworkWatcher.transitionPending) &&
       env.transport === NetworkTransportType.WIFI && env.networkKey === NetworkWatcher.lastWifiKey &&
       !isUnknownWifiSsid(env.ssid);
@@ -472,19 +482,24 @@ export class NetworkWatcher {
       // evaluator still owns Wi-Fi SSID settling, so an unreadable SSID cannot
       // publish early.
       NetworkWatcher.cancelPending();
-      NetworkWatcher.cellularValidationSettleArmed = env.transport === NetworkTransportType.CELLULAR &&
-        env.online && NetworkWatcher.isCurrentCellularValidated();
-      NetworkWatcher.cellularValidationNetId = networkId;
       NetworkWatcher.scheduleFire(env, linkPending);
       return;
     }
-    if (env.online && env.transport === NetworkTransportType.CELLULAR && NetworkWatcher.transitionPending) {
-      NetworkWatcher.cellularValidationSettleArmed = NetworkWatcher.isCurrentCellularValidated();
-      NetworkWatcher.cellularValidationNetId = networkId;
-    } else {
-      NetworkWatcher.cellularValidationSettleArmed = false;
-    }
     NetworkWatcher.scheduleFire(env, linkPending);
+  }
+
+  /** Recheck the same validated default once. Duplicate callbacks share its first deadline. */
+  private static cellularRecheckDelay(now: number, id: number): number {
+    if (id <= 0 || id !== NetworkWatcher.currentNetId() || !NetworkWatcher.isCurrentCellularValidated()) {
+      NetworkWatcher.cellularValidationSettleArmed = false;
+      return HANDOFF_SETTLE_MS;
+    }
+    if (!NetworkWatcher.cellularValidationSettleArmed || id !== NetworkWatcher.cellularValidationNetId) {
+      NetworkWatcher.cellularValidationSettleArmed = true;
+      NetworkWatcher.cellularValidationNetId = id;
+      NetworkWatcher.cellularValidationDueAt = now + ONLINE_DEBOUNCE_MS;
+    }
+    return Math.max(0, Math.min(ONLINE_DEBOUNCE_MS, NetworkWatcher.cellularValidationDueAt - now));
   }
 
   /**
@@ -500,7 +515,8 @@ export class NetworkWatcher {
       ? NetworkWatcher.lastEnv.online : true;
     const cellularHandoff: boolean = env.online && env.transport === NetworkTransportType.CELLULAR &&
       NetworkWatcher.transitionPending;
-    const delay: number = linkPending || cellularHandoff ? HANDOFF_SETTLE_MS :
+    const delay: number = cellularHandoff && !linkPending ?
+      NetworkWatcher.cellularRecheckDelay(now, NetworkWatcher.currentNetId()) : linkPending ? HANDOFF_SETTLE_MS :
       classifyTransitionDebounceMs(prevOnline, env.online, ONLINE_DEBOUNCE_MS, OFFLINE_DEBOUNCE_MS);
     const remaining: number = OFFLINE_DEBOUNCE_MS - (now - NetworkWatcher.burstAt);
     NetworkWatcher.offlineGracePending = !env.online;
@@ -609,9 +625,7 @@ export class NetworkWatcher {
         }
         if (!NetworkWatcher.cellularValidationSettleArmed ||
           NetworkWatcher.cellularValidationNetId !== NetworkWatcher.currentNetId()) {
-          NetworkWatcher.cellularValidationSettleArmed = true;
-          NetworkWatcher.cellularValidationNetId = NetworkWatcher.currentNetId();
-          NetworkWatcher.armTimer(HANDOFF_SETTLE_MS, true);
+          NetworkWatcher.armTimer(NetworkWatcher.cellularRecheckDelay(Date.now(), NetworkWatcher.currentNetId()), true);
           return;
         }
       }

@@ -60,6 +60,8 @@ const kit = {
   '@kit.NetworkKit': { connection, http: { RequestMethod: { GET: 'GET', PUT: 'PUT' } } },
   '@kit.ConnectivityKit': { wifiManager: {
     getLinkedInfoSync: () => ({ ssid: environment.ssid }),
+    isConnected: () => environment.bearer === 1 && environment.netId > 0,
+    isWifiActive: () => environment.bearer === 1,
     on(name, callback) { callbacks[name] = callback; }, off() {}
   } },
   '@kit.BasicServicesKit': { systemDateTime: { TimeType: { STARTUP: 0 }, getUptime: () => Date.now() } },
