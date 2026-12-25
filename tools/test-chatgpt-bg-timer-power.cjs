@@ -192,43 +192,80 @@ for (const [label, overrides] of [
   function runMonitor(options = {}) {
     const reported = [];
     const handlers = {};
+    let time = 1000, nextTimer = -1;
+    const timers = new Map();
+    const events = {};
+    const advance = delay => {
+      time += delay;
+      for (const [key, job] of timers) {
+        if (job.due > time) continue;
+        timers.delete(key);
+        job.callback();
+      }
+    };
     const state = {
       hasMain: options.hasMain !== false,
       hasComposer: options.hasComposer !== false,
       hasSendControl: options.hasSendControl !== false,
-      hasBusyMarker: options.hasBusyMarker === true
+      hasBusyMarker: options.hasBusyMarker === true,
+      inspections: 0, observers: 0, subscriptions: 0
     };
     const main = { closest: () => main };
     const composer = {};
     const sendControl = {};
     const document = {
-      documentElement: {},
+      documentElement: options.noRoot ? null : {},
       body: {},
       querySelector(selector) {
         if (selector === 'main') return state.hasMain ? main : null;
         if (selector.includes('textarea')) return state.hasComposer ? composer : null;
-        if (selector.includes('aria-busy')) return state.hasBusyMarker ? {} : null;
+        if (selector.includes('aria-busy')) {
+          state.inspections++;
+          return state.hasBusyMarker ? state.marker : null;
+        }
         if (selector.includes('send-button')) return state.hasSendControl ? sendControl : null;
         return null;
       },
       querySelectorAll() { return []; },
-      addEventListener(name, callback) { handlers[name] = callback; }
+      addEventListener(name, callback, capture) {
+        assert.equal(capture, true);
+        state.subscriptions++;
+        handlers[name] = callback;
+      },
+      removeEventListener(name, callback, capture) {
+        assert.equal(capture, true);
+        assert.equal(handlers[name], callback);
+        delete handlers[name];
+      }
     };
+    state.marker = { get isConnected() { return state.hasBusyMarker || options.keepMarker; } };
     class Observer {
-      constructor(callback) { this.callback = callback; }
-      observe() {}
+      constructor(callback) { state.observers++; state.notify = callback; }
+      observe(root) {
+        if (!root || options.failSetup) throw Error('monitor cannot attach');
+        state.attached = true;
+      }
+      disconnect() { state.attached = false; }
     }
-    const window = { ohosBridge: { onWebTimerActivity: busy => reported.push(busy) } };
+    const window = {
+      ohosBridge: { onWebTimerActivity: busy => reported.push(busy) },
+      addEventListener(name, handler) { events[name] = handler; }
+    };
     const context = {
       window,
       document,
-      location: { hostname: options.hostname || 'chatgpt.com' },
+      location: { hostname: options.hostname || 'chatgpt.com', protocol: options.protocol || 'https:', port: options.port || '' },
       MutationObserver: Observer,
-      setTimeout: () => 1,
-      Date
+      setTimeout(callback, delay) {
+        timers.set(++nextTimer, { callback, due: time + delay });
+        return nextTimer;
+      },
+      clearTimeout(key) { timers.delete(key); },
+      Date: { now: () => time }
     };
     vm.runInNewContext(monitor, context);
-    return { reported, handlers, state, window };
+    return { reported, handlers, state, window, document, events, timers, advance,
+      reinject: () => vm.runInNewContext(monitor, context) };
   }
   const idle = runMonitor();
   assert.deepEqual(idle.reported, [true, false], 'trusted, recognized idle page reports idle only after monitor setup');
@@ -238,12 +275,121 @@ for (const [label, overrides] of [
   idle.state.hasBusyMarker = false;
   idle.window.__ohosWebTimerActivityInspect();
   assert.equal(idle.reported.at(-1), false, 'observed stream marker disappearance confirms idle');
+  const typing = runMonitor();
+  const input = { target: { closest: () => true } };
+  for (let index = 0; index < 500; index++) typing.handlers.input(input);
+  assert.equal(typing.timers.size, 1, '500 inputs share one timer');
+  typing.advance(120); typing.advance(279);
+  assert.deepEqual(typing.reported, [true, false, true], 'typing remains busy without repeated calls');
+  assert.equal(typing.state.inspections, 1, 'typing does not scan the document before the idle deadline');
+  typing.advance(1);
+  assert.equal(typing.reported.at(-1), false, 'typing clears after 400ms even without further DOM mutations');
+  const textOnly = { type: 'childList', addedNodes: [{nodeType: 3}], removedNodes: [{nodeType: 3}] };
+  typing.state.notify(Array(2000).fill(textOnly));
+  assert.equal(typing.timers.size, 0, 'text-only replacements never rescan controls');
+  typing.state.notify([{type: 'attributes'}]);
+  assert.equal(typing.timers.size, 1);
+  typing.reinject();
+  assert.equal(typing.timers.size, 0, 'immediate inspection cancels the previous deadline');
+  assert.deepEqual(typing.reported, [true, false, true, false, false], 'reinject synchronizes native unknown exactly once');
+  typing.handlers.input(input);
+  typing.events.pagehide({persisted: true});
+  assert.equal(typing.timers.size, 0);
+  assert.equal(typing.state.attached, false);
+  assert.deepEqual(Object.keys(typing.handlers), []);
+  typing.advance(1000);
+  typing.events.pageshow({persisted: true});
+  typing.events.pageshow({persisted: true});
+  assert.equal(typing.state.attached, true);
+  assert.equal(Object.keys(typing.handlers).length, 4);
+  assert.equal(typing.state.subscriptions, 8);
+  assert.equal(typing.state.observers, 1);
+  assert.deepEqual(typing.reported.slice(-2), [true, false], 'BFCache restore publishes once');
+  const restarted = runMonitor();
+  restarted.handlers.input(input);
+  restarted.advance(399);
+  restarted.handlers.input(input);
+  restarted.advance(1);
+  assert.equal(restarted.timers.size, 1, 'the last input moves the deadline without polling');
+  restarted.advance(398);
+  assert.equal(restarted.reported.at(-1), true);
+  restarted.advance(1);
+  assert.equal(restarted.reported.at(-1), false);
+  assert.equal(restarted.timers.size, 0);
+  const swapped = runMonitor();
+  swapped.handlers.input(input);
+  swapped.handlers.click(input);
+  swapped.state.hasSendControl = false;
+  swapped.state.hasBusyMarker = true;
+  swapped.advance(120);
+  assert.equal(swapped.state.inspections, 2, 'a send preempts the typing deadline even without the send button');
+  const replacement = { type: 'childList', addedNodes: [{nodeType: 1}], removedNodes: [{nodeType: 1}] };
+  swapped.state.notify(Array(2000).fill(replacement));
+  assert.equal(swapped.timers.size, 0, 'a connected stream marker suppresses token replacement scans');
+  swapped.state.hasBusyMarker = false;
+  swapped.state.notify([replacement]);
+  swapped.advance(120);
+  assert.equal(swapped.reported.at(-1), true, 'missing send button still fails closed');
+  swapped.state.hasSendControl = true;
+  swapped.state.notify([{ type: 'childList', addedNodes: [{nodeType: 1}], removedNodes: [] }]);
+  swapped.advance(160);
+  assert.equal(swapped.reported.at(-1), false, 'late send button restores idle after a known stream');
+  const toggled = runMonitor({hasBusyMarker: true, keepMarker: true});
+  toggled.state.notify([{type: 'attributes', target: {}, attributeName: 'data-testid'}]);
+  assert.equal(toggled.timers.size, 0, 'unrelated labels do not rescan an active stream');
+  toggled.state.hasBusyMarker = false;
+  toggled.state.notify([{type: 'attributes', target: toggled.state.marker, attributeName: 'aria-busy'}]);
+  toggled.advance(120);
+  assert.deepEqual(toggled.reported, [true, false], 'attribute-only completion on the same element is detected');
+  const service = runMonitor();
+  service.window.ohosBridge = {onWebTimerActivity() { throw Error('bridge temporarily unavailable'); }};
+  service.handlers.input(input);
+  service.window.ohosBridge = {onWebTimerActivity: busy => service.reported.push(busy)};
+  service.handlers.input(input);
+  service.advance(400);
+  assert.deepEqual(service.reported, [true, false, true, false], 'failed reports do not poison deduplication');
+  const rebound = runMonitor();
+  const fresh = [];
+  rebound.window.ohosBridge = { onWebTimerActivity: busy => fresh.push(busy) };
+  for (let cycle = 0; cycle < 20; cycle++) rebound.reinject();
+  assert.deepEqual(fresh, Array(20).fill(false), 'exactly one state per native reset, sent to the current bridge');
+  assert.equal(rebound.state.observers, 1);
+  assert.equal(rebound.state.subscriptions, 4);
+  rebound.events.pagehide({ persisted: true });
+  rebound.reinject();
+  rebound.state.notify([replacement]);
+  assert.equal(rebound.timers.size, 0);
+  assert.equal(fresh.length, 20, 'hidden reinjection cannot resurrect an inactive document');
+  const early = runMonitor({noRoot: true});
+  assert.deepEqual(early.reported, [true]);
+  early.document.documentElement = {};
+  early.state.notify([replacement]);
+  early.advance(120);
+  assert.deepEqual(early.reported, [true, false], 'a late root is monitored');
+  const setup = {failSetup: true};
+  const failed = runMonitor(setup);
+  assert.deepEqual(Object.keys(failed.handlers), [], 'failed setup must not strand handlers');
+  setup.failSetup = false;
+  failed.reinject();
+  assert.equal(failed.reported.at(-1), false, 'failed setup can be retried');
+  for (const options of [{protocol: 'http:'}, {port: '8080'}, {hostname: 'chatgpt.com.example'}]) {
+    const rejected = runMonitor(options);
+    assert.deepEqual(rejected.reported, [true]);
+    assert.equal(rejected.state.observers, 0);
+  }
   const unknownHost = runMonitor({ hostname: 'unknown.example' });
   assert.deepEqual(unknownHost.reported, [true], 'unrecognized page remains busy');
+  assert.deepEqual(Object.keys(unknownHost.handlers), [], 'untrusted pages have no monitor listeners');
+  assert.equal(unknownHost.state.notify, undefined, 'untrusted pages have no monitor observer');
+  const interrupted = runMonitor();
+  interrupted.handlers.submit({ target: { closest: () => true } });
+  interrupted.events.pagehide({persisted: true});
+  interrupted.events.pageshow({persisted: true});
+  assert.equal(interrupted.reported.at(-1), true, 'BFCache cannot mark an unresolved send idle');
   const missingComposer = runMonitor({ hasComposer: false });
   assert.deepEqual(missingComposer.reported, [true], 'unrecognized web structure remains busy');
   const submitted = runMonitor();
-  submitted.handlers.submit({ target: { closest: () => ({}) } });
+  submitted.handlers.submit({ type: 'submit', target: { closest: selector => selector === 'main' } });
   submitted.window.__ohosWebTimerActivityInspect();
   assert.equal(submitted.reported.at(-1), true, 'pending form submission remains busy without explicit completion');
   submitted.state.hasBusyMarker = true;
