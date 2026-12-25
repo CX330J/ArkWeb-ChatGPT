@@ -17,7 +17,8 @@ assert.equal(crypto.createHash('sha256').update(outbound).digest('hex'),
   'e74ced49d04e0f709538e438bea9460607f37882ae8f79a9bc79bc18f23fdb33',
   'P2-6 AllowOutbound must remain identical to the audited 9fa9a2a baseline');
 const serve = source.slice(source.indexOf('void Serve('), source.indexOf('struct RelayJob'));
-assert.ok(serve.indexOf('!DirectRequest(') < serve.indexOf('upstream = Connect('),
+const validation = serve.indexOf('!DirectRequest(');
+assert.ok(validation >= 0 && validation < serve.indexOf('upstream = Connect('),
   'validate the client target before either direct or proxy dial');
 assert.match(serve, /if \(forbidden\)\s*\{\s*SendForbidden\(client, route\)/);
 assert.match(serve, /shutdown\(client, SHUT_WR\)[\s\S]*?DrainClientInput\(client\)/,
@@ -67,37 +68,35 @@ function run(command, args, timeout) {
   return spawnSync(wsl ? 'wsl.exe' : command, wsl ? ['--exec', command, ...args] : args,
     { encoding: 'utf8', timeout, maxBuffer: 4 * 1024 * 1024 });
 }
+const faults = !process.argv.includes('--no-faults');
+const flags = ['-std=c++17', '-O1', '-pthread', '-Wall', '-Wextra', '-Werror', '-I', hostPath(native)];
+if (faults) flags.push('-DMUSE_WEB_EGRESS_TEST_FAULTS', '-Wl,--wrap=connect');
+const sources = [hostPath(path.join(__dirname, 'test-web-egress-native.cpp')),
+  hostPath(path.join(native, 'web_egress_gate.cpp'))];
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'arkweb-new9-'));
 try {
   const executable = hostPath(path.join(temp, 'gate-test'));
-  const args = ['-std=c++17', '-O1', '-pthread', '-Wall', '-Wextra', '-Werror', '-I', hostPath(native),
-    '-DMUSE_WEB_EGRESS_TEST_DNS', '-DMUSE_WEB_EGRESS_TEST_FAULTS',
-    hostPath(path.join(__dirname, 'test-web-egress-native.cpp')),
-    hostPath(path.join(native, 'web_egress_gate.cpp')),
-    '-Wl,--wrap=getaddrinfo,--wrap=freeaddrinfo,--wrap=socket,--wrap=pthread_create,--wrap=poll,--wrap=accept',
-    '-o', executable];
+  const args = [...flags, '-Wl,--wrap=getaddrinfo', ...sources, '-o', executable];
+  if (faults) args.push('-DMUSE_WEB_EGRESS_TEST_DNS',
+    '-Wl,--wrap=freeaddrinfo,--wrap=socket,--wrap=pthread_create,--wrap=poll,--wrap=accept');
   const build = run(wsl ? 'g++' : compiler, args, 60000);
   assert.equal(build.status, 0, build.error?.message || build.stderr || build.stdout);
   const result = run(executable, [], 180000);
   assert.equal(result.status, 0, result.error?.message || result.stderr + result.stdout);
   const passes = (result.stdout.match(/^PASS /gm) || []).length;
-  assert.ok(passes > 600, 'destination table and existing relay/route tests must all execute');
+  assert.ok(passes >= (faults ? 977 : 890), `incomplete native gate suite: ${passes} assertions`);
   assert.match(result.stdout, /Native loopback gate tests passed\./);
-  console.log(`PASS default native gate: ${passes} assertions, 0 FAIL (including DNS and syscall fault injection)`);
+  console.log(`PASS default native gate: ${passes} assertions, 0 FAIL (fault injection: ${faults})`);
 
   const policyExecutable = hostPath(path.join(temp, 'gate-policy-test'));
-  const policyArgs = ['-std=c++17', '-O1', '-pthread', '-Wall', '-Wextra', '-Werror',
-    '-Wno-unused-parameter', '-Wno-unused-function', '-Wno-unused-value', '-I', hostPath(native),
-    '-DMUSE_OHOS_NETWORK_BINDING=1', '-DMUSE_WEB_EGRESS_TEST_PRODUCTION_POLICY',
-    '-DMUSE_WEB_EGRESS_TEST_OHOS_STUBS',
-    hostPath(path.join(__dirname, 'test-web-egress-native.cpp')),
-    hostPath(path.join(native, 'web_egress_gate.cpp')), '-o', policyExecutable];
+  const policyArgs = [...flags, '-DMUSE_OHOS_NETWORK_BINDING=1', '-DMUSE_WEB_EGRESS_TEST_PRODUCTION_POLICY',
+    '-DMUSE_WEB_EGRESS_TEST_OHOS_STUBS', ...sources, '-o', policyExecutable];
   const policyBuild = run(wsl ? 'g++' : compiler, policyArgs, 60000);
   assert.equal(policyBuild.status, 0, policyBuild.error?.message || policyBuild.stderr || policyBuild.stdout);
   const policyResult = run(policyExecutable, [], 180000);
   assert.equal(policyResult.status, 0, policyResult.error?.message || policyResult.stderr + policyResult.stdout);
   const policyPasses = (policyResult.stdout.match(/^PASS /gm) || []).length;
-  assert.ok(policyPasses >= 8, 'production-policy literal destination checks must all execute');
+  assert.ok(policyPasses >= (faults ? 13 : 10), `incomplete production-policy suite: ${policyPasses} assertions`);
   console.log(`PASS MUSE_OHOS_NETWORK_BINDING=1 production-policy native gate: ${policyPasses} assertions, 0 FAIL`);
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });
