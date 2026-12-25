@@ -12,6 +12,12 @@ export class WebEgressGate {
   private static port: number = 0;
   private static ingressApplied: boolean = false;
   private static initializing: Promise<void> | null = null;
+  private static cancelIngress: (() => void) | null = null;
+  private static nativeBlockFailed: boolean = false;
+  private static ingressAttempt: number = 0;
+  private static repair: Promise<void> | null = null;
+  private static refreshAfterRepair: (() => void) | null = null;
+  private static needsRepair: boolean = false;
   private static lastOpenedPort: number = -1;
   private static waiting: boolean = false;
   private static cutDirect: boolean = false;
@@ -45,82 +51,123 @@ export class WebEgressGate {
     }
   }
 
+  private static livePort(): number {
+    try {
+      const port: number = mihomoNative.webEgressPort();
+      return Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
+    } catch (err) { return 0; }
+  }
+
   static initialize(): Promise<void> {
     if (WebEgressGate.ingressApplied) {
-      return Promise.resolve();
+      if (WebEgressGate.livePort() === WebEgressGate.port) { return Promise.resolve(); }
+      WebEgressGate.block(true);
+      WebEgressGate.needsRepair = true;
     }
-    if (WebEgressGate.initializing !== null) {
-      return WebEgressGate.initializing;
-    }
+    if (WebEgressGate.initializing !== null) { return WebEgressGate.initializing; }
     const attempt: Promise<void> = WebEgressGate.applyIngress();
     WebEgressGate.initializing = attempt;
-    attempt.then((): void => {
-      WebEgressGate.initializing = null;
-    }).catch((): void => {
-      WebEgressGate.initializing = null;
-    });
+    const release = (): void => {
+      if (WebEgressGate.initializing === attempt) { WebEgressGate.initializing = null; }
+    };
+    attempt.then(release, release);
     return attempt;
   }
 
+  static reapplyProxyOverride(): Promise<void> {
+    WebEgressGate.block(true);
+    return WebEgressGate.initialize();
+  }
+
+  // Keep a single acknowledgement and the latest coordinator, never a captured route.
+  private static repairIngress(refresh?: () => void): void {
+    if (WebEgressGate.repair === null) {
+      const pending: Promise<void> = WebEgressGate.initialize();
+      WebEgressGate.repair = pending;
+      pending.then((): void => {
+        if (WebEgressGate.repair !== pending) { return; }
+        WebEgressGate.repair = null;
+        const project: (() => void) | null = WebEgressGate.refreshAfterRepair;
+        WebEgressGate.refreshAfterRepair = null;
+        if (project !== null && WebEgressGate.ingressApplied) { project(); }
+      }).catch((): void => {
+        if (WebEgressGate.repair === pending) {
+          WebEgressGate.repair = null;
+          WebEgressGate.refreshAfterRepair = null;
+        }
+        appLogger.error('WebEgressGate', 'ingress recovery failed');
+      });
+    }
+    if (refresh !== undefined) { WebEgressGate.refreshAfterRepair = refresh; }
+  }
+
   private static applyIngress(): Promise<void> {
-    WebEgressGate.ingressApplied = false;
     return new Promise<void>((resolve, reject) => {
+      const attempt: number = ++WebEgressGate.ingressAttempt;
+      WebEgressGate.ingressApplied = false;
+      let settled: boolean = false;
+      let timer: number = -1;
+      const finish = (failure?: Error): void => {
+        if (settled) { return; }
+        settled = true;
+        clearTimeout(timer);
+        if (attempt !== WebEgressGate.ingressAttempt) {
+          reject(new Error('本地网络保护入口已重置'));
+          return;
+        }
+        WebEgressGate.cancelIngress = null;
+        if (failure !== undefined || WebEgressGate.livePort() !== WebEgressGate.port) {
+          WebEgressGate.block();
+          reject(failure ?? new Error('本地网络保护入口已变更'));
+          return;
+        }
+        WebEgressGate.ingressApplied = true;
+        WebEgressGate.needsRepair = false;
+        resolve();
+        appLogger.info('WebEgressGate', 'ingress ready=1');
+      };
       try {
-        const port: number = mihomoNative.webEgressPort();
-        if (port <= 0) {
-          reject(new Error('本地网络保护入口启动失败'));
+        const port: number = WebEgressGate.livePort();
+        if (port === 0) {
+          finish(new Error('本地网络保护入口启动失败'));
           return;
         }
         WebEgressGate.port = port;
-        mihomoNative.webEgressBlock();
+        WebEgressGate.block();
+        if (WebEgressGate.nativeBlockFailed) {
+          finish(new Error('本地网络保护模块不可用'));
+          return;
+        }
         const config: webview.ProxyConfig = new webview.ProxyConfig();
         config.clearImplicitRules();
-        // One HTTP proxy also tunnels HTTPS with CONNECT. Never install
-        // DIRECT fallback or bypass rules, including localhost defaults.
+        // One loopback proxy for HTTP and HTTPS, without a DIRECT fallback.
         config.insertProxyRule('http://127.0.0.1:' + port.toString());
-        let expired: boolean = false;
-        const timer: number = setTimeout((): void => {
-          expired = true;
-          WebEgressGate.ingressApplied = false;
-          WebEgressGate.block();
-          reject(new Error('本地网络保护入口配置超时'));
+        WebEgressGate.cancelIngress = (): void => finish(new Error('本地网络保护入口已重置'));
+        timer = setTimeout((): void => {
+          finish(new Error('本地网络保护入口配置超时'));
         }, 5000);
-        try {
-          // The current SDK declares a no-argument success callback; keep a
-          // defensive rest parameter for runtimes that surface AsyncCallback errors.
-          webview.ProxyController.applyProxyOverride(config, (...errors: Array<BusinessError>): void => {
-            clearTimeout(timer);
-            if (expired) {
-              return;
-            }
-            expired = true;
-            const err: BusinessError | undefined = errors.length > 0 ? errors[0] : undefined;
-            if (err !== undefined && err !== null) {
-              WebEgressGate.ingressApplied = false;
-              WebEgressGate.block();
-              appLogger.error('WebEgressGate', 'ingress callback reported an error');
-              reject(new Error('本地网络保护入口配置失败'));
-              return;
-            }
-            WebEgressGate.ingressApplied = true;
-            appLogger.info('WebEgressGate', 'ingress ready=1');
-            resolve();
-          });
-        } catch (err) {
-          clearTimeout(timer);
-          expired = true;
-          WebEgressGate.ingressApplied = false;
-          WebEgressGate.block();
-          reject(new Error('本地网络保护入口配置失败'));
-        }
+        webview.ProxyController.applyProxyOverride(config, (error?: BusinessError): void => {
+          finish(error === undefined || error === null ? undefined : new Error('本地网络保护入口配置失败'));
+        });
       } catch (err) {
-        reject(new Error('本地网络保护模块不可用'));
+        finish(new Error('本地网络保护入口配置失败'));
       }
     });
   }
 
-  /** Native and synchronous: invalidates socket workers before returning. */
-  static block(): void {
+  /** Ordinary cuts retain the acknowledgement. Teardown also retires pending IPC. */
+  static block(browserReset: boolean = false): void {
+    WebEgressGate.refreshAfterRepair = null;
+    if (browserReset) {
+      WebEgressGate.ingressAttempt++;
+      WebEgressGate.ingressApplied = false;
+      WebEgressGate.initializing = null;
+      WebEgressGate.repair = null;
+      WebEgressGate.needsRepair = false;
+      const cancel: (() => void) | null = WebEgressGate.cancelIngress;
+      WebEgressGate.cancelIngress = null;
+      if (cancel !== null) { cancel(); }
+    }
     if (WebEgressGate.isOpen() || WebEgressGate.waiting) {
       WebEgressGate.epoch++;
     }
@@ -129,14 +176,19 @@ export class WebEgressGate {
     WebEgressGate.pausedProxyPort = -1;
     WebEgressGate.cutDirect = false;
     WebEgressGate.waiting = false;
-    mihomoNative.webEgressBlock();
-    if (WebEgressGate.lastOpenedPort >= 0) {
-      appLogger.info('WebEgressGate', 'transport blocked');
-      WebEgressGate.lastOpenedPort = -1;
+    const wasOpen: boolean = WebEgressGate.isOpen();
+    WebEgressGate.lastOpenedPort = -1;
+    WebEgressGate.nativeBlockFailed = false;
+    try { mihomoNative.webEgressBlock(); } catch (err) {
+      WebEgressGate.nativeBlockFailed = true;
+      WebEgressGate.ingressApplied = false;
+      appLogger.error('WebEgressGate', 'native block unavailable');
     }
+    if (wasOpen) { appLogger.info('WebEgressGate', 'transport blocked'); }
   }
 
   static beginHandoff(): void {
+    WebEgressGate.refreshAfterRepair = null;
     // Repeated bearer events must not invalidate the pending ingress queue.
     if (WebEgressGate.waiting) { return; }
     WebEgressGate.epoch++;
@@ -156,8 +208,20 @@ export class WebEgressGate {
    * Called only by the coordinator's authoritative gate projection.
    * Repeating an allowed route does not disconnect existing streams.
    */
-  static open(proxyRequired: boolean, mixedPort: number, directNetworkId: number, key: string = ''): boolean {
+  static open(proxyRequired: boolean, mixedPort: number, directNetworkId: number, key: string = '',
+    refresh?: () => void): boolean {
+    if (!WebEgressGate.ingressApplied && WebEgressGate.needsRepair) {
+      WebEgressGate.repairIngress(refresh);
+      return false;
+    }
     if (!WebEgressGate.ingressApplied) {
+      return false;
+    }
+    const livePort: number = WebEgressGate.livePort();
+    if (livePort !== WebEgressGate.port) {
+      WebEgressGate.block(true);
+      WebEgressGate.needsRepair = true;
+      if (livePort > 0) { WebEgressGate.repairIngress(refresh); }
       return false;
     }
     if (proxyRequired && !WebEgressGate.advancedSecurityReady) {
@@ -184,19 +248,28 @@ export class WebEgressGate {
     const canResume: boolean = proxyRequired && key.length > 0 &&
       (WebEgressGate.cutDirect ||
         (port === WebEgressGate.pausedProxyPort && key === WebEgressGate.pausedKey));
-    if (WebEgressGate.waiting && !canResume) {
-      mihomoNative.webEgressBlock();
+    const changed: boolean = WebEgressGate.lastOpenedPort > 0 &&
+      (WebEgressGate.lastOpenedPort !== port || WebEgressGate.routeKey !== key);
+    if ((WebEgressGate.waiting && !canResume) || changed) {
+      WebEgressGate.block();
+      if (!WebEgressGate.ingressApplied) { return false; }
     }
     WebEgressGate.pausedKey = '';
     WebEgressGate.pausedProxyPort = -1;
     WebEgressGate.cutDirect = false;
     WebEgressGate.routeKey = proxyRequired ? key : '';
-    const opened: boolean = mihomoNative.webEgressRoute(port, directNetworkId);
+    let opened: boolean = false;
+    try { opened = mihomoNative.webEgressRoute(port, directNetworkId); } catch (err) {
+      WebEgressGate.block();
+      return false;
+    }
     WebEgressGate.waiting = false;
     if (!opened) {
       WebEgressGate.block();
       return false;
     }
+    // A concurrent projection can already have consumed a synchronous acknowledgement.
+    WebEgressGate.refreshAfterRepair = null;
     if (opened && WebEgressGate.lastOpenedPort !== port) {
       WebEgressGate.lastOpenedPort = port;
       appLogger.info('WebEgressGate', 'route opened mode=' + (port === 0 ? 'direct' : 'proxy')

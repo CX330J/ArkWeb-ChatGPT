@@ -23,7 +23,7 @@ const { NetworkWatcher: watcher, WebEgressGate: gate, ProxyMode: mode, ProxyRunt
 const { MihomoCore } = require(path.join(root, 'proxy/core/MihomoCore.ets'));
 const { UNKNOWN_WIFI_HOLD_LABEL } = require(path.join(root, 'proxy/core/NetworkAutoRuleEngine.ets'));
 const webGateSource = fs.readFileSync(path.join(root, 'proxy/core/WebEgressGate.ets'), 'utf8');
-const blockStart = webGateSource.indexOf('static block(): void {');
+const blockStart = webGateSource.indexOf('static block(browserReset: boolean = false): void {');
 const handoffStart = webGateSource.indexOf('static beginHandoff(): void {', blockStart);
 assert.ok(blockStart >= 0 && handoffStart > blockStart);
 const blockBody = webGateSource.slice(blockStart, handoffStart);

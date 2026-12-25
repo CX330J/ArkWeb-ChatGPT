@@ -2508,7 +2508,11 @@ export class AppCoordinator {
     if (view.ready) {
       if (!WebEgressGate.open(this.proxyRequired, this.proxySnapshot.mixedPort,
         this.proxySnapshot.approvedDirectNetworkId !== undefined
-          ? this.proxySnapshot.approvedDirectNetworkId : 0, this.proxyManager.protectedRouteKey())) {
+          ? this.proxySnapshot.approvedDirectNetworkId : 0, this.proxyManager.protectedRouteKey(), (): void => {
+            if (this.disposed || !this.initialized) { return; }
+            this.refreshGateView();
+            this.publish();
+          })) {
         view.ready = false;
         view.statusText = '网络保护入口尚未就绪';
         view.errorText = '已保持阻断，请重试连接';

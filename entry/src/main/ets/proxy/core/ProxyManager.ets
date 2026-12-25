@@ -2688,9 +2688,8 @@ export class ProxyManagerImpl implements IProxyManager {
    *
    * The coordinator calls this during the owning UIAbility's final
    * `onDestroy()`. Close the transport barrier before stopping mihomo so no
-   * late WebView request can reach a half-torn-down listener. The proxy
-   * override remains installed because it is process-global and is reused by
-   * the next coordinator if the ability is recreated in the same process.
+   * late WebView request can reach a half-torn-down listener. Keep the
+   * override installed, but require a fresh acknowledgement on recreation.
    */
   shutdown(): void {
     if (this.shutDown) {
@@ -2715,7 +2714,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.approvedDirectNetworkId = undefined;
     this.approvedNetworkKey = '';
     // Invalidate awaits before releasing any process-global resource.
-    WebEgressGate.block();
+    WebEgressGate.block(true);
     this.poolTasksStopped = true;
     this.cancelNetworkProbes();
     this.manualProgress.flush();
@@ -2754,8 +2753,12 @@ export class ProxyManagerImpl implements IProxyManager {
       this.snapshot.activeNode.length === 0) { return ''; }
     // The ingress identity is stable across leaf changes; a verified selector
     // update changes only where new upstream connections are routed.
+    return this.routeKeyForNetwork(this.approvedNetworkKey);
+  }
+
+  private routeKeyForNetwork(networkKey: string): string {
     return JSON.stringify([this.mode.toString(), this.snapshot.mixedPort.toString(),
-      this.networkHandoffEpoch.toString(), this.approvedNetworkKey, this.snapshot.activeGroup,
+      this.networkHandoffEpoch.toString(), networkKey, this.snapshot.activeGroup,
       'proxy-required', 'verified']);
   }
 
@@ -7714,7 +7717,7 @@ export class ProxyManagerImpl implements IProxyManager {
       epoch !== this.networkHandoffEpoch || networkId !== NetworkWatcher.currentNetId()) {
       return false;
     }
-    const opened: boolean = WebEgressGate.open(true, this.snapshot.mixedPort, 0, networkKey);
+    const opened: boolean = WebEgressGate.open(true, this.snapshot.mixedPort, 0, this.routeKeyForNetwork(networkKey));
     if (!opened) { return false; }
     this.snapshot.networkTransitionPending = false;
     this.snapshot.verifiedExitReady = true;
