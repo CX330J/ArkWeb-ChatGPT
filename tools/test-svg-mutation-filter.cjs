@@ -19,14 +19,31 @@ const script = mod.exports.SVG_EVENODD_FIX_JS;
 new vm.Script(script);
 const checks = async function () {
   const tick = () => new Promise(resolve => setTimeout(resolve, 80));
+  const drainFrames = async function () {
+    for (let i = 0; i < 32; i++) {
+      const ids = [...(window.pendingSvgFrames?.keys() || [])];
+      if (ids.length) {
+        window.flushSvgFrame(ids[0]);
+        await Promise.resolve();
+        continue;
+      }
+      await tick();
+      if (!window.pendingSvgFrames?.size) return;
+    }
+    throw Error('SVG frame queue did not drain');
+  };
   const check = (condition, label) => {
     if (!condition) throw Error(label);
     passed.push(label);
   };
   const passed = [];
-  await tick(); await tick();
+  await tick();
   const icon = document.querySelector('#icon');
   check(window.svgFrameIds[0] === 0, 'the first SVG scan frame may legally use request id zero');
+  window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+  check(window.cancelledSvgFrames.includes(0), 'pause cancels the first zero-valued frame');
+  window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  await drainFrames();
   const inline = () => icon.nextElementSibling;
   check(inline()?.getAttribute('data-ohos-inline') === 'one', 'initial external icon renders');
   check(inline().querySelector('path').getAttribute('fill-rule') === 'nonzero', 'evenodd path is repaired');
@@ -74,7 +91,7 @@ const checks = async function () {
   holder.id = 'large-icon-subtree';
   holder.innerHTML = '<svg><use href="/icons.svg#two"></use></svg>';
   article.appendChild(holder);
-  await tick(); await tick();
+  await drainFrames();
   const added = holder.querySelector('use');
   check(added.nextElementSibling?.getAttribute('data-ohos-inline') === 'two', 'new nested external icon renders');
   check(subtreeWalkerFrames.length === 1 && subtreeWalkerFrames[0] === true,
@@ -82,7 +99,7 @@ const checks = async function () {
   check(subtreeIconScans === 0, 'mutation callback performs no subtree querySelectorAll("use") scan');
   check(fullScans === 0, 'repairing an added icon never schedules a document scan');
   icon.setAttribute('href', '/icons.svg#two');
-  await tick(); await tick();
+  await drainFrames();
   check(inline()?.getAttribute('data-ohos-inline') === 'two', 'href change updates the icon');
   check(document.querySelectorAll('#initial [data-ohos-inline]').length === 1, 'href change replaces the old copy');
   check(fullScans === 0, 'href change re-materializes without rescanning the document');
@@ -98,8 +115,11 @@ window.svgFrameIds = [];
 let nextSvgFrame = 0;
 window.requestAnimationFrame = callback => {
   const id = nextSvgFrame++; window.svgFrameIds.push(id);
-  setTimeout(() => callback(performance.now()), 16); return id;
+  window.pendingSvgFrames ??= new Map(); window.pendingSvgFrames.set(id, callback); return id;
 };
+window.cancelAnimationFrame = id => { window.cancelledSvgFrames ??= []; window.cancelledSvgFrames.push(id); window.pendingSvgFrames?.delete(id); };
+window.flushSvgFrame = id => { const callback=window.pendingSvgFrames?.get(id); if(!callback)return; window.pendingSvgFrames.delete(id); callback(performance.now()); };
+window.cancelledSvgFrames = [];
 window.fetch = async () => ({ text: async () => '<svg><symbol id="one" viewBox="0 0 10 10"><path fill-rule="evenodd" d="M0 0h10v10z"/></symbol><symbol id="two" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M0 0h20v20z"/></symbol></svg>' });
 window.productionScript = ${JSON.stringify(script)};
 window.eval(window.productionScript);
