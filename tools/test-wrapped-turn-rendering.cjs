@@ -146,9 +146,14 @@ const html = `<!doctype html><meta charset="utf-8"><title>boot</title>
   Object.defineProperty(performance,'now',{value:()=>clock});
   const group=document.createElement('div');
   const rows=Array.from({length:10},(_,index)=>row(3000+index));
+  const edge=document.createElement('span');
+  let nestedVisits=0;
   group.append(...rows);
   Element.prototype.matches=function(selector){
-    if(this.parentElement===group&&selector.startsWith('main article,'))clock+=4;
+    if(selector.startsWith('main article,')){
+      if(this.parentElement===group||this===edge)clock+=4;
+      if(this.parentElement?.parentElement===group)nestedVisits++;
+    }
     return matches.call(this,selector);
   };
   turns.append(group);await Promise.resolve();
@@ -174,6 +179,23 @@ const html = `<!doctype html><meta charset="utf-8"><title>boot</title>
   check(snapshots.at(-1)===changed&&snapshots.every(value=>value===stable||value===changed),
     'hidden reorder publishes only the completed new tail: '+JSON.stringify(snapshots));
   check(observed.size===11,'restore reconnects all resize targets');
+  hide();group.append(rows[1]);document.body.append(edge);snapshots.length=0;await restore();
+  check(snapshots.at(-1)===stable&&snapshots.every(value=>value===changed||value===stable),
+    'last node at the frame budget must still publish the completed tail: '+JSON.stringify(snapshots));
+  check(nestedVisits===0,'resumed scans entered matched message bodies '+nestedVisits+' times');
+  const prefixGroup=document.createElement('div'),moving=document.createElement('div');
+  const prefixRows=[row(5000),row(5001),row(5002)];
+  moving.append(prefixRows[0],prefixRows[1]);prefixGroup.append(moving,prefixRows[2]);
+  const timedMatches=Element.prototype.matches;
+  Element.prototype.matches=function(selector){
+    if(this===prefixRows[0]&&selector.startsWith('main article,'))clock+=4;
+    return timedMatches.call(this,selector);
+  };
+  turns.prepend(prefixGroup);await Promise.resolve();frames.shift()();await Promise.resolve();
+  check(observed.has(prefixRows[0])&&!observed.has(prefixRows[1]),'force yield inside a non-tail wrapper');
+  prefixGroup.append(moving);await idle();
+  check(prefixRows.every(el=>observed.has(el))&&recentSet()===stable,'moving the cursor ancestor cannot skip its old sibling');
+  Element.prototype.matches=timedMatches;prefixGroup.remove();await idle();
   const stats=window.__ohosMeasuredRenderStats();
   check(stats.restarts>0&&stats.yields>0&&stats.errors===0&&!stats.pending,'scan diagnostics reflect completed recovery');
   const broken=document.createElement('div');
@@ -181,6 +203,10 @@ const html = `<!doctype html><meta charset="utf-8"><title>boot</title>
   turns.append(broken,row(4000));await idle();
   check(window.__ohosMeasuredRenderStats().errors===1&&observed.has(document.getElementById('turn-4000')),
     'failed root counted, subsequent roots still processed');
+  hide();const afterError=row(4001);turns.append(afterError);snapshots.length=0;await restore();
+  const recovered=window.__ohosMeasuredRenderStats();
+  check(recovered.errors===2&&!recovered.pending&&observed.has(afterError)&&recentSet()==='turn-3001,turn-4000,turn-4001',
+    'a bad descendant cannot truncate a full restore');
   hide();turns.replaceChildren();window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));await idle();
   check(recent()===''&&observed.size===0&&!rows.some(el=>el.hasAttribute('data-ohos-live-turn')),'empty restore clears old tail');
   document.title='PASS';

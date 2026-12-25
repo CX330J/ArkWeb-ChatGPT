@@ -29,6 +29,8 @@ const { buildDomFixture } = require(path.join(root, 'ohosTest/ets/dombench/DomFi
 const { CURRENT_MEASURED_RENDER_JS: current } = require(path.join(root, 'ohosTest/ets/dombench/CurrentMeasuredRender.ets'));
 const { LEGACY_MEASURED_RENDER_JS: base } = require(path.join(root, 'ohosTest/ets/dombench/LegacyMeasuredRender.ets'));
 const prod = require(path.join(root, 'main/ets/component/WebPerformanceScripts.ets'));
+assert.doesNotMatch(source('ohosTest/ets/dombench/CurrentMeasuredRender.ets'), /\b(?:import|require)\b/,
+  'the test module must carry an independent candidate even if the installed host is older');
 assert.equal(current, prod.MEASURED_RENDER_JS, 'test candidate must match production byte-for-byte');
 assert.equal(crypto.createHash('sha256').update(base).digest('hex'),
   '8da2914e4a023e9a82dff5616ebdb4a9c62351f5d1a19da1d2979456272159ba', 'frozen 08b4726 baseline must not drift');
