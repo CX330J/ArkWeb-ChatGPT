@@ -2845,7 +2845,7 @@ struct WebComponent {
    * 加载中重载会把正在进行的首屏导航打断，反而更慢。
    */
   private onPullRefresh(): void {
-    if (this.pageDisposed || !this.pageVisible) {
+    if (this.pageDisposed || !this.pageVisible || !this.webIsVisible) {
       return;
     }
     if (this.dispatchFailed || this.handoffNav.hasFailed()) { return; }

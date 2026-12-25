@@ -39,7 +39,7 @@ const methods = [
   'onProxyGateOpened', 'onProxyGateClosed', 'syncBlanklessBoundaries', 'cancelDocumentRetry',
   'isRetryableDocument', 'retryUnpaintedDocument', 'noteHandoffNavigation', 'markHandoffLoadStarted',
   'allowHandoffNavigation', 'handoffErrorIsCurrent', 'noteHandoffNavigationCut', 'dispatchBlanklessLoad',
-  'handleDocumentFailure', 'handleNavCommand', 'fallbackWebOverlayBack', 'onPageShow', 'onPageHide', 'aboutToDisappear',
+  'handleDocumentFailure', 'handleNavCommand', 'fallbackWebOverlayBack', 'onPageShow', 'onPageHide', 'aboutToDisappear', 'releaseWebBridge',
   'onUiChanged', 'currentUrlSafe', 'onPullRefresh', 'reloadAfterRenderExit', 'onBackPress',
   'retireRenderRecoveryCover', 'clearRenderRecoveryTimer', 'clearRenderReloadTimer',
   'armRenderRecoveryCoverTimer', 'showRenderRecoveryCover', 'noteRenderPageEnd'
@@ -62,11 +62,12 @@ function fixture(target = chat, verb = 'GET') {
   const queue = new Map(), loads = [], states = [], toasts = [];
   let now = 0, id = 0, epoch = 3, open = true, live = target;
   const ctx = {
+    Date: { now: () => now },
     appLogger: { info: noop, warn: noop, error: noop },
     continuitySnapshot: { invalidate: noop, cancelCapture: noop, matching: noop },
     Wave3Telemetry: { renderExited: noop }, monotonicNowMs: () => now,
     RENDER_RECOVERY_COVER_TIMEOUT_MS: 15000,
-    APP_FOREGROUND_KEY: 'foreground', AppStorage: { setOrCreate: noop },
+    APP_FOREGROUND_KEY: 'foreground', WEB_TIMER_PICKER_ACTIVE_KEY: 'picker', AppStorage: { setOrCreate: noop },
     ...nav, ...helpers, ...bridge, url: home,
     WebEgressGate: { generation: () => epoch, isOpen: () => open, isProtected: () => true,
       isWaitingForRoute: () => target === 'resource://rawfile/fp_selftest.html' ? false : true },
@@ -80,6 +81,8 @@ function fixture(target = chat, verb = 'GET') {
   const h = new ctx.Host();
   const current = req(target, verb);
   Object.assign(h, {
+    setWebTimerActivityState: noop, installWebTimerActivityMonitor: noop, syncWebTimerBackgroundBusy: noop,
+    webIsVisible: true, lastPullRefreshAt: 0, pullRefreshCooldownMs: 3000, jsProxyConfig: { name: 'ohosBridge' },
     advanceContinuityRoute: noop, captureContinuityFrame: noop, finishRenderRecoveryCover: noop, noteGatePresentation: noop,
     reloadDeferredRenderExit: noop, syncStatusBarContrast: noop, syncDownloadDialog: noop,
     handoffToast: { setVisible: noop, dispose: noop },
@@ -108,7 +111,7 @@ function fixture(target = chat, verb = 'GET') {
     filePickerActiveCount: 0, jsBridge: { onNavigation: noop }, coordinatorUnsub: null, coordinator: { onPageShow: noop, onPageHide: noop },
     showToast(message) { toasts.push(message); }, refreshWebLoadState(loading, error) { states.push([loading, error]); },
     controller: { getUrl: () => live, stop: noop, accessStep: () => false, backward: noop,
-      refresh() { throw Error('unexpected Web refresh'); },
+      deleteJavaScriptRegister: noop, refresh() { throw Error('unexpected Web refresh'); },
       loadUrl(url) { assert.ok(open && h.ui.proxyGateReady && h.pageVisible && !h.pageDisposed); loads.push(url); live = url; } }
   });
   if (target.startsWith('http')) { h.noteHandoffNavigation(target, current); }
@@ -400,9 +403,46 @@ test('stale intercept and old begin do not reopen a failed revision or replace a
   assert.deepEqual(f.loads, [next]);
 });
 
+function trackRefreshes(page) {
+  const calls = [];
+  page.controller.refresh = () => calls.push(page.lastPullRefreshAt);
+  return calls;
+}
+
+test('hidden page or Web surface cannot refresh or spend the visible pull cooldown', () => {
+  const view = fixture();
+  const page = view.h;
+  const refreshes = trackRefreshes(page);
+  view.end(); view.paint(); view.tick(page.pullRefreshCooldownMs);
+  page.onPageHide();
+  page.onPullRefresh();
+  assert.deepEqual(refreshes, []);
+  page.webIsVisible = false;
+  page.onPageShow();
+  page.onPullRefresh();
+  assert.deepEqual(refreshes, [], 'page show may precede Web visibility');
+  assert.equal(page.lastPullRefreshAt, 0);
+  page.webIsVisible = true;
+  page.onPullRefresh();
+  assert.deepEqual(refreshes, [3000], 'the first visible pull is available immediately');
+  view.tick(page.pullRefreshCooldownMs - 1);
+  page.onPullRefresh();
+  assert.deepEqual(refreshes, [3000]);
+  view.tick(1);
+  page.onPullRefresh();
+  assert.deepEqual(refreshes, [3000, 6000]);
+  page.aboutToDisappear();
+  view.tick(page.pullRefreshCooldownMs);
+  page.onPullRefresh();
+  assert.deepEqual(refreshes, [3000, 6000]);
+});
+
 test('manual double taps are consumed once and a failed POST cannot escape through other reload paths', () => {
   const f = fixture(chat, 'POST');
+  const refreshes = trackRefreshes(f.h);
+  f.tick(f.h.pullRefreshCooldownMs);
   f.fail(); f.h.onPullRefresh(); f.h.reloadAfterRenderExit();
+  assert.deepEqual(refreshes, []);
   assert.deepEqual(f.loads, []);
   f.h.retryUnpaintedDocument(true); f.h.retryUnpaintedDocument(true);
   assert.deepEqual(f.loads, [home]);
