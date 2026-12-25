@@ -481,8 +481,12 @@ class OhosBridge {
 
   /** Check the live document URL on every host-bridge invocation. */
   private isTrustedPage(): boolean {
+    if (!this.active) {
+      return false;
+    }
     try {
-      return isTrustedChatGptOrigin(this.webController.getUrl());
+      return isTrustedChatGptOrigin(this.webController.getLastJavascriptProxyCallingFrameUrl()) &&
+        isTrustedChatGptOrigin(this.webController.getUrl());
     } catch (err) {
       return false;
     }
@@ -493,7 +497,7 @@ class OhosBridge {
     if (!this.isTrustedPage()) {
       return false;
     }
-    if (!this.active || (mode !== 'dark' && mode !== 'light' && mode !== 'system')) {
+    if (mode !== 'dark' && mode !== 'light' && mode !== 'system') {
       return false;
     }
     this.appContext.eventHub.emit(WEB_THEME_EVENT, mode);
@@ -536,7 +540,7 @@ class OhosBridge {
       this.onWebTimerActivityChanged(true);
       return;
     }
-    this.onWebTimerActivityChanged(busy);
+    this.onWebTimerActivityChanged(busy !== false);
   }
 
 }
@@ -2928,13 +2932,29 @@ struct WebComponent {
   private installWebTimerActivityMonitor(): void {
     this.setWebTimerActivityState('unknown');
     try {
-      this.controller.runJavaScript(WEB_TIMER_ACTIVITY_MONITOR_JS, (error: BusinessError, result: string): void => {
+      this.controller.runJavaScript(WEB_TIMER_ACTIVITY_MONITOR_JS, (error: BusinessError, _result: string): void => {
         if (error) {
-          this.setWebTimerActivityState('unknown');
+          appLogger.warn('Index', 'web activity monitor injection failed');
         }
       });
     } catch (error) {
-      this.setWebTimerActivityState('unknown');
+      appLogger.warn('Index', 'web activity monitor unavailable');
+    }
+  }
+
+  private releaseWebBridge(): void {
+    this.jsBridge.active = false;
+    this.jsBridge.onPullRefreshRequest = (): void => {};
+    this.jsBridge.onWebOverlayChanged = (_open: boolean): void => {};
+    this.jsBridge.onWebTimerActivityChanged = (_busy: boolean): void => {};
+    if (!this.webAttached) {
+      return;
+    }
+    this.webAttached = false;
+    try {
+      this.controller.deleteJavaScriptRegister(this.jsProxyConfig.name);
+    } catch (error) {
+      appLogger.warn('Index', 'web bridge unregister unavailable');
     }
   }
 
@@ -3103,9 +3123,7 @@ struct WebComponent {
     }
     this.cancelWebOverlayBackRequest();
     this.webOverlayOpen = false;
-    this.jsBridge.active = false;
-    this.jsBridge.onWebOverlayChanged = (_open: boolean): void => {};
-    this.jsBridge.onWebTimerActivityChanged = (_busy: boolean): void => {};
+    this.releaseWebBridge();
     // 冷启动加速：销毁后绝不能再打开预连接 socket；迟到的 Blankless commit
     // 也必须在 generation 上失效（不需要清全局缓存——销毁不是隐私边界）。
     this.clearPostGatePrewarmTimer();

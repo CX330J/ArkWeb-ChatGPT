@@ -48,7 +48,8 @@ const a = Object.assign(new ctx.Ability(), {
 });
 eventHub.on('theme', a.onWebTheme);
 let url = 'https://chatgpt.com/';
-const b = new ctx.Bridge({ eventHub }, { getUrl: () => url });
+let frame = url;
+const b = new ctx.Bridge({ eventHub }, { getUrl: () => url, getLastJavascriptProxyCallingFrameUrl: () => frame });
 b.active = true;
 let mode = null, observed, restored, retry, reports = 0;
 const root = { getAttribute: key => key === 'data-theme' ? mode : null };
@@ -101,6 +102,51 @@ url = 'https://other.invalid/';
 assert.equal(b.onWebTheme('light'), false);
 b.onNavigation(url); await expect(false);
 url = 'https://chatgpt.com/';
+frame = 'https://other.invalid/';
+assert.equal(b.onWebTheme('dark'), false, 'an unrelated caller cannot borrow a trusted top-level URL');
+const signals = [];
+b.onWebTimerActivityChanged = busy => signals.push(busy);
+b.onWebTimerActivity(false);
+frame = url;
+b.onWebTimerActivity(null);
+b.onWebTimerActivity(0);
+b.onWebTimerActivity(false);
+assert.deepEqual(signals, [true, true, true, false], 'only literal false from a trusted frame permits idle');
+const unavailable = new ctx.Bridge({eventHub}, {getUrl: () => url,
+  getLastJavascriptProxyCallingFrameUrl() { throw Error('no attached frame'); }});
+unavailable.active = true;
+assert.equal(unavailable.onWebTheme('dark'), false);
+const detach = index.match(/  private releaseWebBridge\(\): void \{[\s\S]*?\n  \}/)[0];
+const Owner = new Function('appLogger', ts.transpileModule('class Owner {\n' + detach + '\n}', {
+  compilerOptions: {target: ts.ScriptTarget.ES2021}
+}).outputText + '\nreturn Owner;')(ctx.appLogger);
+assert.match(index.match(/  aboutToDisappear\(\): void \{[\s\S]*?\n  \}/)[0], /this\.releaseWebBridge\(\);/);
+assert.doesNotMatch(index.match(/  onPageHide\(\): void \{[\s\S]*?\n  \}/)[0], /releaseWebBridge\(/);
+for (const state of ['attached', 'detached', 'throws']) {
+  let deletions = 0, callbacks = 0, lookups = 0;
+  const controller = {
+    getUrl() { lookups++; return url; },
+    getLastJavascriptProxyCallingFrameUrl() { lookups++; return frame; },
+    deleteJavaScriptRegister(name) {
+      assert.equal(name, 'ohosBridge');
+      deletions++;
+      if (state === 'throws') throw Error('controller already detached');
+    }
+  };
+  const bridgeObject = new ctx.Bridge({eventHub}, controller);
+  const owner = Object.assign(new Owner(), {controller, jsBridge: bridgeObject, webAttached: state !== 'detached',
+    jsProxyConfig: {name: 'ohosBridge'}});
+  bridgeObject.active = true;
+  const retained = () => { callbacks++; };
+  bridgeObject.onPullRefreshRequest = bridgeObject.onWebOverlayChanged = bridgeObject.onWebTimerActivityChanged = retained;
+  owner.releaseWebBridge(); owner.releaseWebBridge();
+  bridgeObject.onPullRefresh(); bridgeObject.onWebOverlayState(true); bridgeObject.onWebTimerActivity(false);
+  assert.equal(bridgeObject.onWebTheme('dark'), false);
+  assert.notEqual(bridgeObject.onPullRefreshRequest, retained);
+  assert.notEqual(bridgeObject.onWebOverlayChanged, retained);
+  assert.notEqual(bridgeObject.onWebTimerActivityChanged, retained);
+  assert.deepEqual([deletions, callbacks, lookups], [state === 'detached' ? 0 : 1, 0, 0]);
+}
 b.active = false;
 assert.equal(b.onWebTheme('dark'), false);
 assert.equal((index.match(/\.backgroundColor\(this\.webIsDark \?/g) || []).length, 5);

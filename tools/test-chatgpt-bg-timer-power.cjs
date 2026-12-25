@@ -187,6 +187,32 @@ for (const [label, overrides] of [
 }
 
 {
+  const warnings = [];
+  const source = extractMethod(indexSource, 'installWebTimerActivityMonitor');
+  const Host = new Function('WEB_TIMER_ACTIVITY_MONITOR_JS', 'appLogger',
+    compileModule('class Host {\n' + source + '\n}') + '\nreturn Host;')(
+    lifecycleExports.WEB_TIMER_ACTIVITY_MONITOR_JS, {warn: () => warnings.push('warning')});
+  const page = new Host();
+  const callbacks = [];
+  page.controller = {runJavaScript(script, callback) {
+    assert.equal(script, lifecycleExports.WEB_TIMER_ACTIVITY_MONITOR_JS);
+    callbacks.push(callback);
+  }};
+  page.setWebTimerActivityState = state => { page.activity = state; };
+  page.installWebTimerActivityMonitor();
+  assert.equal(page.activity, 'unknown');
+  page.installWebTimerActivityMonitor();
+  page.setWebTimerActivityState('idle');
+  callbacks[1](null, '');
+  callbacks[0](new Error('old callback'), '');
+  assert.equal(page.activity, 'idle', 'a late script error must not invalidate a newer bridge report');
+  page.controller.runJavaScript = () => { throw Error('detached'); };
+  page.installWebTimerActivityMonitor();
+  assert.equal(page.activity, 'unknown', 'synchronous injection failure cannot permit timer suspension');
+  assert.equal(warnings.length, 2);
+}
+
+{
   const monitor = lifecycleExports.WEB_TIMER_ACTIVITY_MONITOR_JS;
   new vm.Script(monitor);
   function runMonitor(options = {}) {
