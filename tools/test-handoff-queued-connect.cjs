@@ -7,7 +7,9 @@ const path = require('node:path');
 const ts = require(process.argv[2] || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
 const file = path.resolve(__dirname, '../entry/src/main/ets/proxy/core/WebEgressGate.ets');
 const native = { webEgressPort: () => 31999 };
+let now = 100000;
 const stub = {
+  '../../core/performance/Wave3Telemetry': { monotonicNowMs: () => now },
   '@kit.ArkWeb': { webview: {
     ProxyConfig: class { clearImplicitRules() {} insertProxyRule() {} },
     ProxyController: { applyProxyOverride(config, done) { done(); } }
@@ -100,5 +102,73 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
   assert.deepEqual(events, ['pause', 'block', 'proxy'], 'a canceled DIRECT cut must not survive into a later pause');
   assert.equal(gate.isWaitingForRoute(), false);
   console.log('PASS a hard stop clears the previous handoff identity');
+  for (const fromProxy of [false, true]) {
+    assert.ok(gate.open(fromProxy, 17890, 29, 'verified'));
+    events.length = 0;
+    const delivered = forwarded;
+    gate.beginHandoff();
+    const firstEpoch = gate.generation();
+    enqueue(2);
+    now += 11999;
+    gate.beginHandoff();
+    assert.equal(gate.isWaitingForRoute(), true);
+    assert.equal(gate.generation(), firstEpoch);
+    now++;
+    if (fromProxy) gate.beginHandoff();
+    assert.equal(gate.isWaitingForRoute(), false, 'the original deadline is exclusive');
+    assert.equal(gate.generation(), firstEpoch + 1);
+    gate.beginHandoff();
+    assert.deepEqual(events, ['pause', 'block'], 'no repeated pause or repeated hard cut');
+    assert.equal(queued, 0);
+    deny = true;
+    assert.equal(gate.open(true, 17890, 0, 'verified'), false);
+    deny = false;
+    gate.beginHandoff();
+    assert.equal(gate.isWaitingForRoute(), false, 'a rejected route does not reset the budget');
+    assert.ok(gate.open(true, 17890, 0, 'verified'));
+    assert.equal(forwarded, delivered);
+    gate.beginHandoff();
+    enqueue();
+    now += 11999;
+    assert.ok(gate.open(true, 17890, 0, 'verified'));
+    assert.equal(forwarded, delivered + 1, 'a verified new route owns a fresh budget');
+  }
+  console.log('PASS proxy and DIRECT pauses expire exactly once and only a verified reopen resets the budget');
+  for (const firstAction of ['open', 'block', 'clock failure']) {
+    const delivered = forwarded;
+    events.length = 0;
+    gate.beginHandoff();
+    enqueue();
+    now = firstAction === 'clock failure' ? 0 : now + 12001;
+    if (firstAction === 'block') {
+      gate.block();
+      gate.beginHandoff();
+    }
+    assert.ok(gate.open(true, 17890, 0, 'verified'));
+    assert.deepEqual(events, ['pause', 'block', 'proxy'], firstAction);
+    assert.equal(forwarded, delivered);
+  }
+  console.log('PASS a late open, hard cut or lost clock cannot revive a stale queue');
+  now = 200000;
+  const block = native.webEgressBlock;
+  native.webEgressBlock = wait => { if (wait) throw Error('pause unavailable'); block(wait); };
+  events.length = 0;
+  gate.beginHandoff();
+  assert.deepEqual(events, ['block']);
+  assert.ok(!gate.isOpen() && !gate.isWaitingForRoute());
+  native.webEgressBlock = () => { throw Error('cut unavailable'); };
+  gate.beginHandoff();
+  assert.ok(!gate.isProtected() && !gate.isWaitingForRoute());
+  assert.equal(gate.open(false, 0, 29), false);
+  native.webEgressBlock = block;
+  await gate.initialize();
+  assert.ok(gate.open(true, 17890, 0, 'verified'));
+  gate.beginHandoff();
+  enqueue();
+  gate.setAdvancedSecurityReady(false);
+  assert.ok(!gate.isWaitingForRoute() && !gate.isOpen());
+  assert.equal(queued, 0);
+  assert.equal(gate.open(true, 17890, 0, 'verified'), false);
+  console.log('PASS failed native pauses and revoked proxy hardening cannot retain a resumable route');
   complete = true;
 })().catch(err => { console.error(err.stack); process.exitCode = 1; });

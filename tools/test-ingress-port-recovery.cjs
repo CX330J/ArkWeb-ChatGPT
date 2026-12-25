@@ -14,11 +14,13 @@ const callbacks = [], events = [], timers = new Map();
 let seq = 0, port = 31001, failRead = false, failRoute = false, failBlock = false;
 const native = {
   webEgressPort() { if (failRead) throw Error('unavailable'); return port; },
-  webEgressBlock() { if (failBlock) throw Error('blocked IPC'); events.push('block'); },
+  webEgressBlock(wait) { if (failBlock) throw Error('blocked IPC'); events.push(wait ? 'pause' : 'block'); },
   webEgressRoute(p, id) { if (failRoute) throw Error('unavailable'); events.push(p ? 'proxy:' + p : 'direct:' + id); return true; },
   webEgressRouteVerified(p) { return this.webEgressRoute(p, 0); }
 };
+let uptime = 100000;
 const mocks = {
+  'core/performance/Wave3Telemetry': { monotonicNowMs: () => uptime },
   'libmihomo.so': { default: native },
   '@kit.ArkWeb': { webview: {
     ProxyConfig: class { clearImplicitRules() { this.cleared = true; } insertProxyRule(rule) { this.rule = rule; } },
@@ -56,7 +58,7 @@ const c = Object.assign(new Coordinator(), {
   publish() { this.publications++; }
 });
 const flush = () => new Promise(resolve => setImmediate(resolve));
-const routes = () => events.filter(event => event !== 'block');
+const routes = () => events.filter(event => event !== 'block' && event !== 'pause');
 async function initialize() {
   const ready = gate.initialize();
   assert.equal(gate.initialize(), ready);
@@ -89,6 +91,18 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
     assert.equal(c.publications, publications + 1);
     console.log('PASS changed ingress and one fresh coordinator projection for ' + (proxy ? 'proxy' : 'DIRECT'));
   }
+  events.length = 0;
+  c.proxySnapshot.networkTransitionPending = true;
+  c.refreshGateView();
+  assert.ok(gate.isWaitingForRoute() && !c.proxyGateReady);
+  uptime += 12000;
+  for (let refresh = 0; refresh < 8; refresh++) c.refreshGateView();
+  assert.deepEqual(events, ['pause', 'block'], 'pending HOLD projections cannot restart an expired pause');
+  assert.ok(!gate.isWaitingForRoute() && !c.proxyGateReady && !gate.isOpen());
+  c.proxySnapshot.networkTransitionPending = false;
+  c.refreshGateView();
+  assert.deepEqual(routes(), ['direct:12']);
+  console.log('PASS coordinator cannot re-arm an expired HOLD during repeated pending projections');
   for (const action of ['disposed', 'handoff', 'block', 'reset', 'unapproved', 'timeout', 'error']) {
     if (!gate.isProtected()) await initialize();
     c.disposed = false; c.proxySnapshot.approvedDirectNetworkId = 12;

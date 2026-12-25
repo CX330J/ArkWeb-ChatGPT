@@ -7,6 +7,9 @@ import { webview } from '@kit.ArkWeb';
 import { BusinessError } from '@kit.BasicServicesKit';
 import mihomoNative from 'libmihomo.so';
 import { appLogger } from '../../core/logging/SafeLogger';
+import { monotonicNowMs } from '../../core/performance/Wave3Telemetry';
+
+const HANDOFF_WAIT_MS: number = 12000;
 
 export class WebEgressGate {
   private static port: number = 0;
@@ -19,7 +22,8 @@ export class WebEgressGate {
   private static refreshAfterRepair: (() => void) | null = null;
   private static needsRepair: boolean = false;
   private static lastOpenedPort: number = -1;
-  private static waiting: boolean = false;
+  private static handoffStartedAt: number = 0;
+  private static handoffExpired: boolean = false;
   private static cutDirect: boolean = false;
   private static epoch: number = 0;
   private static routeKey: string = '';
@@ -36,7 +40,16 @@ export class WebEgressGate {
   }
 
   static isWaitingForRoute(): boolean {
-    return WebEgressGate.waiting;
+    if (WebEgressGate.handoffStartedAt === 0) { return false; }
+    if (WebEgressGate.withinHandoffWindow()) { return true; }
+    WebEgressGate.handoffExpired = true;
+    WebEgressGate.block();
+    return false;
+  }
+
+  private static withinHandoffWindow(): boolean {
+    const elapsed: number = monotonicNowMs() - WebEgressGate.handoffStartedAt;
+    return elapsed >= 0 && elapsed < HANDOFF_WAIT_MS;
   }
 
   static isProtected(): boolean {
@@ -46,7 +59,7 @@ export class WebEgressGate {
   /** Proxy-required ingress is unavailable until ArkWeb hardening succeeds. */
   static setAdvancedSecurityReady(ready: boolean): void {
     WebEgressGate.advancedSecurityReady = ready;
-    if (!ready && WebEgressGate.lastOpenedPort > 0) {
+    if (!ready && (WebEgressGate.lastOpenedPort > 0 || WebEgressGate.pausedProxyPort > 0)) {
       WebEgressGate.block();
     }
   }
@@ -168,14 +181,17 @@ export class WebEgressGate {
       WebEgressGate.cancelIngress = null;
       if (cancel !== null) { cancel(); }
     }
-    if (WebEgressGate.isOpen() || WebEgressGate.waiting) {
+    if (WebEgressGate.isOpen() || WebEgressGate.handoffStartedAt > 0) {
       WebEgressGate.epoch++;
+    }
+    if (WebEgressGate.handoffStartedAt > 0) {
+      WebEgressGate.handoffExpired = WebEgressGate.handoffExpired || !WebEgressGate.withinHandoffWindow();
+      WebEgressGate.handoffStartedAt = 0;
     }
     WebEgressGate.routeKey = '';
     WebEgressGate.pausedKey = '';
     WebEgressGate.pausedProxyPort = -1;
     WebEgressGate.cutDirect = false;
-    WebEgressGate.waiting = false;
     const wasOpen: boolean = WebEgressGate.isOpen();
     WebEgressGate.lastOpenedPort = -1;
     WebEgressGate.nativeBlockFailed = false;
@@ -190,16 +206,25 @@ export class WebEgressGate {
   static beginHandoff(): void {
     WebEgressGate.refreshAfterRepair = null;
     // Repeated bearer events must not invalidate the pending ingress queue.
-    if (WebEgressGate.waiting) { return; }
+    if (WebEgressGate.isWaitingForRoute() || WebEgressGate.handoffExpired) { return; }
+    const startedAt: number = monotonicNowMs();
+    if (!WebEgressGate.ingressApplied || !(startedAt > 0)) {
+      WebEgressGate.block();
+      return;
+    }
     WebEgressGate.epoch++;
     WebEgressGate.pausedKey = WebEgressGate.routeKey;
     WebEgressGate.cutDirect = WebEgressGate.lastOpenedPort === 0;
     WebEgressGate.pausedProxyPort = WebEgressGate.lastOpenedPort > 0
       ? WebEgressGate.lastOpenedPort : -1;
-    WebEgressGate.waiting = WebEgressGate.ingressApplied;
+    WebEgressGate.handoffStartedAt = startedAt;
     WebEgressGate.lastOpenedPort = -1;
-    if (WebEgressGate.port > 0) {
-      mihomoNative.webEgressBlock(WebEgressGate.waiting);
+    try {
+      mihomoNative.webEgressBlock(true);
+    } catch (err) {
+      WebEgressGate.block();
+      appLogger.error('WebEgressGate', 'native handoff unavailable');
+      return;
     }
     appLogger.info('WebEgressGate', 'cut epoch=' + WebEgressGate.epoch.toString());
   }
@@ -210,6 +235,7 @@ export class WebEgressGate {
    */
   static open(proxyRequired: boolean, mixedPort: number, directNetworkId: number, key: string = '',
     refresh?: () => void): boolean {
+    const waiting: boolean = WebEgressGate.isWaitingForRoute();
     if (!WebEgressGate.ingressApplied && WebEgressGate.needsRepair) {
       WebEgressGate.repairIngress(refresh);
       return false;
@@ -250,7 +276,7 @@ export class WebEgressGate {
         (port === WebEgressGate.pausedProxyPort && key === WebEgressGate.pausedKey));
     const changed: boolean = WebEgressGate.lastOpenedPort > 0 &&
       (WebEgressGate.lastOpenedPort !== port || WebEgressGate.routeKey !== key);
-    if ((WebEgressGate.waiting && !canResume) || changed) {
+    if ((waiting && !canResume) || changed) {
       WebEgressGate.block();
       if (!WebEgressGate.ingressApplied) { return false; }
     }
@@ -263,11 +289,12 @@ export class WebEgressGate {
       WebEgressGate.block();
       return false;
     }
-    WebEgressGate.waiting = false;
     if (!opened) {
       WebEgressGate.block();
       return false;
     }
+    WebEgressGate.handoffStartedAt = 0;
+    WebEgressGate.handoffExpired = false;
     // A concurrent projection can already have consumed a synchronous acknowledgement.
     WebEgressGate.refreshAfterRepair = null;
     if (opened && WebEgressGate.lastOpenedPort !== port) {
