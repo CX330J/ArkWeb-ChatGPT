@@ -2849,10 +2849,10 @@ struct WebComponent {
     if (this.pageDisposed || !this.pageVisible || !this.webIsVisible) {
       return false;
     }
-    if (this.dispatchFailed || this.handoffNav.hasFailed()) { return false; }
+    if (this.dispatchFailed || this.handoffNav.hasFailed() || this.webLoadState.isLoading) { return false; }
     const previousPullRefreshAt: number = this.lastPullRefreshAt;
     const now: number = Date.now();
-    if (now - this.lastPullRefreshAt < this.pullRefreshCooldownMs) {
+    if (now - previousPullRefreshAt < this.pullRefreshCooldownMs) {
       return false;
     }
     if (!this.webAttached || !this.initialNavigationStarted) {

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const ts = require(process.argv[2] || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+const ts = require(process.argv[2] || process.env.TYPESCRIPT_MODULE || 'D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
 const source = name => fs.readFileSync(path.join(__dirname, '../entry/src/main/ets', name + '.ets'), 'utf8');
 const index = source('pages/Index');
 const compile = text => ts.transpileModule(text, {
@@ -408,6 +408,36 @@ function trackRefreshes(page) {
   page.controller.refresh = () => calls.push(page.lastPullRefreshAt);
   return calls;
 }
+
+test('pull refresh reserves its cooldown before reentry and rolls back a failed dispatch', () => {
+  const view = fixture();
+  const page = view.h;
+  view.end(); view.paint(); view.tick(3000);
+  page.controller.refresh = noop;
+  assert.equal(page.onPullRefresh(), true);
+  view.tick(3000);
+  page.webLoadState.isLoading = true;
+  assert.equal(page.onPullRefresh(), false, 'a pull must not interrupt a loading document');
+  page.webLoadState.isLoading = false;
+  const currentUrl = page.controller.getUrl;
+  page.controller.getUrl = () => { throw Error('not attached'); };
+  assert.equal(page.onPullRefresh(), false);
+  assert.equal(page.lastPullRefreshAt, 3000);
+  page.controller.getUrl = currentUrl;
+  const attempts = [];
+  page.controller.refresh = () => {
+    attempts.push(page.lastPullRefreshAt);
+    if (attempts.length === 1) attempts.push(page.onPullRefresh());
+    throw Error('refresh failed synchronously');
+  };
+  assert.equal(page.onPullRefresh(), false);
+  assert.deepEqual(attempts, [6000, false]);
+  assert.equal(page.lastPullRefreshAt, 3000, 'preserve the prior accepted timestamp');
+  const retried = trackRefreshes(page);
+  assert.equal(page.onPullRefresh(), true);
+  assert.equal(page.onPullRefresh(), false);
+  assert.deepEqual(retried, [6000]);
+});
 
 test('hidden page or Web surface cannot refresh or spend the visible pull cooldown', () => {
   const view = fixture();
