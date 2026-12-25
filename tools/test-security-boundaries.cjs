@@ -68,8 +68,8 @@ assert.match(egressGateSource,
 assert.equal((egressGateSource.match(/\.insertProxyRule\s*\(/g) || []).length, 1,
   'loopback ingress is the sole proxy rule, with no DIRECT fallback');
 assert.match(egressGateSource, /webview\.ProxyController\.applyProxyOverride\(config,/);
-assert.doesNotMatch(egressGateSource, /\.insertBypassRule\s*\(/,
-  'loopback ingress must not install bypass rules');
+assert.doesNotMatch(egressGateSource, /\.(?:insertDirectRule|insertBypassRule|bypassHostnamesWithoutPeriod|enableReverseBypass)\s*\(/,
+  'loopback ingress must not install a DIRECT fallback or bypass rules');
 assert.doesNotMatch(egressGateSource + proxyManagerSource, /\.removeProxyOverride\s*\(/,
   'handoff and kernel failure must never remove the loopback override');
 assert.match(egressGateSource, /if \(!WebEgressGate\.ingressApplied\) \{\s*return false;\s*\}/,
@@ -95,8 +95,11 @@ assert.match(stageSource, /try \{\s*webview\.WebviewController\.setWebDebuggingA
 assert.match(capsuleSource, /MAX_CAPSULE_SUBSCRIPTIONS: number = 1024/);
 assert.match(capsuleSource, /snapshot\.subscriptions\.length > MAX_CAPSULE_SUBSCRIPTIONS/);
 assert.match(capsuleSource, /subscriptions: detachedSubscriptions/);
-assert.match(downloadSource, /requestUrl\.length === 0 \|\| !WebEgressGate\.isOpen\(\)/);
-assert.match(downloadSource, /this\.proxyRequired\(\) && !this\.proxyGateReady\(\)/);
+const admission = downloadSource.slice(downloadSource.indexOf('this.delegate.onBeforeDownload('),
+  downloadSource.indexOf('item.start(this.currentTempPath)'));
+assert.match(admission, /requestUrl\.length > 0 && WebEgressGate\.isOpen\(\) &&\s*\(!this\.proxyRequired\(\) \|\| this\.proxyGateReady\(\)\)/);
+assert.match(admission, /if \(!accepted\) \{\s*this\.refuseDownload\([^;]+;\s*return;/,
+  'reject unsupported URLs, closed ingress and unverified required proxies before starting downloads');
 const closedGateLoad = coordinatorSource.slice(coordinatorSource.indexOf('if (!this.proxyGateReady && /^https?:/'),
   coordinatorSource.indexOf('const controller: webview.WebviewController | null = this.controller;',
     coordinatorSource.indexOf('if (!this.proxyGateReady && /^https?:/')));
