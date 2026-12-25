@@ -117,8 +117,10 @@ const checks = async function () {
   await tick();
   check(window.reports.at(-1) === false, 'closing sidebar clears native overlay state');
   const original = document.querySelectorAll.bind(document);
+  const originalTags = document.getElementsByTagName.bind(document);
   let fullScans = 0;
   document.querySelectorAll = function (selector) { fullScans++; return original(selector); };
+  document.getElementsByTagName = function (tag) { if (tag === 'button') fullScans++; return originalTags(tag); };
   const fragment = document.createDocumentFragment();
   for (let i = 0; i < 2000; i++) {
     const p = document.createElement('p'); p.textContent = 'streamed paragraph ' + i; fragment.appendChild(p);
@@ -160,6 +162,16 @@ const checks = async function () {
   reparentedHost.removeAttribute('hidden'); await tick();
   check(window.reports.at(-1) === true,
     'the same trigger reappearing after data-turn-id reparenting restores overlay state');
+  const secondHost = document.createElement('div');
+  secondHost.dataset.turnId = 'second-container';
+  document.body.append(secondHost); await tick();
+  const beforeMove = fullScans;
+  secondHost.append(trigger); await tick();
+  secondHost.setAttribute('inert', ''); await tick();
+  check(window.reports.at(-1) === false, 'a second move between existing turn hosts observes the new inert ancestor');
+  secondHost.removeAttribute('inert'); await tick();
+  check(window.reports.at(-1) === true, 'the second host can rearm Back without a button mutation');
+  check(fullScans === beforeMove, 'moving a tracked button between turns needs no document-wide discovery');
   const panel = document.createElement('aside');
   panel.style.cssText = 'position:fixed;inset:0;z-index:20;background:white';
   panel.innerHTML = '<button aria-label="隐藏侧边栏" aria-expanded="true" style="position:absolute;left:280px;top:20px;width:48px;height:48px"><span>关闭</span></button>';
@@ -348,13 +360,14 @@ fs.writeFileSync(html, '<!doctype html><style>#backdrop{position:fixed;inset:0;v
 const chrome = process.env.CHROME_EXECUTABLE || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const run = cp.spawnSync(chrome, ['--headless=new', '--disable-gpu', '--no-first-run',
   '--no-default-browser-check', '--disable-background-networking', '--run-all-compositor-stages-before-draw',
-  '--user-data-dir=' + path.join(root, 'profile'), '--virtual-time-budget=12000', '--dump-dom',
+  '--user-data-dir=' + path.join(root, 'profile'), '--virtual-time-budget=18000', '--dump-dom',
   pathToFileURL(html).href], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
 assert.equal(run.status, 0, 'browser exited successfully: ' + run.stderr.slice(-1000));
 const found = run.stdout.match(/<pre id="result">([^<]+)<\/pre>/);
 assert.ok(found, 'browser returned a result');
+assert.notEqual(found[1], 'PENDING', 'browser exhausted its virtual time before the overlay checks finished');
 const result = JSON.parse(found[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
 assert.ok(!result.error, JSON.stringify(result));
-assert.equal(result.passed.length, 60, 'all browser checks completed');
+assert.equal(result.passed.length, 63, 'all browser checks completed');
 console.log(JSON.stringify(result));
 console.log('PASS production overlay discovery, actual Popover API and incremental streaming filter');
