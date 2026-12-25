@@ -7807,7 +7807,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private async probeWebRoute(timeoutMs: number = STARTUP_PROBE_TIMEOUT_MS,
     deadline?: HandoffProofDeadline): Promise<number> {
     const port: number = this.snapshot.mixedPort;
-    if (port <= 0 || port > 65535) { return -1; }
+    if (!Number.isInteger(port) || port <= 0 || port > 65535 ||
+      (deadline !== undefined && deadline.remainingMs() <= 0)) { return -1; }
     const budget: number = Number.isFinite(timeoutMs) && timeoutMs > 0
       ? Math.floor(timeoutMs) : STARTUP_PROBE_TIMEOUT_MS;
     const request = http.createHttp();
@@ -10450,7 +10451,7 @@ export class ProxyManagerImpl implements IProxyManager {
       const release = (task: () => void): boolean => {
         if (!this.pendingNetworkProbes.delete(task)) { return false; }
         pending?.delete(task);
-        deadline?.finish();
+        deadline?.detach(task);
         return true;
       };
       const cancel = (): void => {
@@ -10458,9 +10459,13 @@ export class ProxyManagerImpl implements IProxyManager {
       };
       this.pendingNetworkProbes.add(cancel);
       pending?.add(cancel);
-      deadline?.attach(cancel);
+      if (deadline !== undefined) {
+        if (deadline.remainingMs() <= 0) { cancel(); } else { deadline.attach(cancel); }
+      }
       operation.then((response: http.HttpResponse): void => {
-        if (release(cancel)) { resolve(response); }
+        if (release(cancel)) {
+          resolve(deadline !== undefined && deadline.remainingMs() <= 0 ? null : response);
+        }
       }, (err: Error): void => {
         if (release(cancel)) { reject(err); }
       });
