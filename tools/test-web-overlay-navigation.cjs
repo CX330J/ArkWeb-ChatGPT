@@ -285,6 +285,17 @@ const checks = async function () {
   check(window.reports.at(-1) === false, 'removing an open popover clears its state');
   const count = window.reports.length; window.eval(window.productionScript); await tick();
   check(window.reports.length === count, 'reinjection installs no duplicate observers or reports');
+  for (let cycle = 0; cycle < 2; cycle++) {
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    backdrop.classList.add('open'); await tick();
+    check(window.reports.at(-1) === false && !window.__ohosDismissWebOverlay(),
+      'inactive document neither reports nor handles Back');
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    check(window.reports.at(-1) === true, 'restore reconciles resident sidebar');
+    backdrop.classList.remove('open'); await tick();
+    check(window.reports.at(-1) === false, 'restored button still observes ancestor and class changes');
+  }
+  check(window.reports.length === count + 4, 'exactly one bridge call per state transition');
   return { passed, streamedParagraphs: 2000 };
 };
 const setup = `
@@ -335,6 +346,6 @@ const found = run.stdout.match(/<pre id="result">([^<]+)<\/pre>/);
 assert.ok(found, 'browser returned a result');
 const result = JSON.parse(found[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
 assert.ok(!result.error, JSON.stringify(result));
-assert.equal(result.passed.length, 51, 'all browser checks completed');
+assert.equal(result.passed.length, 58, 'all browser checks completed');
 console.log(JSON.stringify(result));
 console.log('PASS production overlay discovery, actual Popover API and incremental streaming filter');
