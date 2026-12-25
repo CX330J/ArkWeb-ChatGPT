@@ -36,6 +36,24 @@ try {
         const nativeTimeout = window.setTimeout.bind(window);
         const wait = () => new Promise(resolve => nativeTimeout(resolve, 0));
         const frames = new Map(), timers = new Map();
+        const registrations = new Map();
+        for (const target of [document, window, window.visualViewport]) {
+          const scoped = new Map();
+          registrations.set(target, scoped);
+          for (const method of ['addEventListener', 'removeEventListener']) {
+            const original = target[method].bind(target);
+            target[method] = (type, handler, options) => {
+              if (['markBusy', 'markImeInteraction'].includes(handler.name)) {
+                const key = type + ':' + (options === true || !!options?.capture);
+                if (!scoped.has(key)) scoped.set(key, new Set());
+                const group = scoped.get(key);
+                if (method === 'addEventListener') group.add(handler);
+                else group.delete(handler);
+              }
+              return original(type, handler, options);
+            };
+          }
+        }
         let nextId = 1, clockMs = 1000, hidden = ${initiallyHidden};
         Object.defineProperty(document, 'hidden', { get: () => hidden });
         Object.defineProperty(window.performance, 'now', { value: () => clockMs });
@@ -63,13 +81,15 @@ try {
           disconnect() { this.targets.clear(); }
         };
         const snapshot = () => ({
+          interactionListeners: Array.from(registrations.values()).flatMap(groups => Array.from(groups.values()))
+            .reduce((total, group) => total + group.size, 0),
           mutationTargets: mutations.reduce((sum, observer) => sum + observer.targets.size, 0),
           resizeTargets: resizes.reduce((sum, observer) => sum + observer.targets.size, 0),
           intersectionTargets: intersections.reduce((sum, observer) => sum + observer.targets.size, 0),
           frames: frames.size, timers: timers.size, mutationAllocations: mutations.length
         });
         const dormant = value => value.mutationTargets === 0 && value.resizeTargets === 0 &&
-          value.intersectionTargets === 0 && value.frames === 0 && value.timers === 0;
+          value.intersectionTargets === 0 && value.frames === 0 && value.timers === 0 && value.interactionListeners === 0;
         const visibility = value => { hidden = value; document.dispatchEvent(new Event('visibilitychange')); };
         const settle = async () => {
           for (let i = 0; i < 120; i++) {
@@ -97,6 +117,7 @@ try {
             visibility(false); await settle();
           }
           metrics.foreground = snapshot();
+          check(metrics.foreground.interactionListeners === 13, 'one active set of interaction listeners');
           check(metrics.foreground.resizeTargets === 24, 'all 24 outer turns are measured');
           check(metrics.foreground.intersectionTargets === 1, 'decorative media is observed');
 
@@ -142,6 +163,7 @@ try {
           check(dormant(snapshot()), 'background DOM mutations never reschedule work');
           visibility(false); await settle();
           metrics.resumed = snapshot();
+          check(metrics.resumed.interactionListeners === 13, 'resume reattaches the exact interaction set');
           check(!detached.hasAttribute('data-ohos-render-skip'), 'discarded turn releases its enrollment marker');
           check(resizes[0].targets.size === 24, 'resume retains only current outer turns');
           check(lateStyle.sheet.cssRules.length === 0, 'resume protects stylesheet mounted while hidden');
@@ -168,6 +190,13 @@ try {
           check(dormant(metrics.pagehide), 'pagehide cancels every owned observation and task');
           window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); await settle();
           check(resizes[0].targets.size === 25, 'visible BFCache pageshow restores all current turns');
+          check(snapshot().interactionListeners === 13, 'repeated restores do not multiply listeners');
+          nextId = 0;
+          document.querySelector('main').appendChild(document.createElement('article'));
+          await wait();
+          check(frames.has(0), 'exercise an animation frame with handle zero');
+          visibility(true);
+          check(dormant(snapshot()), 'frame zero is cancelled on hide');
           document.getElementById('result').textContent = JSON.stringify(metrics);
           document.title = 'PASS observer lifecycle';
         } catch (error) { document.title = 'FAIL ' + error.message; }

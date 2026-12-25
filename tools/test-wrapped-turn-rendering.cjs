@@ -97,6 +97,17 @@ const html = `<!doctype html><meta charset="utf-8"><title>boot</title>
   await idle();
   check(recent()==='turn-146,turn-147,turn-148','SPA replacement tail is local to the new conversation');
   check(observed.size===29,'detached conversation must be released: '+observed.size);
+  const moved=replacement.firstElementChild;
+  deliver(moved,700);
+  side.parentElement.append(moved);
+  await idle();
+  check(!observed.has(moved)&&!moved.hasAttribute('data-ohos-render-skip')&&!moved.style.getPropertyValue('--ohos-block-size'),
+    'a turn moved into a connected sidebar must release measurement and styles');
+  replacement.prepend(moved);await idle();deliver(moved,702);
+  check(observed.has(moved),'return from the sidebar re-enrolls the turn');
+  moved.remove();deliver(moved,0);await idle();
+  check(!observed.has(moved)&&!moved.style.getPropertyValue('--ohos-block-size'),'late resize cannot leave detached styles');
+  replacement.prepend(moved);await idle();
   const huge=document.createDocumentFragment();
   for(let index=0;index<1601;index++)huge.append(row(200+index));
   turns.replaceChildren(huge);
@@ -109,9 +120,13 @@ const html = `<!doctype html><meta charset="utf-8"><title>boot</title>
   const streaming=turns.querySelector('p');
   const token=document.createElement('span');
   streaming.append(token);await idle();
+  const closest=Element.prototype.closest;
+  let ancestorReads=0;
+  streaming.closest=function(selector){ancestorReads++;return closest.call(this,selector);};
   for(let index=0;index<500;index++)streaming.replaceChildren(document.createElement('span'));
   await Promise.resolve();
   check(!frames.length,'stream replacements do not schedule detached-subtree scans');
+  check(ancestorReads<=3,'one ancestry check per streaming target, got '+ancestorReads);
   const matches=Element.prototype.matches;
   let inside=0;
   Element.prototype.matches=function(selector){
