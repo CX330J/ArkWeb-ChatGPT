@@ -2234,6 +2234,7 @@ export class ProxyManagerImpl implements IProxyManager {
   // ---- runtime state ----
   private state: ProxyRuntimeState = ProxyRuntimeState.IDLE;
   private lastError: string = '';
+  private failureRevision: number = 0;
   private busy: boolean = false;
   private listeners: Array<(snap: ProxySnapshot) => void> = [];
   private secret: string = ProxyManagerImpl.PROCESS_SECRET;
@@ -10747,40 +10748,42 @@ export class ProxyManagerImpl implements IProxyManager {
       errorText.indexOf('网络离线') < 0) {
       return false;
     }
-    const controller: ControlResult = await this.control('/version', http.RequestMethod.GET, '', true, 800);
-    if (!controller.ok || this.poolTasksStopped || epoch !== this.networkHandoffEpoch ||
-      networkId !== NetworkWatcher.currentNetId() || env.networkKey !== NetworkWatcher.queryCurrentEnvironment().networkKey) {
-      return false;
-    }
     const generation: number = this.lifecycleGeneration;
+    const revision: number = this.automationRevision;
+    const failure: number = this.failureRevision;
+    const mode: ProxyMode = this.mode;
+    const current = (): boolean => generation === this.lifecycleGeneration && mode === this.mode &&
+      failure === this.failureRevision && revision === this.automationRevision && !this.automationSaving &&
+      this.networkObservationSettled &&
+      this.sameNetwork(epoch, networkId, env.networkKey);
+    const controller: ControlResult = await this.control('/version', http.RequestMethod.GET, '', true, 800);
+    if (!current() || this.state !== ProxyRuntimeState.ERROR || this.isKernelLifecycleBusy()) { return true; }
+    if (!controller.ok || !NetworkWatcher.isCurrentDefaultValidated()) { return false; }
     this.state = ProxyRuntimeState.RUNNING;
     this.snapshot.state = ProxyRuntimeState.RUNNING;
     this.snapshot.networkTransitionPending = true;
     this.snapshot.verifiedExitReady = false;
-    this.networkObservationSettled = true;
-    this.pendingAutomationEval = true;
     this.busy = true;
     let verified: boolean = false;
     try {
       verified = await this.verifyAndSelectInitialExit(generation);
+    } catch (err) {
+      if (!current() || this.state !== ProxyRuntimeState.RUNNING) { return true; }
+      throw err;
     } finally {
       this.busy = false;
       this.schedulePendingLifecycleDrain();
     }
-    if (!verified || generation !== this.lifecycleGeneration || epoch !== this.networkHandoffEpoch ||
-      networkId !== NetworkWatcher.currentNetId()) {
-      this.state = ProxyRuntimeState.ERROR;
-      this.snapshot.state = ProxyRuntimeState.ERROR;
-      this.blockNetworkTransition();
-      this.publish(ProxyRuntimeState.ERROR);
-      return false;
+    if (!current() || this.state !== ProxyRuntimeState.RUNNING) { return true; }
+    if (!verified || !NetworkWatcher.isCurrentDefaultValidated()) {
+      this.fail(this.lastError || '代理出口验证失败，已保持阻断');
+      return true;
     }
     this.snapshot.verifiedExitReady = true;
     this.verifiedNetworkEpoch = epoch;
     this.approvedNetworkKey = env.networkKey;
     this.snapshot.approvedDirectNetworkId = networkId;
     this.snapshot.networkTransitionPending = false;
-    this.pendingAutomationEval = false;
     this.lastError = '';
     this.snapshot.lastError = '';
     this.startStickyHeartbeat();
@@ -11056,6 +11059,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   private fail(message: string): void {
     this.stopStickyHeartbeat();
+    this.failureRevision++;
     this.lastError = message;
     this.snapshot.lastError = message;
     this.blockNetworkTransition();

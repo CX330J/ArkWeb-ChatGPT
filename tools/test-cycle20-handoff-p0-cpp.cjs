@@ -21,6 +21,7 @@ harness._compile(source.slice(0, end) + `
 const { NetworkWatcher: watcher, WebEgressGate: gate, ProxyMode: mode, ProxyRuntimeState: state,
   managerFixture, test, timers, callbacks, flush, ticks, cellular, kit, root, setNet, stats } = harness.exports;
 const { MihomoCore } = require(path.join(root, 'proxy/core/MihomoCore.ets'));
+const { NetworkAutoAction } = require(path.join(root, 'contracts/NetworkAutomationContracts.ets'));
 const { UNKNOWN_WIFI_HOLD_LABEL } = require(path.join(root, 'proxy/core/NetworkAutoRuleEngine.ets'));
 const webGateSource = fs.readFileSync(path.join(root, 'proxy/core/WebEgressGate.ets'), 'utf8');
 const blockStart = webGateSource.indexOf('static block(browserReset: boolean = false): void {');
@@ -236,6 +237,98 @@ async function live() {
         MihomoCore.stop = stop;
         m.stopNetworkWatcher();
       }
+    });
+  }
+  for (const outcome of ['throw', 'reject', 'fail during proof', 'late rejection', 'lost validation', 'success']) {
+    await test('fail() recovery settles without self-queueing: ' + outcome, async () => {
+      const manager = await live();
+      let evaluations = 0, proofs = 0;
+      manager.evaluateAndApply = async () => {
+        if (++evaluations > 1) return { action: NetworkAutoAction.KEEP };
+        manager.fail('代理出口验证失败');
+        return { action: NetworkAutoAction.ENABLE_CHAINED };
+      };
+      manager.control = async () => ({ ok: true });
+      manager.verifyAndSelectInitialExit = async () => {
+        proofs++;
+        if (outcome === 'throw') throw Error('proof rejected');
+        if (outcome === 'fail during proof') manager.fail('terminal failure');
+        if (outcome === 'late rejection') {
+          manager.fail('newer failure');
+          throw Error('stale proof rejected');
+        }
+        if (outcome === 'lost validation') setNet({ netId: 1, bearer: 1, ssid: 'fixture-wifi', validated: false });
+        return outcome !== 'reject';
+      };
+      await manager.applyAutomationNow(false);
+      await ticks();
+      await manager.networkEvaluationTail;
+      assert.equal(evaluations, 1, 'the recovery drain must not re-enter the same failed evaluation');
+      assert.equal(proofs, 1);
+      assert.equal(manager.busy, false);
+      assert.equal(manager.pendingNetworkEvaluation, null);
+      assert.equal(manager.pendingAutomationEval, false);
+      if (outcome === 'success') {
+        assert.equal(manager.state, state.RUNNING);
+        assert.equal(manager.snapshot.verifiedExitReady, true);
+        assert.equal(manager.snapshot.approvedDirectNetworkId, 1);
+      } else {
+        assert.equal(manager.state, state.ERROR);
+        terminal(manager);
+        if (outcome === 'late rejection') assert.equal(manager.snapshot.lastError, 'newer failure');
+      }
+      manager.stopNetworkWatcher();
+    });
+  }
+  for (const cause of ['new error', 'same error', 'validation revoked', 'watcher stopped']) {
+    await test('controller acknowledgement is not egress approval: ' + cause, async () => {
+      const manager = await live();
+      manager.fail('当前网络需要代理');
+      manager.evaluateAndApply = async () => ({ action: NetworkAutoAction.ENABLE_STANDARD });
+      manager.control = async () => {
+        if (cause === 'new error') manager.fail('terminal failure');
+        if (cause === 'same error') manager.fail('当前网络需要代理');
+        if (cause === 'validation revoked') setNet({ netId: 1, bearer: 1, ssid: 'fixture-wifi', validated: false });
+        if (cause === 'watcher stopped') manager.stopNetworkWatcher();
+        return { ok: true };
+      };
+      let proofs = 0;
+      manager.verifyAndSelectInitialExit = async () => { proofs++; return true; };
+      await manager.applyAutomationNow(false);
+      assert.equal(proofs, 0);
+      terminal(manager);
+      if (cause === 'new error') assert.equal(manager.snapshot.lastError, 'terminal failure');
+      manager.stopNetworkWatcher();
+    });
+  }
+  for (const stage of ['controller', 'proof']) {
+    await test('superseded ' + stage + ' recovery cannot consume the new network observation', async () => {
+      const manager = await live();
+      manager.fail('当前网络需要代理');
+      manager.evaluateAndApply = async () => ({ action: NetworkAutoAction.ENABLE_CHAINED });
+      manager.control = async () => {
+        if (stage === 'controller') manager.beginNetworkChange(false);
+        return { ok: true };
+      };
+      let proofs = 0;
+      manager.verifyAndSelectInitialExit = async () => {
+        proofs++;
+        manager.beginNetworkChange(false);
+        return true;
+      };
+      await manager.applyAutomationNow(false);
+      await ticks();
+      assert.equal(proofs, stage === 'controller' ? 0 : 1);
+      assert.equal(manager.networkObservationSettled, false);
+      assert.equal(manager.pendingAutomationEval, true);
+      assert.equal(manager.snapshot.networkTransitionPending, true);
+      blocked(manager);
+      manager.control = async () => ({ ok: true });
+      manager.verifyAndSelectInitialExit = async () => true;
+      await manager.handleNetworkChange(watcher.queryCurrentEnvironment());
+      assert.equal(manager.snapshot.verifiedExitReady, true);
+      assert.equal(manager.snapshot.networkTransitionPending, false);
+      manager.stopNetworkWatcher();
     });
   }
   await test('a manual selection preempts a scheduled retry and ignores its late callback', async () => {
