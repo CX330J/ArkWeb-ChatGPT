@@ -317,6 +317,45 @@ for (const [label, overrides] of [
   generations.state.hasBusyMarker = false;
   generations.window.__ohosWebTimerActivityInspect();
   assert.equal(generations.reported.at(-1), false, 'new stream completion clears the matching request');
+  const signal = (view, kind) => view.handlers[kind]({ type: kind,
+    target: { closest: selector => selector === 'main', matches: selector => selector === 'input[type="file"]' } });
+  const inspectMarker = (view, marker) => {
+    view.state.hasBusyMarker = !!marker;
+    if (marker) view.state.marker = marker;
+    view.window.__ohosWebTimerActivityInspect();
+  };
+  for (const kind of ['submit', 'change']) {
+    const view = runMonitor({ hasBusyMarker: true });
+    signal(view, kind);
+    view.advance(120);
+    view.events.pagehide({ persisted: true });
+    view.events.pageshow({ persisted: true });
+    inspectMarker(view, null);
+    assert.equal(view.reported.at(-1), true, kind + ': restored old marker cannot acknowledge newer work');
+    inspectMarker(view, { isConnected: true });
+    view.events.pagehide({ persisted: true });
+    view.state.hasBusyMarker = false;
+    view.events.pageshow({ persisted: true });
+    assert.equal(view.reported.at(-1), false, kind + ': matching work finished while away');
+    assert.equal(view.timers.size, 0);
+  }
+  for (const first of ['submit', 'change']) {
+    const second = first === 'submit' ? 'change' : 'submit';
+    const pair = runMonitor();
+    signal(pair, first);
+    signal(pair, second);
+    inspectMarker(pair, { isConnected: true });
+    inspectMarker(pair, null);
+    assert.equal(pair.reported.at(-1), false, 'one observed busy interval settles both preceding signals: ' + first);
+    signal(pair, first);
+    inspectMarker(pair, { isConnected: true });
+    signal(pair, second);
+    inspectMarker(pair, null);
+    assert.equal(pair.reported.at(-1), true, 'first interval cannot settle a newer ' + second);
+    inspectMarker(pair, { isConnected: true });
+    inspectMarker(pair, null);
+    assert.equal(pair.reported.at(-1), false, 'second interval releases the last pending ' + second);
+  }
   const typing = runMonitor();
   const input = { target: { closest: () => true } };
   for (let index = 0; index < 500; index++) typing.handlers.input(input);
