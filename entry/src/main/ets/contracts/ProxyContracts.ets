@@ -314,6 +314,14 @@ export interface PoolReplenishResult {
   aliveBefore: number;
 }
 
+export interface DirectNetworkGrant {
+  readonly networkId: number;
+  readonly networkKey: string;
+  readonly observation: number;
+  readonly handoffEpoch: number;
+  readonly validated: boolean;
+}
+
 /** Immutable point-in-time view of the proxy runtime for the UI. */
 export interface ProxySnapshot {
   state: ProxyRuntimeState;
@@ -338,8 +346,9 @@ export interface ProxySnapshot {
   gateReason?: string;
   /** Raw network change has blocked native sockets; policy/exit not settled. */
   networkTransitionPending?: boolean;
-  /** DIRECT sockets/DNS stay bound to this approved OS network, never netId 0. */
+  /** Network of the settled route. An ID alone never grants DIRECT. */
   approvedDirectNetworkId?: number;
+  directGrant?: DirectNetworkGrant;
   /**
    * Monotonic counter of pipelined-background-verification MID-LOAD route
    * switches (Iter 40B).

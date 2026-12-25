@@ -59,7 +59,8 @@ const picker = {
     save() { return Promise.resolve([]); }
   }
 };
-const WebEgressGate = { isOpen: () => true };
+let ingressOpen = true;
+const WebEgressGate = { isOpen: () => ingressOpen };
 const CoreServices = { logger: { warn() {}, error() {} } };
 const describeCatchError = error => String(error);
 const systemToastOptions = message => ({ message });
@@ -123,7 +124,8 @@ assert.equal(suffixFor('application/pdf', 'download'), 'pdf', 'MIME suffix is av
       }
     }
   };
-  const coordinator = new Coordinator(controller, '/cache', () => true, () => true, abilityContext);
+  let proxyRequired = true, proxyReady = true;
+  const coordinator = new Coordinator(controller, '/cache', () => proxyRequired, () => proxyReady, abilityContext);
   coordinator.attachToController();
   const delegate = controller.delegate;
   const makeItem = (guid, url, name = 'report.pdf', mimeType = 'application/pdf') => ({
@@ -141,6 +143,24 @@ assert.equal(suffixFor('application/pdf', 'download'), 'pdf', 'MIME suffix is av
     cancel() { this.cancelCount += 1; },
     start(value) { this.startPath = value; }
   });
+
+  for (const [open, required, ready, allowed] of [
+    [false, false, false, false], [false, false, true, false],
+    [false, true, false, false], [false, true, true, false],
+    [true, false, false, true], [true, false, true, true],
+    [true, true, false, false], [true, true, true, true]
+  ]) {
+    ingressOpen = open;
+    proxyRequired = required;
+    proxyReady = ready;
+    const item = makeItem('gate-check', 'https://cdn.example.test/file.pdf');
+    delegate.before(item);
+    assert.equal(item.startPath.length > 0, allowed);
+    assert.equal(item.cancelCount, allowed ? 0 : 1);
+    if (allowed) coordinator.cancelQuietly();
+  }
+  ingressOpen = proxyRequired = proxyReady = true;
+  console.log('PASS all eight native ingress, required proxy and UI readiness combinations for downloads');
 
   const first = makeItem('guid-first', 'https://cdn.example.test/report.pdf');
   delegate.before(first);

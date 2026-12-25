@@ -11,8 +11,8 @@ const harness = new Module(file, module);
 harness.filename = file;
 harness.paths = Module._nodeModulePaths(__dirname);
 harness._compile(fs.readFileSync(file, 'utf8').split('(async () => {')[0] +
-  '\nmodule.exports = { ProxyManagerImpl, ProxyRuntimeState, ProxyMode, log };', file);
-const { ProxyManagerImpl, ProxyRuntimeState: State, ProxyMode: Mode, log } = harness.exports;
+  '\nmodule.exports = { ProxyManagerImpl, ProxyRuntimeState, ProxyMode, log, environment };', file);
+const { ProxyManagerImpl, ProxyRuntimeState: State, ProxyMode: Mode, log, environment } = harness.exports;
 
 async function poolHydration() {
   const m = new ProxyManagerImpl(log);
@@ -39,6 +39,7 @@ async function poolHydration() {
 }
 
 async function directApproval() {
+  Object.assign(environment, { netId: 10, ssid: 'current' });
   for (const pending of [false, true]) {
     for (const [state, mode, expected] of [
       [State.IDLE, Mode.CHAINED, ''],
@@ -53,7 +54,7 @@ async function directApproval() {
       m.snapshot.verifiedExitReady = true;
       m.verifiedNetworkEpoch = 7;
       m.lastVerifiedRememberedNetworkKey = 'cellular:prior';
-      m.sameNetwork = () => true;
+      m.networkHandoffEpoch = 7;
       m.isKernelLifecycleBusy = () => false;
       m.evaluateAndApply = async () => ({ action: 'KEEP' });
       m.cancelNetworkRetry = m.publish = m.startStickyHeartbeat = () => {};
@@ -61,6 +62,7 @@ async function directApproval() {
       assert.equal(m.lastVerifiedRememberedNetworkKey, expected,
         'only direct approval invalidates the prior proxy bearer; pending=' + pending);
       assert.equal(m.snapshot.approvedDirectNetworkId, 10);
+      assert.equal(!!m.snapshot.directGrant, state === State.IDLE);
     }
   }
 }

@@ -35,15 +35,15 @@
 #define LOG_APP 0
 #define LOG_INFO 0
 #define LOG_WARN 0
-#define OH_LOG_Print(...) 0
+inline int OH_LOG_Print(int, int, unsigned int, const char *, const char *, ...) { return 0; }
 struct NetConn_NetHandle {
     std::int32_t netId;
 };
 int OH_NetConn_GetDefaultNet(NetConn_NetHandle *network);
 int OH_NetConn_BindSocket(int fd, NetConn_NetHandle *network);
-int OH_NetConn_GetAddrInfo(char *host, char *service, const addrinfo *hints,
+int OH_NetConn_GetAddrInfo(char *host, char *service, addrinfo *hints,
     addrinfo **addresses, std::int32_t netId);
-void OH_NetConn_FreeDnsResult(addrinfo *addresses);
+int OH_NetConn_FreeDnsResult(addrinfo *addresses);
 #endif
 
 namespace muse {
@@ -91,6 +91,7 @@ struct Gate {
     bool watchdogStarted = false;
     Route route;
     bool waitingForRoute = false;
+    bool handoffExpired = false;
     int pausedProxyPort = -1;
     int64_t resumeBy = 0;
     std::condition_variable routeChanged;
@@ -138,7 +139,6 @@ bool AwaitRoute(Gate &gate, std::unique_lock<std::mutex> &lock, const Route &rou
         if (remaining <= 0) {
             return false;
         }
-        // A repeated pause can extend the deadline while this worker sleeps.
         gate.routeChanged.wait_for(lock, std::chrono::milliseconds(remaining));
     }
     return CurrentLocked(gate, route) && gate.route.upstreamPort == route.upstreamPort;
@@ -628,6 +628,10 @@ int DialAddresses(const addrinfo *addresses, const Route &route, bool internalPr
 
 int Connect(const std::string &host, int port, const Route &route)
 {
+    const bool internalProxy = route.upstreamPort > 0;
+    if (internalProxy && (host != "127.0.0.1" || port != route.upstreamPort)) {
+        return -1;
+    }
     if (!Current(route) || !AllowOutbound(route)) {
         return -1;
     }
@@ -643,8 +647,6 @@ int Connect(const std::string &host, int port, const Route &route)
         literal.ai_family = AF_INET;
         literal.ai_addr = reinterpret_cast<sockaddr *>(&v4);
         literal.ai_addrlen = sizeof(v4);
-        const bool internalProxy = route.upstreamPort > 0 && host == "127.0.0.1" &&
-            port == route.upstreamPort;
         return DialAddresses(&literal, route, internalProxy);
     }
     const bool bracketed = host.size() >= 2 && host.front() == '[' && host.back() == ']';
@@ -666,33 +668,23 @@ int Connect(const std::string &host, int port, const Route &route)
     const std::string service = std::to_string(port);
     int resolved = -1;
 #ifdef MUSE_OHOS_NETWORK_BINDING
-    if (route.upstreamPort == 0) {
-        std::vector<char> hostText(host.begin(), host.end());
-        std::vector<char> serviceText(service.begin(), service.end());
-        hostText.push_back('\0');
-        serviceText.push_back('\0');
-        resolved = OH_NetConn_GetAddrInfo(hostText.data(), serviceText.data(), &hints,
-            &addresses, route.directNetworkId);
-    } else {
-        resolved = getaddrinfo(host.c_str(), service.c_str(), &hints, &addresses);
-    }
+    std::vector<char> hostText(host.begin(), host.end());
+    std::vector<char> serviceText(service.begin(), service.end());
+    hostText.push_back('\0');
+    serviceText.push_back('\0');
+    resolved = OH_NetConn_GetAddrInfo(hostText.data(), serviceText.data(), &hints,
+        &addresses, route.directNetworkId);
 #else
     resolved = getaddrinfo(host.c_str(), service.c_str(), &hints, &addresses);
 #endif
-    if (resolved != 0) {
-        TraceIo(route, IoStage::DNS, resolved);
+    if (resolved != 0 || addresses == nullptr) {
+        TraceIo(route, IoStage::DNS, resolved != 0 ? resolved : EAI_NONAME);
         return -1;
     }
     // DNS can outlive its route. Discard stale results before opening any socket.
-    // Direct-mode DNS on OpenWrt/Clash fake-IP Wi-Fi returns 198.18.0.0/15;
-    // loopback, LAN, metadata and literal 198.18/15 targets remain blocked.
     const int connected = Current(route) ? DialAddresses(addresses, route, false, route.upstreamPort == 0) : -1;
 #ifdef MUSE_OHOS_NETWORK_BINDING
-    if (route.upstreamPort == 0) {
-        OH_NetConn_FreeDnsResult(addresses);
-    } else {
-        freeaddrinfo(addresses);
-    }
+    OH_NetConn_FreeDnsResult(addresses);
 #else
     freeaddrinfo(addresses);
 #endif
@@ -1159,13 +1151,6 @@ bool DirectRequest(const std::string &request, size_t headerEnd, std::string &ho
     return true;
 }
 
-bool DirectRequest(const std::string &request, size_t headerEnd, std::string &host,
-    int &port, bool &tunnel, std::string &forward)
-{
-    bool forbidden = false;
-    return DirectRequest(request, headerEnd, host, port, tunnel, forward, forbidden);
-}
-
 bool Relay(int client, int upstream, const Route &route)
 {
     char buffer[16384];
@@ -1307,9 +1292,8 @@ void Serve(int client, Route route)
     if (route.upstreamPort < 0) {
         Gate &gate = State();
         std::unique_lock<std::mutex> lock(gate.mutex);
-        const int64_t deadline = NowMs() + HANDOFF_WAIT_MS;
         while (gate.waitingForRoute && gate.route.epoch == route.epoch) {
-            const int64_t remaining = (gate.resumeBy > 0 ? gate.resumeBy : deadline) - NowMs();
+            const int64_t remaining = gate.resumeBy - NowMs();
             if (remaining <= 0) {
                 break;
             }
@@ -1491,6 +1475,9 @@ void AcceptLoop(int listener)
 
 void BlockLocked(Gate &gate)
 {
+    if (gate.waitingForRoute && NowMs() >= gate.resumeBy) {
+        gate.handoffExpired = true;
+    }
     gate.pausedProxyPort = -1;
     gate.resumeBy = 0;
     gate.route.epoch++;
@@ -1588,7 +1575,8 @@ bool DirectRequestForTest(const std::string &request, std::string &host, int &po
     bool &tunnel, std::string &forward)
 {
     const size_t marker = request.find("\r\n\r\n");
-    return marker != std::string::npos && DirectRequest(request, marker + 4, host, port, tunnel, forward);
+    bool rejected = false;
+    return marker != std::string::npos && DirectRequest(request, marker + 4, host, port, tunnel, forward, rejected);
 }
 
 int DirectNetworkIdForTest()
@@ -1707,28 +1695,27 @@ void BlockWebEgressGate(bool handoff)
 {
     Gate &gate = State();
     std::lock_guard<std::mutex> lock(gate.mutex);
-    if (handoff && (gate.route.upstreamPort > 0 || gate.pausedProxyPort > 0)) {
-        // A repeated raw network callback can arrive while the first handoff
-        // is still waiting for its replacement route. Keep the original
-        // tunnel and only extend the bounded pause window; BlockLocked() here
-        // would tear down every active stream during a normal bearer switch.
-        if (gate.route.upstreamPort > 0) {
-            gate.pausedProxyPort = gate.route.upstreamPort;
-            gate.route.upstreamPort = -1;
+    if (handoff && gate.handoffExpired) {
+        return;
+    }
+    const int64_t now = NowMs();
+    if (handoff && gate.waitingForRoute) {
+        if (now >= gate.resumeBy) {
+            BlockLocked(gate);
         }
-        gate.resumeBy = NowMs() + HANDOFF_WAIT_MS;
-        gate.waitingForRoute = true;
-        gate.routeChanged.notify_all();
         return;
     }
-    if (handoff && gate.waitingForRoute && gate.pausedProxyPort <= 0) {
-        gate.resumeBy = NowMs() + HANDOFF_WAIT_MS;
-        gate.routeChanged.notify_all();
-        return;
+    if (handoff && gate.route.upstreamPort > 0) {
+        gate.pausedProxyPort = gate.route.upstreamPort;
+        gate.route.upstreamPort = -1;
+    } else {
+        BlockLocked(gate);
+        if (!handoff) {
+            return;
+        }
     }
-    BlockLocked(gate);
-    gate.waitingForRoute = handoff;
-    gate.resumeBy = handoff ? NowMs() + HANDOFF_WAIT_MS : 0;
+    gate.waitingForRoute = true;
+    gate.resumeBy = now + HANDOFF_WAIT_MS;
     gate.routeChanged.notify_all();
 }
 
@@ -1751,6 +1738,8 @@ bool OpenWebEgressGate(int upstreamPort, int directNetworkId)
         gate.route.upstreamPort = upstreamPort;
         gate.route.directNetworkId = upstreamPort == 0 ? directNetworkId : 0;
         gate.waitingForRoute = false;
+        gate.handoffExpired = false;
+        gate.resumeBy = 0;
         gate.routeChanged.notify_all();
     }
     return true;

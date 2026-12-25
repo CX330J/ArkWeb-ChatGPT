@@ -21,31 +21,81 @@
 #include <thread>
 #include <vector>
 
+#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
+#ifdef MUSE_WEB_EGRESS_TEST_PRODUCTION_POLICY
+static int dialAttempts = 0;
+#endif
+extern "C" int __real_connect(int, const sockaddr *, socklen_t);
+extern "C" int __wrap_connect(int fd, const sockaddr *address, socklen_t length)
+{
+#ifdef MUSE_WEB_EGRESS_TEST_PRODUCTION_POLICY
+    ++dialAttempts;
+#endif
+    if (address->sa_family == AF_INET && length >= sizeof(sockaddr_in) &&
+        (ntohl(reinterpret_cast<const sockaddr_in *>(address)->sin_addr.s_addr) >> 24) == 127) {
+        return __real_connect(fd, address, length);
+    }
+    if (address->sa_family == AF_INET6 && length >= sizeof(sockaddr_in6) &&
+        IN6_IS_ADDR_LOOPBACK(&reinterpret_cast<const sockaddr_in6 *>(address)->sin6_addr)) {
+        return __real_connect(fd, address, length);
+    }
+    errno = EACCES;
+    return -1;
+}
+#endif
+
 #ifdef MUSE_WEB_EGRESS_TEST_PRODUCTION_POLICY
 struct NetConn_NetHandle {
     int32_t netId;
 };
 
+static int32_t defaultNetwork = 1;
+static int32_t resolvedNetwork = -1;
+static int32_t boundNetwork = -1;
+static int releasedResults = 0;
+#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
+static bool switchDuringBind = false;
+#endif
+
 int OH_NetConn_GetDefaultNet(NetConn_NetHandle *network)
 {
-    network->netId = 1;
-    return 0;
+    network->netId = defaultNetwork;
+    return defaultNetwork > 0 ? 0 : ENETDOWN;
 }
 
-int OH_NetConn_BindSocket(int, NetConn_NetHandle *)
+int OH_NetConn_BindSocket(int, NetConn_NetHandle *network)
 {
-    return 0;
+    boundNetwork = network->netId;
+#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
+    if (switchDuringBind) {
+        defaultNetwork++;
+        return 0;
+    }
+#endif
+    return EACCES;
 }
 
-int OH_NetConn_GetAddrInfo(char *host, char *service, const addrinfo *hints,
-    addrinfo **addresses, int32_t)
+int OH_NetConn_GetAddrInfo(char *host, char *service, addrinfo *hints,
+    addrinfo **addresses, int32_t networkId)
 {
-    return getaddrinfo(host, service, hints, addresses);
+    resolvedNetwork = networkId;
+    if (std::string(host) == "empty.test") {
+        *addresses = nullptr;
+        return 0;
+    }
+    if (std::string(host) != "policy.test") {
+        return EAI_NONAME;
+    }
+    addrinfo numeric = *hints;
+    numeric.ai_flags |= AI_NUMERICHOST;
+    return getaddrinfo("198.18.0.8", service, &numeric, addresses);
 }
 
-void OH_NetConn_FreeDnsResult(addrinfo *addresses)
+int OH_NetConn_FreeDnsResult(addrinfo *addresses)
 {
+    releasedResults++;
     freeaddrinfo(addresses);
+    return 0;
 }
 
 namespace muse::testing {
@@ -105,6 +155,16 @@ int main()
         return 1;
     }
     std::cout << "PASS production proxy wrong loopback port rejected" << std::endl;
+#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
+    if (muse::testing::ConnectForTest("192.0.2.1", upstreamPort) ||
+        muse::testing::ConnectForTest("policy.test", upstreamPort) ||
+        muse::testing::ConnectForTest("[::1]", upstreamPort) ||
+        dialAttempts != 1 || resolvedNetwork != -1 || boundNetwork != -1) {
+        std::cerr << "FAIL production proxy must not attempt an origin dial" << std::endl;
+        return 1;
+    }
+    std::cout << "PASS production proxy rejects non-ingress addresses before connect" << std::endl;
+#endif
     if (!muse::OpenWebEgressGate(0, 1)) {
         std::cerr << "FAIL production direct route opened" << std::endl;
         return 1;
@@ -118,6 +178,46 @@ int main()
         }
         std::cout << "PASS production direct private target rejected: " << target.first << std::endl;
     }
+    defaultNetwork = 0;
+    if (muse::testing::ConnectForTest("policy.test", 443) || resolvedNetwork != -1 || boundNetwork != -1) {
+        std::cerr << "FAIL missing default must block before DNS" << std::endl;
+        return 1;
+    }
+    defaultNetwork = 1;
+    if (muse::testing::ConnectForTest("policy.test", 443) || resolvedNetwork != -1) {
+        std::cerr << "FAIL a restored default cannot revive DIRECT approval" << std::endl;
+        return 1;
+    }
+    std::cout << "PASS lost default revokes DIRECT until an explicit reopen" << std::endl;
+    defaultNetwork = 23;
+    if (!muse::OpenWebEgressGate(0, 23) || muse::testing::ConnectForTest("missing.test", 443) ||
+        resolvedNetwork != 23 || muse::testing::ConnectForTest("empty.test", 443) ||
+        boundNetwork != -1 || releasedResults != 0) {
+        std::cerr << "FAIL production DNS failure must not lead to a dial" << std::endl;
+        return 1;
+    }
+    std::cout << "PASS production resolver receives only the approved network ID" << std::endl;
+#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
+    if (muse::testing::ConnectForTest("policy.test", 443) || resolvedNetwork != 23 || boundNetwork != 23 ||
+        releasedResults != 1 || dialAttempts != 1) {
+        std::cerr << "FAIL production bind failure must not fall back to an unbound socket" << std::endl;
+        return 1;
+    }
+    std::cout << "PASS production bind failure releases DNS without unbound fallback" << std::endl;
+    switchDuringBind = true;
+    if (muse::testing::ConnectForTest("policy.test", 443) || defaultNetwork != 24 ||
+        releasedResults != 2 || dialAttempts != 1) {
+        std::cerr << "FAIL production default change during bind must stop connect" << std::endl;
+        return 1;
+    }
+    defaultNetwork = 23;
+    resolvedNetwork = -1;
+    if (muse::testing::ConnectForTest("policy.test", 443) || resolvedNetwork != -1 || dialAttempts != 1) {
+        std::cerr << "FAIL production bind drift must revoke the stale route" << std::endl;
+        return 1;
+    }
+    std::cout << "PASS default-network drift during bind prevents connect" << std::endl;
+#endif
     close(listener);
     muse::BlockWebEgressGate();
     return 0;
@@ -903,21 +1003,34 @@ void TestDirectNetworkCheckThrottle()
     Require(muse::OpenWebEgressGate(0, 1), "restore direct after throttled network check");
 }
 
+void CheckOneShotHandoff(int gate, int waiting)
+{
+    const int budget = muse::testing::HandoffWaitMsForTest();
+    pollfd held{waiting, POLLIN, 0};
+    Require(poll(&held, 1, budget / 3) == 0, "handoff holds traffic before duplicate callback");
+    muse::BlockWebEgressGate(true);
+    Require(poll(&held, 1, budget / 2) == 0, "duplicate callback keeps the original pause active");
+    muse::BlockWebEgressGate(true);
+    Require(poll(&held, 1, budget / 3) > 0, "duplicates cannot extend the original handoff deadline");
+    char byte = 0;
+    const ssize_t received = recv(waiting, &byte, sizeof(byte), 0);
+    Require(received == 0 || (received < 0 && errno == ECONNRESET),
+        "expired handoff closes the old socket without forwarding queued bytes");
+    close(waiting);
+    muse::BlockWebEgressGate(true);
+    const int late = Dial(gate);
+    pollfd rejected{late, POLLIN, 0};
+    Require(late >= 0 && poll(&rejected, 1, 500) > 0 && recv(late, &byte, sizeof(byte), 0) == 0,
+        "late callback cannot arm another waiting window before a verified open");
+    close(late);
+}
+
 void TestNoProxyHandoffDeadline(int gate)
 {
     muse::BlockWebEgressGate(true);
     const int waiting = Dial(gate);
     Require(waiting >= 0, "client can wait during a no-proxy handoff");
-    pollfd held{waiting, POLLIN, 0};
-    Require(poll(&held, 1, 100) == 0, "no-proxy handoff holds the request before its deadline");
-    held.revents = 0;
-    Require(poll(&held, 1, muse::testing::HandoffWaitMsForTest() + 2000) > 0,
-        "no-proxy handoff watchdog expires waiting clients");
-    char byte = 0;
-    Require(recv(waiting, &byte, sizeof(byte), 0) == 0,
-        "expired no-proxy handoff closes the waiting client cleanly");
-    close(waiting);
-    muse::BlockWebEgressGate();
+    CheckOneShotHandoff(gate, waiting);
     Require(muse::OpenWebEgressGate(0, 1), "new direct route opens after no-proxy timeout");
 }
 
@@ -958,6 +1071,12 @@ void TestNumericAddresses(int gate, int echoPort, int proxyPort)
     close(listener);
 
     Require(muse::OpenWebEgressGate(proxyPort, 0), "open loopback proxy for numeric upstream");
+#ifdef MUSE_WEB_EGRESS_TEST_DNS
+    const int beforeProxyDials = socketsCreated;
+    Require(!muse::testing::ConnectForTest("echo.test", echoPort) &&
+        !muse::testing::ConnectForTest("127.0.0.1", echoPort) && lookups == 0 && socketsCreated == beforeProxyDials,
+        "proxy-only mode refuses an origin hostname and wrong loopback port before DNS or socket creation");
+#endif
     const int proxied = Tunnel(gate, "origin.invalid:443");
     Require(proxied >= 0 && Send(proxied, "proxy") && Read(proxied) == "proxy",
         "loopback proxy relays without resolving the origin");
@@ -1232,25 +1351,20 @@ int main()
     muse::BlockWebEgressGate(true);
     Require(Send(waiting, "hold"), "queue data on a protected tunnel");
     Require(poll(&held, 1, 100) == 0, "no forwarding while revalidation is pending");
+    muse::BlockWebEgressGate(true);
     Require(muse::OpenWebEgressGate(proxy->port, 0) && Read(waiting) == "hold" &&
         proxy->accepted == oldProxyCount + 1, "same approved proxy resumes original tunnel");
+    const size_t bytesBeforePause = proxy->payloadBytes.load();
     muse::BlockWebEgressGate(true);
     Require(Send(waiting, "hold-through-repeated-pause"), "queue bytes before repeated pause");
-#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
-    // Park a sender on the first 12 s deadline, then resume past that
-    // original deadline but well inside the second pause's window.
-    usleep(3000000);
-#endif
-    muse::BlockWebEgressGate(true);
-    pollfd repeatedPause{waiting, POLLIN, 0};
-#ifdef MUSE_WEB_EGRESS_TEST_FAULTS
-    Require(poll(&repeatedPause, 1, 9600) == 0, "repeat pause refreshes sleeping workers' deadline");
-#endif
-    Require(poll(&repeatedPause, 1, 100) == 0 && proxy->accepted == oldProxyCount + 1,
-        "second handoff pause preserves the paused tunnel without forwarding");
-    Require(muse::OpenWebEgressGate(proxy->port, 0) && Read(waiting) == "hold-through-repeated-pause" &&
-        proxy->accepted == oldProxyCount + 1,
-        "idempotent second pause resumes the original tunnel without redial");
+    CheckOneShotHandoff(gate, waiting);
+    Require(proxy->payloadBytes == bytesBeforePause && proxy->accepted == oldProxyCount + 1 &&
+        echo->accepted == oldOriginCount, "expired pause neither forwards nor redials either destination");
+    Require(muse::OpenWebEgressGate(proxy->port, 0), "reopen verified proxy after timeout");
+    const int replacement = Tunnel(gate, authority);
+    Require(replacement >= 0 && Send(replacement, "fresh") && Read(replacement) == "fresh" &&
+        proxy->accepted == oldProxyCount + 2 && echo->accepted == oldOriginCount,
+        "only a fresh CONNECT reaches the reopened proxy");
     int sse = Tunnel(gate, authority);
     int websocket = Tunnel(gate, authority);
     const std::string initialEvent = "data: before-switch\n\n";
@@ -1276,8 +1390,8 @@ int main()
     close(sse);
     close(websocket);
     muse::BlockWebEgressGate(true);
-    Require(muse::OpenWebEgressGate(0, 1) && Read(waiting).empty(), "a direct route cannot inherit a proxy stream");
-    close(waiting);
+    Require(muse::OpenWebEgressGate(0, 1) && Read(replacement).empty(), "a direct route cannot inherit a proxy stream");
+    close(replacement);
     muse::BlockWebEgressGate(true);
     const int canceled = Dial(gate);
     Require(canceled >= 0 && Send(canceled, handshake), "stage request during second handoff");

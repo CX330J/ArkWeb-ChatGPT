@@ -51,6 +51,7 @@ import { appLogger } from '../../core/logging/SafeLogger';
 import {
   AutoSelectScoreWeights,
   ChainAdvancedConfig,
+  DirectNetworkGrant,
   TransitSelectionMode,
   HopAttributionResult,
   IProxyManager,
@@ -2234,6 +2235,7 @@ export class ProxyManagerImpl implements IProxyManager {
   // ---- runtime state ----
   private state: ProxyRuntimeState = ProxyRuntimeState.IDLE;
   private lastError: string = '';
+  private failureRevision: number = 0;
   private busy: boolean = false;
   private listeners: Array<(snap: ProxySnapshot) => void> = [];
   private secret: string = ProxyManagerImpl.PROCESS_SECRET;
@@ -2556,8 +2558,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.logInfo('init: filesDir=' + filesDir + ' bundleCodeDir=' + bundleCodeDir);
     // Initialization precedes policy loading. Only a settled decision or a
     // confirmed manual stop on this exact network can authorize DIRECT.
-    this.snapshot.approvedDirectNetworkId = undefined;
-    this.approvedNetworkKey = '';
+    this.clearNetworkApproval();
     await WebEgressGate.initialize();
   }
 
@@ -2640,7 +2641,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.pendingNetworkEvaluation = null;
     this.pendingAutomationEval = false;
     if (!this.shutDown) { this.networkHandoffEpoch++; }
-    if (this.snapshot.networkTransitionPending === true) {
+    if (this.snapshot.networkTransitionPending === true || this.snapshot.directGrant !== undefined) {
       this.blockNetworkTransition();
       this.publish(this.state);
     }
@@ -2711,8 +2712,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     this.snapshot.networkTransitionPending = false;
     this.snapshot.verifiedExitReady = false;
-    this.snapshot.approvedDirectNetworkId = undefined;
-    this.approvedNetworkKey = '';
+    this.clearNetworkApproval();
     // Invalidate awaits before releasing any process-global resource.
     WebEgressGate.block(true);
     this.poolTasksStopped = true;
@@ -2965,7 +2965,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.lastError = '';
     this.snapshot.lastError = '';
     this.snapshot.verifiedExitReady = false;
-    this.snapshot.approvedDirectNetworkId = undefined;
+    this.clearNetworkApproval();
     // Invalidate any in-flight background auto-select from a previous run.
     this.lifecycleGeneration++;
     // The cancelled pass may still be unwinding; its `finally` is generation-
@@ -3079,8 +3079,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const stopKey: string = stopEnv.networkKey;
     const stopObservation: number = isManual ? NetworkWatcher.observeIdentity(stopId, stopKey) : -1;
     if (this.watcherStarted) { NetworkWatcher.deferReusedWifi(stopEnv); }
-    this.snapshot.approvedDirectNetworkId = undefined;
-    this.approvedNetworkKey = '';
+    this.clearNetworkApproval();
     // Stop the sticky heartbeat before tearing the kernel down.
     this.stopStickyHeartbeat();
     // A pending post-boot self-heal must not outlive the kernel it heals.
@@ -3152,8 +3151,7 @@ export class ProxyManagerImpl implements IProxyManager {
         this.manualOverrideNetworkKey = stopKey;
         this.manualOverrideNetworkId = stopId;
         this.manualOverrideObservation = stopObservation;
-        this.snapshot.approvedDirectNetworkId = stopId;
-        this.approvedNetworkKey = stopKey;
+        this.approveDirectNetwork(stopEpoch, stopId, stopKey, stopObservation);
       }
       this.publish(ProxyRuntimeState.IDLE, true);
     } catch (err) {
@@ -6146,10 +6144,10 @@ export class ProxyManagerImpl implements IProxyManager {
     const id: number = NetworkWatcher.currentNetId();
     const retainsDirect: boolean = id > 0 && this.snapshot.approvedDirectNetworkId === id &&
       env.online && this.approvedNetworkKey === env.networkKey &&
-      next.action === NetworkAutoAction.DISABLE_PROXY && next.holdDirect !== true;
+      next.action === NetworkAutoAction.DISABLE_PROXY && next.holdDirect !== true &&
+      this.currentDirectGrant() !== undefined;
     if (this.state === ProxyRuntimeState.IDLE && !retainsDirect) {
-      this.snapshot.approvedDirectNetworkId = undefined;
-      this.approvedNetworkKey = '';
+      this.clearNetworkApproval();
       WebEgressGate.block();
       this.publish(this.state);
     }
@@ -7806,7 +7804,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private async probeWebRoute(timeoutMs: number = STARTUP_PROBE_TIMEOUT_MS,
     deadline?: HandoffProofDeadline): Promise<number> {
     const port: number = this.snapshot.mixedPort;
-    if (port <= 0 || port > 65535) { return -1; }
+    if (!Number.isInteger(port) || port <= 0 || port > 65535 ||
+      (deadline !== undefined && deadline.remainingMs() <= 0)) { return -1; }
     const budget: number = Number.isFinite(timeoutMs) && timeoutMs > 0
       ? Math.floor(timeoutMs) : STARTUP_PROBE_TIMEOUT_MS;
     const request = http.createHttp();
@@ -10389,6 +10388,40 @@ export class ProxyManagerImpl implements IProxyManager {
 
   private approvedNetworkKey: string = '';
 
+  private clearNetworkApproval(): void {
+    WebEgressGate.setDirectAuthority(null);
+    this.snapshot.directGrant = undefined;
+    this.snapshot.approvedDirectNetworkId = undefined;
+    this.approvedNetworkKey = '';
+  }
+
+  private currentDirectGrant(): DirectNetworkGrant | undefined {
+    const grant: DirectNetworkGrant | undefined = this.snapshot.directGrant;
+    if (grant === undefined || this.shutDown || this.poolTasksStopped || this.state !== ProxyRuntimeState.IDLE ||
+      this.snapshot.networkTransitionPending === true || !this.networkObservationSettled ||
+      grant.handoffEpoch !== this.networkHandoffEpoch || grant.networkId !== this.snapshot.approvedDirectNetworkId ||
+      grant.networkKey !== this.approvedNetworkKey ||
+      !NetworkWatcher.matchesValidatedDefault(grant.networkId, grant.networkKey, grant.observation)) {
+      return undefined;
+    }
+    return grant;
+  }
+
+  private approveDirectNetwork(epoch: number, id: number, networkKey: string, observation: number): boolean {
+    if (this.shutDown || this.poolTasksStopped || !this.networkObservationSettled ||
+      epoch !== this.networkHandoffEpoch || !NetworkWatcher.matchesValidatedDefault(id, networkKey, observation)) {
+      return false;
+    }
+    const grant: DirectNetworkGrant = {
+      networkId: id, networkKey: networkKey, observation: observation, handoffEpoch: epoch, validated: true
+    };
+    this.approvedNetworkKey = networkKey;
+    this.snapshot.approvedDirectNetworkId = id;
+    this.snapshot.directGrant = grant;
+    WebEgressGate.setDirectAuthority((): DirectNetworkGrant | undefined => this.currentDirectGrant());
+    return true;
+  }
+
   private cancelNetworkRetry(): void {
     if (this.networkRetryTimer < 0) { return; }
     clearTimeout(this.networkRetryTimer);
@@ -10402,8 +10435,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.networkTransitionPending = false;
     this.snapshot.verifiedExitReady = false;
     this.verifiedNetworkEpoch = -1;
-    this.snapshot.approvedDirectNetworkId = undefined;
-    this.approvedNetworkKey = '';
+    this.clearNetworkApproval();
     if (!this.shutDown) { WebEgressGate.block(); }
   }
 
@@ -10449,7 +10481,7 @@ export class ProxyManagerImpl implements IProxyManager {
       const release = (task: () => void): boolean => {
         if (!this.pendingNetworkProbes.delete(task)) { return false; }
         pending?.delete(task);
-        deadline?.finish();
+        deadline?.detach(task);
         return true;
       };
       const cancel = (): void => {
@@ -10457,9 +10489,13 @@ export class ProxyManagerImpl implements IProxyManager {
       };
       this.pendingNetworkProbes.add(cancel);
       pending?.add(cancel);
-      deadline?.attach(cancel);
+      if (deadline !== undefined) {
+        if (deadline.remainingMs() <= 0) { cancel(); } else { deadline.attach(cancel); }
+      }
       operation.then((response: http.HttpResponse): void => {
-        if (release(cancel)) { resolve(response); }
+        if (release(cancel)) {
+          resolve(deadline !== undefined && deadline.remainingMs() <= 0 ? null : response);
+        }
       }, (err: Error): void => {
         if (release(cancel)) { reject(err); }
       });
@@ -10510,7 +10546,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.pendingAutomationEval = true;
     this.snapshot.networkTransitionPending = true;
     this.snapshot.verifiedExitReady = false;
-    this.snapshot.approvedDirectNetworkId = undefined;
+    this.clearNetworkApproval();
     ProxyDiagnostics.record('handoff_start', true, this.networkHandoffEpoch, 0, settled ? 'settled' : 'raw');
     this.publish(this.state);
   }
@@ -10530,7 +10566,8 @@ export class ProxyManagerImpl implements IProxyManager {
       this.state === ProxyRuntimeState.RUNNING && !this.snapshot.verifiedExitReady &&
       env.online;
     const changed: boolean = id !== undefined && (id !== currentId ||
-      (this.approvedNetworkKey.length > 0 && this.approvedNetworkKey !== env.networkKey));
+      (this.approvedNetworkKey.length > 0 && this.approvedNetworkKey !== env.networkKey) ||
+      (this.state === ProxyRuntimeState.IDLE && this.currentDirectGrant() === undefined));
     if (resumed || changed) {
       this.beginNetworkChange(true);
       this.schedulePendingLifecycleDrain();
@@ -10625,6 +10662,7 @@ export class ProxyManagerImpl implements IProxyManager {
     // Without this, the first probes after a handoff routinely fail while
     // routes settle and would accumulate towards a false quarantine.
     this.stickyHealth.onNetworkChanged(env.online);
+    const observation: number = NetworkWatcher.observeIdentity(networkId, env.networkKey);
     const decision: AutomationDecision = await this.evaluateAndApply(env, epoch, networkId);
     if (this.automationSaving || revision !== this.automationRevision ||
       !this.sameNetwork(epoch, networkId, env.networkKey)) { return decision; }
@@ -10635,8 +10673,7 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     if (this.state === ProxyRuntimeState.IDLE && !this.pendingAutomationEval &&
       (decision.action === NetworkAutoAction.ENABLE_STANDARD || decision.action === NetworkAutoAction.ENABLE_CHAINED)) {
-      this.snapshot.approvedDirectNetworkId = undefined;
-      this.approvedNetworkKey = '';
+      this.clearNetworkApproval();
       WebEgressGate.block();
       this.fail('当前网络需要代理，出口未就绪');
       return decision;
@@ -10665,20 +10702,33 @@ export class ProxyManagerImpl implements IProxyManager {
       this.logInfo('handoff policy epoch=' + epoch.toString() + ' bearer=' + env.transport
         + ' action=' + decision.action);
     }
+    if (this.snapshot.networkTransitionPending === true && (this.busy || this.routeWriting ||
+      this.autoSelecting || this.replenishingPool || this.timedRefreshRunning)) {
+      this.pendingAutomationEval = true;
+      return decision;
+    }
+    if (this.state === ProxyRuntimeState.IDLE) {
+      if (this.pendingAutomationEval || !this.approveDirectNetwork(epoch, networkId, env.networkKey, observation)) {
+        this.blockNetworkTransition();
+      } else {
+        this.cancelNetworkRetry();
+        this.snapshot.networkTransitionPending = false;
+        this.lastVerifiedRememberedNetworkKey = '';
+        if (this.pendingPoolChanged || this.pendingPoolVersion !== 0) { this.schedulePendingLifecycleDrain(); }
+      }
+      this.publish(this.state);
+      return decision;
+    }
     if (this.snapshot.networkTransitionPending !== true) {
-      if (this.state === ProxyRuntimeState.IDLE || this.snapshot.verifiedExitReady) {
+      if (this.snapshot.verifiedExitReady) {
         this.approvedNetworkKey = env.networkKey;
         this.snapshot.approvedDirectNetworkId = networkId;
-        if (this.state === ProxyRuntimeState.IDLE || this.mode === ProxyMode.DIRECT) {
+        if (this.mode === ProxyMode.DIRECT) {
           this.lastVerifiedRememberedNetworkKey = '';
         }
         if (this.pendingPoolChanged || this.pendingPoolVersion !== 0) { this.schedulePendingLifecycleDrain(); }
         this.publish(this.state);
       }
-      return decision;
-    }
-    if (this.busy || this.routeWriting || this.autoSelecting || this.replenishingPool || this.timedRefreshRunning) {
-      this.pendingAutomationEval = true;
       return decision;
     }
     // A RUNNING kernel on a new bearer is not a verified new exit. Re-probe
@@ -10723,7 +10773,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.approvedDirectNetworkId = networkId;
     // DIRECT approval invalidates the old proxy bearer, including when the
     // cellular netId is reused after a Wi-Fi stay. Never clear a live proxy.
-    if (this.state === ProxyRuntimeState.IDLE || this.mode === ProxyMode.DIRECT) {
+    if (this.mode === ProxyMode.DIRECT) {
       this.lastVerifiedRememberedNetworkKey = '';
     }
     if (this.pendingPoolChanged || this.pendingPoolVersion !== 0) { this.schedulePendingLifecycleDrain(); }
@@ -10747,40 +10797,42 @@ export class ProxyManagerImpl implements IProxyManager {
       errorText.indexOf('网络离线') < 0) {
       return false;
     }
-    const controller: ControlResult = await this.control('/version', http.RequestMethod.GET, '', true, 800);
-    if (!controller.ok || this.poolTasksStopped || epoch !== this.networkHandoffEpoch ||
-      networkId !== NetworkWatcher.currentNetId() || env.networkKey !== NetworkWatcher.queryCurrentEnvironment().networkKey) {
-      return false;
-    }
     const generation: number = this.lifecycleGeneration;
+    const revision: number = this.automationRevision;
+    const failure: number = this.failureRevision;
+    const mode: ProxyMode = this.mode;
+    const current = (): boolean => generation === this.lifecycleGeneration && mode === this.mode &&
+      failure === this.failureRevision && revision === this.automationRevision && !this.automationSaving &&
+      this.networkObservationSettled &&
+      this.sameNetwork(epoch, networkId, env.networkKey);
+    const controller: ControlResult = await this.control('/version', http.RequestMethod.GET, '', true, 800);
+    if (!current() || this.state !== ProxyRuntimeState.ERROR || this.isKernelLifecycleBusy()) { return true; }
+    if (!controller.ok || !NetworkWatcher.isCurrentDefaultValidated()) { return false; }
     this.state = ProxyRuntimeState.RUNNING;
     this.snapshot.state = ProxyRuntimeState.RUNNING;
     this.snapshot.networkTransitionPending = true;
     this.snapshot.verifiedExitReady = false;
-    this.networkObservationSettled = true;
-    this.pendingAutomationEval = true;
     this.busy = true;
     let verified: boolean = false;
     try {
       verified = await this.verifyAndSelectInitialExit(generation);
+    } catch (err) {
+      if (!current() || this.state !== ProxyRuntimeState.RUNNING) { return true; }
+      throw err;
     } finally {
       this.busy = false;
       this.schedulePendingLifecycleDrain();
     }
-    if (!verified || generation !== this.lifecycleGeneration || epoch !== this.networkHandoffEpoch ||
-      networkId !== NetworkWatcher.currentNetId()) {
-      this.state = ProxyRuntimeState.ERROR;
-      this.snapshot.state = ProxyRuntimeState.ERROR;
-      this.blockNetworkTransition();
-      this.publish(ProxyRuntimeState.ERROR);
-      return false;
+    if (!current() || this.state !== ProxyRuntimeState.RUNNING) { return true; }
+    if (!verified || !NetworkWatcher.isCurrentDefaultValidated()) {
+      this.fail(this.lastError || '代理出口验证失败，已保持阻断');
+      return true;
     }
     this.snapshot.verifiedExitReady = true;
     this.verifiedNetworkEpoch = epoch;
     this.approvedNetworkKey = env.networkKey;
     this.snapshot.approvedDirectNetworkId = networkId;
     this.snapshot.networkTransitionPending = false;
-    this.pendingAutomationEval = false;
     this.lastError = '';
     this.snapshot.lastError = '';
     this.startStickyHeartbeat();
@@ -11056,6 +11108,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   private fail(message: string): void {
     this.stopStickyHeartbeat();
+    this.failureRevision++;
     this.lastError = message;
     this.snapshot.lastError = message;
     this.blockNetworkTransition();

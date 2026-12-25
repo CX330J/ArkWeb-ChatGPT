@@ -52,8 +52,8 @@ async function start() {
   const m = new ProxyManagerImpl(log);
   m.getAutomationConfig = async () => config;
   m.subscribe(snap => {
-    if (computeProxyGateView(true, false, snap, m.mode).ready) {
-      WebEgressGate.open(false, 0, snap.approvedDirectNetworkId ?? 0);
+    if (computeProxyGateView(true, false, snap, m.mode, WebEgressGate.currentDirectGrant()).ready) {
+      WebEgressGate.open(false, 0, snap.approvedDirectNetworkId ?? 0, '', undefined, snap.directGrant);
     }
   });
   m.startNetworkWatcher();

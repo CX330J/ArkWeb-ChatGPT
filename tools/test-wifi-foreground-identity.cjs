@@ -77,8 +77,8 @@ async function start(ssid = 'home') {
   m.snapshot.mixedPort = 7891;
   m.subscribe(s => {
     const proxy = s.state === State.RUNNING;
-    if (computeProxyGateView(true, proxy, s, m.mode).ready) {
-      gate.open(proxy, s.mixedPort, s.approvedDirectNetworkId ?? 0, 'fixture');
+    if (computeProxyGateView(true, proxy, s, m.mode, gate.currentDirectGrant()).ready) {
+      gate.open(proxy, s.mixedPort, s.approvedDirectNetworkId ?? 0, 'fixture', undefined, s.directGrant);
     }
   });
   m.startNetworkWatcher();

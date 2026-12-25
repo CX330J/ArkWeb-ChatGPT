@@ -10,8 +10,12 @@ const harness = new Module(file, module);
 harness.filename = file;
 harness.paths = Module._nodeModulePaths(__dirname);
 harness._compile(fs.readFileSync(file, 'utf8').split('(async () => {')[0] +
-  '\nmodule.exports = { ProxyManagerImpl, ProxyRuntimeState, ProxyMode, environment, WebEgressGate, log };', file);
+  '\nmodule.exports = { ProxyManagerImpl, ProxyRuntimeState, ProxyMode, environment, WebEgressGate, log, root, timers };', file);
 const { ProxyManagerImpl, ProxyRuntimeState: State, ProxyMode: Mode, environment, WebEgressGate: gate, log } = harness.exports;
+const { root, timers } = harness.exports;
+const { HandoffProofDeadline } = require(path.join(root, 'proxy/core/HandoffProofDeadline.ets'));
+let now = 100000;
+Date.now = () => now;
 const { http } = require('@kit.NetworkKit');
 http.RequestMethod = { GET: 'GET', HEAD: 'HEAD', PUT: 'PUT' };
 http.HttpDataType = { STRING: 0 };
@@ -54,6 +58,94 @@ let done = false;
 process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('stuck probe'); });
 (async () => {
   await gate.initialize();
+  {
+    const manager = create();
+    const deadline = new HandoffProofDeadline(now, 50, 100);
+    const proof = manager.probeWebRoute(100, deadline);
+    const oldTimer = timers.get(deadline.timer);
+    assert.deepEqual(requests[0].options.usingProxy, { host: '127.0.0.1', port: 7891, exclusionList: [] });
+    assert.equal(requests[0].options.usingCache, false);
+    assert.equal(requests[0].options.reuseConnections, false);
+    now += 30;
+    deadline.markReserveReady();
+    const shortened = timers.get(deadline.timer);
+    assert.equal(shortened.delay, 20);
+    oldTimer.callback();
+    assert.equal(manager.pendingNetworkProbes.size, 1);
+    now += 20;
+    requests[0].ok(response);
+    assert.equal(await proof, -1, 'success at the deadline cannot outrun a delayed watchdog callback');
+    shortened.callback();
+    manager.cancelNetworkProbes();
+    assert.equal(requests[0].destroys, 1);
+    assert.equal(manager.pendingNetworkProbes.size, 0);
+    assert.equal(deadline.expired, true);
+    console.log('PASS reserve shortens the original proof deadline and a same-tick late success loses');
+  }
+  for (const winner of ['network', 'deadline']) {
+    const manager = create();
+    const deadline = new HandoffProofDeadline(now, 50, 100);
+    const proof = manager.probeWebRoute(100, deadline);
+    const timer = timers.get(deadline.timer);
+    if (winner === 'network') manager.cancelNetworkProbes();
+    now += 100;
+    timer.callback();
+    manager.cancelNetworkProbes();
+    assert.equal(await proof, -1);
+    requests[0].fail(Error('late native rejection'));
+    await flush();
+    assert.equal(requests[0].destroys, 1);
+    assert.equal(manager.pendingNetworkProbes.size, 0);
+    assert.equal(deadline.expired, winner === 'deadline');
+    console.log('PASS ' + winner + ' wins cancellation once despite a late HTTP rejection');
+  }
+  {
+    const manager = create();
+    const deadline = new HandoffProofDeadline(now, 50, 100);
+    const first = manager.probeWebRoute(100, deadline);
+    const second = manager.probeWebRoute(100, deadline);
+    requests[0].ok(response);
+    assert.ok(await first > 0);
+    assert.equal(manager.pendingNetworkProbes.size, 1);
+    assert.ok(timers.has(deadline.timer), 'a settled owner must not disarm its peer');
+    deadline.failFast();
+    assert.equal(await second, -1);
+    assert.equal(manager.pendingNetworkProbes.size, 0);
+    assert.deepEqual(requests.map(request => request.destroys), [1, 1]);
+    const finished = new HandoffProofDeadline(now, 50, 100);
+    finished.finish();
+    const elapsed = new HandoffProofDeadline(now - 100, 50, 100);
+    for (const spent of [deadline, finished, elapsed]) {
+      const proof = manager.probeWebRoute(100, spent);
+      assert.equal(requests.length, 2, 'spent deadlines must not launch an unbounded HEAD');
+      assert.equal(await proof, -1);
+    }
+    console.log('PASS one completed proof cannot disarm its peer or reuse an expired deadline');
+  }
+  {
+    const manager = create();
+    for (const invalid of [0, -1, 65536, 3.5, NaN, Infinity]) {
+      manager.snapshot.mixedPort = invalid;
+      const proof = manager.probeWebRoute();
+      assert.equal(requests.length, 0, 'invalid mixed ports must never reach NetworkKit');
+      assert.equal(await proof, -1);
+    }
+    console.log('PASS invalid mixed ports cannot start a web proof');
+  }
+  for (const [flags, accepted] of [[{ isProxyConnection: false }, false], [{ isCacheHit: true }, false],
+    [{ isReusedConnection: true }, false], [{}, true]]) {
+    const manager = create();
+    const deadline = new HandoffProofDeadline(now, 50, 100);
+    const proof = manager.probeWebRoute(100, deadline);
+    now += 99;
+    requests[0].ok({ responseCode: 204, connectionExtraInfo: {
+      isProxyConnection: true, isCacheHit: false, isReusedConnection: false, ...flags
+    } });
+    assert.equal(await proof, accepted ? 99 : -1);
+    assert.equal(manager.pendingNetworkProbes.size, 0);
+    assert.equal(requests[0].destroys, 1);
+  }
+  console.log('PASS an on-time proof still rejects a direct, cached or reused connection');
   {
     const m = create(), samples = [];
     m.recordMeasuredDelay = (name, delay) => samples.push([name, delay]);

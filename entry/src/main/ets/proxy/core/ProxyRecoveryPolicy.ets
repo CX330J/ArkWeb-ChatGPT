@@ -9,6 +9,7 @@
  */
 
 import {
+  DirectNetworkGrant,
   HopAttributionStatus,
   ProxyMode,
   ProxyNode,
@@ -38,7 +39,7 @@ export interface ProxyGateView {
  *    an initialization message (never a silent direct connection);
  *  - intentional DIRECT (`proxyRequired === false`, e.g. the dorm router
  *    `out world` SSID rule maps to DISABLE_PROXY, or the user turned the proxy
- *    off) opens the gate immediately;
+ *    off) needs a settled, validated grant, rechecked at the native gate;
  *  - otherwise the gate opens ONLY for a RUNNING runtime whose exit was
  *    verified reachable (`verifiedExitReady === true`);
  *  - ERROR surfaces `lastError` (with a leak-prevention fallback);
@@ -46,7 +47,7 @@ export interface ProxyGateView {
  *    keeps the gate closed with a mode-aware progress line.
  */
 export function computeProxyGateView(initialized: boolean, proxyRequired: boolean,
-  snapshot: ProxySnapshot, targetMode: ProxyMode): ProxyGateView {
+  snapshot: ProxySnapshot, targetMode: ProxyMode, liveDirectGrant?: DirectNetworkGrant): ProxyGateView {
   if (!initialized) {
     const booting: ProxyGateView = {
       ready: false,
@@ -65,7 +66,11 @@ export function computeProxyGateView(initialized: boolean, proxyRequired: boolea
   }
   if (!proxyRequired && snapshot.state === ProxyRuntimeState.IDLE) {
     const id: number | undefined = snapshot.approvedDirectNetworkId;
-    if (id === undefined || !Number.isInteger(id) || id <= 0) {
+    const grant: DirectNetworkGrant | undefined = snapshot.directGrant;
+    if (id === undefined || !Number.isInteger(id) || id <= 0 || grant === undefined ||
+      grant !== liveDirectGrant || grant.validated !== true || grant.networkId !== id || !grant.networkKey ||
+      !Number.isSafeInteger(grant.observation) || grant.observation <= 0 || grant.networkKey.indexOf(':') <= 0 ||
+      !Number.isSafeInteger(grant.handoffEpoch) || grant.handoffEpoch < 0) {
       return { ready: false, statusText: snapshot.lastError || '等待确认当前网络…', errorText: '' };
     }
     return { ready: true, statusText: '', errorText: '' };

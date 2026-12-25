@@ -155,7 +155,10 @@ export class NetworkWatcher {
       });
       net.on('netCapabilitiesChange', (info: connection.NetCapabilityInfo) => {
         if (registration !== NetworkWatcher.registration || NetworkWatcher.netConnection !== net) { return; }
-        NetworkWatcher.handleSystemEvent();
+        const lostValidation: boolean = NetworkWatcher.lastDefaultValidated &&
+          NetworkWatcher.lastValidatedNetId === NetworkWatcher.currentNetId() &&
+          !NetworkWatcher.isCurrentDefaultValidated();
+        NetworkWatcher.handleSystemEvent(lostValidation);
       });
       net.on('netConnectionPropertiesChange', (info: connection.NetConnectionPropertyInfo) => {
         if (registration !== NetworkWatcher.registration || NetworkWatcher.netConnection !== net) { return; }
@@ -308,30 +311,43 @@ export class NetworkWatcher {
     return handle !== undefined && handle.netId > 0 && handle.netId !== NetworkWatcher.currentNetId();
   }
 
-  static isCurrentDefaultValidated(): boolean {
-    try {
-      const handle: connection.NetHandle = connection.getDefaultNetSync();
-      if (handle.netId <= 0) { return false; }
-      const capabilities: connection.NetCapabilities = connection.getNetCapabilitiesSync(handle);
-      return capabilities.networkCap !== undefined &&
-        capabilities.networkCap.indexOf(connection.NetCap.NET_CAPABILITY_VALIDATED) >= 0;
-    } catch (err) {
-      return false;
-    }
+  static isCurrentDefaultValidated(expectedId: number = 0): boolean {
+    return NetworkWatcher.hasValidatedDefault(false, expectedId);
   }
 
   private static isCurrentCellularValidated(): boolean {
+    return NetworkWatcher.hasValidatedDefault(true);
+  }
+
+  private static hasValidatedDefault(cellularOnly: boolean, expectedId: number = 0): boolean {
     try {
       const handle: connection.NetHandle = connection.getDefaultNetSync();
-      if (handle.netId <= 0) { return false; }
+      if (handle.netId <= 0 || (expectedId !== 0 && handle.netId !== expectedId)) { return false; }
       const capabilities: connection.NetCapabilities = connection.getNetCapabilitiesSync(handle);
-      return capabilities.bearerTypes.indexOf(connection.NetBearType.BEARER_CELLULAR) >= 0 &&
+      return (!cellularOnly || capabilities.bearerTypes.indexOf(connection.NetBearType.BEARER_CELLULAR) >= 0) &&
         capabilities.networkCap !== undefined &&
+        capabilities.networkCap.indexOf(connection.NetCap.NET_CAPABILITY_CHECKING_CONNECTIVITY) < 0 &&
         capabilities.networkCap.indexOf(connection.NetCap.NET_CAPABILITY_VALIDATED) >= 0 &&
         handle.netId === NetworkWatcher.currentNetId();
     } catch (err) {
       return false;
     }
+  }
+
+  static matchesValidatedDefault(id: number, networkKey: string, observation: number): boolean {
+    if (NetworkWatcher.transitionPending || !Number.isInteger(id) || id <= 0 || !networkKey ||
+      networkKey.indexOf(':') <= 0 || !Number.isSafeInteger(observation) || observation <= 0) { return false; }
+    const env: NetworkEnvironmentSnapshot = NetworkWatcher.queryCurrentEnvironment();
+    const currentId: number = NetworkWatcher.currentNetId();
+    const currentObservation: number = NetworkWatcher.observeIdentity(currentId, env.networkKey);
+    if (!env.online || id !== currentId || networkKey !== env.networkKey || observation !== currentObservation) {
+      return false;
+    }
+    if (!NetworkWatcher.isCurrentDefaultValidated(id)) {
+      if (id === NetworkWatcher.lastValidatedNetId) { NetworkWatcher.lastDefaultValidated = false; }
+      return false;
+    }
+    return !NetworkWatcher.transitionPending && observation === NetworkWatcher.observation;
   }
 
   /** A -> B -> A can collapse to one notification, but a manual exception

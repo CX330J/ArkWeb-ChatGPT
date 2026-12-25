@@ -37,8 +37,9 @@ function project(m, c) {
   c.networkEnv = m.getCurrentNetwork();
   c.proxySnapshot = m.snapshot;
   c.evaluateProxyRequirement({ enabled: false, mode: Mode.DIRECT, chainAdvanced: { enabled: false } }, c.networkEnv);
-  const view = computeProxyGateView(true, c.proxyRequired, m.snapshot, c.targetMode);
-  if (view.ready) WebEgressGate.open(c.proxyRequired, m.snapshot.mixedPort, m.snapshot.approvedDirectNetworkId ?? 0);
+  const view = computeProxyGateView(true, c.proxyRequired, m.snapshot, c.targetMode, WebEgressGate.currentDirectGrant());
+  if (view.ready) WebEgressGate.open(c.proxyRequired, m.snapshot.mixedPort, m.snapshot.approvedDirectNetworkId ?? 0,
+    m.protectedRouteKey(), undefined, m.snapshot.directGrant);
 }
 let complete = false;
 process.on('beforeExit', () => {
@@ -121,12 +122,18 @@ process.on('beforeExit', () => {
   console.log('PASS foreground auto-disable approves DIRECT only on the validated current network');
   for (const state of [State.RUNNING, State.STARTING, State.STOPPING, State.ERROR]) {
     const snap = { ...m.snapshot, state, approvedDirectNetworkId: 5, verifiedExitReady: true };
-    assert.equal(computeProxyGateView(true, false, snap, Mode.DIRECT).ready, false, state);
+    assert.equal(computeProxyGateView(true, false, snap, Mode.DIRECT, m.snapshot.directGrant).ready, false, state);
   }
   for (const id of [undefined, 0, -1, 0.5, NaN]) {
     const snap = { ...m.snapshot, state: State.IDLE, approvedDirectNetworkId: id };
-    assert.equal(computeProxyGateView(true, false, snap, Mode.DIRECT).ready, false);
+    assert.equal(computeProxyGateView(true, false, snap, Mode.DIRECT, m.snapshot.directGrant).ready, false);
   }
-  console.log('PASS only a settled IDLE route with a positive integer network ID can request DIRECT');
+  for (const change of [undefined, { validated: false }, { networkId: 7 }, { networkKey: '' },
+    { observation: 0 }, { observation: NaN }, { handoffEpoch: -1 }, { handoffEpoch: 1.5 }]) {
+    const directGrant = change && { ...m.snapshot.directGrant, ...change };
+    assert.equal(computeProxyGateView(true, false, { ...m.snapshot, directGrant }, Mode.DIRECT, directGrant).ready, false);
+    assert.equal(WebEgressGate.open(false, 0, 6, '', undefined, directGrant), false);
+  }
+  console.log('PASS only a settled IDLE route with a matching validated grant can request DIRECT');
   complete = true;
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });

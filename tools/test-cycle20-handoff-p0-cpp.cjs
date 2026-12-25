@@ -13,7 +13,7 @@ const harness = new Module(file, module);
 harness.filename = file;
 harness.paths = Module._nodeModulePaths(__dirname);
 harness._compile(source.slice(0, end) + `
-  module.exports = { NetworkWatcher, WebEgressGate, ProxyMode, ProxyRuntimeState,
+  module.exports = { NetworkWatcher, WebEgressGate, ProxyMode, ProxyRuntimeState, ProxyManagerImpl, log, native, ts,
     managerFixture, test, timers, callbacks, flush, ticks, cellular, kit, root,
     setNet: next => { environment = next; },
     stats: () => ({ nativeBlocks, lastNativeRoute, lastPauseFlag }) };
@@ -21,7 +21,66 @@ harness._compile(source.slice(0, end) + `
 const { NetworkWatcher: watcher, WebEgressGate: gate, ProxyMode: mode, ProxyRuntimeState: state,
   managerFixture, test, timers, callbacks, flush, ticks, cellular, kit, root, setNet, stats } = harness.exports;
 const { MihomoCore } = require(path.join(root, 'proxy/core/MihomoCore.ets'));
+const { ProxyManagerImpl, log, native, ts } = harness.exports;
+const policy = require(path.join(root, 'proxy/core/ProxyRecoveryPolicy.ets'));
+const { createDefaultAutomationConfig } = require(path.join(root, 'proxy/core/NetworkAutoRuleEngine.ets'));
+const { NetworkAutoAction } = require(path.join(root, 'contracts/NetworkAutomationContracts.ets'));
 const { UNKNOWN_WIFI_HOLD_LABEL } = require(path.join(root, 'proxy/core/NetworkAutoRuleEngine.ets'));
+const { connection } = kit['@kit.NetworkKit'];
+const coordinatorSource = ts.createSourceFile('coordinator.ts',
+  fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8'), ts.ScriptTarget.Latest, true);
+const extract = (nodes, name) => nodes.find(node => node.name?.text === name).getText(coordinatorSource);
+const copyMethods = ['stabilizeTraffic', 'stabilizeAttribution', 'copyProxySnapshot']
+  .map(name => extract(coordinatorSource.statements, name)).join('\n');
+const members = coordinatorSource.statements.find(node => node.name?.text === 'AppCoordinator').members;
+const deps = { ...policy, ProxyMode: mode, ProxyRuntimeState: state, WebEgressGate: gate,
+  StartupPhase: {}, redactSensitiveText: text => text, Wave3Telemetry: { gateOpened() {} } };
+const coordinatorCode = ts.transpileModule(copyMethods + '\nclass Projection {\n' +
+  extract(members, 'refreshGateView') + '\n}', { compilerOptions: { target: ts.ScriptTarget.ES2021 } }).outputText;
+const { Projection, copyProxySnapshot } = Function(...Object.keys(deps), coordinatorCode +
+  '\nreturn { Projection, copyProxySnapshot };')(...Object.values(deps));
+const directCalls = [];
+const route = native.webEgressRoute;
+native.webEgressRoute = (port, id) => {
+  if (port === 0) directCalls.push(id);
+  return route(port, id);
+};
+function directProjection(manager) {
+  const ui = Object.assign(new Projection(), { initialized: true, disposed: false, proxyRequired: false,
+    proxySnapshot: { ...manager.snapshot }, proxyManager: manager, targetMode: mode.DIRECT,
+    startupTimeline: { hasPhase: () => true }, flushPendingNotificationUrl() {}, publish() {} });
+  manager.subscribe(snapshot => {
+    ui.proxySnapshot = copyProxySnapshot(ui.proxySnapshot, snapshot, '');
+    ui.refreshGateView();
+  });
+  ui.refreshGateView();
+  directCalls.length = 0;
+  return ui;
+}
+async function idleDirect() {
+  await gate.initialize();
+  const manager = new ProxyManagerImpl(log);
+  manager.getAutomationConfig = async () => createDefaultAutomationConfig();
+  const ui = directProjection(manager);
+  manager.startNetworkWatcher();
+  await manager.networkEvaluationTail;
+  return { manager, ui };
+}
+function assertNoDirect(manager, ui) {
+  ui.refreshGateView();
+  assert.equal(ui.proxyGateReady, false);
+  assert.equal(gate.isOpen(), false);
+  assert.deepEqual(directCalls, [], 'not even a transient native DIRECT call is allowed');
+  assert.equal(stats().lastNativeRoute, -1);
+  assert.equal(manager.state, state.IDLE);
+}
+connection.NetCap.NET_CAPABILITY_CHECKING_CONNECTIVITY = 31;
+const readCapabilities = connection.getNetCapabilitiesSync;
+function checkingCapabilities() {
+  const capabilities = readCapabilities();
+  capabilities.networkCap.push(connection.NetCap.NET_CAPABILITY_CHECKING_CONNECTIVITY);
+  return capabilities;
+}
 const webGateSource = fs.readFileSync(path.join(root, 'proxy/core/WebEgressGate.ets'), 'utf8');
 const blockStart = webGateSource.indexOf('static block(browserReset: boolean = false): void {');
 const handoffStart = webGateSource.indexOf('static beginHandoff(): void {', blockStart);
@@ -62,6 +121,148 @@ async function live() {
 
 (async () => {
   await gate.initialize();
+  await test('checking and stale VALIDATED never cross manager, policy, coordinator or native DIRECT', async () => {
+    connection.getNetCapabilitiesSync = checkingCapabilities;
+    try {
+      const { manager, ui } = await idleDirect();
+      assert.equal(manager.snapshot.networkTransitionPending, false);
+      assert.equal(manager.snapshot.approvedDirectNetworkId, undefined);
+      assert.equal(manager.snapshot.directGrant, undefined);
+      assert.equal(policy.computeProxyGateView(true, false, ui.proxySnapshot, mode.DIRECT).ready, false);
+      assertNoDirect(manager, ui);
+      connection.getNetCapabilitiesSync = readCapabilities;
+      callbacks.netCapabilitiesChange({ netHandle: { netId: 1 } });
+      await settle(manager);
+      assert.deepEqual(directCalls, [1]);
+      assert.ok(ui.proxyGateReady && gate.isOpen());
+      directCalls.length = 0;
+      connection.getNetCapabilitiesSync = checkingCapabilities;
+      callbacks.netCapabilitiesChange({ netHandle: { netId: 1 } });
+      assert.equal(gate.isOpen(), false, 'same-handle validation loss must cut before debounce');
+      assert.equal(manager.snapshot.directGrant, undefined);
+      await settle(manager);
+      assertNoDirect(manager, ui);
+      connection.getNetCapabilitiesSync = readCapabilities;
+      callbacks.netCapabilitiesChange({ netHandle: { netId: 1 } });
+      await settle(manager);
+      assert.deepEqual(directCalls, [1]);
+      manager.stopNetworkWatcher();
+      assert.equal(gate.isOpen(), false);
+    } finally { connection.getNetCapabilitiesSync = readCapabilities; }
+  });
+  for (const fault of ['checking', 'validation lost', 'missing caps', 'read throws', 'netId', 'key',
+    'observation bounce', 'handoff epoch', 'unsettled', 'pending', 'revoked']) {
+    await test('live DIRECT revalidation rejects ' + fault + ' after policy projection', async () => {
+      const { manager, ui } = await idleDirect();
+      const grant = ui.proxySnapshot.directGrant;
+      assert.ok(grant && ui.proxyGateReady && gate.isOpen());
+      assert.deepEqual(directCalls, [1]);
+      directCalls.length = 0;
+      try {
+        if (fault === 'checking') connection.getNetCapabilitiesSync = checkingCapabilities;
+        if (fault === 'validation lost') setNet({ netId: 1, bearer: 1, ssid: 'fixture-wifi', validated: false });
+        if (fault === 'missing caps') connection.getNetCapabilitiesSync = () => ({ bearerTypes: [1] });
+        if (fault === 'read throws') connection.getNetCapabilitiesSync = () => { throw Error('not available'); };
+        if (fault === 'netId') wifi(2, 'fixture-wifi');
+        if (fault === 'key') wifi(1, 'replacement');
+        if (fault === 'observation bounce') {
+          watcher.observeIdentity(2, 'cellular');
+          watcher.observeIdentity(1, grant.networkKey);
+        }
+        if (fault === 'handoff epoch') manager.networkHandoffEpoch++;
+        if (fault === 'unsettled') manager.networkObservationSettled = false;
+        if (fault === 'pending') manager.snapshot.networkTransitionPending = true;
+        if (fault === 'revoked') manager.clearNetworkApproval();
+        assert.equal(gate.open(false, 0, 1, '', undefined, grant), false);
+        assertNoDirect(manager, ui);
+        connection.getNetCapabilitiesSync = readCapabilities;
+        wifi(1, 'fixture-wifi');
+        manager.snapshot.networkTransitionPending = false;
+        manager.networkObservationSettled = true;
+        assertNoDirect(manager, ui);
+      } finally {
+        connection.getNetCapabilitiesSync = readCapabilities;
+        manager.stopNetworkWatcher();
+      }
+    });
+  }
+  await test('a stale observation cannot commit across the asynchronous policy read', async () => {
+    const { manager, ui } = await idleDirect();
+    directCalls.length = 0;
+    manager.getAutomationConfig = async () => {
+      watcher.observeIdentity(2, 'cellular');
+      watcher.observeIdentity(1, 'wifi:fixture-wifi');
+      return createDefaultAutomationConfig();
+    };
+    await manager.applyAutomationNow(false);
+    assert.equal(manager.snapshot.directGrant, undefined);
+    assertNoDirect(manager, ui);
+    manager.stopNetworkWatcher();
+  });
+  await test('an expired DIRECT cut cannot be replayed before or after fresh same-network approval', async () => {
+    const { manager, ui } = await idleDirect();
+    const stale = ui.proxySnapshot;
+    directCalls.length = 0;
+    gate.beginHandoff();
+    gate.handoffStartedAt -= 12000;
+    assertNoDirect(manager, ui);
+    assert.equal(gate.handoffExpired, true);
+    assertNoDirect(manager, ui);
+    await manager.applyAutomationNow(false);
+    const fresh = ui.proxySnapshot;
+    assert.notEqual(fresh.directGrant, stale.directGrant);
+    assert.deepEqual(directCalls, [1]);
+    directCalls.length = 0;
+    ui.proxySnapshot = stale;
+    assertNoDirect(manager, ui);
+    ui.proxySnapshot = fresh;
+    ui.refreshGateView();
+    assert.deepEqual(directCalls, [1]);
+    manager.stopNetworkWatcher();
+  });
+  await test('a successful manual stop while checking still cannot authorize DIRECT', async () => {
+    const manager = await live();
+    const ui = directProjection(manager);
+    const stop = MihomoCore.stop;
+    try {
+      MihomoCore.stop = () => ({ ok: true });
+      connection.getNetCapabilitiesSync = checkingCapabilities;
+      await manager.disable();
+      assert.equal(manager.snapshot.directGrant, undefined);
+      assert.equal(manager.snapshot.approvedDirectNetworkId, undefined);
+      assertNoDirect(manager, ui);
+    } finally {
+      connection.getNetCapabilitiesSync = readCapabilities;
+      MihomoCore.stop = stop;
+      manager.stopNetworkWatcher();
+    }
+  });
+  await test('checking overrides stale validation until a fresh cellular confirmation', () => {
+    const events = [];
+    watcher.start(() => events.push('ready'), () => events.push('cut'));
+    try {
+      connection.getNetCapabilitiesSync = checkingCapabilities;
+      cellular();
+      assert.equal(watcher.isCurrentDefaultValidated(), false);
+      flush();
+      assert.deepEqual(events, ['cut']);
+      assert.equal(timers.get(watcher.pendingTimer).delay, 500);
+      connection.getNetCapabilitiesSync = readCapabilities;
+      callbacks.netCapabilitiesChange({ netHandle: { netId: 2 } });
+      assert.equal(timers.get(watcher.pendingTimer).delay, 80);
+      flush();
+      assert.deepEqual(events, ['cut', 'ready']);
+      connection.getNetCapabilitiesSync = () => {
+        const sample = readCapabilities();
+        wifi(3, 'replacement');
+        return sample;
+      };
+      assert.equal(watcher.isCurrentDefaultValidated(), false, 'a replaced handle invalidates the sample');
+    } finally {
+      connection.getNetCapabilitiesSync = readCapabilities;
+      watcher.stop();
+    }
+  });
   await test('offline gap and duplicate raw cuts share a single pause and proof', async () => {
     const m = await live();
     const before = stats().nativeBlocks;
@@ -236,6 +437,121 @@ async function live() {
         MihomoCore.stop = stop;
         m.stopNetworkWatcher();
       }
+    });
+  }
+  for (const outcome of ['throw', 'reject', 'fail during proof', 'late rejection', 'lost validation', 'success']) {
+    await test('fail() recovery settles without self-queueing: ' + outcome, async () => {
+      const manager = await live();
+      let evaluations = 0, proofs = 0;
+      manager.evaluateAndApply = async () => {
+        if (++evaluations > 1) return { action: NetworkAutoAction.KEEP };
+        manager.fail('代理出口验证失败');
+        return { action: NetworkAutoAction.ENABLE_CHAINED };
+      };
+      manager.control = async () => ({ ok: true });
+      manager.verifyAndSelectInitialExit = async () => {
+        proofs++;
+        if (outcome === 'throw') throw Error('proof rejected');
+        if (outcome === 'fail during proof') manager.fail('terminal failure');
+        if (outcome === 'late rejection') {
+          manager.fail('newer failure');
+          throw Error('stale proof rejected');
+        }
+        if (outcome === 'lost validation') setNet({ netId: 1, bearer: 1, ssid: 'fixture-wifi', validated: false });
+        return outcome !== 'reject';
+      };
+      await manager.applyAutomationNow(false);
+      await ticks();
+      await manager.networkEvaluationTail;
+      assert.equal(evaluations, 1, 'the recovery drain must not re-enter the same failed evaluation');
+      assert.equal(proofs, 1);
+      assert.equal(manager.busy, false);
+      assert.equal(manager.pendingNetworkEvaluation, null);
+      assert.equal(manager.pendingAutomationEval, false);
+      if (outcome === 'success') {
+        assert.equal(manager.state, state.RUNNING);
+        assert.equal(manager.snapshot.verifiedExitReady, true);
+        assert.equal(manager.snapshot.approvedDirectNetworkId, 1);
+      } else {
+        assert.equal(manager.state, state.ERROR);
+        terminal(manager);
+        if (outcome === 'late rejection') assert.equal(manager.snapshot.lastError, 'newer failure');
+      }
+      manager.stopNetworkWatcher();
+    });
+  }
+  for (const cause of ['new error', 'same error', 'validation revoked', 'watcher stopped']) {
+    await test('controller acknowledgement is not egress approval: ' + cause, async () => {
+      const manager = await live();
+      manager.fail('当前网络需要代理');
+      manager.evaluateAndApply = async () => ({ action: NetworkAutoAction.ENABLE_STANDARD });
+      manager.control = async () => {
+        if (cause === 'new error') manager.fail('terminal failure');
+        if (cause === 'same error') manager.fail('当前网络需要代理');
+        if (cause === 'validation revoked') setNet({ netId: 1, bearer: 1, ssid: 'fixture-wifi', validated: false });
+        if (cause === 'watcher stopped') manager.stopNetworkWatcher();
+        return { ok: true };
+      };
+      let proofs = 0;
+      manager.verifyAndSelectInitialExit = async () => { proofs++; return true; };
+      await manager.applyAutomationNow(false);
+      assert.equal(proofs, 0);
+      terminal(manager);
+      if (cause === 'new error') assert.equal(manager.snapshot.lastError, 'terminal failure');
+      manager.stopNetworkWatcher();
+    });
+  }
+  for (const stage of ['controller', 'proof']) {
+    await test('connectivity recheck during ' + stage + ' cannot authorize recovery', async () => {
+      const manager = await live();
+      let proofs = 0;
+      try {
+        manager.fail('当前网络需要代理');
+        manager.evaluateAndApply = async () => ({ action: NetworkAutoAction.ENABLE_STANDARD });
+        manager.control = async () => {
+          if (stage === 'controller') connection.getNetCapabilitiesSync = checkingCapabilities;
+          return { ok: true };
+        };
+        manager.verifyAndSelectInitialExit = async () => {
+          proofs++;
+          connection.getNetCapabilitiesSync = checkingCapabilities;
+          return true;
+        };
+        await manager.applyAutomationNow(false);
+        assert.equal(proofs, stage === 'controller' ? 0 : 1);
+        terminal(manager);
+      } finally {
+        connection.getNetCapabilitiesSync = readCapabilities;
+        manager.stopNetworkWatcher();
+      }
+    });
+    await test('superseded ' + stage + ' recovery cannot consume the new network observation', async () => {
+      const manager = await live();
+      manager.fail('当前网络需要代理');
+      manager.evaluateAndApply = async () => ({ action: NetworkAutoAction.ENABLE_CHAINED });
+      manager.control = async () => {
+        if (stage === 'controller') manager.beginNetworkChange(false);
+        return { ok: true };
+      };
+      let proofs = 0;
+      manager.verifyAndSelectInitialExit = async () => {
+        proofs++;
+        manager.beginNetworkChange(false);
+        return true;
+      };
+      await manager.applyAutomationNow(false);
+      await ticks();
+      assert.equal(proofs, stage === 'controller' ? 0 : 1);
+      assert.equal(manager.networkObservationSettled, false);
+      assert.equal(manager.pendingAutomationEval, true);
+      assert.equal(manager.snapshot.networkTransitionPending, true);
+      blocked(manager);
+      manager.control = async () => ({ ok: true });
+      manager.verifyAndSelectInitialExit = async () => true;
+      await manager.handleNetworkChange(watcher.queryCurrentEnvironment());
+      assert.equal(manager.snapshot.verifiedExitReady, true);
+      assert.equal(manager.snapshot.networkTransitionPending, false);
+      manager.stopNetworkWatcher();
     });
   }
   await test('a manual selection preempts a scheduled retry and ignores its late callback', async () => {
