@@ -266,12 +266,13 @@ const checks = async function () {
   const retryRows = doc.getElementById('retryRows');
   const markup = '<svg><use href="/icons.svg#closed"></use></svg>';
   retryRows.innerHTML = markup.repeat(800);
-  let calls = 0, resolveRequest, rejectRequest;
+  let calls = 0, resolveRequest, rejectRequest, requestSignal;
   win.requestAnimationFrame = window.requestAnimationFrame;
+  win.cancelAnimationFrame = id => window.frames.delete(id);
   win.setTimeout = window.setTimeout;
   win.clearTimeout = window.clearTimeout;
   Object.defineProperty(win.performance, 'now', { value: () => window.clock });
-  win.fetch = () => { calls++; return new Promise((resolve, reject) => {
+  win.fetch = (url, options) => { calls++; requestSignal = options.signal; return new Promise((resolve, reject) => {
     resolveRequest = resolve; rejectRequest = reject;
   }); };
   win.eval(window.svgScript.replace('function boot(){', 'window.pendingCount=()=>pending.size;function boot(){'));
@@ -305,11 +306,43 @@ const checks = async function () {
   win.dispatchEvent(new win.Event('online'));
   await frame();
   check(calls === 5, 'online resumes a failed sprite load before the cooldown expires');
+  const suspended = resolveRequest;
+  const hide = () => win.dispatchEvent(new win.PageTransitionEvent('pagehide', { persisted: true }));
+  const show = () => win.dispatchEvent(new win.PageTransitionEvent('pageshow', { persisted: true }));
+  hide();
+  check(requestSignal.aborted && win.pendingCount() === 0, 'pagehide aborts the active request and releases pending uses');
+  retryRows.innerHTML = markup.repeat(340);
+  win.dispatchEvent(new win.Event('online'));
+  await settle(); await advance(16000); await frame();
+  check(calls === 5 && !win.pendingCount(), 'hidden mutations, timeout and online event cannot restart work');
+  show(); show(); await frame();
+  check(calls === 6, 'BFCache restore restarts once');
+  suspended({ ok: true, text: async () => window.sprite });
+  await settle(); await frame();
+  check(!retryRows.querySelector('[data-ohos-inline]'), 'old response cannot materialize a restored document');
   resolveRequest({ ok: true, text: async () => window.sprite });
   await settle();
   for (let i = 0; window.frames.size && i < 200; i++) await frame();
   check(retryRows.querySelectorAll('[data-ohos-inline]').length === 340 && win.pendingCount() === 0,
     'all connected rows recover, including those beyond the queue cap');
+  const resumedIcon = retryRows.querySelector('use');
+  resumedIcon.setAttribute('fill', 'red'); await settle();
+  hide();
+  resumedIcon.setAttribute('fill', 'blue'); await settle(); await frame();
+  check(resumedIcon.nextElementSibling.getAttribute('fill') !== 'blue', 'hidden paint queue cancelled');
+  show(); await frame();
+  check(resumedIcon.nextElementSibling.getAttribute('fill') === 'blue', 'restored icon reflects hidden paint changes');
+  for (let index = 0; window.frames.size && index < 200; index++) await frame();
+  resumedIcon.setAttribute('stroke', 'green'); await settle(); await frame();
+  check(resumedIcon.nextElementSibling.getAttribute('stroke') === 'green' && calls === 6, 'paint observation resumes without refetch');
+  const untouched = resumedIcon.nextElementSibling;
+  const burst = Array.from(retryRows.querySelectorAll('use')).slice(1);
+  for (const use of burst) use.setAttribute('fill', 'orange');
+  await settle();
+  check(win.pendingCount() <= 256, 'warm paint burst obeys the same queue cap');
+  for (let index = 0; window.frames.size && index < 200; index++) await frame();
+  check(burst.every(use => use.nextElementSibling.getAttribute('fill') === 'orange'), 'overflow preserves every changed paint');
+  check(resumedIcon.nextElementSibling === untouched, 'overflow never repaints an unchanged icon');
   host.remove();
   return { passed, pendingPeak, icons: 151, svgFrames: drained, maxSyntheticClonesPerFrame: Math.max(...Object.values(window.clonesPerFrame)),
     scope: 'Offline Chromium DOM and deterministic scheduling; no device latency measurement.' };
